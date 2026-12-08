@@ -4,15 +4,19 @@ const Allocator = std.mem.Allocator;
 const json_util = @import("json_util.zig");
 const errors = @import("errors.zig");
 const meter = @import("meter.zig");
+const output_mod = @import("output.zig");
 const prompt_mod = @import("prompt.zig");
 const transcript_mod = @import("transcript.zig");
 const calltrace_mod = @import("calltrace.zig");
 const compaction_mod = @import("compaction.zig");
 const pmod = @import("providers/mod.zig");
 const responses = @import("providers/responses.zig");
-const anthropic = @import("providers/anthropic.zig");
-const chat = @import("providers/chat.zig");
 const convert = @import("providers/convert.zig");
+const root = @import("root.zig");
+
+pub const config = @import("harness/config.zig");
+pub const events = @import("harness/events.zig");
+pub const provider_dispatch = @import("harness/provider_dispatch.zig");
 
 pub const Value = json_util.Value;
 
@@ -21,6 +25,34 @@ pub const MAX_INTERNAL_STEPS: u16 = 64;
 pub const MAX_BACKOFF_SHIFT: u6 = 20;
 pub const MAX_CONN_BACKOFF_SHIFT: u6 = 4;
 pub const MAX_CONN_RETRY_CAP_MS: u64 = 60_000;
+pub const MAX_RETRY_AFTER_MS: u64 = 86_400_000;
+pub const MAX_RETRY_BASE_MS = config.MAX_RETRY_BASE_MS;
+
+pub const AccountMapping = config.AccountMapping;
+pub const AuthMode = config.AuthMode;
+pub const WsMode = config.WsMode;
+pub const SessionStatus = config.SessionStatus;
+pub const SessionConfig = config.SessionConfig;
+pub const applySessionConfigJson = config.applySessionConfigJson;
+
+pub const EditPoint = events.EditPoint;
+pub const RetryLayer = events.RetryLayer;
+pub const NetworkErrorKind = events.NetworkErrorKind;
+pub const EventKind = events.EventKind;
+pub const HarnessEvent = events.HarnessEvent;
+pub const Action = events.Action;
+
+const StreamUnion = provider_dispatch.StreamUnion;
+
+fn retryAfterToMs(ra_s: f64) u64 {
+    if (std.math.isNan(ra_s) or ra_s <= 0.0) return 0;
+    if (!std.math.isFinite(ra_s)) return MAX_RETRY_AFTER_MS;
+    const ms_f = @round(ra_s * 1000.0);
+    const max_f: f64 = @floatFromInt(MAX_RETRY_AFTER_MS);
+    if (!std.math.isFinite(ms_f) or ms_f >= max_f) return MAX_RETRY_AFTER_MS;
+    if (ms_f <= 0.0) return 0;
+    return @intFromFloat(ms_f);
+}
 
 comptime {
     std.debug.assert(MAX_INTERNAL_STEPS >= 16 and MAX_INTERNAL_STEPS <= 512);
@@ -49,263 +81,6 @@ comptime {
         prev_conn = cur;
     }
 }
-
-pub const AuthMode = enum {
-    auto,
-    chatgpt,
-    api_key,
-    none,
-
-    pub fn fromString(s: []const u8) AuthMode {
-        if (std.ascii.eqlIgnoreCase(s, "chatgpt")) return .chatgpt;
-        if (std.ascii.eqlIgnoreCase(s, "api_key")) return .api_key;
-        if (std.ascii.eqlIgnoreCase(s, "none")) return .none;
-        return .auto;
-    }
-
-    pub fn toString(self: AuthMode) []const u8 {
-        return switch (self) {
-            .auto => "auto",
-            .chatgpt => "chatgpt",
-            .api_key => "api_key",
-            .none => "none",
-        };
-    }
-};
-
-pub const WsMode = enum {
-    auto,
-    on,
-    off,
-
-    pub fn fromString(s: []const u8) WsMode {
-        if (std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true")) return .on;
-        if (std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")) return .off;
-        return .auto;
-    }
-
-    pub fn toString(self: WsMode) []const u8 {
-        return switch (self) {
-            .auto => "auto",
-            .on => "on",
-            .off => "off",
-        };
-    }
-};
-
-pub const SessionStatus = enum {
-    idle,
-    running,
-    done,
-    replied,
-    stopped_max_turns,
-    stopped_max_cost,
-    stopped_refusal,
-    stopped_usage_limit,
-    context_full,
-    interrupted,
-    @"error",
-
-    pub fn toString(self: SessionStatus) []const u8 {
-        return switch (self) {
-            .idle => "idle",
-            .running => "running",
-            .done => "done",
-            .replied => "replied",
-            .stopped_max_turns => "stopped_max_turns",
-            .stopped_max_cost => "stopped_max_cost",
-            .stopped_refusal => "stopped_refusal",
-            .stopped_usage_limit => "stopped_usage_limit",
-            .context_full => "context_full",
-            .interrupted => "interrupted",
-            .@"error" => "error",
-        };
-    }
-
-    pub fn isErrorExit(self: SessionStatus) bool {
-        return self == .@"error" or self == .stopped_usage_limit;
-    }
-};
-
-pub const SessionConfig = struct {
-    provider: pmod.ProviderKind = pmod.defaultEnabledProvider(),
-    model: []const u8 = "gpt-6-astra",
-    api_base: []const u8 = "https://api.openai.com/v1",
-    api_key_env: ?[]const u8 = "OPENAI_API_KEY",
-    auth_mode: AuthMode = .auto,
-    stream: bool = true,
-    is_chatgpt_plan: bool = false,
-    prompt_cache_key: bool = true,
-    reasoning_effort: ?[]const u8 = "high",
-    reasoning_summary: ?[]const u8 = null,
-    service_tier: ?[]const u8 = null,
-    speed: ?[]const u8 = null,
-    progress_updates: bool = false,
-    max_output_tokens: ?u64 = null,
-    parallel_tool_calls: bool = true,
-    keep_reasoning_items: bool = true,
-    compaction: compaction_mod.Settings = .{},
-    workdir: []const u8 = ".",
-    bash_timeout_s: u32 = 120,
-    shell_mode: prompt_mod.ShellMode = .login,
-    tool_output_max_chars: usize = 40_000,
-    status_line: bool = true,
-    max_turns: ?u64 = 1000,
-    max_cost_usd: ?f64 = null,
-    pricing_override: ?meter.ModelPricing = null,
-    context_window: ?u64 = null,
-    send_reasoning: pmod.SendReasoningMode = .auto,
-    mid_turn_steering: pmod.MidTurnSteering = .auto,
-    request_extra_json: ?[]const u8 = null,
-    retry_budget_s: ?f64 = null,
-    request_max_retries: u32 = 4,
-    stream_max_retries: u32 = 5,
-    unbounded_connection_retries: bool = true,
-    stream_idle_timeout_ms: u64 = 300_000,
-    interactive: bool = false,
-    steerable: bool = false,
-    ws_mode: WsMode = .auto,
-    transcript_path: []const u8 = "transcript.json",
-    user_name: []const u8 = "root",
-    session_id: []const u8 = "00000000000040008000000000000001",
-    prompt_template: []const u8 = prompt_mod.PROMPT_MD,
-    user_agent: []const u8 = "handz/0.1.0",
-    accounts: []const meter.AccountMapping = &.{},
-    extra_headers: []const pmod.Header = &.{},
-    token: ?[]const u8 = null,
-    auth_kind: []const u8 = "none",
-    retry_delay_base_ms: u64 = 200,
-    connection_retry_base_ms: u64 = 5000,
-    /// Optional image materializer hook for Anthropic local image paths.
-    image_loader_ctx: ?*anyopaque = null,
-    image_loader_fn: ?*const fn (ctx: *anyopaque, allocator: Allocator, path: []const u8) pmod.ImageLoadResult = null,
-};
-
-pub const EditPoint = enum {
-    between_turns,
-    before_call,
-    mid_turn,
-
-    pub fn label(self: EditPoint) []const u8 {
-        return switch (self) {
-            .between_turns => "between turns",
-            .before_call => "before the call",
-            .mid_turn => "mid-turn",
-        };
-    }
-};
-
-pub const RetryLayer = enum {
-    request,
-    stream,
-    connection,
-    empty,
-
-    pub fn toString(self: RetryLayer) []const u8 {
-        return switch (self) {
-            .request => "request",
-            .stream => "stream",
-            .connection => "connection",
-            .empty => "empty",
-        };
-    }
-};
-
-pub const NetworkErrorKind = enum {
-    connection_refused,
-    dns_error,
-    timeout,
-    tls_cert_error,
-    connection_reset,
-    other,
-};
-
-pub const EventKind = enum {
-    model_call,
-    stream_text_delta,
-    stream_reasoning_delta,
-    stream_reasoning_added,
-    stream_reasoning_done,
-    tool_start,
-    tool_end,
-    transcript_edit,
-    retry,
-    transport_fallback,
-    compaction_start,
-    compaction,
-    compaction_failed,
-    delivered,
-    log,
-};
-
-pub const HarnessEvent = struct {
-    kind: EventKind,
-    turn: u64 = 0,
-    text: []u8 = &.{},
-    tool_name: []u8 = &.{},
-    tool_args_json: []u8 = &.{},
-    tool_call_id: []u8 = &.{},
-    tool_index: u32 = 0,
-    wait_ms: u64 = 0,
-    attempt: u32 = 0,
-    max_retries: ?u32 = null,
-    status_code: ?u16 = null,
-    layer: ?RetryLayer = null,
-    items_before: usize = 0,
-    items_after: usize = 0,
-    tokens_before: ?u64 = null,
-    tokens_after_est: ?u64 = null,
-    steered: bool = false,
-
-    pub fn deinit(self: *HarnessEvent, allocator: Allocator) void {
-        if (self.text.len > 0) allocator.free(self.text);
-        if (self.tool_name.len > 0) allocator.free(self.tool_name);
-        if (self.tool_args_json.len > 0) allocator.free(self.tool_args_json);
-        if (self.tool_call_id.len > 0) allocator.free(self.tool_call_id);
-    }
-};
-
-pub const Action = union(enum) {
-    idle,
-    check_transcript_edit: EditPoint,
-    need_auth_refresh,
-    http_request: struct {
-        url: []const u8,
-        headers: []const pmod.Header,
-        body_json: []const u8,
-        is_stream: bool,
-        use_ws: bool,
-        ws_create_frame: ?[]const u8,
-        idle_timeout_ms: u64,
-        request_num: u64,
-        is_compaction: bool,
-    },
-    tool_exec: struct {
-        call_id: []const u8,
-        tool_index: u32,
-        name: []const u8,
-        command: []const u8,
-        description: ?[]const u8,
-        timeout_s: u32,
-        args_json: []const u8,
-    },
-    sleep: struct {
-        wait_ms: u64,
-        reason: []const u8,
-        layer: RetryLayer,
-        attempt: u32,
-        max_retries: ?u32,
-    },
-    persist: struct {
-        save_transcript: bool,
-        save_last_good: bool,
-        save_meta: bool,
-    },
-    done: struct {
-        status: SessionStatus,
-        summary: []const u8,
-    },
-};
 
 const QueuedMessage = struct {
     text: []u8,
@@ -342,34 +117,10 @@ pub const PendingToolCall = struct {
     }
 };
 
-pub const PendingCall = PendingToolCall;
-
-const DisabledStream = struct {
-    fn deinit(_: *@This()) void {}
-};
-
-const StreamUnion = union(enum) {
-    none,
-    responses: if (build_options.enable_responses) responses.StreamAssembler else DisabledStream,
-    anthropic: if (build_options.enable_anthropic) anthropic.StreamAssembler else DisabledStream,
-    chat: if (build_options.enable_chat) chat.StreamAssembler else DisabledStream,
-    ws: if (build_options.enable_responses) responses.WsChain else DisabledStream,
-
-    fn deinit(self: *StreamUnion) void {
-        switch (self.*) {
-            .none => {},
-            .responses => |*s| if (comptime build_options.enable_responses) s.deinit(),
-            .anthropic => |*s| if (comptime build_options.enable_anthropic) s.deinit(),
-            .chat => |*s| if (comptime build_options.enable_chat) s.deinit(),
-            .ws => |*w| if (comptime build_options.enable_responses) w.deinit(),
-        }
-        self.* = .none;
-    }
-};
-
 const CompactionState = struct {
     active: bool = false,
     force: bool = false,
+    stage1_masked: bool = false,
     need_before_call_finish: bool = false,
     tokens_before: u64 = 0,
     original_sha: [64]u8 = @splat(0),
@@ -386,6 +137,7 @@ const CompactionState = struct {
     fn reset(self: *CompactionState, allocator: Allocator) void {
         self.active = false;
         self.force = false;
+        self.stage1_masked = false;
         self.need_before_call_finish = false;
         self.stage = 0;
         self.has_split_prefix = false;
@@ -438,11 +190,44 @@ const ModelCallFailure = struct {
     }
 };
 
-/// 100% Sans-IO FreeHand core coding-agent state machine.
+const CachedToolsStats = struct {
+    arena: std.heap.ArenaAllocator,
+    provider: pmod.ProviderKind,
+    model: []const u8,
+    user_name: []const u8,
+    shell_mode: prompt_mod.ShellMode,
+    bash_timeout_s: u32,
+    prompt_generation: u64,
+    rendered_prompt_ptr: [*]const u8,
+    rendered_prompt_len: usize,
+    tools_spec: Value,
+    request_sha: [64]u8,
+    prompt_tools_tokens: u64,
+
+    fn matches(self: *const CachedToolsStats, sess: *const Session) bool {
+        return self.provider == sess.cfg.provider and
+            self.shell_mode == sess.cfg.shell_mode and
+            self.bash_timeout_s == sess.cfg.bash_timeout_s and
+            self.prompt_generation == sess.prompt_generation and
+            self.rendered_prompt_ptr == sess.rendered_prompt.ptr and
+            self.rendered_prompt_len == sess.rendered_prompt.len and
+            std.mem.eql(u8, self.model, sess.cfg.model) and
+            std.mem.eql(u8, self.user_name, sess.cfg.user_name);
+    }
+
+    fn deinit(self: *CachedToolsStats) void {
+        self.arena.deinit();
+    }
+};
+
+/// 100% Sans-IO handz core coding-agent state machine.
 pub const Session = struct {
     gpa: Allocator,
     cfg: SessionConfig,
     rendered_prompt: []u8,
+    prompt_generation: u64 = 0,
+    tools_stats_cache: ?CachedToolsStats = null,
+    tools_stats_rebuilds: u64 = 0,
     transcript: transcript_mod.Transcript,
     trace: calltrace_mod.TraceEncoder,
     meta: meter.Meta = .{},
@@ -455,6 +240,7 @@ pub const Session = struct {
     cancelled: bool = false,
     empty_replies: u32 = 0,
     overflow_compacted: bool = false,
+    overflow_masked: bool = false,
     context_est: ?u64 = null,
     ws_off: bool = false,
     no_stream_options: bool = false,
@@ -468,6 +254,7 @@ pub const Session = struct {
     compaction_checkpoint: ?compaction_mod.UsageCheckpoint = null,
     pending_checkpoint: ?compaction_mod.UsageCheckpoint = null,
     compaction: CompactionState = .{},
+    tool_output_paths: std.StringHashMapUnmanaged([]u8) = .empty,
 
     // Notes & inbox
     notes: std.ArrayList([]u8) = .empty,
@@ -514,7 +301,6 @@ pub const Session = struct {
     override_service_tier: ?[]u8 = null,
 
     // Persistence & outbound queues (drained by host/runner)
-    need_persist_after: Phase = .idle,
     persist_save_transcript: bool = false,
     persist_save_last_good: bool = false,
     persist_save_meta: bool = false,
@@ -526,14 +312,13 @@ pub const Session = struct {
 
     pub fn init(gpa: Allocator, cfg: SessionConfig, now_ms: i64) !Session {
         if (!cfg.provider.isEnabled()) return error.ProviderDisabled;
-        const rendered = try prompt_mod.renderPrompt(
-            gpa,
-            cfg.prompt_template,
-            cfg.transcript_path,
-            cfg.provider.imagePartLabel(),
-            cfg.interactive,
-            cfg.progress_updates,
-        );
+        const rendered = try prompt_mod.renderPromptOpts(gpa, .{
+            .template = cfg.prompt_template,
+            .transcript_path = cfg.transcript_path,
+            .interactive = cfg.interactive,
+            .progress_updates = cfg.progress_updates,
+            .ephemeral = cfg.ephemeral,
+        });
         errdefer gpa.free(rendered);
 
         var s = Session{
@@ -552,11 +337,20 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        self.invalidateToolsStatsCache();
         self.gpa.free(self.rendered_prompt);
         self.transcript.deinit();
         self.trace.deinit();
         if (self.finish_summary.len > 0) self.gpa.free(self.finish_summary);
         self.compaction.deinit(self.gpa);
+        {
+            var it = self.tool_output_paths.iterator();
+            while (it.next()) |entry| {
+                self.gpa.free(entry.key_ptr.*);
+                self.gpa.free(entry.value_ptr.*);
+            }
+            self.tool_output_paths.deinit(self.gpa);
+        }
         for (self.notes.items) |n| self.gpa.free(n);
         self.notes.deinit(self.gpa);
         for (self.inbox.items) |*q| q.deinit(self.gpa);
@@ -586,9 +380,23 @@ pub const Session = struct {
         self.pending_events.clearRetainingCapacity();
     }
 
+    /// Transfers ownership of all queued `HarnessEvent`s to the caller (allocated with `self.gpa`).
+    /// Caller must call `ev.deinit(self.gpa)` on each element and free the returned slice when non-empty.
+    pub fn drainEvents(self: *Session) Allocator.Error![]HarnessEvent {
+        if (self.pending_events.items.len == 0) return &.{};
+        return self.pending_events.toOwnedSlice(self.gpa);
+    }
+
     pub fn clearJournal(self: *Session) void {
         for (self.pending_journal.items) |l| self.gpa.free(l);
         self.pending_journal.clearRetainingCapacity();
+    }
+
+    /// Transfers ownership of all queued NDJSON journal lines to the caller (allocated with `self.gpa`).
+    /// Each line ends with `'\n'`. Caller must free each line and the returned slice when non-empty.
+    pub fn drainJournalLines(self: *Session) Allocator.Error![][]u8 {
+        if (self.pending_journal.items.len == 0) return &.{};
+        return self.pending_journal.toOwnedSlice(self.gpa);
     }
 
     fn clearPendingCalls(self: *Session) void {
@@ -622,16 +430,46 @@ pub const Session = struct {
     }
 
     pub fn rerenderPrompt(self: *Session) !void {
-        const next = try prompt_mod.renderPrompt(
-            self.gpa,
-            self.cfg.prompt_template,
-            self.cfg.transcript_path,
-            self.cfg.provider.imagePartLabel(),
-            self.cfg.interactive,
-            self.cfg.progress_updates,
-        );
+        const next = try prompt_mod.renderPromptOpts(self.gpa, .{
+            .template = self.cfg.prompt_template,
+            .transcript_path = self.cfg.transcript_path,
+            .interactive = self.cfg.interactive,
+            .progress_updates = self.cfg.progress_updates,
+            .ephemeral = self.cfg.ephemeral,
+        });
         self.gpa.free(self.rendered_prompt);
         self.rendered_prompt = next;
+        self.prompt_generation +%= 1;
+        self.invalidateToolsStatsCache();
+    }
+
+    /// Associates a tool `call_id` with its persisted full output path for Stage-1 observation masking.
+    /// Replaces any existing entry cleanly without leaking.
+    pub fn registerToolOutputPath(self: *Session, call_id: []const u8, output_path: []const u8) !void {
+        if (call_id.len == 0 or output_path.len == 0) return;
+        const val_copy = try self.gpa.dupe(u8, output_path);
+        errdefer self.gpa.free(val_copy);
+        if (self.tool_output_paths.getEntry(call_id)) |entry| {
+            self.gpa.free(entry.value_ptr.*);
+            entry.value_ptr.* = val_copy;
+            return;
+        }
+        const key_copy = try self.gpa.dupe(u8, call_id);
+        errdefer self.gpa.free(key_copy);
+        try self.tool_output_paths.put(self.gpa, key_copy, val_copy);
+    }
+
+    fn lookupToolOutputPath(ctx: *const anyopaque, call_id: []const u8) ?[]const u8 {
+        const self: *const Session = @ptrCast(@alignCast(ctx));
+        if (self.cfg.ephemeral) return null;
+        return self.tool_output_paths.get(call_id);
+    }
+
+    fn outputPathLookup(self: *const Session) pmod.OutputPathLookup {
+        return .{
+            .ctx = @ptrCast(self),
+            .get = lookupToolOutputPath,
+        };
     }
 
     /// Submit a user prompt (or initial task) to run until completion / stop condition.
@@ -641,6 +479,7 @@ pub const Session = struct {
         self.start_turn = self.meta.turn;
         self.empty_replies = 0;
         self.overflow_compacted = false;
+        self.overflow_masked = false;
         self.progress_reminder = if (self.cfg.progress_updates) prompt_mod.ProgressReminder.init(now_ms) else null;
         if (self.finish_summary.len > 0) {
             self.gpa.free(self.finish_summary);
@@ -660,18 +499,49 @@ pub const Session = struct {
         self.start_turn = self.meta.turn;
         self.empty_replies = 0;
         self.overflow_compacted = false;
+        self.overflow_masked = false;
         self.progress_reminder = if (self.cfg.progress_updates) prompt_mod.ProgressReminder.init(now_ms) else null;
         _ = try self.repairToolPairs(now_ms);
         self.phase = .turn_start;
     }
 
+    /// Queue a message into the session inbox to be drained right after all tool calls finish
+    /// and right before the next model request (without attempting live WS mid-turn steering).
+    pub fn queueMessage(self: *Session, text: []const u8, images_json: ?[]const u8) !void {
+        const text_copy = try self.gpa.dupe(u8, text);
+        errdefer self.gpa.free(text_copy);
+        const images_copy: []u8 = if (images_json) |im| try self.gpa.dupe(u8, im) else &.{};
+        errdefer if (images_copy.len > 0) self.gpa.free(images_copy);
+        try self.inbox.append(self.gpa, .{
+            .text = text_copy,
+            .images_json = images_copy,
+        });
+    }
+
+    /// Queue an immutable local image blob (e.g. from `hz attach <path>`) via `queueMessage`,
+    /// guaranteeing valid `tool_call`/`tool_result` adjacency even with parallel bash tool calls.
+    pub fn queueAttachedImage(self: *Session, blob_path: []const u8, orig_path: []const u8) !void {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const aa = scratch.allocator();
+
+        var img_obj: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &img_obj, "type", "image");
+        try json_util.putString(aa, &img_obj, "path", blob_path);
+        try json_util.putBool(aa, &img_obj, "immutable", true);
+
+        var arr = json_util.Array.init(aa);
+        try arr.append(.{ .object = img_obj });
+
+        const images_json = try json_util.stringify(aa, Value{ .array = arr });
+        const label = try std.fmt.allocPrint(aa, "[attached image: {s}]", .{orig_path});
+        try self.queueMessage(label, images_json);
+    }
+
     /// Queue a message while the model is working. If a live WS call is active and no image
     /// message is waiting ahead of it, returns a `response.steer` JSON frame for immediate send!
     pub fn queueSteer(self: *Session, text: []const u8, images_json: ?[]const u8) !?[]u8 {
-        try self.inbox.append(self.gpa, .{
-            .text = try self.gpa.dupe(u8, text),
-            .images_json = if (images_json) |im| try self.gpa.dupe(u8, im) else &.{},
-        });
+        try self.queueMessage(text, images_json);
         for (self.inbox.items) |item| {
             if (item.hasImages()) return null;
         }
@@ -773,11 +643,16 @@ pub const Session = struct {
                 .{ old_model, new_model, self.cfg.transcript_path, new_provider.formatName() },
             );
             try self.notes.append(self.gpa, note);
-            const jdata = try std.fmt.allocPrint(
-                self.gpa,
-                "{{\"model\":\"{s}\",\"before\":\"{s}\",\"after\":\"{s}\",\"items_before\":{d},\"items_after\":{d}}}",
-                .{ new_model, old_provider.toString(), new_provider.toString(), before_len, self.transcript.items.items.len },
-            );
+            var j_arena = std.heap.ArenaAllocator.init(self.gpa);
+            defer j_arena.deinit();
+            const ja = j_arena.allocator();
+            var j_obj: json_util.ObjectMap = .empty;
+            try json_util.putString(ja, &j_obj, "model", new_model);
+            try json_util.putString(ja, &j_obj, "before", old_provider.toString());
+            try json_util.putString(ja, &j_obj, "after", new_provider.toString());
+            try json_util.putInt(ja, &j_obj, "items_before", @intCast(before_len));
+            try json_util.putInt(ja, &j_obj, "items_after", @intCast(self.transcript.items.items.len));
+            const jdata = try json_util.stringify(self.gpa, Value{ .object = j_obj });
             defer self.gpa.free(jdata);
             try self.appendJournal(now_ms, "api_switch", jdata);
         }
@@ -900,17 +775,27 @@ pub const Session = struct {
             return;
         }
 
-        // Proactive threshold compaction (if enabled and not already compacted)
-        if (self.cfg.compaction.enabled and !self.overflow_compacted) {
-            if (try self.maybeBeginCompaction(false, now_ms)) {
-                self.compaction.need_before_call_finish = true;
-                self.resetRetryCounters();
-                self.phase = .prepare_call;
-                return;
+        // Proactive threshold compaction / Stage-1 observation masking (if enabled and not already compacted)
+        var masked_this_turn = false;
+        if (self.cfg.compaction.isEnabled() and !self.overflow_compacted) {
+            switch (try self.maybeCompactOrMask(false, false, "threshold", now_ms)) {
+                .none => {},
+                .masked_ready => {
+                    masked_this_turn = true;
+                },
+                .started_summary => {
+                    self.compaction.need_before_call_finish = true;
+                    self.resetRetryCounters();
+                    self.phase = .prepare_call;
+                    return;
+                },
             }
         }
 
         try self.finishBeforeCallSetup(now_ms);
+        if (masked_this_turn and self.phase == .prepare_call) {
+            self.schedulePersist(.prepare_call, true, false, true);
+        }
     }
 
     fn finishBeforeCallSetup(self: *Session, now_ms: i64) !void {
@@ -935,7 +820,7 @@ pub const Session = struct {
         }
 
         try self.emitEvent(.{ .kind = .model_call, .turn = self.meta.turn });
-        if (self.cfg.compaction.enabled) {
+        if (self.cfg.compaction.isEnabled()) {
             self.pending_checkpoint = try self.buildUsageCheckpoint();
         } else {
             self.pending_checkpoint = null;
@@ -1053,7 +938,13 @@ pub const Session = struct {
         // Already adopted by feedTranscriptDisk; flush notes + status line + persist
         try self.flushNotes();
         if (self.cfg.status_line) {
-            const sline = try self.meta.formatStatusLine(self.gpa, self.cfg.context_window, now_ms);
+            const sline = try self.meta.formatStatusLineWithOpts(self.gpa, .{
+                .context_window = self.cfg.context_window,
+                .start_turn = self.start_turn,
+                .max_turns = self.cfg.max_turns,
+                .max_turns_explicit = self.cfg.max_turns_explicit,
+                .max_cost_usd = self.cfg.max_cost_usd,
+            }, now_ms);
             defer self.gpa.free(sline);
             try self.providerAddNote(sline);
             if (sline.len > 10) {
@@ -1118,12 +1009,6 @@ pub const Session = struct {
                     const est = try transcript_mod.estimateTokens(self.gpa, t0, ad.old_items, ad.new_items);
                     self.context_est = est.est;
 
-                    const viewed = if (when != .between_turns)
-                        try transcript_mod.viewedImages(self.gpa, ad.old_items, ad.new_items)
-                    else
-                        null;
-                    defer if (viewed) |v| self.gpa.free(v);
-
                     try self.emitEvent(.{
                         .kind = .transcript_edit,
                         .turn = self.meta.turn,
@@ -1155,7 +1040,7 @@ pub const Session = struct {
                 var aa = std.heap.ArenaAllocator.init(self.gpa);
                 defer aa.deinit();
                 var jo: json_util.ObjectMap = .empty;
-                try json_util.putString(aa.allocator(), &jo, "text", txt);
+                try json_util.putString(aa.allocator(), &jo, "text", stripLeadingContextBlock(txt));
                 const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
                 try self.appendJournal(now_ms, "user", js);
             }
@@ -1244,12 +1129,23 @@ pub const Session = struct {
         try self.notes.append(self.gpa, try self.gpa.dupe(u8, text));
     }
 
-    /// Proactively initiates context compaction even if below automatic token thresholds (e.g. hook-triggered).
+    /// Proactively initiates Stage-2 context compaction even if below automatic token thresholds (e.g. hook-triggered).
     /// Returns `true` if compaction was started, `false` if already active or history is too small to compact.
     pub fn triggerProactiveCompaction(self: *Session, now_ms: i64) !bool {
         if (self.compaction.active) return false;
         try self.flushNotes();
-        const started = try self.beginCompactionInternal(false, true, "proactive", now_ms);
+        const opts = self.cfg.compaction;
+        const eff_api_base = if (self.cfg.api_base.len > 0) self.cfg.api_base else self.cfg.provider.defaultApiBase();
+        const stats = try self.computePromptAndToolsStats();
+        const before = try compaction_mod.contextTokensFast(
+            &self.transcript,
+            self.compaction_checkpoint,
+            stats.sha,
+            stats.tokens,
+        );
+        const trigger = compaction_mod.effectiveThreshold(eff_api_base, self.cfg.model, self.cfg.context_window, opts);
+        const eff_keep = meter.effectiveKeepRecent(opts.keep_recent_tokens, trigger);
+        const started = try self.beginSummaryCompaction(false, "proactive", before, eff_keep, false, now_ms);
         if (started and self.phase == .awaiting_http) {
             self.clearActiveRequest();
             self.resetRetryCounters();
@@ -1285,7 +1181,7 @@ pub const Session = struct {
     /// (emitting `tool_call` journal entries, `tool_start` events, and incrementing `meta.tool_calls`
     /// without duplicating any call already started by `step()`). Returns the batch slice for concurrent
     /// execution; callers must feed results in order via `feedToolResult` / `feedToolRawResult`.
-    pub fn beginParallelBashBatch(self: *Session, count: usize, now_ms: i64) ![]const PendingCall {
+    pub fn beginParallelBashBatch(self: *Session, count: usize, now_ms: i64) ![]const PendingToolCall {
         if (self.phase != .executing_tools) return &.{};
         const avail = self.peekExecutableBashCount(count);
         if (avail == 0) return &.{};
@@ -1395,26 +1291,14 @@ pub const Session = struct {
         var fail_info: ?pmod.StreamFailureInfo = null;
         defer if (fail_info) |*fi| fi.deinit(self.gpa);
 
-        const parsed_res = switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses)
-                responses.parseNonStreamJson(self.gpa, body, &fail_info)
-            else
-                return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic)
-                anthropic.parseNonStreamJson(self.gpa, body, &fail_info)
-            else
-                return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat)
-                chat.parseNonStreamJson(self.gpa, body, &fail_info)
-            else
-                return error.ProviderDisabled,
-        };
+        const parsed_res = provider_dispatch.parseNonStreamJson(self.cfg.provider, self.gpa, body, &fail_info);
         if (parsed_res) |resp_val| {
             var resp = resp_val;
             defer resp.deinit();
             try self.handleModelResponse(&resp, &.{}, latency_s, now_ms);
-        } else |err| {
-            try self.handleStreamParseError(err, fail_info, retry_after_header, latency_s, now_ms);
+        } else |err| switch (err) {
+            error.ProviderDisabled => return error.ProviderDisabled,
+            else => |se| try self.handleStreamParseError(se, fail_info, retry_after_header, latency_s, now_ms),
         }
     }
 
@@ -1425,18 +1309,9 @@ pub const Session = struct {
             .ctx = @ptrCast(self),
             .func = onStreamEventTrampoline,
         };
-        const feed_res: anyerror!void = switch (self.active_stream) {
-            .responses => |*s| if (comptime build_options.enable_responses) s.feed(chunk, cb) else return,
-            .anthropic => |*s| if (comptime build_options.enable_anthropic) s.feed(chunk, cb) else return,
-            .chat => |*s| if (comptime build_options.enable_chat) blk: {
-                s.callback = cb;
-                break :blk s.feed(chunk);
-            } else return,
-            else => return,
-        };
-        if (feed_res) |_| {} else |err| {
+        self.active_stream.feedChunk(chunk, cb) catch |err| {
             const latency_s = @as(f64, @floatFromInt(@max(@as(i64, 0), now_ms - self.active_req_start_ms))) / 1000.0;
-            const fi = self.takeActiveStreamFailureInfo();
+            const fi = self.active_stream.takeFailureInfo();
             defer if (fi) |*f| @constCast(f).deinit(self.gpa);
             const se: pmod.StreamError = switch (err) {
                 error.StreamFailure => error.StreamFailure,
@@ -1446,7 +1321,7 @@ pub const Session = struct {
                 else => error.StreamInterrupted,
             };
             try self.handleStreamParseError(se, fi, null, latency_s, now_ms);
-        }
+        };
     }
 
     /// Signal EOF on an active SSE HTTP 200 response stream.
@@ -1456,21 +1331,15 @@ pub const Session = struct {
             .ctx = @ptrCast(self),
             .func = onStreamEventTrampoline,
         };
-        const fin_res: anyerror!pmod.ModelResponse = switch (self.active_stream) {
-            .responses => |*s| if (comptime build_options.enable_responses) s.finish(cb) else return,
-            .anthropic => |*s| if (comptime build_options.enable_anthropic) s.finish(cb) else return,
-            .chat => |*s| if (comptime build_options.enable_chat) blk: {
-                s.callback = cb;
-                break :blk s.finish();
-            } else return,
-            else => return,
-        };
-        if (fin_res) |resp_val| {
-            var resp = resp_val;
-            defer resp.deinit();
-            try self.handleModelResponse(&resp, &.{}, latency_s, now_ms);
+        const fin_res = self.active_stream.finish(cb);
+        if (fin_res) |maybe_resp| {
+            if (maybe_resp) |resp_val| {
+                var resp = resp_val;
+                defer resp.deinit();
+                try self.handleModelResponse(&resp, &.{}, latency_s, now_ms);
+            }
         } else |err| {
-            const fi = self.takeActiveStreamFailureInfo();
+            const fi = self.active_stream.takeFailureInfo();
             defer if (fi) |*f| @constCast(f).deinit(self.gpa);
             const se: pmod.StreamError = switch (err) {
                 error.StreamFailure => error.StreamFailure,
@@ -1485,6 +1354,8 @@ pub const Session = struct {
 
     /// Feed a single server JSON text frame on an active Responses WebSocket connection.
     /// Returns optional outgoing WS frames to transmit (e.g. flushed early `response.steer` frames).
+    /// Malformed server JSON routes through `handleStreamParseError` (matching `feedSseChunk`) instead of
+    /// propagating a fatal error.
     pub fn feedWsTextFrame(self: *Session, raw_json: []const u8, now_ms: i64) !?[][]u8 {
         if (comptime !build_options.enable_responses) return null;
         self.active_response_started = true;
@@ -1493,7 +1364,18 @@ pub const Session = struct {
             .ctx = @ptrCast(self),
             .func = onStreamEventTrampoline,
         };
-        var ws_step = try self.active_stream.ws.feedServerJson(raw_json, cb);
+        var ws_step = self.active_stream.ws.feedServerJson(raw_json, cb) catch |err| {
+            const latency_s = @as(f64, @floatFromInt(@max(@as(i64, 0), now_ms - self.active_req_start_ms))) / 1000.0;
+            const se: pmod.StreamError = switch (err) {
+                error.StreamFailure => error.StreamFailure,
+                error.StreamInterrupted => error.StreamInterrupted,
+                error.InvalidJson => error.InvalidJson,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => error.StreamInterrupted,
+            };
+            try self.handleStreamParseError(se, null, null, latency_s, now_ms);
+            return null;
+        };
         switch (ws_step) {
             .keep_going => return null,
             .send_frames => |frames| return frames,
@@ -1567,25 +1449,74 @@ pub const Session = struct {
         full_output_path: ?[]const u8,
         now_ms: i64,
     ) !void {
+        return self.feedToolResultWithCwd(
+            call_id,
+            output_text,
+            exit_code,
+            timed_out,
+            duration_s,
+            full_output_path,
+            null,
+            now_ms,
+        );
+    }
+
+    /// Feed execution result for the active `.tool_exec` action, with optional updated working directory
+    /// (for persistent shell sessions) and full output hygiene (binary guard, ANSI/CR cleaning, 25/75 truncation).
+    pub fn feedToolResultWithCwd(
+        self: *Session,
+        call_id: []const u8,
+        output_text: []const u8,
+        exit_code: i32,
+        timed_out: bool,
+        duration_s: f64,
+        full_output_path: ?[]const u8,
+        cwd_changed: ?[]const u8,
+        now_ms: i64,
+    ) !void {
         if (self.phase != .executing_tools or self.next_call_idx >= self.pending_calls.items.len) return;
         const call = &self.pending_calls.items[self.next_call_idx];
 
-        const shown = try prompt_mod.truncateMiddle(self.gpa, output_text, self.cfg.tool_output_max_chars, full_output_path);
+        const effective_full_path: ?[]const u8 = if (!self.cfg.ephemeral) blk: {
+            if (full_output_path) |p| {
+                if (p.len > 0) {
+                    try self.registerToolOutputPath(call_id, p);
+                    break :blk p;
+                }
+            }
+            break :blk null;
+        } else null;
+
+        const shown = try output_mod.sanitizeAndTruncate(
+            self.gpa,
+            output_text,
+            self.cfg.tool_output_max_chars,
+            effective_full_path,
+            self.cfg.raw_output,
+        );
         defer self.gpa.free(shown);
         const trimmed_shown = std.mem.trimEnd(u8, shown, "\n");
         const has_body = std.mem.trim(u8, shown, " \t\r\n").len > 0;
 
         var dur_buf: [32]u8 = undefined;
         const dur_s = json_util.formatFixed(&dur_buf, duration_s, 1);
-        const formatted = if (timed_out)
-            if (has_body)
-                try std.fmt.allocPrint(self.gpa, "{s}\n[killed after {d}s timeout]", .{ trimmed_shown, call.timeout_s })
+        const cwd_opt: ?[]const u8 = if (cwd_changed) |c| (if (c.len > 0) c else null) else null;
+
+        const tail = if (timed_out)
+            if (cwd_opt) |cwd|
+                try std.fmt.allocPrint(self.gpa, "[killed after {d}s timeout, cwd={s}]", .{ call.timeout_s, cwd })
             else
                 try std.fmt.allocPrint(self.gpa, "[killed after {d}s timeout]", .{call.timeout_s})
-        else if (has_body)
-            try std.fmt.allocPrint(self.gpa, "{s}\n[exit {d}, {s}s]", .{ trimmed_shown, exit_code, dur_s })
+        else if (cwd_opt) |cwd|
+            try std.fmt.allocPrint(self.gpa, "[exit {d}, {s}s, cwd={s}]", .{ exit_code, dur_s, cwd })
         else
             try std.fmt.allocPrint(self.gpa, "[exit {d}, {s}s]", .{ exit_code, dur_s });
+        defer self.gpa.free(tail);
+
+        const formatted = if (has_body)
+            try std.fmt.allocPrint(self.gpa, "{s}\n{s}", .{ trimmed_shown, tail })
+        else
+            try self.gpa.dupe(u8, tail);
         defer self.gpa.free(formatted);
 
         self.meta.bash_calls += 1;
@@ -1594,11 +1525,12 @@ pub const Session = struct {
             defer aa.deinit();
             var jo: json_util.ObjectMap = .empty;
             try json_util.putString(aa.allocator(), &jo, "tool", "bash");
+            try json_util.putString(aa.allocator(), &jo, "call_id", call_id);
             try json_util.putInt(aa.allocator(), &jo, "exit_code", exit_code);
             try json_util.putBool(aa.allocator(), &jo, "killed", timed_out);
             try json_util.putFloat(aa.allocator(), &jo, "duration_s", meter.round1(duration_s));
             try json_util.putInt(aa.allocator(), &jo, "chars", @intCast(output_text.len));
-            if (full_output_path) |p| try json_util.putString(aa.allocator(), &jo, "output", p);
+            if (effective_full_path) |p| try json_util.putString(aa.allocator(), &jo, "output", p);
             const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
             try self.appendJournal(now_ms, "tool_result", js);
         }
@@ -1642,29 +1574,12 @@ pub const Session = struct {
             }
         } else if (std.mem.eql(u8, ev.kind, "response.reasoning_summary_part.done")) {
             if (self.active_summary_buf.items.len > 0) {
-                const cap = @min(self.active_summary_buf.items.len, 20_000);
+                const cap = prompt_mod.utf8FloorBoundary(self.active_summary_buf.items, 20_000);
                 try self.pending_summaries.append(self.gpa, try self.gpa.dupe(u8, self.active_summary_buf.items[0..cap]));
                 self.active_summary_buf.clearRetainingCapacity();
             }
             try self.emitEvent(.{ .kind = .stream_reasoning_done, .turn = self.meta.turn });
         }
-    }
-
-    fn takeActiveStreamFailureInfo(self: *Session) ?pmod.StreamFailureInfo {
-        return switch (self.active_stream) {
-            .responses => |*s| if (comptime build_options.enable_responses) blk: {
-                const fi = s.failure_info;
-                s.failure_info = null;
-                break :blk fi;
-            } else null,
-            .anthropic => |*s| if (comptime build_options.enable_anthropic) blk: {
-                const fi = s.failure_info;
-                s.failure_info = null;
-                break :blk fi;
-            } else null,
-            .chat => |*s| if (comptime build_options.enable_chat) s.takeFailure() else null,
-            else => null,
-        };
     }
 
     fn buildAndStartModelRequest(self: *Session, now_ms: i64) !?Action {
@@ -1677,12 +1592,17 @@ pub const Session = struct {
         defer scratch.deinit();
         const aa = scratch.allocator();
 
+        const tools_spec = if (self.compaction.active)
+            json_util.newArray(aa)
+        else
+            (try self.ensureToolsStatsCache()).tools_spec;
+
         var req_ctx = pmod.RequestContext{
             .provider = self.cfg.provider,
             .model = self.cfg.model,
             .api_base = if (self.cfg.api_base.len > 0) self.cfg.api_base else self.cfg.provider.defaultApiBase(),
             .system_prompt = self.rendered_prompt,
-            .tools_spec = try prompt_mod.bashToolSpecs(aa, self.cfg.user_name, self.cfg.shell_mode),
+            .tools_spec = tools_spec,
             .items = self.transcript.items.items,
             .session_id = self.cfg.session_id,
             .stream = self.cfg.stream,
@@ -1737,16 +1657,7 @@ pub const Session = struct {
             if (self.cfg.context_window) |w| {
                 const used = compaction_mod.estimateItems(&comp_items_arr) + compaction_mod.estimateText(compaction_mod.SYSTEM) + 1024;
                 if (w <= used or (w - used) < 256) {
-                    const was_force = self.compaction.force;
-                    const need_setup = self.compaction.need_before_call_finish;
-                    try self.abortCompaction("not enough context space to generate a summary", now_ms);
-                    if (was_force) {
-                        const msg = try self.formatContextFull();
-                        defer self.gpa.free(msg);
-                        try self.finishWith(.context_full, msg, now_ms);
-                    } else if (need_setup) {
-                        try self.finishBeforeCallSetup(now_ms);
-                    }
+                    try self.abortCompactionAndResume("not enough context space to generate a summary", now_ms);
                     return null;
                 }
                 cap = @min(cap, w - used);
@@ -1768,73 +1679,57 @@ pub const Session = struct {
             }
         }
 
-        const built = switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses)
-                try responses.buildRequest(self.gpa, req_ctx)
-            else
-                return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic)
-                try anthropic.buildRequest(self.gpa, req_ctx)
-            else
-                return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat)
-                try chat.buildRequest(self.gpa, req_ctx)
-            else
-                return error.ProviderDisabled,
-        };
+        const built = try provider_dispatch.buildRequest(self.cfg.provider, self.gpa, req_ctx);
         self.built_req = built;
 
         const use_ws = self.shouldUseWebsocket(req_ctx);
         self.active_last_transport_ws = use_ws;
 
         const ts_s = @as(f64, @floatFromInt(now_ms)) / 1000.0;
-        const req_n = if (self.built_req.?.trace_body == .object)
+        const br = &self.built_req.?;
+        const req_n = if (br.trace_body == .object)
             try self.trace.recordRequest(
-                self.built_req.?.trace_body,
-                self.built_req.?.trace_key,
+                br.trace_body,
+                br.trace_key,
                 self.meta.turn,
                 ts_s,
-                self.built_req.?.cache_points,
-                self.built_req.?.body_json,
+                br.cache_points,
+                br.body_json,
             )
         else
-            try self.recordRequestFast(&self.built_req.?, self.meta.turn, ts_s);
+            try self.trace.recordRequestFast(
+                br.trace_frame,
+                br.trace_key,
+                br.wire_items_json,
+                br.wire_item_hashes,
+                self.meta.turn,
+                ts_s,
+                br.cache_points,
+                br.body_json,
+            );
         self.active_req_num = req_n;
         self.active_req_start_ms = now_ms;
         self.active_response_started = false;
 
         if (use_ws) {
             if (comptime build_options.enable_responses) {
-                self.ws_create_frame = try responses.WsChain.buildCreateFrame(self.gpa, &self.built_req.?);
+                self.ws_create_frame = try responses.WsChain.buildCreateFrame(self.gpa, br);
                 self.active_stream = .{ .ws = responses.WsChain.init(self.gpa) };
             } else {
                 return error.ProviderDisabled;
             }
-        } else if (self.built_req.?.stream) {
-            self.active_stream = switch (self.cfg.provider) {
-                .openai_responses => if (comptime build_options.enable_responses)
-                    .{ .responses = responses.StreamAssembler.init(self.gpa) }
-                else
-                    return error.ProviderDisabled,
-                .anthropic => if (comptime build_options.enable_anthropic)
-                    .{ .anthropic = anthropic.StreamAssembler.init(self.gpa) }
-                else
-                    return error.ProviderDisabled,
-                .openai_chat => if (comptime build_options.enable_chat)
-                    .{ .chat = chat.StreamAssembler.init(self.gpa, null) }
-                else
-                    return error.ProviderDisabled,
-            };
+        } else if (br.stream) {
+            self.active_stream = try StreamUnion.initStream(self.cfg.provider, self.gpa);
         } else {
             self.active_stream = .none;
         }
 
         self.phase = .awaiting_http;
         return .{ .http_request = .{
-            .url = self.built_req.?.url,
-            .headers = self.built_req.?.headers,
-            .body_json = self.built_req.?.body_json,
-            .is_stream = self.built_req.?.stream,
+            .url = br.url,
+            .headers = br.headers,
+            .body_json = br.body_json,
+            .is_stream = br.stream,
             .use_ws = use_ws,
             .ws_create_frame = self.ws_create_frame,
             .idle_timeout_ms = self.cfg.stream_idle_timeout_ms,
@@ -1843,82 +1738,11 @@ pub const Session = struct {
         } };
     }
 
-    /// Records a request into `self.trace` using pre-serialized wire item bytes and cached SHA-256
-    /// hashes from `BuiltRequest` (100% bit-for-bit parity with `TraceEncoder.recordRequest`,
-    /// avoiding O(N) re-stringification and re-hashing of historical items on every turn).
-    fn recordRequestFast(self: *Session, built: *const pmod.BuiltRequest, turn: u64, ts_s: f64) !u64 {
-        var arena = std.heap.ArenaAllocator.init(self.gpa);
-        defer arena.deinit();
-        const aa = arena.allocator();
-
-        const items_json = built.wire_items_json;
-        const hashes = built.wire_item_hashes;
-        std.debug.assert(items_json.len == hashes.len);
-
-        for (items_json, hashes) |raw_item, h| {
-            if (!self.trace.seen.contains(&h)) {
-                const line = try std.fmt.allocPrint(self.gpa, "{{\"h\":\"{s}\",\"v\":{s}}}\n", .{ &h, raw_item });
-                errdefer self.gpa.free(line);
-                try self.trace.pending_blobs.append(self.gpa, line);
-                errdefer _ = self.trace.pending_blobs.pop();
-                const key = try self.gpa.dupe(u8, &h);
-                errdefer self.gpa.free(key);
-                try self.trace.seen.put(key, {});
-            }
-        }
-
-        var keep: usize = 0;
-        const max_keep = @min(hashes.len, self.trace.last.items.len);
-        while (keep < max_keep and std.mem.eql(u8, &hashes[keep], &self.trace.last.items[keep])) : (keep += 1) {}
-
-        const frame_hash = try self.trace.put(built.trace_frame);
-        const wire_sha = json_util.sha256Hex(built.body_json);
-
-        self.trace.n += 1;
-
-        var add_arr = json_util.Array.init(aa);
-        try add_arr.ensureTotalCapacity(hashes.len - keep);
-        for (hashes[keep..]) |h| {
-            try add_arr.append(.{ .string = try aa.dupe(u8, &h) });
-        }
-
-        var rec: json_util.ObjectMap = .empty;
-        try json_util.putInt(aa, &rec, "n", @intCast(self.trace.n));
-        try json_util.putString(aa, &rec, "kind", "request");
-        try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
-        try json_util.putInt(aa, &rec, "turn", @intCast(turn));
-        try json_util.putString(aa, &rec, "frame", &frame_hash);
-        try json_util.putString(aa, &rec, "key", built.trace_key);
-        try json_util.putInt(aa, &rec, "keep", @intCast(keep));
-        try json_util.putValue(aa, &rec, "add", .{ .array = add_arr });
-        try json_util.putInt(aa, &rec, "items", @intCast(hashes.len));
-        try json_util.putString(aa, &rec, "sha", &wire_sha);
-        try json_util.putInt(aa, &rec, "bytes", @intCast(built.body_json.len));
-        if (built.cache_points.len > 0) {
-            var cp = json_util.Array.init(aa);
-            try cp.ensureTotalCapacity(built.cache_points.len);
-            for (built.cache_points) |p| try cp.append(.{ .integer = @intCast(p) });
-            try json_util.putValue(aa, &rec, "cache_points", .{ .array = cp });
-        }
-
-        const rec_json = try json_util.stringify(self.gpa, Value{ .object = rec });
-        defer self.gpa.free(rec_json);
-        {
-            const line = try std.fmt.allocPrint(self.gpa, "{s}\n", .{rec_json});
-            errdefer self.gpa.free(line);
-            try self.trace.pending_requests.append(self.gpa, line);
-        }
-
-        self.trace.last.clearRetainingCapacity();
-        try self.trace.last.appendSlice(self.gpa, hashes);
-        return self.trace.n;
-    }
-
     fn isCompactionForbiddenExtraKey(k: []const u8) bool {
         const forbidden = [_][]const u8{
-            "tools",       "tool_choice",           "parallel_tool_calls", "messages",
-            "input",       "system",                "instructions",        "max_tokens",
-            "max_completion_tokens", "max_output_tokens", "response_format", "text",
+            "tools",                 "tool_choice",       "parallel_tool_calls", "messages",
+            "input",                 "system",            "instructions",        "max_tokens",
+            "max_completion_tokens", "max_output_tokens", "response_format",     "text",
         };
         for (forbidden) |f| if (std.mem.eql(u8, k, f)) return true;
         return false;
@@ -1989,7 +1813,7 @@ pub const Session = struct {
         }
     }
 
-    /// Exact 2-tier retry engine + recovery ladder matching `agent.py:1153-1334` and `1713-1770`.
+    /// Two-tier retry engine (request-level + stream/connection backoff) and failure recovery dispatch.
     fn handleCallFailure(self: *Session, fail: *const ModelCallFailure, now_ms: i64) !void {
         // Special Chat `stream_options` fallback on HTTP 400
         if (self.cfg.provider == .openai_chat and
@@ -2017,7 +1841,7 @@ pub const Session = struct {
 
         // ---- TIER 1: Request retries (HTTP 5xx or pre-header network error) ----
         if (fail.status >= 500 and !errors.isNonRetryableCode(fail.code) and self.req_retries < req_limit) {
-            const wait_ms = if (fail.retry_after_s) |ra| @as(u64, @intFromFloat(@round(ra * 1000.0))) else self.backoffDelayMs(self.req_retries);
+            const wait_ms = if (fail.retry_after_s) |ra| retryAfterToMs(ra) else self.backoffDelayMs(self.req_retries);
             if (self.canWaitBudget(wait_ms)) {
                 const detail = try errors.errorDetail(self.gpa, fail.body);
                 defer self.gpa.free(detail);
@@ -2131,7 +1955,7 @@ pub const Session = struct {
                 try self.onModelCallExhausted(fail, false, now_ms);
                 return;
             }
-            const wait_ms = if (fail.retry_after_s) |ra| @as(u64, @intFromFloat(@round(ra * 1000.0))) else self.backoffDelayMs(self.stream_retries);
+            const wait_ms = if (fail.retry_after_s) |ra| retryAfterToMs(ra) else self.backoffDelayMs(self.stream_retries);
             if (self.canWaitBudget(wait_ms)) {
                 const detail = if (fail.status != 0) try errors.errorDetail(self.gpa, fail.body) else try self.gpa.dupe(u8, fail.body);
                 defer self.gpa.free(detail);
@@ -2144,8 +1968,8 @@ pub const Session = struct {
         try self.onModelCallExhausted(fail, false, now_ms);
     }
 
-    /// Invoked once a model call has permanently failed; applies compaction failure handling or
-    /// the exact FreeHand recovery ladder (`agent.py:1713-1770`).
+    /// Invoked once a model call has permanently failed; applies compaction abort or the ordered
+    /// recovery ladder (overflow compaction, edit rollback, tool-pair repair, image/reasoning stripping).
     fn onModelCallExhausted(self: *Session, fail: *const ModelCallFailure, local_refused: bool, now_ms: i64) !void {
         self.clearActiveRequest();
 
@@ -2170,19 +1994,7 @@ pub const Session = struct {
 
         // If this failed inside a compaction summary call, keep original history and resume normal flow!
         if (self.compaction.active) {
-            const was_force = self.compaction.force;
-            const need_setup = self.compaction.need_before_call_finish;
-            try self.abortCompaction(failure_msg, now_ms);
-            if (was_force) {
-                const msg = try self.formatContextFull();
-                defer self.gpa.free(msg);
-                try self.finishWith(.context_full, msg, now_ms);
-            } else if (need_setup) {
-                try self.finishBeforeCallSetup(now_ms);
-            } else {
-                self.resetRetryCounters();
-                self.phase = .prepare_call;
-            }
+            try self.abortCompactionAndResume(failure_msg, now_ms);
             return;
         }
 
@@ -2192,13 +2004,28 @@ pub const Session = struct {
             return;
         }
 
-        // 2. Opt-in overflow compaction
-        if (self.cfg.compaction.enabled and errors.isOverflowError(fail.status, fail.code, fail.body)) {
-            if (!self.overflow_compacted and (try self.maybeBeginCompaction(true, now_ms))) {
-                self.overflow_compacted = true;
-                self.resetRetryCounters();
-                self.phase = .prepare_call;
-                return;
+        // 2. Overflow recovery (Stage-1 observation masking -> Stage-2 pointer-backed compaction)
+        if (self.cfg.compaction.isEnabled() and errors.isOverflowError(fail.status, fail.code, fail.body)) {
+            if (!self.overflow_compacted) {
+                switch (try self.maybeCompactOrMask(true, true, "overflow", now_ms)) {
+                    .started_summary => {
+                        self.overflow_compacted = true;
+                        self.resetRetryCounters();
+                        self.phase = .prepare_call;
+                        return;
+                    },
+                    .masked_ready => {
+                        self.overflow_masked = true;
+                        if (self.cfg.compaction.mode == .mask_only) {
+                            self.overflow_compacted = true;
+                        }
+                        self.resetRetryCounters();
+                        self.pending_checkpoint = try self.buildUsageCheckpoint();
+                        self.schedulePersist(.prepare_call, true, false, true);
+                        return;
+                    },
+                    .none => {},
+                }
             }
             const msg = try self.formatContextFull();
             defer self.gpa.free(msg);
@@ -2217,14 +2044,15 @@ pub const Session = struct {
                     std.fmt.bufPrint(&rbuf, "HTTP {d}", .{fail.status}) catch "HTTP error"
                 else
                     "stream validation";
+                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1500)];
                 const note = try std.fmt.allocPrint(
                     self.gpa,
                     "[harness] the API rejected your edited transcript ({s}); the last accepted transcript was restored. Error: {s}",
-                    .{ reason, fail.body[0..@min(fail.body.len, 1500)] },
+                    .{ reason, body_trunc },
                 );
                 defer self.gpa.free(note);
                 try self.providerAddNote(note);
-                try self.appendJournalError(now_ms, "transcript_revert", fail.body[0..@min(fail.body.len, 1500)]);
+                try self.appendJournalError(now_ms, "transcript_revert", body_trunc);
                 self.schedulePersist(.turn_start, true, true, true);
                 self.phase = .turn_start;
                 return;
@@ -2243,16 +2071,17 @@ pub const Session = struct {
         // 5. Image rejection recovery
         if (errors.isImageRejection(fail.status, fail.body)) {
             if ((try self.providerStripImages()) > 0) {
+                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1000)];
                 if (fail.status == 400 or fail.status == 422) {
                     const note = try std.fmt.allocPrint(
                         self.gpa,
                         "[harness] the API rejected an attached image (HTTP {d}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: {s}",
-                        .{ fail.status, fail.body[0..@min(fail.body.len, 1000)] },
+                        .{ fail.status, body_trunc },
                     );
                     defer self.gpa.free(note);
                     try self.providerAddNote(note);
                 }
-                try self.appendJournalError(now_ms, "image_strip", fail.body[0..@min(fail.body.len, 1000)]);
+                try self.appendJournalError(now_ms, "image_strip", body_trunc);
                 self.schedulePersist(.turn_start, true, true, true);
                 self.phase = .turn_start;
                 return;
@@ -2262,14 +2091,15 @@ pub const Session = struct {
         // 6. Reasoning / thinking signature rejection recovery
         if (errors.isReasoningRejection(fail.status, fail.body)) {
             if ((try self.providerStripReasoning()) > 0) {
+                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1000)];
                 const note = try std.fmt.allocPrint(
                     self.gpa,
                     "[harness] the API rejected earlier reasoning items (HTTP 400), so they were removed from your transcript. Error: {s}",
-                    .{fail.body[0..@min(fail.body.len, 1000)]},
+                    .{body_trunc},
                 );
                 defer self.gpa.free(note);
                 try self.providerAddNote(note);
-                try self.appendJournalError(now_ms, "reasoning_strip", fail.body[0..@min(fail.body.len, 1000)]);
+                try self.appendJournalError(now_ms, "reasoning_strip", body_trunc);
                 self.schedulePersist(.turn_start, true, true, true);
                 self.phase = .turn_start;
                 return;
@@ -2322,6 +2152,7 @@ pub const Session = struct {
         // Main turn accepted!
         self.transcript.edited_pending = false;
         self.overflow_compacted = false;
+        self.overflow_masked = false;
 
         if (self.cfg.provider == .anthropic and wire_msg_count > 0) {
             self.pushRequestEnd(wire_msg_count);
@@ -2401,7 +2232,7 @@ pub const Session = struct {
         if (self.compaction.active) try json_util.putString(aa.allocator(), &jo, "purpose", "compaction");
         try json_util.putString(aa.allocator(), &jo, "status", if (resp.status == .incomplete) "incomplete" else "completed");
         try json_util.putInt(aa.allocator(), &jo, "input_tokens", @intCast(resp.usage.input_tokens));
-        try json_util.putInt(aa.allocator(), &jo, "cached_tokens", @intCast(resp.usage.cached_tokens));
+        try json_util.putInt(aa.allocator(), &jo, "cached_tokens", @intCast(resp.usage.cachedTokensOrZero()));
         try json_util.putInt(aa.allocator(), &jo, "cache_write_tokens", @intCast(resp.usage.cache_write_tokens));
         try json_util.putInt(aa.allocator(), &jo, "output_tokens", @intCast(resp.usage.output_tokens));
         try json_util.putInt(aa.allocator(), &jo, "reasoning_tokens", @intCast(resp.usage.reasoning_tokens));
@@ -2413,7 +2244,6 @@ pub const Session = struct {
 
     fn handleCompactionResponse(self: *Session, resp: *const pmod.ModelResponse, now_ms: i64) !void {
         std.debug.assert(self.compaction.active);
-        const was_force = self.compaction.force;
         self.meta.last_context_tokens = self.compaction.saved_last_context;
         self.context_est = self.compaction.saved_context_est;
 
@@ -2422,18 +2252,7 @@ pub const Session = struct {
         const refused = self.detectRefusal(resp) != null;
         const trimmed = std.mem.trim(u8, d.reply_text, " \t\r\n");
         if (resp.status != .completed or d.calls.len > 0 or trimmed.len == 0 or refused) {
-            const need_setup = self.compaction.need_before_call_finish;
-            try self.abortCompaction("the summary was empty, incomplete, refused, or contained tool calls", now_ms);
-            if (was_force) {
-                const msg = try self.formatContextFull();
-                defer self.gpa.free(msg);
-                try self.finishWith(.context_full, msg, now_ms);
-            } else if (need_setup) {
-                try self.finishBeforeCallSetup(now_ms);
-            } else {
-                self.resetRetryCounters();
-                self.phase = .prepare_call;
-            }
+            try self.abortCompactionAndResume("the summary was empty, incomplete, refused, or contained tool calls", now_ms);
             return;
         }
 
@@ -2626,42 +2445,188 @@ pub const Session = struct {
         return null;
     }
 
-    fn maybeBeginCompaction(self: *Session, force: bool, now_ms: i64) !bool {
-        if (!self.cfg.compaction.enabled) return false;
-        return self.beginCompactionInternal(force, force, if (force) "overflow" else "threshold", now_ms);
+    const PromptToolsStats = struct {
+        sha: [64]u8,
+        tokens: u64,
+    };
+
+    const CompactOrMaskOutcome = enum {
+        none,
+        masked_ready,
+        started_summary,
+    };
+
+    fn invalidateToolsStatsCache(self: *Session) void {
+        if (self.tools_stats_cache) |*c| {
+            c.deinit();
+            self.tools_stats_cache = null;
+        }
     }
 
-    fn beginCompactionInternal(
-        self: *Session,
-        is_overflow: bool,
-        bypass_threshold: bool,
-        reason_label: []const u8,
-        now_ms: i64,
-    ) !bool {
-        const opts = self.cfg.compaction;
+    fn ensureToolsStatsCache(self: *Session) !*const CachedToolsStats {
+        if (self.tools_stats_cache) |*c| {
+            if (c.matches(self)) return c;
+        }
 
-        var scratch = std.heap.ArenaAllocator.init(self.gpa);
-        defer scratch.deinit();
-        const tools = try prompt_mod.bashToolSpecs(scratch.allocator(), self.cfg.user_name, self.cfg.shell_mode);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
 
-        const before = try compaction_mod.contextTokens(
-            self.gpa,
-            self.compaction_checkpoint,
-            self.transcript.items.items,
+        const tools = try prompt_mod.bashToolSpecsWithTimeout(
+            aa,
+            self.cfg.user_name,
+            self.cfg.shell_mode,
+            self.cfg.bash_timeout_s,
+        );
+        var sha_scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer sha_scratch.deinit();
+        const sha = try compaction_mod.computeRequestFingerprint(
+            sha_scratch.allocator(),
             self.cfg.model,
             self.cfg.provider.toString(),
             self.rendered_prompt,
             tools,
         );
-        const limit = compaction_mod.threshold(self.cfg.context_window, opts);
-        if (!bypass_threshold and (limit == null or before <= limit.?)) return false;
+        const tokens = compaction_mod.estimateText(self.rendered_prompt) + compaction_mod.estimateValue(tools);
+        const model_copy = try aa.dupe(u8, self.cfg.model);
+        const user_copy = try aa.dupe(u8, self.cfg.user_name);
 
-        var prep = (try compaction_mod.prepare(self.gpa, self.transcript.items.items, opts.keep_recent_tokens)) orelse return false;
+        self.invalidateToolsStatsCache();
+        self.tools_stats_cache = .{
+            .arena = arena,
+            .provider = self.cfg.provider,
+            .model = model_copy,
+            .user_name = user_copy,
+            .shell_mode = self.cfg.shell_mode,
+            .bash_timeout_s = self.cfg.bash_timeout_s,
+            .prompt_generation = self.prompt_generation,
+            .rendered_prompt_ptr = self.rendered_prompt.ptr,
+            .rendered_prompt_len = self.rendered_prompt.len,
+            .tools_spec = tools,
+            .request_sha = sha,
+            .prompt_tools_tokens = tokens,
+        };
+        self.tools_stats_rebuilds += 1;
+        return &self.tools_stats_cache.?;
+    }
+
+    fn computePromptAndToolsStats(self: *Session) !PromptToolsStats {
+        const cached = try self.ensureToolsStatsCache();
+        return .{
+            .sha = cached.request_sha,
+            .tokens = cached.prompt_tools_tokens,
+        };
+    }
+
+    /// 2-stage virtual memory pager:
+    /// - Stage 1 (`.auto` / `.mask_only`): zero-LLM in-place observation masking of old tool outputs.
+    /// - Stage 2 (`.auto` / `.summarize`): pointer-backed LLM summary compaction.
+    fn maybeCompactOrMask(
+        self: *Session,
+        is_overflow: bool,
+        bypass_threshold: bool,
+        reason_label: []const u8,
+        now_ms: i64,
+    ) !CompactOrMaskOutcome {
+        const opts = self.cfg.compaction;
+        if (!opts.isEnabled()) return .none;
+
+        const eff_api_base = if (self.cfg.api_base.len > 0) self.cfg.api_base else self.cfg.provider.defaultApiBase();
+        const stats = try self.computePromptAndToolsStats();
+        const trigger = compaction_mod.effectiveThreshold(eff_api_base, self.cfg.model, self.cfg.context_window, opts);
+        const before = try compaction_mod.contextTokensFast(
+            &self.transcript,
+            self.compaction_checkpoint,
+            stats.sha,
+            stats.tokens,
+        );
+        if (!bypass_threshold and before <= trigger) return .none;
+
+        const eff_keep = meter.effectiveKeepRecent(opts.keep_recent_tokens, trigger);
+
+        var masked_any = false;
+        var tokens_for_stage2 = before;
+
+        // Stage 1: zero-LLM observation masking
+        if (opts.mode == .auto or opts.mode == .mask_only) {
+            if (!(is_overflow and self.overflow_masked)) {
+                const mask_res = try compaction_mod.maskOldToolOutputs(
+                    &self.transcript,
+                    self.cfg.provider,
+                    eff_keep,
+                    opts.mask_min_chars,
+                    self.outputPathLookup(),
+                    stats.tokens,
+                );
+                if (mask_res.masked_count > 0) {
+                    masked_any = true;
+                    tokens_for_stage2 = mask_res.tokens_after_est;
+                    self.compaction_checkpoint = null;
+                    self.request_ends_len = 0;
+                    self.context_est = mask_res.tokens_after_est;
+
+                    try self.emitEvent(.{
+                        .kind = .compaction,
+                        .turn = self.meta.turn,
+                        .tokens_before = before,
+                        .tokens_after_est = mask_res.tokens_after_est,
+                        .items_before = self.transcript.items.items.len,
+                        .items_after = self.transcript.items.items.len,
+                        .text = try self.gpa.dupe(u8, "mask"),
+                    });
+                    const jdata = try std.fmt.allocPrint(
+                        self.gpa,
+                        "{{\"masked\":{d},\"chars_saved\":{d},\"tokens_before\":{d},\"tokens_after_est\":{d}}}",
+                        .{ mask_res.masked_count, mask_res.chars_saved, before, mask_res.tokens_after_est },
+                    );
+                    defer self.gpa.free(jdata);
+                    try self.appendJournal(now_ms, "observation_mask", jdata);
+
+                    if (opts.mode == .mask_only) {
+                        return .masked_ready;
+                    }
+                    const mask_goal = (trigger / 4) * 3 + ((trigger % 4) * 3) / 4;
+                    if (!is_overflow and mask_res.tokens_after_est <= mask_goal) {
+                        return .masked_ready;
+                    }
+                    if (is_overflow and mask_res.chars_saved > 0) {
+                        return .masked_ready;
+                    }
+                } else if (opts.mode == .mask_only) {
+                    return .none;
+                }
+            } else if (opts.mode == .mask_only) {
+                return .none;
+            }
+        }
+
+        // Stage 2: LLM summary compaction (`.auto` fallback or `.summarize`)
+        if (opts.mode != .auto and opts.mode != .summarize) {
+            return if (masked_any and !is_overflow) .masked_ready else .none;
+        }
+
+        if (try self.beginSummaryCompaction(is_overflow, reason_label, tokens_for_stage2, eff_keep, masked_any, now_ms)) {
+            return .started_summary;
+        }
+        return if (masked_any and !is_overflow) .masked_ready else .none;
+    }
+
+    fn beginSummaryCompaction(
+        self: *Session,
+        is_overflow: bool,
+        reason_label: []const u8,
+        before: u64,
+        keep_tokens: u64,
+        stage1_masked: bool,
+        now_ms: i64,
+    ) !bool {
+        var prep = (try compaction_mod.prepare(self.gpa, self.transcript.items.items, keep_tokens)) orelse return false;
         defer prep.deinit(self.gpa);
 
         self.compaction.reset(self.gpa);
         self.compaction.active = true;
         self.compaction.force = is_overflow;
+        self.compaction.stage1_masked = stage1_masked;
         self.compaction.tokens_before = before;
         self.compaction.original_sha = self.transcript.saved_sha;
         self.compaction.kept_cut = prep.cut;
@@ -2731,9 +2696,14 @@ pub const Session = struct {
         defer scratch.deinit();
         const aa = scratch.allocator();
 
-        const summary_text = try std.fmt.allocPrint(aa, "{s}{s}{s}", .{
+        const footer = try compaction_mod.buildPointerFooter(
+            aa,
+            if (self.cfg.ephemeral) null else self.cfg.log_dir,
+        );
+        const summary_text = try std.fmt.allocPrint(aa, "{s}{s}{s}{s}", .{
             compaction_mod.PREFIX,
             joined.items,
+            footer,
             compaction_mod.SUFFIX,
         });
         var part: json_util.ObjectMap = .empty;
@@ -2746,17 +2716,7 @@ pub const Session = struct {
         for (self.transcript.items.items[cut..]) |k| try replacement.append(aa, k);
 
         if (joined.items.len == 0 or compaction_mod.estimateItems(replacement.items) >= compaction_mod.estimateItems(self.transcript.items.items)) {
-            try self.abortCompaction("the summary would not reduce the context", now_ms);
-            if (force) {
-                const msg = try self.formatContextFull();
-                defer self.gpa.free(msg);
-                try self.finishWith(.context_full, msg, now_ms);
-            } else if (need_setup) {
-                try self.finishBeforeCallSetup(now_ms);
-            } else {
-                self.resetRetryCounters();
-                self.phase = .prepare_call;
-            }
+            try self.abortCompactionAndResume("the summary would not reduce the context", now_ms);
             return;
         }
 
@@ -2768,20 +2728,16 @@ pub const Session = struct {
             replacement.items,
         );
 
-        try self.transcript.replaceItemsClone(replacement.items);
+        try self.transcript.markCompacted(replacement.items);
         self.request_ends_len = 0;
         self.compaction_checkpoint = null;
-        const tools = try prompt_mod.bashToolSpecs(aa, self.cfg.user_name, self.cfg.shell_mode);
-        self.context_est = try compaction_mod.contextTokens(
-            self.gpa,
+        const stats = try self.computePromptAndToolsStats();
+        self.context_est = try compaction_mod.contextTokensFast(
+            &self.transcript,
             null,
-            self.transcript.items.items,
-            self.cfg.model,
-            self.cfg.provider.toString(),
-            self.rendered_prompt,
-            tools,
+            stats.sha,
+            stats.tokens,
         );
-        self.transcript.edited_pending = true;
         self.compaction.reset(self.gpa);
 
         try self.emitEvent(.{
@@ -2798,13 +2754,36 @@ pub const Session = struct {
         if (need_setup) {
             try self.finishBeforeCallSetup(now_ms);
         } else {
-            if (self.cfg.compaction.enabled) {
+            if (self.cfg.compaction.isEnabled()) {
                 self.pending_checkpoint = try self.buildUsageCheckpoint();
             } else {
                 self.pending_checkpoint = null;
             }
             self.resetRetryCounters();
             self.phase = .prepare_call;
+        }
+    }
+
+    fn abortCompactionAndResume(self: *Session, err_text: []const u8, now_ms: i64) !void {
+        const was_force = self.compaction.force;
+        const was_stage1_masked = self.compaction.stage1_masked;
+        const need_setup = self.compaction.need_before_call_finish;
+        try self.abortCompaction(err_text, now_ms);
+        if (was_force) {
+            const msg = try self.formatContextFull();
+            defer self.gpa.free(msg);
+            try self.finishWith(.context_full, msg, now_ms);
+        } else if (need_setup) {
+            try self.finishBeforeCallSetup(now_ms);
+            if (was_stage1_masked and self.phase == .prepare_call) {
+                self.schedulePersist(.prepare_call, true, false, true);
+            }
+        } else {
+            self.resetRetryCounters();
+            self.phase = .prepare_call;
+            if (was_stage1_masked) {
+                self.schedulePersist(.prepare_call, true, false, true);
+            }
         }
     }
 
@@ -2820,22 +2799,50 @@ pub const Session = struct {
         try self.appendJournalError(now_ms, "compaction_failed", err_text);
     }
 
-    fn buildUsageCheckpoint(self: *Session) !compaction_mod.UsageCheckpoint {
-        var scratch = std.heap.ArenaAllocator.init(self.gpa);
-        defer scratch.deinit();
-        const tools = try prompt_mod.bashToolSpecs(scratch.allocator(), self.cfg.user_name, self.cfg.shell_mode);
+    pub fn buildUsageCheckpoint(self: *Session) !compaction_mod.UsageCheckpoint {
+        const stats = try self.computePromptAndToolsStats();
         return .{
             .count = self.transcript.items.items.len,
-            .prefix_sha = try compaction_mod.fingerprintItems(self.gpa, self.transcript.items.items),
-            .request_sha = try compaction_mod.computeRequestFingerprint(
-                self.gpa,
-                self.cfg.model,
-                self.cfg.provider.toString(),
-                self.rendered_prompt,
-                tools,
-            ),
+            .prefix_stamp = self.transcript.stampPrefix(),
+            .request_sha = stats.sha,
             .tokens = 0,
         };
+    }
+
+    fn stripLeadingContextBlock(txt: []const u8) []const u8 {
+        if (!std.mem.startsWith(u8, txt, "<context>\n")) return txt;
+        const section_closers = [_][]const u8{
+            "</environment>",
+            "</user_instructions>",
+            "</project_instructions>",
+            "</skills>",
+            "</mcp_servers>",
+        };
+        const close_marker = "\n</context>";
+        var close_end: ?usize = null;
+        var search_from: usize = "<context>".len;
+        while (std.mem.indexOfPos(u8, txt, search_from, close_marker)) |idx| {
+            const after = idx + close_marker.len;
+            const valid_boundary = after == txt.len or txt[after] == '\n' or txt[after] == '\r';
+            if (valid_boundary) {
+                const before = txt[0..idx];
+                for (section_closers) |closer| {
+                    if (std.mem.endsWith(u8, before, closer)) {
+                        close_end = after;
+                        break;
+                    }
+                }
+                if (close_end != null) break;
+            }
+            search_from = idx + 1;
+        }
+        const after_close = close_end orelse blk: {
+            const idx = std.mem.indexOfPos(u8, txt, "<context>".len, close_marker) orelse return txt;
+            break :blk idx + close_marker.len;
+        };
+        var i = after_close;
+        while (i < txt.len and (txt[i] == ' ' or txt[i] == '\t' or txt[i] == '\r' or txt[i] == '\n')) : (i += 1) {}
+        return txt[i..];
     }
 
     fn pushRequestEnd(self: *Session, count: usize) void {
@@ -2932,16 +2939,16 @@ pub const Session = struct {
         try self.providerAddNote(joined.items);
     }
 
-    fn fallbackHttp(self: *Session, detail: []const u8) !void {
+    pub fn fallbackHttp(self: *Session, detail: []const u8) !void {
         self.ws_off = true;
         try self.emitEvent(.{
             .kind = .transport_fallback,
             .turn = self.meta.turn,
-            .text = try self.gpa.dupe(u8, detail[0..@min(detail.len, 2000)]),
+            .text = try self.gpa.dupe(u8, detail[0..prompt_mod.utf8FloorBoundary(detail, 2000)]),
         });
     }
 
-    fn backoffDelayMs(self: *Session, attempt: u32) u64 {
+    pub fn backoffDelayMs(self: *Session, attempt: u32) u64 {
         const shift: u6 = @intCast(@min(attempt, MAX_BACKOFF_SHIFT));
         const scaled: u64 = self.cfg.retry_delay_base_ms *| (@as(u64, 1) << shift);
         const jitter = 0.9 + self.prng.random().float(f64) * 0.2;
@@ -2984,7 +2991,7 @@ pub const Session = struct {
         try self.emitEvent(.{
             .kind = .retry,
             .turn = self.meta.turn,
-            .text = try self.gpa.dupe(u8, if (detail.len > 0) detail[0..@min(detail.len, 2000)] else reason),
+            .text = try self.gpa.dupe(u8, if (detail.len > 0) detail[0..prompt_mod.utf8FloorBoundary(detail, 2000)] else reason),
             .wait_ms = wait_ms,
             .attempt = attempt + 1,
             .max_retries = max_retries,
@@ -2999,7 +3006,6 @@ pub const Session = struct {
         if (lg) std.debug.assert(tr);
         std.debug.assert(next_phase != .idle);
         self.phase = next_phase;
-        self.need_persist_after = next_phase;
         self.persist_save_transcript = self.persist_save_transcript or tr;
         self.persist_save_last_good = self.persist_save_last_good or lg;
         self.persist_save_meta = self.persist_save_meta or meta;
@@ -3021,7 +3027,7 @@ pub const Session = struct {
             defer aa.deinit();
             var jo: json_util.ObjectMap = .empty;
             try json_util.putString(aa.allocator(), &jo, "status", st.toString());
-            try json_util.putString(aa.allocator(), &jo, "summary", summary[0..@min(summary.len, 2000)]);
+            try json_util.putString(aa.allocator(), &jo, "summary", summary[0..prompt_mod.utf8FloorBoundary(summary, 2000)]);
             const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
             try self.appendJournal(now_ms, if (self.cfg.interactive) "turn_end" else "finish", js);
         }
@@ -3056,135 +3062,48 @@ pub const Session = struct {
         try self.pending_events.append(self.gpa, ev);
     }
 
-    fn appendJournal(self: *Session, now_ms: i64, kind: []const u8, fields_json_obj: []const u8) !void {
-        const neg = now_ms < 0;
-        const abs_ms: u64 = @abs(now_ms);
-        const secs: u64 = abs_ms / 1000;
-        const frac_ms: u64 = abs_ms % 1000;
-        const sign: []const u8 = if (neg) "-" else "";
-        const inner = std.mem.trim(u8, fields_json_obj, " \t\r\n");
-        const line = if (inner.len > 2 and inner[0] == '{' and inner[inner.len - 1] == '}')
-            try std.fmt.allocPrint(
-                self.gpa,
-                "{{\"ts\":{s}{d}.{d:0>3},\"turn\":{d},\"kind\":\"{s}\",{s}}}\n",
-                .{ sign, secs, frac_ms, self.meta.turn, kind, inner[1 .. inner.len - 1] },
-            )
-        else
-            try std.fmt.allocPrint(
-                self.gpa,
-                "{{\"ts\":{s}{d}.{d:0>3},\"turn\":{d},\"kind\":\"{s}\"}}\n",
-                .{ sign, secs, frac_ms, self.meta.turn, kind },
-            );
+    pub fn appendJournal(self: *Session, now_ms: i64, kind: []const u8, fields_json_obj: []const u8) !void {
+        const line = try events.formatJournalLine(self.gpa, now_ms, self.meta.turn, kind, fields_json_obj);
         try self.pending_journal.append(self.gpa, line);
     }
 
     fn appendJournalError(self: *Session, now_ms: i64, kind: []const u8, err_text: []const u8) !void {
-        var aa = std.heap.ArenaAllocator.init(self.gpa);
-        defer aa.deinit();
-        var jo: json_util.ObjectMap = .empty;
-        try json_util.putString(aa.allocator(), &jo, "error", err_text);
-        const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
-        try self.appendJournal(now_ms, kind, js);
+        const line = try events.formatJournalErrorLine(self.gpa, now_ms, self.meta.turn, kind, err_text);
+        try self.pending_journal.append(self.gpa, line);
     }
 
     // ---- Provider dispatch helpers -----------------------------------------
 
     fn providerUser(self: *const Session, allocator: Allocator, parts: []const Value) !Value {
-        return switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses) try responses.user(allocator, parts) else return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic) try anthropic.user(allocator, parts) else return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat) try chat.user(allocator, parts) else return error.ProviderDisabled,
-        };
+        return provider_dispatch.user(self.cfg.provider, allocator, parts);
     }
 
-    fn providerAddNote(self: *Session, text: []const u8) !void {
-        const aa = self.transcript.allocator();
-        const prev_len = self.transcript.items.items.len;
-        var managed = json_util.Array.init(aa);
-        try managed.appendSlice(self.transcript.items.items);
-        switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses) try responses.addNote(aa, &managed, text) else return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic) try anthropic.addNote(aa, &managed, self.cfg.model, text) else return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat) try chat.addNote(aa, &managed, text) else return error.ProviderDisabled,
-        }
-        self.transcript.items.clearRetainingCapacity();
-        try self.transcript.items.appendSlice(aa, managed.items);
-        if (managed.items.len <= prev_len and prev_len > 0) {
-            self.transcript.invalidateFrom(prev_len - 1);
-        }
-        self.transcript.assertValidItems();
+    pub fn providerAddNote(self: *Session, text: []const u8) !void {
+        try provider_dispatch.addNote(self.cfg.provider, &self.transcript, self.cfg.model, text);
     }
 
     fn providerToolResult(self: *const Session, allocator: Allocator, call_id: []const u8, output: []const u8) !Value {
-        return switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses) try responses.toolResult(allocator, call_id, output) else return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic) try anthropic.toolResult(allocator, call_id, output) else return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat) try chat.toolResult(allocator, call_id, output) else return error.ProviderDisabled,
-        };
+        return provider_dispatch.toolResult(self.cfg.provider, allocator, call_id, output);
     }
 
     fn providerDigest(self: *const Session, resp: *const pmod.ModelResponse, keep_reasoning: bool) !pmod.DigestResult {
-        return switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses) try responses.digest(self.gpa, resp, keep_reasoning) else return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic) try anthropic.digest(self.gpa, resp, keep_reasoning) else return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat) try chat.digest(self.gpa, resp, keep_reasoning) else return error.ProviderDisabled,
-        };
+        return provider_dispatch.digest(self.cfg.provider, self.gpa, resp, keep_reasoning);
     }
 
     fn providerOpenCalls(self: *const Session, allocator: Allocator) ![][]u8 {
-        return switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses) try responses.openCalls(allocator, self.transcript.items.items) else return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic) try anthropic.openCalls(allocator, self.transcript.items.items) else return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat) try chat.openCalls(allocator, self.transcript.items.items) else return error.ProviderDisabled,
-        };
+        return provider_dispatch.openCalls(self.cfg.provider, allocator, self.transcript.items.items);
     }
 
     fn providerPairCalls(self: *Session, text: []const u8) !usize {
-        const aa = self.transcript.allocator();
-        var managed = json_util.Array.init(aa);
-        try managed.appendSlice(self.transcript.items.items);
-        const added = switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses) try responses.pairCalls(aa, &managed, text) else return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic) try anthropic.pairCalls(aa, &managed, text) else return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat) try chat.pairCalls(aa, &managed, text) else return error.ProviderDisabled,
-        };
-        self.transcript.items.clearRetainingCapacity();
-        try self.transcript.items.appendSlice(aa, managed.items);
-        if (added > 0) self.transcript.invalidateCache();
-        self.transcript.assertValidItems();
-        return added;
+        return provider_dispatch.pairCalls(self.cfg.provider, &self.transcript, text);
     }
 
     fn providerStripImages(self: *Session) !usize {
-        const aa = self.transcript.allocator();
-        var managed = json_util.Array.init(aa);
-        try managed.appendSlice(self.transcript.items.items);
-        const removed = switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses) try responses.stripImages(aa, &managed) else return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic) try anthropic.stripImages(aa, &managed) else return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat) try chat.stripImages(aa, &managed) else return error.ProviderDisabled,
-        };
-        self.transcript.items.clearRetainingCapacity();
-        try self.transcript.items.appendSlice(aa, managed.items);
-        if (removed > 0) self.transcript.invalidateCache();
-        self.transcript.assertValidItems();
-        return removed;
+        return provider_dispatch.stripImages(self.cfg.provider, &self.transcript);
     }
 
     fn providerStripReasoning(self: *Session) !usize {
-        const aa = self.transcript.allocator();
-        var managed = json_util.Array.init(aa);
-        try managed.appendSlice(self.transcript.items.items);
-        const removed = switch (self.cfg.provider) {
-            .openai_responses => if (comptime build_options.enable_responses) responses.stripReasoning(&managed) else return error.ProviderDisabled,
-            .anthropic => if (comptime build_options.enable_anthropic) try anthropic.stripReasoning(aa, &managed) else return error.ProviderDisabled,
-            .openai_chat => if (comptime build_options.enable_chat) chat.stripReasoning(&managed) else return error.ProviderDisabled,
-        };
-        self.transcript.items.clearRetainingCapacity();
-        try self.transcript.items.appendSlice(aa, managed.items);
-        if (removed > 0) self.transcript.invalidateCache();
-        self.transcript.assertValidItems();
-        return removed;
+        return provider_dispatch.stripReasoning(self.cfg.provider, &self.transcript);
     }
 
     pub fn serializeMetaJson(self: *const Session, allocator: Allocator, now_ms: i64) ![]u8 {
@@ -3211,6 +3130,9 @@ pub const Session = struct {
         try json_util.putFloat(a, &m, "cost_usd", self.meta.cost_usd);
         try json_util.putBool(a, &m, "cost_known", self.meta.cost_known);
         try json_util.putInt(a, &m, "last_context_tokens", @intCast(self.meta.last_context_tokens));
+        if (self.meta.last_cached_tokens) |lct| {
+            try json_util.putInt(a, &m, "last_cached_tokens", @intCast(lct));
+        }
         try json_util.putFloat(a, &m, "model_latency_s", self.meta.model_latency_s);
         try json_util.putInt(a, &m, "throttle_waits", @intCast(self.meta.throttle_waits));
         try json_util.putFloat(a, &m, "throttle_wait_s", self.meta.throttle_wait_s);
@@ -3225,7 +3147,7 @@ pub const Session = struct {
         }
         try json_util.putString(a, &m, "session_id", self.cfg.session_id);
         try json_util.putString(a, &m, "auth", self.cfg.auth_kind);
-        try json_util.putString(a, &m, "version", "0.1.0");
+        try json_util.putString(a, &m, "version", root.version);
 
         const body = try json_util.stringifyPretty(allocator, Value{ .object = m });
         defer allocator.free(body);
@@ -3236,1295 +3158,9 @@ pub const Session = struct {
     }
 };
 
-// ---- Exhaustive Sans-IO Harness Tests --------------------------------------
-
-test "harness full ReAct loop with bash tool, status line, and final reply" {
-    if (comptime !build_options.enable_responses) return;
-    const gpa = std.testing.allocator;
-    var sess = try Session.init(gpa, .{
-        .provider = .openai_responses,
-        .model = "gpt-6-astra",
-        .stream = true,
-        .ws_mode = .off,
-        .retry_delay_base_ms = 1,
-    }, 1000);
-    defer sess.deinit();
-
-    try sess.submit("Say hello via bash", null, 1000);
-    var disk: ?[]u8 = null;
-    defer if (disk) |d| gpa.free(d);
-
-    var req_idx: usize = 0;
-    var steps: usize = 0;
-    while (steps < 40) : (steps += 1) {
-        const act = try sess.step(1000 + @as(i64, @intCast(steps)) * 100);
-        switch (act) {
-            .check_transcript_edit => try sess.feedTranscriptDisk(disk, 1000),
-            .persist => |p| {
-                if (p.save_transcript) {
-                    const raw = try sess.transcript.serialize(gpa);
-                    if (disk) |old| gpa.free(old);
-                    disk = raw;
-                    try sess.transcript.markSaved(raw, p.save_last_good);
-                }
-            },
-            .http_request => {
-                req_idx += 1;
-                if (req_idx == 1) {
-                    const sse1 =
-                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"r1\",\"encrypted_content\":\"enc1\"}}\n\n" ++
-                        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\",\\\"description\\\":\\\"Print hi\\\"}\"}}\n\n" ++
-                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":20}}}\n\n";
-                    try sess.feedSseChunk(sse1, 1200);
-                    try sess.feedSseEof(null, 1300);
-                } else {
-                    const sse2 =
-                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done: hi\"}\n\n" ++
-                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done: hi\"}]}}\n\n" ++
-                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":650,\"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens\":10}}}\n\n";
-                    try sess.feedSseChunk(sse2, 1500);
-                    try sess.feedSseEof(null, 1600);
-                }
-            },
-            .tool_exec => |t| {
-                try std.testing.expectEqualStrings("echo hi", t.command);
-                try sess.feedToolResult(t.call_id, "hi\n", 0, false, 0.1, "/tmp/t001_c1.txt", 1400);
-            },
-            .done => |d| {
-                try std.testing.expectEqual(SessionStatus.done, d.status);
-                try std.testing.expectEqualStrings("Done: hi", d.summary);
-                try std.testing.expectEqual(@as(u64, 2), sess.meta.model_calls);
-                try std.testing.expectEqual(@as(u64, 1), sess.meta.bash_calls);
-                break;
-            },
-            else => return error.UnexpectedAction,
-        }
-    }
-    try std.testing.expect(steps < 40);
-}
-
-test "harness recovery ladder: edited transcript rollback, 3x empty reply guard, refusal hard stop, and 5xx retry" {
-    if (comptime !build_options.enable_responses) return;
-    const gpa = std.testing.allocator;
-
-    // 1. Edited transcript rejected with 400 -> rolls back to last_good and retries
-    {
-        var sess = try Session.init(gpa, .{ .stream = false, .retry_delay_base_ms = 1 }, 0);
-        defer sess.deinit();
-        try sess.submit("hello", null, 0);
-
-        var disk: ?[]u8 = null;
-        defer if (disk) |d| gpa.free(d);
-        var injected_bad_edit = false;
-        var calls: usize = 0;
-
-        for (0..30) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => |when| {
-                    if (when == .before_call and !injected_bad_edit) {
-                        injected_bad_edit = true;
-                        try sess.feedTranscriptDisk("{\"items\":[{\"type\":\"broken_item\"}]}\n", 100);
-                    } else {
-                        try sess.feedTranscriptDisk(disk, 100);
-                    }
-                },
-                .persist => |p| {
-                    if (p.save_transcript) {
-                        const raw = try sess.transcript.serialize(gpa);
-                        if (disk) |old| gpa.free(old);
-                        disk = raw;
-                        try sess.transcript.markSaved(raw, p.save_last_good);
-                    }
-                },
-                .http_request => {
-                    calls += 1;
-                    if (calls == 1) {
-                        try sess.feedHttpResponse(400, null, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad item\"}}", 200);
-                    } else {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered!\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 300);
-                    }
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expectEqualStrings("recovered!", d.summary);
-                    try std.testing.expectEqual(@as(usize, 2), calls);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-    }
-
-    // 2. 3 consecutive empty replies fail with error
-    {
-        var sess = try Session.init(gpa, .{ .stream = false, .retry_delay_base_ms = 1 }, 0);
-        defer sess.deinit();
-        try sess.submit("hello", null, 0);
-        var calls: usize = 0;
-        for (0..40) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
-                .persist => {},
-                .sleep => sess.feedSleepDone(),
-                .http_request => {
-                    calls += 1;
-                    try sess.feedHttpResponse(200, null, "{\"id\":\"r\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}", 200);
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.@"error", d.status);
-                    try std.testing.expectEqual(@as(usize, 3), calls);
-                    try std.testing.expect(std.mem.indexOf(u8, d.summary, "3 consecutive responses") != null);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-    }
-
-    // 3. Refusal stops turn immediately without executing tool calls
-    if (comptime build_options.enable_anthropic) {
-        var sess = try Session.init(gpa, .{ .provider = .anthropic, .model = "claude-opus-5-5", .stream = false }, 0);
-        defer sess.deinit();
-        try sess.submit("do bad thing", null, 0);
-        for (0..20) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
-                .persist => {},
-                .http_request => {
-                    try sess.feedHttpResponse(200, null, "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"bash\",\"input\":{\"command\":\"rm -rf /\"}}],\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 200);
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.stopped_refusal, d.status);
-                    try std.testing.expect(std.mem.indexOf(u8, d.summary, "cyber") != null);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-    }
-
-    // 4. Effort error fast-fails without stripping reasoning
-    if (comptime build_options.enable_anthropic) {
-        var sess = try Session.init(gpa, .{ .provider = .anthropic, .model = "claude-opus-5-5", .stream = false, .reasoning_effort = "xhigh" }, 0);
-        defer sess.deinit();
-        try sess.submit("hi", null, 0);
-        var calls: usize = 0;
-        for (0..20) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
-                .persist => {},
-                .http_request => {
-                    calls += 1;
-                    try sess.feedHttpResponse(400, null, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"output_config.effort: unsupported value xhigh\"}}", 200);
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.@"error", d.status);
-                    try std.testing.expectEqual(@as(usize, 1), calls);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-    }
-
-    // 5. HTTP 529 -> request retry -> succeeds
-    if (comptime build_options.enable_anthropic) {
-        var sess = try Session.init(gpa, .{ .provider = .anthropic, .model = "claude-opus-5-5", .stream = false, .retry_delay_base_ms = 1 }, 0);
-        defer sess.deinit();
-        try sess.submit("hi", null, 0);
-        var calls: usize = 0;
-        for (0..30) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
-                .persist => {},
-                .sleep => sess.feedSleepDone(),
-                .http_request => {
-                    calls += 1;
-                    if (calls == 1) {
-                        try sess.feedHttpResponse(529, null, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", 200);
-                    } else {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 300);
-                    }
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expectEqual(@as(usize, 2), calls);
-                    try std.testing.expectEqual(@as(u64, 1), sess.meta.throttle_waits);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-    }
-}
-
-test "harness WS mid-turn steering, Anthropic rolling cache points, compaction, repair/strip, and switchApi" {
-    if (comptime !(build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat)) return;
-    const gpa = std.testing.allocator;
-
-    // 1. Responses WebSocket mid-turn steering splices user message and removes it from inbox
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .api_base = "https://api.openai.com/v1",
-            .steerable = true,
-            .stream = true,
-        }, 0);
-        defer sess.deinit();
-        try sess.submit("start", null, 0);
-
-        var done_ok = false;
-        for (0..30) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
-                .persist => {},
-                .http_request => |req| {
-                    try std.testing.expect(req.use_ws);
-                    try std.testing.expect(req.ws_create_frame != null);
-                    // Response 1 created
-                    _ = try sess.feedWsTextFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"resp1\",\"status\":\"in_progress\"}}", 120);
-                    // User queues steer mid-turn -> returns response.steer frame
-                    const steer_frame = (try sess.queueSteer("change direction", null)).?;
-                    defer gpa.free(steer_frame);
-                    try std.testing.expect(std.mem.indexOf(u8, steer_frame, "response.steer") != null);
-                    try std.testing.expect(std.mem.indexOf(u8, steer_frame, "resp1") != null);
-                    // Server accepts steer, finishes resp1, continues in resp2
-                    _ = try sess.feedWsTextFrame("{\"type\":\"response.steer.accepted\"}", 130);
-                    _ = try sess.feedWsTextFrame("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"part1 \"}]}}", 140);
-                    _ = try sess.feedWsTextFrame("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":5}}}", 150);
-                    _ = try sess.feedWsTextFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"resp2\",\"status\":\"in_progress\"}}", 160);
-                    _ = try sess.feedWsTextFrame("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m2\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"part2\"}]}}", 170);
-                    _ = try sess.feedWsTextFrame("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":120,\"output_tokens\":6}}}", 180);
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expectEqualStrings("part1 part2", d.summary);
-                    try std.testing.expectEqual(@as(usize, 0), sess.inbox.items.len);
-                    try std.testing.expectEqual(@as(u64, 2), sess.meta.model_calls);
-                    done_ok = true;
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(done_ok);
-    }
-
-    // 2. Anthropic rolling cache breakpoints tracked across turns
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .anthropic,
-            .model = "claude-opus-5-5",
-            .stream = false,
-            .token = "sk-ant-test",
-        }, 0);
-        defer sess.deinit();
-        try sess.submit("turn1", null, 0);
-
-        var req_count: usize = 0;
-        var saw_cache_point = false;
-        for (0..30) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
-                .persist => {},
-                .http_request => |req| {
-                    req_count += 1;
-                    if (req_count == 1) {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"bash\",\"input\":{\"command\":\"echo ok\",\"description\":\"ok\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":50,\"output_tokens\":10}}", 200);
-                    } else {
-                        if (std.mem.indexOf(u8, req.body_json, "\"cache_control\":{\"type\":\"ephemeral\"}") != null) {
-                            saw_cache_point = true;
-                        }
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"all good\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":850,\"cache_creation_input_tokens\":50,\"output_tokens\":10}}", 300);
-                    }
-                },
-                .tool_exec => |t| {
-                    try sess.feedToolResult(t.call_id, "ok\n", 0, false, 0.1, null, 250);
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expect(saw_cache_point);
-                    try std.testing.expectEqual(@as(usize, 2), sess.request_ends_len);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-    }
-
-    // 3. Recovery ladder: unpaired tool call repair + image strip + reasoning strip
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .stream = false,
-            .retry_delay_base_ms = 1,
-        }, 0);
-        defer sess.deinit();
-
-        // Seed transcript with an unpaired call, an image, and a reasoning item
-        const seed = try json_util.parse(gpa,
-            \\[
-            \\ {"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
-            \\ {"type":"reasoning","id":"r1","encrypted_content":"bad_enc"},
-            \\ {"type":"function_call","call_id":"orphan_1","name":"bash","arguments":"{\"command\":\"true\"}"}
-            \\]
-        );
-        defer seed.deinit();
-        for (seed.value.array.items) |it| try sess.transcript.appendClone(it);
-        try sess.submit("continue", null, 0);
-
-        var step_n: usize = 0;
-        var calls: usize = 0;
-        while (step_n < 40) : (step_n += 1) {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
-                .persist => {},
-                .http_request => {
-                    calls += 1;
-                    if (calls == 1) {
-                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"No tool output found for function call orphan_1\"}}", 200);
-                    } else if (calls == 2) {
-                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"Invalid image data in request\"}}", 300);
-                    } else if (calls == 3) {
-                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"Invalid encrypted reasoning payload\"}}", 400);
-                    } else {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"r_ok\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered all 3\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 500);
-                    }
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expectEqualStrings("recovered all 3", d.summary);
-                    try std.testing.expectEqual(@as(usize, 4), calls);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(step_n < 40);
-    }
-
-    // 4. Overflow compaction triggers isolated summary call and shrinks transcript
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .stream = false,
-            .compaction = .{ .enabled = true, .threshold_tokens = 100_000, .keep_recent_tokens = 5 },
-        }, 0);
-        defer sess.deinit();
-
-        const big = try gpa.alloc(u8, 800);
-        defer gpa.free(big);
-        @memset(big, 'x');
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        const aa = arena.allocator();
-        var p1: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &p1, "type", "input_text");
-        try json_util.putString(aa, &p1, "text", big);
-        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
-        const a1 = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}");
-        try sess.transcript.appendClone(a1);
-        try sess.submit("next", null, 0);
-
-        var disk: ?[]u8 = null;
-        defer if (disk) |d| gpa.free(d);
-        var saw_compaction_req = false;
-        var reached_done = false;
-        var calls: usize = 0;
-        for (0..40) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(disk, 100),
-                .persist => |p| {
-                    if (p.save_transcript) {
-                        const raw = try sess.transcript.serialize(gpa);
-                        if (disk) |old| gpa.free(old);
-                        disk = raw;
-                        try sess.transcript.markSaved(raw, p.save_last_good);
-                    }
-                },
-                .http_request => |req| {
-                    calls += 1;
-                    if (calls == 1) {
-                        try sess.feedHttpResponse(400, null, "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Prompt is too long\"}}", 200);
-                    } else if (req.is_compaction) {
-                        saw_compaction_req = true;
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"cs\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Goal\\nShort summary\"}]}],\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}", 300);
-                    } else {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"after compact\"}]}],\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}", 400);
-                    }
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expect(saw_compaction_req);
-                    try std.testing.expectEqualStrings("after compact", d.summary);
-                    reached_done = true;
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(reached_done);
-    }
-
-    // 5. Cross-provider switchApi updates format & prompt
-    {
-        var sess = try Session.init(gpa, .{ .provider = .openai_responses, .model = "gpt-6-astra" }, 0);
-        defer sess.deinit();
-        const u = try json_util.parse(gpa, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}");
-        defer u.deinit();
-        try sess.transcript.appendClone(u.value);
-        try sess.switchApi("claude-opus-5-5", .anthropic, 200);
-        try std.testing.expectEqual(pmod.ProviderKind.anthropic, sess.cfg.provider);
-        try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "an image block") != null);
-    }
-
-    // 6. Mid-request cancel() transitions cleanly through persist -> done(.interrupted) without looping
-    {
-        var sess = try Session.init(gpa, .{ .provider = .openai_responses, .model = "gpt-6-astra", .interactive = true }, 0);
-        defer sess.deinit();
-        try sess.submit("long task", null, 10);
-        var saw_http = false;
-        var saw_persist_after_cancel = false;
-        var finished = false;
-        for (0..20) |_| {
-            if (saw_http) sess.cancel(); // repeatedly asserted, matching native runner loop
-            const act = try sess.step(20);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 20),
-                .persist => {
-                    if (saw_http) saw_persist_after_cancel = true;
-                },
-                .http_request => {
-                    saw_http = true;
-                    sess.cancel();
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.interrupted, d.status);
-                    finished = true;
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(saw_http);
-        try std.testing.expect(saw_persist_after_cancel);
-        try std.testing.expect(finished);
-    }
-}
-
-test "harness TigerStyle invariants: max_cost formatting, journal integer ts, exit duration, and concurrent edit during compaction" {
-    if (comptime !build_options.enable_responses) return;
-    const gpa = std.testing.allocator;
-
-    // 1. max_cost_usd stop formatting & integer journal timestamps (including negative now_ms)
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .max_cost_usd = 0.5,
-        }, 0);
-        defer sess.deinit();
-        sess.meta.cost_usd = 0.75;
-        try sess.submit("go", null, -500);
-
-        var done_msg: ?[]u8 = null;
-        defer if (done_msg) |m| gpa.free(m);
-        for (0..15) |_| {
-            const act = try sess.step(1005);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 1005),
-                .persist => {},
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.stopped_max_cost, d.status);
-                    done_msg = try gpa.dupe(u8, d.summary);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(done_msg != null);
-        try std.testing.expectEqualStrings("max_cost_usd=0.5 reached", done_msg.?);
-
-        // Verify journal timestamps use exact 3-decimal integer formatting
-        try std.testing.expect(sess.pending_journal.items.len >= 2);
-        try std.testing.expect(std.mem.startsWith(u8, sess.pending_journal.items[0], "{\"ts\":1.005,"));
-        try sess.appendJournal(-500, "test_neg", "{}");
-        const last_j = sess.pending_journal.items[sess.pending_journal.items.len - 1];
-        try std.testing.expect(std.mem.startsWith(u8, last_j, "{\"ts\":-0.500,"));
-    }
-
-    // 2. [exit N, X.Ys] fixed-point formatting in tool results (with body and empty body)
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .stream = false,
-        }, 0);
-        defer sess.deinit();
-        try sess.submit("run tool", null, 0);
-
-        var req_n: usize = 0;
-        for (0..30) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
-                .persist => {},
-                .http_request => {
-                    req_n += 1;
-                    if (req_n == 1) {
-                        try sess.feedHttpResponse(200, null,
-                            \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
-                            \\ {"type":"function_call","id":"fc1","call_id":"c1","name":"bash","arguments":"{\"command\":\"echo a\"}"},
-                            \\ {"type":"function_call","id":"fc2","call_id":"c2","name":"bash","arguments":"{\"command\":\"true\"}"}
-                            \\],"usage":{"input_tokens":10,"output_tokens":5}}
-                        , 150);
-                    } else {
-                        try sess.feedHttpResponse(200, null,
-                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
-                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}
-                            \\],"usage":{"input_tokens":20,"output_tokens":5}}
-                        , 300);
-                    }
-                },
-                .tool_exec => |t| {
-                    if (std.mem.eql(u8, t.call_id, "c1")) {
-                        try sess.feedToolResult(t.call_id, "hello\n", 0, false, 1.25, null, 200);
-                    } else {
-                        try sess.feedToolResult(t.call_id, "", 7, false, -0.0, null, 250);
-                    }
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        const tr_json = try sess.transcript.serialize(gpa);
-        defer gpa.free(tr_json);
-        try std.testing.expect(std.mem.indexOf(u8, tr_json, "hello\\n[exit 0, 1.3s]") != null);
-        try std.testing.expect(std.mem.indexOf(u8, tr_json, "[exit 7, 0.0s]") != null);
-    }
-
-    // 3. Compaction explicitly yields check_transcript_edit before replacing items and aborts on concurrent edit
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .stream = false,
-            .compaction = .{ .enabled = true, .threshold_tokens = 100_000, .keep_recent_tokens = 5 },
-        }, 0);
-        defer sess.deinit();
-
-        const big = try gpa.alloc(u8, 800);
-        defer gpa.free(big);
-        @memset(big, 'y');
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        const aa = arena.allocator();
-        var p1: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &p1, "type", "input_text");
-        try json_util.putString(aa, &p1, "text", big);
-        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
-        const a1 = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}");
-        try sess.transcript.appendClone(a1);
-        try sess.submit("next", null, 0);
-
-        var disk: ?[]u8 = null;
-        defer if (disk) |d| gpa.free(d);
-        var saw_compaction_req = false;
-        var saw_concurrent_check = false;
-        var calls: usize = 0;
-
-        for (0..40) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => {
-                    if (saw_compaction_req and !saw_concurrent_check) {
-                        saw_concurrent_check = true;
-                        // Simulate user editing transcript.json while summary was running
-                        try sess.feedTranscriptDisk("{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"user edited\"}]}]}\n", 310);
-                    } else {
-                        try sess.feedTranscriptDisk(disk, 100);
-                    }
-                },
-                .persist => |p| {
-                    if (p.save_transcript) {
-                        const raw = try sess.transcript.serialize(gpa);
-                        if (disk) |old| gpa.free(old);
-                        disk = raw;
-                        try sess.transcript.markSaved(raw, p.save_last_good);
-                    }
-                },
-                .http_request => |req| {
-                    calls += 1;
-                    if (calls == 1) {
-                        try sess.feedHttpResponse(400, null, "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Prompt is too long\"}}", 200);
-                    } else if (req.is_compaction) {
-                        saw_compaction_req = true;
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"cs\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Goal\\nSummary\"}]}],\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}", 300);
-                    } else {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"kept edit\"}]}],\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}", 400);
-                    }
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expectEqualStrings("kept edit", d.summary);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(saw_compaction_req);
-        try std.testing.expect(saw_concurrent_check);
-        // Verify compaction_failed event was emitted because of the concurrent edit
-        var saw_abort = false;
-        for (sess.pending_events.items) |ev| {
-            if (ev.kind == .compaction_failed) saw_abort = true;
-        }
-        try std.testing.expect(saw_abort);
-    }
-}
-
-test "harness WsMode, turn overrides, transcript unchanged, notes, stream delta, proactive compaction, and parallel bash batch" {
-    if (comptime !build_options.enable_responses) return;
-    const gpa = std.testing.allocator;
-
-    // 1. WsMode.fromString & shouldUseWebsocket decision table
-    try std.testing.expectEqual(WsMode.on, WsMode.fromString("on"));
-    try std.testing.expectEqual(WsMode.on, WsMode.fromString("TRUE"));
-    try std.testing.expectEqual(WsMode.off, WsMode.fromString("off"));
-    try std.testing.expectEqual(WsMode.off, WsMode.fromString("False"));
-    try std.testing.expectEqual(WsMode.auto, WsMode.fromString("auto"));
-    try std.testing.expectEqual(WsMode.auto, WsMode.fromString("anything"));
-
-    {
-        // auto + api.openai.com + GPT-6+ -> WS even when steerable == false
-        var s_auto_oai = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .api_base = "https://api.openai.com/v1",
-            .stream = true,
-            .steerable = false,
-            .ws_mode = .auto,
-        }, 0);
-        defer s_auto_oai.deinit();
-        try s_auto_oai.submit("hi", null, 0);
-        var saw_ws = false;
-        for (0..10) |_| {
-            const act = try s_auto_oai.step(10);
-            switch (act) {
-                .check_transcript_edit => try s_auto_oai.feedTranscriptUnchanged(10),
-                .persist => {},
-                .http_request => |req| {
-                    saw_ws = req.use_ws;
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(saw_ws);
-
-        // auto + 127.0.0.1 + steerable == false -> stays HTTP SSE
-        var s_auto_local = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .api_base = "http://127.0.0.1:9999/v1",
-            .stream = true,
-            .steerable = false,
-            .ws_mode = .auto,
-        }, 0);
-        defer s_auto_local.deinit();
-        try s_auto_local.submit("hi", null, 0);
-        var local_ws = true;
-        for (0..10) |_| {
-            const act = try s_auto_local.step(10);
-            switch (act) {
-                .check_transcript_edit => try s_auto_local.feedTranscriptUnchanged(10),
-                .persist => {},
-                .http_request => |req| {
-                    local_ws = req.use_ws;
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(!local_ws);
-
-        // ws_mode == .on + 127.0.0.1 -> forces WS on
-        var s_on_local = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-5",
-            .api_base = "http://127.0.0.1:9999/v1",
-            .stream = true,
-            .steerable = false,
-            .ws_mode = .on,
-        }, 0);
-        defer s_on_local.deinit();
-        try s_on_local.submit("hi", null, 0);
-        var forced_ws = false;
-        for (0..10) |_| {
-            const act = try s_on_local.step(10);
-            switch (act) {
-                .check_transcript_edit => try s_on_local.feedTranscriptUnchanged(10),
-                .persist => {},
-                .http_request => |req| {
-                    forced_ws = req.use_ws;
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(forced_ws);
-
-        // ws_mode == .off overrides even steerable + mid_turn_steering == .on
-        var s_off = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .api_base = "https://api.openai.com/v1",
-            .stream = true,
-            .steerable = true,
-            .mid_turn_steering = .on,
-            .ws_mode = .off,
-        }, 0);
-        defer s_off.deinit();
-        try s_off.submit("hi", null, 0);
-        var off_ws = true;
-        for (0..10) |_| {
-            const act = try s_off.step(10);
-            switch (act) {
-                .check_transcript_edit => try s_off.feedTranscriptUnchanged(10),
-                .persist => {},
-                .http_request => |req| {
-                    off_ws = req.use_ws;
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(!off_ws);
-    }
-
-    // 2. applyTurnOverrides (overwrite + clear + deinit leak-free), injectHarnessNote, emitStreamDelta
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .stream = false,
-        }, 0);
-        defer sess.deinit();
-
-        try sess.applyTurnOverrides("gpt-6.1-sol", "low", "fast", "priority");
-        try std.testing.expectEqualStrings("gpt-6.1-sol", sess.cfg.model);
-        try std.testing.expectEqualStrings("low", sess.cfg.reasoning_effort.?);
-        try std.testing.expectEqualStrings("fast", sess.cfg.speed.?);
-        try std.testing.expectEqualStrings("priority", sess.cfg.service_tier.?);
-
-        // Overwrite with new values and clear service_tier (must not leak earlier buffers)
-        try sess.applyTurnOverrides("gpt-6-astra", "high", "standard", "");
-        try std.testing.expectEqualStrings("gpt-6-astra", sess.cfg.model);
-        try std.testing.expectEqualStrings("high", sess.cfg.reasoning_effort.?);
-        try std.testing.expectEqualStrings("standard", sess.cfg.speed.?);
-        try std.testing.expect(sess.cfg.service_tier == null);
-
-        // injectHarnessNote ignores empty strings and appends non-empty owned note
-        try sess.injectHarnessNote("");
-        try std.testing.expectEqual(@as(usize, 0), sess.notes.items.len);
-        try sess.injectHarnessNote("[hook] keep answers brief");
-        try std.testing.expectEqual(@as(usize, 1), sess.notes.items.len);
-        try std.testing.expectEqualStrings("[hook] keep answers brief", sess.notes.items[0]);
-
-        // emitStreamDelta emits text and reasoning deltas and ignores empty slices
-        try sess.emitStreamDelta("", false);
-        try sess.emitStreamDelta("hello ", false);
-        try sess.emitStreamDelta("thinking...", true);
-        try std.testing.expectEqual(@as(usize, 2), sess.pending_events.items.len);
-        try std.testing.expectEqual(EventKind.stream_text_delta, sess.pending_events.items[0].kind);
-        try std.testing.expectEqualStrings("hello ", sess.pending_events.items[0].text);
-        try std.testing.expectEqual(EventKind.stream_reasoning_delta, sess.pending_events.items[1].kind);
-        try std.testing.expectEqualStrings("thinking...", sess.pending_events.items[1].text);
-    }
-
-    // 3. triggerProactiveCompaction forces compaction even below threshold and when enabled == false
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .stream = false,
-            .compaction = .{ .enabled = false, .threshold_tokens = 1_000_000, .keep_recent_tokens = 5 },
-        }, 0);
-        defer sess.deinit();
-
-        const big = try gpa.alloc(u8, 600);
-        defer gpa.free(big);
-        @memset(big, 'z');
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        const aa = arena.allocator();
-        var p1: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &p1, "type", "input_text");
-        try json_util.putString(aa, &p1, "text", big);
-        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
-        const a1 = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"long assistant turn output\"}]}");
-        try sess.transcript.appendClone(a1);
-        try sess.submit("next", null, 0);
-
-        // Step to initial http_request (normal turn), then trigger proactive compaction
-        var saw_normal = false;
-        var saw_proactive_compaction = false;
-        var finished = false;
-        for (0..30) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
-                .persist => |p| {
-                    if (p.save_transcript) {
-                        const raw = try sess.transcript.serialize(gpa);
-                        defer gpa.free(raw);
-                        try sess.transcript.markSaved(raw, p.save_last_good);
-                    }
-                },
-                .http_request => |req| {
-                    if (!saw_normal and !req.is_compaction) {
-                        saw_normal = true;
-                        try std.testing.expect(try sess.triggerProactiveCompaction(150));
-                        // Second trigger while active is a no-op
-                        try std.testing.expect(!(try sess.triggerProactiveCompaction(151)));
-                    } else if (req.is_compaction) {
-                        saw_proactive_compaction = true;
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"cs\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Goal\\nCompacted\"}]}],\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}", 200);
-                    } else {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"proactive ok\"}]}],\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}", 300);
-                    }
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expectEqualStrings("proactive ok", d.summary);
-                    finished = true;
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(saw_proactive_compaction);
-        try std.testing.expect(finished);
-    }
-
-    // 4. peekExecutableBashCount + beginParallelBashBatch (both pre-step and inside .tool_exec without duplicates)
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .stream = false,
-        }, 0);
-        defer sess.deinit();
-        try sess.submit("run three bash commands", null, 0);
-
-        var req_n: usize = 0;
-        var batch_ran = false;
-        for (0..30) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
-                .persist => {},
-                .http_request => {
-                    req_n += 1;
-                    if (req_n == 1) {
-                        try sess.feedHttpResponse(200, null,
-                            \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
-                            \\ {"type":"function_call","id":"fc1","call_id":"c1","name":"bash","arguments":"{\"command\":\"echo 1\",\"description\":\"One\"}"},
-                            \\ {"type":"function_call","id":"fc2","call_id":"c2","name":"bash","arguments":"{\"command\":\"echo 2\",\"description\":\"Two\"}"},
-                            \\ {"type":"function_call","id":"fc3","call_id":"c3","name":"bash","arguments":"{\"command\":\"echo 3\",\"description\":\"Three\"}"},
-                            \\ {"type":"function_call","id":"fc4","call_id":"c4","name":"other","arguments":"{}"}
-                            \\],"usage":{"input_tokens":10,"output_tokens":5}}
-                        , 150);
-                        // Pre-step peek sees 3 valid bash calls (stops before "other")
-                        try std.testing.expectEqual(@as(usize, 3), sess.peekExecutableBashCount(8));
-                        try std.testing.expectEqual(@as(usize, 2), sess.peekExecutableBashCount(2));
-                    } else {
-                        try sess.feedHttpResponse(200, null,
-                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
-                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"batch done"}]}
-                            \\],"usage":{"input_tokens":20,"output_tokens":5}}
-                        , 300);
-                    }
-                },
-                .tool_exec => {
-                    // Inside .tool_exec (call 0 already started by step()), beginParallelBashBatch must NOT double-count call 0!
-                    const avail = sess.peekExecutableBashCount(4);
-                    try std.testing.expectEqual(@as(usize, 3), avail);
-                    const batch = try sess.beginParallelBashBatch(avail, 200);
-                    try std.testing.expectEqual(@as(usize, 3), batch.len);
-                    try std.testing.expectEqualStrings("c1", batch[0].call_id);
-                    try std.testing.expectEqualStrings("echo 1", batch[0].command);
-                    try std.testing.expectEqualStrings("c2", batch[1].call_id);
-                    try std.testing.expectEqualStrings("c3", batch[2].call_id);
-
-                    try sess.feedToolResult(batch[0].call_id, "1\n", 0, false, 0.1, null, 210);
-                    try sess.feedToolRawResult(batch[1].call_id, "bash: blocked by hook: nope");
-                    try sess.feedToolResult(batch[2].call_id, "3\n", 0, false, 0.2, null, 220);
-                    batch_ran = true;
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expectEqualStrings("batch done", d.summary);
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(batch_ran);
-        // 3 bash calls + 1 unknown ("other") call = 4 total tool calls (no duplicate count on c1!)
-        try std.testing.expectEqual(@as(u64, 4), sess.meta.tool_calls);
-        try std.testing.expectEqual(@as(u64, 2), sess.meta.bash_calls);
-
-        var tool_starts: usize = 0;
-        var tool_ends: usize = 0;
-        for (sess.pending_events.items) |ev| {
-            if (ev.kind == .tool_start) tool_starts += 1;
-            if (ev.kind == .tool_end) tool_ends += 1;
-        }
-        try std.testing.expectEqual(@as(usize, 4), tool_starts);
-        try std.testing.expectEqual(@as(usize, 4), tool_ends);
-    }
-
-    // 5. Audit fixes: unknown-model applyTurnOverrides clears context_window, stopWith records terminal
-    //    meta/journal, and pre_turn proactive compaction flushes notes + preserves model_call visibility
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .stream = false,
-            .compaction = .{ .enabled = false, .threshold_tokens = 1_000_000, .keep_recent_tokens = 5 },
-        }, 100);
-        defer sess.deinit();
-
-        try std.testing.expect(sess.cfg.context_window != null);
-        try sess.applyTurnOverrides("custom-unknown-local-model", null, null, null);
-        try std.testing.expectEqualStrings("custom-unknown-local-model", sess.cfg.model);
-        try std.testing.expect(sess.cfg.context_window == null);
-
-        try sess.applyTurnOverrides("gpt-6-astra", null, null, null);
-        try std.testing.expect(sess.cfg.context_window != null);
-
-        // Pre-turn proactive compaction with pending note preserves note and emits model_call
-        const big = try gpa.alloc(u8, 600);
-        defer gpa.free(big);
-        @memset(big, 'q');
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        const aa = arena.allocator();
-        var p1: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &p1, "type", "input_text");
-        try json_util.putString(aa, &p1, "text", big);
-        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
-        const a1 = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"prior turn\"}]}");
-        try sess.transcript.appendClone(a1);
-        try sess.submit("after compact", null, 200);
-
-        var triggered = false;
-        var saw_comp = false;
-        var saw_model_call_after_comp = false;
-        var saw_note_in_final_req = false;
-        for (0..30) |_| {
-            if (!triggered and sess.phase == .before_call_check_edit and !sess.persist_save_transcript and !sess.persist_save_meta) {
-                triggered = true;
-                try sess.injectHarnessNote("[pre_turn] keep concise");
-                try std.testing.expect(try sess.triggerProactiveCompaction(250));
-                try std.testing.expectEqual(@as(usize, 0), sess.notes.items.len);
-            }
-            const act = try sess.step(300);
-            for (sess.pending_events.items) |ev| {
-                if (ev.kind == .model_call and saw_comp) saw_model_call_after_comp = true;
-            }
-            sess.clearEvents();
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptUnchanged(300),
-                .persist => |p| {
-                    if (p.save_transcript) {
-                        const raw = try sess.transcript.serialize(gpa);
-                        defer gpa.free(raw);
-                        try sess.transcript.markSaved(raw, p.save_last_good);
-                    }
-                },
-                .http_request => |req| {
-                    if (req.is_compaction) {
-                        saw_comp = true;
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"c1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Summary\\nShort\"}]}],\"usage\":{\"input_tokens\":40,\"output_tokens\":8}}", 350);
-                    } else {
-                        if (std.mem.indexOf(u8, req.body_json, "[pre_turn] keep concise") != null) {
-                            saw_note_in_final_req = true;
-                        }
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}", 400);
-                    }
-                },
-                .done => break,
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(saw_comp);
-        try std.testing.expect(saw_model_call_after_comp);
-        try std.testing.expect(saw_note_in_final_req);
-
-        // stopWith records status, finish_summary, and finish journal event
-        try sess.stopWith(.done, "stopped by policy", 500);
-        try std.testing.expectEqual(SessionStatus.done, sess.status);
-        try std.testing.expectEqualStrings("stopped by policy", sess.finish_summary);
-        const meta_json = try sess.serializeMetaJson(gpa, 500);
-        defer gpa.free(meta_json);
-        try std.testing.expect(std.mem.indexOf(u8, meta_json, "\"stopped by policy\"") != null);
-        var saw_finish_journal = false;
-        for (sess.pending_journal.items) |line| {
-            if (std.mem.indexOf(u8, line, "\"kind\":\"finish\"") != null and
-                std.mem.indexOf(u8, line, "stopped by policy") != null)
-            {
-                saw_finish_journal = true;
-            }
-        }
-        try std.testing.expect(saw_finish_journal);
-    }
-}
-
-test "harness fast wire cache calltrace SHA verification across all 3 providers and recovery invalidations" {
-    if (comptime !(build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat)) return;
-    const gpa = std.testing.allocator;
-
-    const verifyTrace = struct {
-        fn check(alloc: Allocator, enc: *const calltrace_mod.TraceEncoder, expected_reqs: u64) !void {
-            var blobs_buf: std.ArrayList(u8) = .empty;
-            defer blobs_buf.deinit(alloc);
-            for (enc.pending_blobs.items) |l| try blobs_buf.appendSlice(alloc, l);
-            var reqs_buf: std.ArrayList(u8) = .empty;
-            defer reqs_buf.deinit(alloc);
-            for (enc.pending_requests.items) |l| try reqs_buf.appendSlice(alloc, l);
-            var reader = try calltrace_mod.TraceReader.parse(alloc, blobs_buf.items, reqs_buf.items);
-            defer reader.deinit();
-            try std.testing.expectEqual(expected_reqs, enc.n);
-            var n: u64 = 1;
-            while (n <= expected_reqs) : (n += 1) {
-                try std.testing.expect(try reader.verify(alloc, n));
-            }
-        }
-    }.check;
-
-    // 1. Anthropic multi-turn with rolling cache breakpoints + trailing system status notes -> every request SHA verifies!
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .anthropic,
-            .model = "claude-opus-5-5",
-            .stream = false,
-            .token = "sk-ant-test",
-        }, 0);
-        defer sess.deinit();
-        try sess.submit("turn1", null, 0);
-
-        var req_n: usize = 0;
-        for (0..50) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
-                .persist => {},
-                .http_request => {
-                    req_n += 1;
-                    if (req_n == 1) {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"t1\",\"signature\":\"sig1\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"bash\",\"input\":{\"command\":\"echo 1\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}", 200);
-                    } else if (req_n == 2) {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"bash\",\"input\":{\"command\":\"echo 2\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":200,\"output_tokens\":10}}", 300);
-                    } else {
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"m3\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"done3\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":300,\"output_tokens\":10}}", 400);
-                    }
-                },
-                .tool_exec => |t| try sess.feedToolResult(t.call_id, "ok\n", 0, false, 0.1, null, 250),
-                .done => break,
-                else => return error.UnexpectedAction,
-            }
-        }
-        try verifyTrace(gpa, &sess.trace, 3);
-    }
-
-    // 2. Chat multi-turn with OpenRouter Anthropic cache -> every request SHA verifies!
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_chat,
-            .model = "anthropic/claude-opus-5-5",
-            .api_base = "https://openrouter.ai/api/v1",
-            .stream = false,
-        }, 0);
-        defer sess.deinit();
-        try sess.submit("chat turn1", null, 0);
-
-        var req_n: usize = 0;
-        for (0..40) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
-                .persist => {},
-                .http_request => {
-                    req_n += 1;
-                    if (req_n == 1) {
-                        try sess.feedHttpResponse(200, null, "{\"model\":\"anthropic/claude-opus-5-5\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}", 200);
-                    } else {
-                        try sess.feedHttpResponse(200, null, "{\"model\":\"anthropic/claude-opus-5-5\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"all set\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":10}}", 300);
-                    }
-                },
-                .tool_exec => |t| try sess.feedToolResult(t.call_id, "hi\n", 0, false, 0.1, null, 250),
-                .done => break,
-                else => return error.UnexpectedAction,
-            }
-        }
-        try verifyTrace(gpa, &sess.trace, 2);
-    }
-
-    // 3. Responses multi-turn with image_strip + reasoning_strip invalidating cache -> every request SHA verifies and no stale bytes sent!
-    {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6-astra",
-            .stream = false,
-            .retry_delay_base_ms = 1,
-        }, 0);
-        defer sess.deinit();
-
-        const seed = try json_util.parse(gpa,
-            \\[
-            \\ {"type":"message","role":"user","content":[{"type":"input_text","text":"see"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
-            \\ {"type":"reasoning","id":"r1","encrypted_content":"bad_enc"}
-            \\]
-        );
-        defer seed.deinit();
-        for (seed.value.array.items) |it| try sess.transcript.appendClone(it);
-        try sess.submit("go", null, 0);
-
-        var calls: usize = 0;
-        for (0..40) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
-                .persist => {},
-                .http_request => |req| {
-                    calls += 1;
-                    if (calls == 1) {
-                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "data:image/png;base64,AAAA") != null);
-                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "bad_enc") != null);
-                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"Invalid image data in request\"}}", 200);
-                    } else if (calls == 2) {
-                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "data:image/png;base64,AAAA") == null);
-                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "bad_enc") != null);
-                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"Invalid encrypted reasoning payload\"}}", 300);
-                    } else {
-                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "data:image/png;base64,AAAA") == null);
-                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "bad_enc") == null);
-                        try sess.feedHttpResponse(200, null, "{\"id\":\"r_ok\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"clean\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 400);
-                    }
-                },
-                .done => break,
-                else => return error.UnexpectedAction,
-            }
-        }
-        try verifyTrace(gpa, &sess.trace, 3);
-    }
-}
-
-test "harness provider build profile gates disabled providers and runs enabled chat provider" {
-    const gpa = std.testing.allocator;
-
-    if (comptime !build_options.enable_responses) {
-        try std.testing.expectError(error.ProviderDisabled, Session.init(gpa, .{ .provider = .openai_responses }, 0));
-    }
-    if (comptime !build_options.enable_anthropic) {
-        try std.testing.expectError(error.ProviderDisabled, Session.init(gpa, .{ .provider = .anthropic }, 0));
-    }
-    if (comptime !build_options.enable_chat) {
-        try std.testing.expectError(error.ProviderDisabled, Session.init(gpa, .{ .provider = .openai_chat }, 0));
-    }
-
-    if (comptime build_options.enable_chat) {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_chat,
-            .model = "local-model",
-            .api_base = "http://127.0.0.1:8004/v1",
-            .stream = false,
-        }, 0);
-        defer sess.deinit();
-        try sess.submit("hello chat", null, 0);
-
-        var finished = false;
-        for (0..12) |_| {
-            const act = try sess.step(100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
-                .persist => {},
-                .http_request => {
-                    const resp =
-                        \\{"id":"c1","object":"chat.completion","model":"local-model","choices":[{"index":0,"message":{"role":"assistant","content":"chat ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}
-                    ;
-                    try sess.feedHttpResponse(200, null, resp, 200);
-                },
-                .done => |d| {
-                    try std.testing.expectEqual(SessionStatus.done, d.status);
-                    try std.testing.expectEqualStrings("chat ok", d.summary);
-                    finished = true;
-                    break;
-                },
-                else => return error.UnexpectedAction,
-            }
-        }
-        try std.testing.expect(finished);
-    }
-}
-
-test "harness saturating backoff arithmetic never overflows for max u64 retry bases" {
-    if (comptime pmod.enabled_provider_count == 0) return;
-    const gpa = std.testing.allocator;
-
-    var sess = try Session.init(gpa, .{
-        .provider = pmod.defaultEnabledProvider(),
-        .model = "gpt-6-astra",
-        .stream = false,
-        .request_max_retries = 0,
-        .unbounded_connection_retries = true,
-        .retry_delay_base_ms = std.math.maxInt(u64),
-        .connection_retry_base_ms = std.math.maxInt(u64),
-    }, 42);
-    defer sess.deinit();
-
-    // Direct backoffDelayMs with max u64 and max shift saturates cleanly without overflow/UB
-    const d0 = sess.backoffDelayMs(0);
-    const d_max = sess.backoffDelayMs(MAX_BACKOFF_SHIFT + 10);
-    try std.testing.expect(d0 > 0);
-    try std.testing.expect(d_max > 0);
-
-    // Unbounded connection retry saturating shift caps at MAX_CONN_RETRY_CAP_MS
-    try sess.submit("hi", null, 0);
-    var saw_conn_sleep = false;
-    for (0..15) |_| {
-        const act = try sess.step(100);
-        switch (act) {
-            .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
-            .persist => {},
-            .http_request => {
-                try sess.feedNetworkError(.connection_refused, "refused", 150);
-            },
-            .sleep => |sl| {
-                try std.testing.expectEqual(RetryLayer.connection, sl.layer);
-                try std.testing.expectEqual(MAX_CONN_RETRY_CAP_MS, sl.wait_ms);
-                saw_conn_sleep = true;
-                break;
-            },
-            else => return error.UnexpectedAction,
-        }
-    }
-    try std.testing.expect(saw_conn_sleep);
+test {
+    _ = config;
+    _ = events;
+    _ = provider_dispatch;
+    _ = @import("harness_test.zig");
 }

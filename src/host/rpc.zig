@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
 const cli = @import("cli.zig");
+const stdio_rpc = @import("stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -35,38 +36,12 @@ const RpcSession = struct {
     }
 };
 
-pub const RpcWriter = struct {
-    io: Io,
-    mutex: Io.Mutex = .init,
-    out_file: ?Io.File = null,
-    mem_buf: ?*std.ArrayList(u8) = null,
-    mem_alloc: ?Allocator = null,
-
-    pub fn writeLine(self: *RpcWriter, line: []const u8) void {
-        self.mutex.lock(self.io) catch return;
-        defer self.mutex.unlock(self.io);
-
-        if (self.mem_buf) |mb| {
-            const alloc = self.mem_alloc orelse return;
-            mb.appendSlice(alloc, line) catch return;
-            mb.append(alloc, '\n') catch return;
-            return;
-        }
-        const f = self.out_file orelse Io.File.stdout();
-        var buf: [4096]u8 = undefined;
-        var w: Io.File.Writer = .init(f, self.io, &buf);
-        w.interface.writeAll(line) catch return;
-        w.interface.writeByte('\n') catch return;
-        w.interface.flush() catch {};
-    }
-};
-
 pub const RpcEngine = struct {
     allocator: Allocator,
     io: Io,
     home: []u8,
     environ_map: ?*const std.process.Environ.Map,
-    writer: *RpcWriter,
+    writer: *stdio_rpc.LockedLineWriter,
     mutex: Io.Mutex = .init,
     sessions: std.StringHashMap(*RpcSession),
     should_exit: bool = false,
@@ -76,7 +51,7 @@ pub const RpcEngine = struct {
         io: Io,
         home: []const u8,
         environ_map: ?*const std.process.Environ.Map,
-        writer: *RpcWriter,
+        writer: *stdio_rpc.LockedLineWriter,
     ) !RpcEngine {
         return .{
             .allocator = allocator,
@@ -148,45 +123,35 @@ pub const RpcEngine = struct {
             break :blk cwd_buf[0..n];
         };
 
-        const parallel_tools: ?u8 = if (json_util.getInt(req, "parallel_tools")) |pt|
-            @as(u8, @intCast(std.math.clamp(pt, 1, 8)))
-        else
-            null;
-        const overrides = cli.CliOverrides{
-            .model = json_util.getString(req, "model"),
-            .effort = json_util.getString(req, "effort") orelse json_util.getString(req, "reasoning_effort"),
-            .speed = json_util.getString(req, "speed"),
-            .service_tier = json_util.getString(req, "service_tier"),
-            .provider = json_util.getString(req, "provider"),
-            .api_base = json_util.getString(req, "api_base"),
-            .api_key_env = json_util.getString(req, "api_key_env"),
-            .auth_mode = json_util.getString(req, "auth"),
-            .shell_mode = json_util.getString(req, "shell_mode"),
-            .persist_mode = json_util.getString(req, "persist_mode"),
-            .ws_mode = json_util.getString(req, "ws_mode"),
-            .parallel_tools = parallel_tools,
-            .engine_plugin = json_util.getString(req, "engine_plugin"),
-            .engine_config = json_util.getString(req, "engine_config"),
-            .no_stream = if (json_util.getBool(req, "stream")) |b| !b else false,
-        };
+        var overrides: cli.CliOverrides = .{};
+        overrides.applyJson(req);
         const cfg_json = try cli.buildSessionConfigJson(self.allocator, self.io, self.home, cwd, self.environ_map, overrides);
         defer self.allocator.free(cfg_json);
 
         const sdir = try store.createSessionDir(self.allocator, self.io, self.home, cwd, true, cfg_json);
-        errdefer self.allocator.free(sdir);
+        var owned_in_map = false;
+        errdefer if (!owned_in_map) self.allocator.free(sdir);
         const sid = try self.allocator.dupe(u8, std.fs.path.basename(sdir));
-        errdefer self.allocator.free(sid);
+        errdefer if (!owned_in_map) self.allocator.free(sid);
 
         const rs = try self.allocator.create(RpcSession);
+        errdefer if (!owned_in_map) self.allocator.destroy(rs);
         rs.* = .{
             .id = sid,
             .dir = sdir,
             .control = runner.RunControl.init(self.allocator, self.io),
         };
+        errdefer if (!owned_in_map) rs.control.deinit();
 
-        try self.mutex.lock(self.io);
-        try self.sessions.put(try self.allocator.dupe(u8, sid), rs);
-        self.mutex.unlock(self.io);
+        const key = try self.allocator.dupe(u8, sid);
+        errdefer if (!owned_in_map) self.allocator.free(key);
+
+        {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            try self.sessions.put(key, rs);
+            owned_in_map = true;
+        }
 
         var aa = std.heap.ArenaAllocator.init(self.allocator);
         defer aa.deinit();
@@ -196,7 +161,7 @@ pub const RpcEngine = struct {
         try json_util.putString(aa.allocator(), &o, "session_id", sid);
         try json_util.putString(aa.allocator(), &o, "path", sdir);
         const encoded = try json_util.stringify(aa.allocator(), Value{ .object = o });
-        self.writer.writeLine(encoded);
+        self.writer.writeLineBestEffort(encoded);
     }
 
     const WorkerCtx = struct {
@@ -245,7 +210,7 @@ pub const RpcEngine = struct {
             if (ev.tool_name.len > 0) json_util.putString(a, &o, "tool", ev.tool_name) catch return;
             if (ev.tool_call_id.len > 0) json_util.putString(a, &o, "call_id", ev.tool_call_id) catch return;
             const s = json_util.stringify(a, Value{ .object = o }) catch return;
-            self.engine.writer.writeLine(s);
+            self.engine.writer.writeLineBestEffort(s);
         }
     };
 
@@ -320,7 +285,7 @@ pub const RpcEngine = struct {
             json_util.putString(a, &o, "error", @errorName(err)) catch {};
         }
         const encoded = json_util.stringify(a, Value{ .object = o }) catch return;
-        eng.writer.writeLine(encoded);
+        eng.writer.writeLineBestEffort(encoded);
     }
 
     fn opSubmit(self: *RpcEngine, id_val: ?Value, req: Value) !void {
@@ -488,7 +453,7 @@ pub const RpcEngine = struct {
             try json_util.putBool(aa.allocator(), &o, "running", s.running.load(.seq_cst));
             try json_util.putString(aa.allocator(), &o, "status", status_str.?);
             const encoded = try json_util.stringify(aa.allocator(), Value{ .object = o });
-            self.writer.writeLine(encoded);
+            self.writer.writeLineBestEffort(encoded);
         } else {
             try self.emitError(id_val, "unknown session_id");
         }
@@ -508,7 +473,7 @@ pub const RpcEngine = struct {
             }
         } else |_| {}
         const encoded = try json_util.stringify(a, Value{ .object = o });
-        self.writer.writeLine(encoded);
+        self.writer.writeLineBestEffort(encoded);
     }
 
     fn emitError(self: *RpcEngine, id_val: ?Value, msg: []const u8) !void {
@@ -520,7 +485,28 @@ pub const RpcEngine = struct {
         try json_util.putBool(a, &o, "ok", false);
         try json_util.putString(a, &o, "error", msg);
         const encoded = try json_util.stringify(a, Value{ .object = o });
-        self.writer.writeLine(encoded);
+        self.writer.writeLineBestEffort(encoded);
+    }
+
+    /// Reads bounded NDJSON RPC requests from `reader` until EOF or `shutdown`.
+    /// Lines exceeding `max_line_bytes` emit a JSON error response and drain cleanly
+    /// so framing remains intact without unbounded memory allocation.
+    pub fn serveReader(self: *RpcEngine, reader: *Io.Reader, max_line_bytes: usize) !void {
+        var line_buf: std.ArrayList(u8) = .empty;
+        defer line_buf.deinit(self.allocator);
+
+        while (!self.should_exit) {
+            const res = try stdio_rpc.readLineBounded(self.allocator, reader, &line_buf, max_line_bytes);
+            switch (res) {
+                .eof => break,
+                .too_long => {
+                    self.writer.writeLineBestEffort("{\"type\":\"error\",\"message\":\"request line exceeds maximum length\"}");
+                },
+                .line => |line| {
+                    try self.handleLine(line);
+                },
+            }
+        }
     }
 };
 
@@ -532,36 +518,18 @@ pub fn cmdRpc(
     const home = try store.homeDir(allocator, environ_map);
     defer allocator.free(home);
 
-    var writer = RpcWriter{ .io = io, .out_file = Io.File.stdout() };
+    var writer = stdio_rpc.LockedLineWriter{ .io = io, .out_file = Io.File.stdout() };
     var engine = try RpcEngine.init(allocator, io, home, environ_map, &writer);
     defer engine.deinit();
 
-    const stdin = Io.File.stdin();
-    var line_buf: std.ArrayList(u8) = .empty;
-    defer line_buf.deinit(allocator);
-    var tmp: [4096]u8 = undefined;
-
-    while (!engine.should_exit) {
-        var slices = [_][]u8{&tmp};
-        const n = stdin.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
-        if (n == 0) break;
-        for (tmp[0..n]) |b| {
-            if (b == '\n') {
-                try engine.handleLine(line_buf.items);
-                line_buf.clearRetainingCapacity();
-                if (engine.should_exit) break;
-            } else {
-                try line_buf.append(allocator, b);
-            }
-        }
-    }
-    if (!engine.should_exit and line_buf.items.len > 0) {
-        try engine.handleLine(line_buf.items);
-    }
+    var in_buf: [8192]u8 = undefined;
+    var stdin_r = Io.File.stdin().readerStreaming(io, &in_buf);
+    try engine.serveReader(&stdin_r.interface, stdio_rpc.MAX_LINE_BYTES);
     return 0;
+}
+
+test {
+    _ = stdio_rpc;
 }
 
 test "rpc engine ping, create, status, error handling, and shutdown" {
@@ -579,7 +547,7 @@ test "rpc engine ping, create, status, error handling, and shutdown" {
 
     var out_buf: std.ArrayList(u8) = .empty;
     defer out_buf.deinit(gpa);
-    var writer = RpcWriter{ .io = io, .mem_buf = &out_buf, .mem_alloc = gpa };
+    var writer = stdio_rpc.LockedLineWriter{ .io = io, .mem_buf = &out_buf, .mem_alloc = gpa };
 
     var eng = try RpcEngine.init(gpa, io, home, null, &writer);
     defer eng.deinit();
@@ -594,6 +562,58 @@ test "rpc engine ping, create, status, error handling, and shutdown" {
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"session_id\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"error\":\"unknown op\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"shutting_down\":true") != null);
+}
+
+test "rpc serveReader rejects oversized lines cleanly and keeps framing intact" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-rpc-oversized-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(gpa);
+    var writer = stdio_rpc.LockedLineWriter{ .io = io, .mem_buf = &out_buf, .mem_alloc = gpa };
+
+    var eng = try RpcEngine.init(gpa, io, home, null, &writer);
+    defer eng.deinit();
+
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(gpa);
+    try input.appendSlice(gpa, "{\"id\":1,\"op\":\"ping\"}\n");
+    try input.appendSlice(gpa, "{\"id\":99,\"op\":\"ping\",\"pad\":\"");
+    try input.appendNTimes(gpa, 'X', 256);
+    try input.appendSlice(gpa, "\"}\n");
+    try input.appendSlice(gpa, "{\"id\":2,\"op\":\"ping\"}\n");
+    try input.appendSlice(gpa, "{\"id\":3,\"op\":\"shutdown\"}\n");
+
+    var reader = Io.Reader.fixed(input.items);
+    try eng.serveReader(&reader, 64);
+
+    try std.testing.expect(eng.should_exit);
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out_buf.items, "\n"), '\n');
+
+    const l0 = it.next().?;
+    try std.testing.expect(std.mem.indexOf(u8, l0, "\"id\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, l0, "\"pong\":true") != null);
+
+    const l1 = it.next().?;
+    try std.testing.expectEqualStrings("{\"type\":\"error\",\"message\":\"request line exceeds maximum length\"}", l1);
+
+    const l2 = it.next().?;
+    try std.testing.expect(std.mem.indexOf(u8, l2, "\"id\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, l2, "\"pong\":true") != null);
+
+    const l3 = it.next().?;
+    try std.testing.expect(std.mem.indexOf(u8, l3, "\"id\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, l3, "\"shutting_down\":true") != null);
+    try std.testing.expect(it.next() == null);
 }
 
 fn testRpcReadHttpRequest(allocator: Allocator, io: Io, conn: Io.net.Stream) ![]u8 {
@@ -692,7 +712,7 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
 
     var out_buf: std.ArrayList(u8) = .empty;
     defer out_buf.deinit(gpa);
-    var writer = RpcWriter{ .io = io, .mem_buf = &out_buf, .mem_alloc = gpa };
+    var writer = stdio_rpc.LockedLineWriter{ .io = io, .mem_buf = &out_buf, .mem_alloc = gpa };
 
     var eng = try RpcEngine.init(gpa, io, home, null, &writer);
     defer eng.deinit();

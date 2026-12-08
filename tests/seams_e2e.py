@@ -12,6 +12,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import socket
 import socketserver
 import stat
@@ -249,10 +250,19 @@ def test_seam2_persistent_shell_and_parallel():
 
         # A. 50-turn shell benchmark: fast vs persistent
         for smode in ("fast", "persistent"):
-            def make_handler(mode_name):
+            captured_c0_result = {"content": ""}
+
+            def make_handler(mode_name, cap):
                 def handler(idx, body):
                     if idx == 0:
                         return chat_tool_reply([("c0", "export HZ_STATE_TOKEN=persisted_99 && mkdir -p sub && cd sub && pwd")])
+                    if idx == 1:
+                        c0_msgs = [
+                            m for m in body["messages"]
+                            if m.get("role") == "tool" and m.get("tool_call_id") == "c0"
+                        ]
+                        if c0_msgs:
+                            cap["content"] = c0_msgs[-1].get("content", "")
                     if idx < 49:
                         return chat_tool_reply([(f"c{idx}", "echo ok")])
                     if idx == 49:
@@ -263,7 +273,7 @@ def test_seam2_persistent_shell_and_parallel():
                     return chat_final_reply(f"LAST={last_msg.splitlines()[0]}")
                 return handler
 
-            srv, base_url, _ = start_chat_mock(make_handler(smode))
+            srv, base_url, _ = start_chat_mock(make_handler(smode, captured_c0_result))
             try:
                 home = root / f"home_{smode}"
                 work = root / f"work_{smode}"
@@ -287,10 +297,15 @@ def test_seam2_persistent_shell_and_parallel():
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 assert res.returncode == 0, f"{smode} failed: {res.stderr}"
+                c0_wire = captured_c0_result["content"]
                 if smode == "persistent":
                     assert "VAL=persisted_99 DIR=sub" in res.stdout, f"persistent shell lost state: {res.stdout}"
+                    assert re.search(r"\[exit 0, [0-9.]+s, cwd=/[^\]]+/sub\]", c0_wire), (
+                        f"persistent shell wire tool result after `cd sub` missing `[exit 0, ...s, cwd=/.../sub]` footer: {c0_wire!r}"
+                    )
                 else:
                     assert "VAL= " in res.stdout or "VAL= DIR=" in res.stdout, f"fast shell unexpectedly persisted: {res.stdout}"
+                    assert ", cwd=/" not in c0_wire, f"fast shell unexpectedly emitted persistent cwd footer: {c0_wire!r}"
                 metrics[f"shell_{smode}_50_ms"] = round(elapsed_ms, 1)
                 metrics[f"shell_{smode}_ms_per_cmd"] = round(elapsed_ms / 50.0, 2)
                 print(f"    shell-mode={smode:10s} | 50 cmds total={elapsed_ms:6.1f}ms ({elapsed_ms/50.0:5.2f} ms/cmd incl. HTTP+harness)", flush=True)
@@ -831,6 +846,87 @@ def test_seam5_engine_plugin():
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+        # 3. hz acp --engine-plugin (zero-HTTP EnginePlugin streaming response + bash tool execution via ACP)
+        home_acp = root / "home_acp"
+        home_acp.mkdir()
+        t_acp0 = time.perf_counter()
+        acp_proc = subprocess.Popen(
+            [str(plugin_hz), "acp", "--engine-plugin", str(MOCK_PLUGIN), "--shell-mode", "fast"],
+            cwd=str(work),
+            env=base_env(home_acp),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert acp_proc.stdin is not None and acp_proc.stdout is not None
+        try:
+            def acp_send(msg: dict) -> None:
+                acp_proc.stdin.write(json.dumps(msg) + "\n")
+                acp_proc.stdin.flush()
+
+            def acp_recv_id(req_id: int) -> tuple[dict, list[dict]]:
+                notifs = []
+                while True:
+                    line = acp_proc.stdout.readline()
+                    assert line, f"hz acp --engine-plugin closed early; stderr={acp_proc.stderr.read() if acp_proc.stderr else ''}"
+                    obj = json.loads(line)
+                    if obj.get("id") == req_id:
+                        return obj, notifs
+                    notifs.append(obj)
+
+            acp_send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            r_init, _ = acp_recv_id(1)
+            assert r_init["result"]["protocolVersion"] == 1
+            assert r_init["result"]["agentInfo"]["name"] == "handz"
+
+            acp_send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(work)}})
+            r_new, _ = acp_recv_id(2)
+            acp_sid = r_new["result"]["sessionId"]
+            assert acp_sid
+
+            acp_send({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {"sessionId": acp_sid, "prompt": [{"type": "text", "text": "Run mock plugin through ACP"}]},
+            })
+            r_prompt, notifs = acp_recv_id(3)
+            assert r_prompt["result"]["stopReason"] == "end_turn", f"unexpected ACP plugin prompt result: {r_prompt}"
+
+            updates = [n["params"]["update"] for n in notifs if n.get("method") == "session/update"]
+            kinds = [u.get("sessionUpdate") for u in updates]
+            assert "agent_thought_chunk" in kinds, f"missing streamed thought chunk via ACP plugin: {kinds}"
+            assert "tool_call" in kinds, f"missing bash tool_call via ACP plugin: {kinds}"
+            assert "tool_call_update" in kinds, f"missing bash tool_call_update via ACP plugin: {kinds}"
+            assert "agent_message_chunk" in kinds, f"missing streamed agent_message_chunk via ACP plugin: {kinds}"
+
+            tool_outputs = [
+                (u.get("rawOutput") or {}).get("output", "")
+                for u in updates
+                if u.get("sessionUpdate") == "tool_call_update"
+            ]
+            assert any("PLUGIN_OK" in out for out in tool_outputs), f"bash PLUGIN_OK missing in ACP tool_call_update: {tool_outputs}"
+            msg_text = "".join(
+                (u.get("content") or {}).get("text", "")
+                for u in updates
+                if u.get("sessionUpdate") == "agent_message_chunk"
+            )
+            assert "Mock plugin complete." in msg_text, f"missing plugin final reply in ACP chunks: {msg_text!r}"
+
+            acp_wall_ms = (time.perf_counter() - t_acp0) * 1000.0
+            metrics["plugin_acp_wall_ms"] = round(acp_wall_ms, 1)
+            print(f"    hz acp --engine-plugin       | zero-HTTP streaming + bash via ACP wall={acp_wall_ms:5.1f}ms", flush=True)
+        finally:
+            if acp_proc.stdin and not acp_proc.stdin.closed:
+                acp_proc.stdin.close()
+            try:
+                acp_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                acp_proc.kill()
+                acp_proc.wait()
     return metrics
 
 

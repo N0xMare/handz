@@ -174,8 +174,8 @@ def handle_post_turn(payload: dict[str, Any]) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="handz AF_UNIX System-1 decision sidecar")
     parser.add_argument("socket", nargs="?", default="/tmp/hz-sys1.sock", help="AF_UNIX socket path")
-    parser.add_argument("--fast-model", default="gpt-6-astra", help="Model for routine turns")
-    parser.add_argument("--smart-model", default="gpt-6-astra", help="Model for escalated turns")
+    parser.add_argument("--fast-model", default="gpt-6-luna", help="Model for routine turns")
+    parser.add_argument("--smart-model", default="gpt-6.2-sol", help="Model for escalated turns")
     parser.add_argument("--quiet", action="store_true", help="Suppress request logs")
     args = parser.parse_args()
 

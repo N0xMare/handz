@@ -1,6 +1,6 @@
 .{
     .name = .handz,
-    .version = "0.1.0",
+    .version = "0.0.1",
     .fingerprint = 0x1ff28b5cb5bb69ab, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

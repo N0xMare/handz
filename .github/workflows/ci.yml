@@ -6,10 +6,18 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     name: Zig 0.17.1 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -29,13 +37,46 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Wasmtime (v48.0.11)
+        run: |
+          set -euo pipefail
+          WASMTIME_VER="v48.0.11"
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64)   TARGET="x86_64-linux" ;;
+            Linux-aarch64)  TARGET="aarch64-linux" ;;
+            Darwin-arm64)   TARGET="aarch64-macos" ;;
+            Darwin-x86_64)  TARGET="x86_64-macos" ;;
+            *) echo "Unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+          esac
+          DIR="wasmtime-${WASMTIME_VER}-${TARGET}"
+          mkdir -p "$HOME/.wasmtime"
+          curl --retry 3 --retry-delay 2 -fsSL \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VER}/${DIR}.tar.xz" \
+            | tar -xJ -C "$HOME/.wasmtime"
+          echo "$HOME/.wasmtime/${DIR}" >> "$GITHUB_PATH"
+
       - name: Verify toolchain
         run: |
           zig version
           python3 --version
+          node --version
+          wasmtime --version
+          python3 -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE t USING fts5(x)'); print('sqlite3', sqlite3.sqlite_version, 'FTS5 ok')"
+
+      - name: Format check (zig fmt)
+        run: zig fmt --check src tools build.zig build.zig.zon
 
       - name: Unit tests (full)
         run: zig build test --summary all
+
+      - name: "Unit tests (full, link-libc on Linux)"
+        if: matrix.os == 'ubuntu-latest'
+        run: zig build test -Dlink-libc=true
 
       - name: Unit tests (CLI-only)
         run: zig build test -Dcli-only=true
@@ -43,11 +84,17 @@ jobs:
       - name: "Unit tests (profile: responses only)"
         run: zig build test -Dproviders=responses
 
+      - name: "Unit tests (profile: anthropic only)"
+        run: zig build test -Dproviders=anthropic
+
       - name: "Unit tests (profile: chat, no-tls, no-oauth)"
         run: zig build test -Dproviders=chat -Dno-tls=true -Dno-oauth=true
 
       - name: "Unit tests (profile: responses, no-net)"
         run: zig build test -Dproviders=responses -Dno-net=true
+
+      - name: "Unit tests (profile: cli, none, no-net)"
+        run: zig build test -Dsurfaces=cli -Dproviders=none -Dno-net=true
 
       - name: "Unit tests (profile: stdio acp+rpc, no-net)"
         run: zig build test -Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net=true
@@ -68,6 +115,34 @@ jobs:
       - name: Wire conformance suite
         run: python3 tests/wire_conformance.py
 
+      - name: SQLite FTS5 memory hook CLI smoke test
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys, tempfile
+          from pathlib import Path
+
+          script = Path("examples/sqlite-memory-hook/index_memory.py")
+          with tempfile.TemporaryDirectory(prefix="hz-ci-mem-") as td:
+              root = Path(td)
+              sess = root / "sessions" / "20261208-000000-ci0001"
+              (sess / "log" / "outputs").mkdir(parents=True)
+              (sess / "session.json").write_text(json.dumps({"cwd": "/tmp/ci-proj"}), encoding="utf-8")
+              (sess / "log" / "outputs" / "t001_c1.txt").write_text("CI_FTS5_NEEDLE_777\n", encoding="utf-8")
+              (sess / "log" / "journal.jsonl").write_text(
+                  json.dumps({"turn": 0, "ts": 1700000000.0, "kind": "user", "text": "check ci backfill"}) + "\n" +
+                  json.dumps({"turn": 1, "ts": 1700000001.0, "kind": "tool_result", "tool": "bash", "output": "t001_c1.txt", "exit_code": 0}) + "\n",
+                  encoding="utf-8",
+              )
+              db = root / "memory.db"
+              r1 = subprocess.run([sys.executable, str(script), "--backfill", str(root / "sessions"), "--db", str(db)], capture_output=True, text=True, check=True)
+              assert "+2 event(s)" in r1.stdout, r1.stdout
+              r2 = subprocess.run([sys.executable, str(script), "--backfill", str(root / "sessions"), "--db", str(db)], capture_output=True, text=True, check=True)
+              assert "+0 event(s)" in r2.stdout, r2.stdout
+              rq = subprocess.run([sys.executable, str(script), "--query", "CI_FTS5_NEEDLE_777", "--cwd", "ci-proj", "--db", str(db)], capture_output=True, text=True, check=True)
+              assert "20261208-000000-ci0001" in rq.stdout and "CI_FTS5_NEEDLE_777" in rq.stdout, rq.stdout
+          print("sqlite-memory-hook CLI backfill & query smoke test passed!")
+          PY
+
       - name: Host surfaces E2E suite
         run: python3 tests/host_surfaces_e2e.py
 
@@ -76,3 +151,159 @@ jobs:
 
       - name: C ABI & WASM smoke test
         run: python3 tests/abi_smoke.py
+
+      - name: Examples smoke test (c_embed.c & wasm_host.mjs)
+        run: |
+          cc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude examples/c_embed.c \
+            -L"$PWD/zig-out/lib" -Wl,-rpath,"$PWD/zig-out/lib" -lhandz -o /tmp/hz-c-embed-smoke
+          /tmp/hz-c-embed-smoke
+          rm -f /tmp/hz-c-embed-smoke
+          node --check examples/wasm_host.mjs
+          node examples/wasm_host.mjs
+
+      - name: Examples smoke test (static libhandz.a link)
+        run: |
+          cc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude examples/c_embed.c \
+            zig-out/lib/libhandz.a -lpthread -lm -o /tmp/hz-c-embed-static
+          /tmp/hz-c-embed-static
+          rm -f /tmp/hz-c-embed-static
+
+      - name: Examples smoke test (sys1_router.py AF_UNIX)
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import json
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+
+          class UnixHTTPConnection(http.client.HTTPConnection):
+              def __init__(self, sock_path: str, timeout: float = 5.0) -> None:
+                  super().__init__("localhost", timeout=timeout)
+                  self._sock_path = sock_path
+
+              def connect(self) -> None:
+                  s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                  s.settimeout(self.timeout)
+                  s.connect(self._sock_path)
+                  self.sock = s
+
+
+          def request_json(sock_path: Path, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+              conn = UnixHTTPConnection(str(sock_path), timeout=5.0)
+              try:
+                  headers = {"Connection": "close"}
+                  raw = None
+                  if body is not None:
+                      raw = json.dumps(body).encode("utf-8")
+                      headers["Content-Type"] = "application/json"
+                      headers["Content-Length"] = str(len(raw))
+                  conn.request(method, path, body=raw, headers=headers)
+                  resp = conn.getresponse()
+                  data = json.loads(resp.read().decode("utf-8"))
+                  return resp.status, data
+              finally:
+                  conn.close()
+
+
+          with tempfile.TemporaryDirectory(prefix="hz-sys1-", dir="/tmp") as td:
+              sock_path = Path(td) / "sys1.sock"
+              proc = subprocess.Popen(
+                  [
+                      sys.executable,
+                      "examples/sys1_router.py",
+                      str(sock_path),
+                      "--fast-model",
+                      "gpt-fast-ci",
+                      "--smart-model",
+                      "gpt-smart-ci",
+                      "--quiet",
+                  ],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+              )
+              try:
+                  deadline = time.monotonic() + 5.0
+                  while time.monotonic() < deadline:
+                      if proc.poll() is not None:
+                          out, err = proc.communicate(timeout=2)
+                          raise RuntimeError(f"sys1_router exited early ({proc.returncode}): {err}\n{out}")
+                      if sock_path.exists():
+                          try:
+                              st, data = request_json(sock_path, "GET", "/health")
+                              if st == 200 and data.get("ok") is True:
+                                  break
+                          except OSError:
+                              pass
+                      time.sleep(0.05)
+                  else:
+                      raise RuntimeError(f"sys1_router socket not ready at {sock_path}")
+
+                  st, health = request_json(sock_path, "GET", "/health")
+                  assert st == 200 and health == {"ok": True}, (st, health)
+
+                  st, route_fast = request_json(sock_path, "POST", "/route", {"turn": 1, "context_tokens": 1000})
+                  assert st == 200 and route_fast.get("action") == "proceed" and route_fast.get("model") == "gpt-fast-ci", (st, route_fast)
+
+                  st, route_smart = request_json(
+                      sock_path,
+                      "POST",
+                      "/route",
+                      {"turn": 2, "context_tokens": 90000, "last_tool_exit": 1},
+                  )
+                  assert st == 200 and route_smart.get("action") == "proceed" and route_smart.get("model") == "gpt-smart-ci", (st, route_smart)
+
+                  st, guard_block = request_json(sock_path, "POST", "/guard", {"command": "rm -rf /"})
+                  assert st == 200 and guard_block.get("decision") == "block", (st, guard_block)
+
+                  st, guard_allow = request_json(sock_path, "POST", "/guard", {"command": "echo ok"})
+                  assert st == 200 and guard_allow.get("decision") == "allow", (st, guard_allow)
+              finally:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      proc.wait(timeout=5)
+          print("sys1_router.py AF_UNIX smoke test passed!")
+          PY
+
+      - name: Examples Python syntax check
+        run: python3 -m py_compile examples/codemode_mcp.py examples/sys1_router.py examples/sqlite-memory-hook/index_memory.py
+
+      - name: Zero-network chat + libc build & smoke check
+        run: |
+          zig build -Dsurfaces=cli -Dproviders=chat -Dno-net=true -Dlink-libc=true -Doptimize=ReleaseSmall --prefix /tmp/hz-nonet
+          python3 - <<'PY'
+          import os, subprocess, tempfile
+
+          with tempfile.TemporaryDirectory(prefix="hz-nonet-home-") as home:
+              env = os.environ.copy()
+              env["HANDZ_HOME"] = home
+              res = subprocess.run(
+                  [
+                      "/tmp/hz-nonet/bin/hz",
+                      "-p", "ping",
+                      "--provider", "openai-chat",
+                      "--model", "test",
+                      "--api-base", "http://127.0.0.1:1/v1",
+                      "--auth", "none",
+                      "--persist", "ephemeral",
+                  ],
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  timeout=15,
+              )
+              assert res.returncode != 0, f"expected non-zero exit without --engine-plugin, got {res.returncode}"
+              assert "networking is disabled in this build (-Dno-net=true)" in res.stderr, (
+                  f"unexpected stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+              )
+          print("Zero-network (-Dno-net=true) rejection smoke test passed!")
+          PY
+          rm -rf /tmp/hz-nonet

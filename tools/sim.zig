@@ -33,7 +33,9 @@ const SimStats = struct {
     calls: u64 = 0,
     tools: u64 = 0,
     faults: u64 = 0,
+    masks: u64 = 0,
     compactions: u64 = 0,
+    attachments: u64 = 0,
     edits: u64 = 0,
     steers: u64 = 0,
     cancels: u64 = 0,
@@ -42,7 +44,9 @@ const SimStats = struct {
         self.calls += other.calls;
         self.tools += other.tools;
         self.faults += other.faults;
+        self.masks += other.masks;
         self.compactions += other.compactions;
+        self.attachments += other.attachments;
         self.edits += other.edits;
         self.steers += other.steers;
         self.cancels += other.cancels;
@@ -145,7 +149,7 @@ pub fn main(init: std.process.Init) !u8 {
         total_stats.add(first.stats);
         if (opts.verbose) {
             try stdout_w.interface.print(
-                "  seed={d} OK status={s} steps={d} turns={d} calls={d} tools={d} faults={d} compactions={d} edits={d} steers={d} cancels={d} sha={s}\n",
+                "  seed={d} OK status={s} steps={d} turns={d} calls={d} tools={d} faults={d} masks={d} compactions={d} attachments={d} edits={d} steers={d} cancels={d} sha={s}\n",
                 .{
                     seed,
                     first.status.toString(),
@@ -154,7 +158,9 @@ pub fn main(init: std.process.Init) !u8 {
                     first.stats.calls,
                     first.stats.tools,
                     first.stats.faults,
+                    first.stats.masks,
                     first.stats.compactions,
+                    first.stats.attachments,
                     first.stats.edits,
                     first.stats.steers,
                     first.stats.cancels,
@@ -167,13 +173,15 @@ pub fn main(init: std.process.Init) !u8 {
 
     const elapsed_ms = @max(@as(i64, 0), std.Io.Clock.real.now(io).toMilliseconds() - t0_ms);
     try stdout_w.interface.print(
-        "VOPR sim PASS: {d} seeds | calls={d} tools={d} faults={d} compactions={d} edits={d} steers={d} cancels={d} | {d}ms\n",
+        "VOPR sim PASS: {d} seeds | calls={d} tools={d} faults={d} masks={d} compactions={d} attachments={d} edits={d} steers={d} cancels={d} | {d}ms\n",
         .{
             opts.seeds,
             total_stats.calls,
             total_stats.tools,
             total_stats.faults,
+            total_stats.masks,
             total_stats.compactions,
+            total_stats.attachments,
             total_stats.edits,
             total_stats.steers,
             total_stats.cancels,
@@ -241,6 +249,16 @@ fn runSeed(seed: u64, verbose: bool, log_w: ?*std.Io.Writer) !SeedSummary {
     return summary;
 }
 
+fn simImageLoader(_: *anyopaque, _: Allocator, path: []const u8) pmod.ImageLoadResult {
+    if (std.mem.endsWith(u8, path, ".missing")) {
+        return .{ .unavailable = "simulated missing image blob" };
+    }
+    return .{ .ok = .{
+        .media_type = "image/png",
+        .base64_data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    } };
+}
+
 fn runSeedWithAllocator(
     gpa: Allocator,
     seed: u64,
@@ -250,6 +268,7 @@ fn runSeedWithAllocator(
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     var now_ms: i64 = 1_700_000_000_000;
+    var img_loader_ctx: u8 = 0;
 
     const enabled_modes = comptime blk: {
         var modes: [4]TransportMode = undefined;
@@ -274,6 +293,7 @@ fn runSeedWithAllocator(
     const mode: TransportMode = enabled_modes[rng.uintLessThan(usize, enabled_modes.len)];
     const compaction_enabled = rng.boolean();
     const unbounded_conn = rng.boolean();
+    const is_ephemeral = rng.uintLessThan(u8, 100) < 15;
 
     var cfg = harness.SessionConfig{
         .request_max_retries = 2 + rng.uintLessThan(u32, 3),
@@ -285,11 +305,17 @@ fn runSeedWithAllocator(
         .interactive = rng.boolean(),
         .progress_updates = rng.uintLessThan(u8, 5) == 0,
         .keep_reasoning_items = rng.boolean(),
+        .raw_output = rng.uintLessThan(u8, 100) < 12,
+        .ephemeral = is_ephemeral,
+        .log_dir = if (is_ephemeral) "/tmp/sim_ephemeral_unused" else "/tmp/sim_log",
         .max_turns = if (rng.uintLessThan(u8, 100) < 60) 3 + rng.uintLessThan(u64, 6) else null,
+        .max_turns_explicit = rng.uintLessThan(u8, 100) < 30,
         .max_cost_usd = if (rng.uintLessThan(u8, 100) < 22)
             0.0005 + @as(f64, @floatFromInt(rng.uintLessThan(u32, 35))) * 0.0002
         else
             null,
+        .image_loader_ctx = @ptrCast(&img_loader_ctx),
+        .image_loader_fn = simImageLoader,
     };
 
     switch (mode) {
@@ -335,15 +361,24 @@ fn runSeedWithAllocator(
     }
 
     if (compaction_enabled) {
+        const cm_roll = rng.uintLessThan(u8, 100);
+        const cm_mode: core.compaction.CompactionMode = if (cm_roll < 60)
+            .auto
+        else if (cm_roll < 80)
+            .mask_only
+        else
+            .summarize;
         cfg.context_window = 4096;
         cfg.compaction = .{
+            .mode = cm_mode,
             .enabled = true,
             .threshold_tokens = 240 + rng.uintLessThan(u64, 200),
             .reserve_tokens = 512,
             .keep_recent_tokens = 20 + rng.uintLessThan(u64, 60),
+            .mask_min_chars = 512,
         };
     } else {
-        cfg.compaction = .{ .enabled = false };
+        cfg.compaction = .{ .mode = .off, .enabled = false };
     }
 
     if (verbose) {
@@ -523,6 +558,10 @@ fn runSeedWithAllocator(
                     }
                 }
 
+                if (req.is_compaction and cfg.compaction.mode == .mask_only) {
+                    return error.UnexpectedSummaryInMaskOnlyMode;
+                }
+
                 if (expect_reject_bad_edit and !req.is_compaction and sess.transcript.edited_pending) {
                     expect_reject_bad_edit = false;
                     stats.faults += 1;
@@ -596,20 +635,35 @@ fn runSeedWithAllocator(
                     stats.cancels += 1;
                 } else if (roll < 15) {
                     try sess.feedToolRawResult(t.call_id, "[hook] command blocked by simulator policy");
-                } else if (roll < 27) {
-                    // Huge output (~45 KB) exercising middle truncation (`tool_output_max_chars = 40_000`)
-                    const huge = try buildSyntheticBlock(gpa, "0123456789abcdef-sim-log-line\n", 45_000);
+                } else if (roll < 25) {
+                    // Huge output (~30 KB) exercising tail-biased 24 KB truncation + Stage-1 output path masking
+                    const huge = try buildSyntheticBlock(gpa, "0123456789abcdef-sim-log-line\n", 30_000);
                     defer gpa.free(huge);
-                    try sess.feedToolResult(t.call_id, huge, 0, false, 0.4, "/tmp/sim_huge_out.txt", now_ms);
-                } else if (roll < 37) {
-                    try sess.feedToolResult(t.call_id, "partial stdout before hang\n", 124, true, @floatFromInt(t.timeout_s), null, now_ms);
-                } else if (roll < 55) {
+                    try sess.feedToolResultWithCwd(t.call_id, huge, 0, false, 0.4, "/tmp/sim_log/outputs/sim_huge_out.txt", null, now_ms);
+                } else if (roll < 33) {
+                    // Binary output guard (PNG header with NUL bytes)
+                    const bin_png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+                    try sess.feedToolResultWithCwd(t.call_id, bin_png, 0, false, 0.1, "/tmp/sim_log/outputs/sim_bin.dat", null, now_ms);
+                } else if (roll < 42) {
+                    // ANSI color + CR spinner output with persistent cwd change footer
+                    const ansi_cr = "\x1b[2K\r\x1b[33m50%\x1b[0m\x1b[2K\r\x1b[32m100% built\x1b[0m\r\n";
+                    try sess.feedToolResultWithCwd(t.call_id, ansi_cr, 0, false, 0.3, null, "/tmp/sim_sub", now_ms);
+                } else if (roll < 50) {
+                    // Immutable image attachment queued during tool execution (preserves tool_call/tool_result adjacency)
+                    const blob_path = if (rng.uintLessThan(u8, 5) == 0) "/tmp/sim_blobs/img.missing" else "/tmp/sim_blobs/img.png";
+                    try sess.queueAttachedImage(blob_path, "charts/view \"1\".png");
+                    stats.attachments += 1;
+                    try sess.feedToolResultWithCwd(t.call_id, "attached image\n", 0, false, 0.1, null, null, now_ms);
+                } else if (roll < 58) {
+                    try sess.feedToolResultWithCwd(t.call_id, "partial stdout before hang\n", 124, true, @floatFromInt(t.timeout_s), null, "/tmp/sim_sub", now_ms);
+                } else if (roll < 70) {
                     try sess.feedToolResult(t.call_id, "stderr: non-zero exit from simulated command\n", 1 + @as(i32, rng.uintLessThan(u8, 2)), false, 0.2, null, now_ms);
                 } else {
                     if (compaction_enabled) {
-                        const medium = try buildSyntheticBlock(gpa, "test pass module_alpha ok; verified invariants. ", 640);
+                        const medium = try buildSyntheticBlock(gpa, "test pass module_alpha ok; verified invariants.\n", 1_400);
                         defer gpa.free(medium);
-                        try sess.feedToolResult(t.call_id, medium, 0, false, 0.1, null, now_ms);
+                        const out_p: ?[]const u8 = if (rng.boolean()) "/tmp/sim_log/outputs/sim_med.txt" else null;
+                        try sess.feedToolResultWithCwd(t.call_id, medium, 0, false, 0.1, out_p, null, now_ms);
                     } else {
                         const msg = try std.fmt.allocPrint(gpa, "ok: ran '{s}'\n", .{t.command});
                         defer gpa.free(msg);
@@ -628,10 +682,21 @@ fn runSeedWithAllocator(
         return error.SimExceededMaxSteps;
     }
 
-    // 2. Final transcript serializes cleanly and parses back as valid JSON with "items" array.
+    // 2. Final transcript serializes cleanly, is valid UTF-8, and parses back as valid JSON with "items" array.
     const final_json = try sess.transcript.serialize(gpa);
     defer gpa.free(final_json);
+    if (!std.unicode.utf8ValidateSlice(final_json)) {
+        return error.InvalidUtf8Transcript;
+    }
     try validateTranscriptJson(gpa, final_json);
+    if (cfg.ephemeral) {
+        if (std.mem.indexOf(u8, final_json, "[Immutable raw log:") != null or
+            std.mem.indexOf(u8, final_json, "/tmp/sim_log/outputs/") != null or
+            std.mem.indexOf(u8, final_json, "/tmp/sim_ephemeral_unused") != null)
+        {
+            return error.EphemeralPathLeaked;
+        }
+    }
     const transcript_sha = json_util.sha256Hex(final_json);
 
     // 3. Verify ZERO unpaired tool calls BEFORE repairToolPairs() so bugs in markInterrupted()
@@ -671,7 +736,13 @@ fn runSeedWithAllocator(
 fn drainSessionOutputs(gpa: Allocator, sess: *harness.Session, stats: *SimStats) !void {
     for (sess.pending_events.items) |ev| {
         switch (ev.kind) {
-            .compaction => stats.compactions += 1,
+            .compaction => {
+                if (std.mem.eql(u8, ev.text, "mask")) {
+                    stats.masks += 1;
+                } else {
+                    stats.compactions += 1;
+                }
+            },
             .transcript_edit => stats.edits += 1,
             else => {},
         }
@@ -1058,7 +1129,7 @@ fn emitWsResponseBodyAndComplete(
         for (0..n_calls) |j| {
             const fc = try std.fmt.allocPrint(
                 gpa,
-                "{{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_{d}_{d}\",\"call_id\":\"sim_ws_{d}_{d}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"echo ws_{d}_{d}\\\",\\\"description\\\":\\\"sim ws cmd\\\"}}\"}}}}",
+                "{{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_{d}_{d}\",\"call_id\":\"sim_ws_{d}_{d}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"echo ws_{d}_{d}\\\"}}\"}}}}",
                 .{ j, call_seq, j, call_seq, j, call_seq, j },
             );
             defer gpa.free(fc);
@@ -1455,7 +1526,7 @@ fn deliverToolCalls(
                     if (j > 0) try buf.append(gpa, ',');
                     const item = try std.fmt.allocPrint(
                         gpa,
-                        "{{\"type\":\"function_call\",\"id\":\"fc_{d}_{d}\",\"call_id\":\"sim_r_{d}_{d}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"echo r_{d}_{d}\\\",\\\"description\\\":\\\"sim\\\"}}\"}}",
+                        "{{\"type\":\"function_call\",\"id\":\"fc_{d}_{d}\",\"call_id\":\"sim_r_{d}_{d}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"echo r_{d}_{d}\\\"}}\"}}",
                         .{ call_seq, j, call_seq, j, call_seq, j },
                     );
                     defer gpa.free(item);
@@ -1473,7 +1544,7 @@ fn deliverToolCalls(
                     if (j > 0) try buf.append(gpa, ',');
                     const item = try std.fmt.allocPrint(
                         gpa,
-                        "{{\"type\":\"tool_use\",\"id\":\"toolu_{d}_{d}\",\"name\":\"bash\",\"input\":{{\"command\":\"echo a_{d}_{d}\",\"description\":\"sim\"}}}}",
+                        "{{\"type\":\"tool_use\",\"id\":\"toolu_{d}_{d}\",\"name\":\"bash\",\"input\":{{\"command\":\"echo a_{d}_{d}\"}}}}",
                         .{ call_seq, j, call_seq, j },
                     );
                     defer gpa.free(item);
@@ -1495,7 +1566,7 @@ fn deliverToolCalls(
                     if (j > 0) try buf.append(gpa, ',');
                     const item = try std.fmt.allocPrint(
                         gpa,
-                        "{{\"id\":\"call_{d}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"echo c_{d}_{d}\\\",\\\"description\\\":\\\"sim\\\"}}\"}}}}",
+                        "{{\"id\":\"call_{d}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"echo c_{d}_{d}\\\"}}\"}}}}",
                         .{ call_seq, j, call_seq, j },
                     );
                     defer gpa.free(item);
@@ -1534,7 +1605,7 @@ fn deliverToolCalls(
                 else
                     try std.fmt.allocPrint(
                         gpa,
-                        "data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_{d}_{d}\",\"call_id\":\"sim_r_{d}_{d}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"echo r_{d}_{d}\\\",\\\"description\\\":\\\"sim\\\"}}\"}}}}\n\n",
+                        "data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_{d}_{d}\",\"call_id\":\"sim_r_{d}_{d}\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"echo r_{d}_{d}\\\"}}\"}}}}\n\n",
                         .{ j, call_seq, j, call_seq, j, call_seq, j },
                     );
                 defer gpa.free(item);
@@ -1566,7 +1637,7 @@ fn deliverToolCalls(
                     gpa,
                     "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}_{d}\",\"name\":\"bash\",\"input\":{{}}}}}}\n\n" ++
                         "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"command\\\":\\\"echo \"}}}}\n\n" ++
-                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"a_{d}_{d}\\\",\\\"description\\\":\\\"sim\\\"}}\"}}}}\n\n" ++
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"a_{d}_{d}\\\"}}\"}}}}\n\n" ++
                         "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n",
                     .{ j, call_seq, j, j, j, call_seq, j, j },
                 );
@@ -1591,7 +1662,7 @@ fn deliverToolCalls(
                 const c1 = try std.fmt.allocPrint(
                     gpa,
                     "data: {{\"id\":\"c_{d}\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_{d}_{d}\",\"type\":\"function\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"echo \"}}}}]}},\"finish_reason\":null}}]}}\n\n" ++
-                        "data: {{\"id\":\"c_{d}\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":\"c_{d}_{d}\\\",\\\"description\\\":\\\"sim\\\"}}\"}}]}},\"finish_reason\":null}}]}}\n\n",
+                        "data: {{\"id\":\"c_{d}\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":\"c_{d}_{d}\\\"}}\"}}]}},\"finish_reason\":null}}]}}\n\n",
                     .{ call_seq, model, j, call_seq, j, call_seq, model, j, call_seq, j },
                 );
                 defer gpa.free(c1);

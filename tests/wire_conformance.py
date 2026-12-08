@@ -4,12 +4,21 @@ directly against the self-contained local mock provider servers (`tests/mock_pro
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
+import shlex
+import signal
+import socket
+import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zlib
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -18,8 +27,30 @@ if str(TESTS_DIR) not in sys.path:
 
 import mock_providers as mp  # noqa: E402
 
-HZ = Path(__file__).resolve().parents[1] / "zig-out" / "bin" / "hz"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HZ = REPO_ROOT / "zig-out" / "bin" / "hz"
+INDEX_MEMORY = REPO_ROOT / "examples" / "sqlite-memory-hook" / "index_memory.py"
 PROMPT_REF = mp.PROMPT_REF
+
+
+def _make_1x1_png(rgba: tuple[int, int, int, int] = (255, 0, 0, 255)) -> bytes:
+    """Construct a valid 1x1 8-bit RGBA PNG image using only stdlib struct + zlib."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack("!I", len(data))
+            + tag
+            + data
+            + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack("!IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    idat = zlib.compress(b"\x00" + bytes(rgba))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def _extract_input_image_urls(req: dict) -> list[str]:
+    """Collect all `input_image` URLs sent in a Responses API request `input` list."""
+    return mp.extract_responses_images(req)
 
 
 def run_hz(args: list[str], *, env: dict[str, str], cwd: Path, stdin_text: str | None = None, timeout: int = 30) -> subprocess.CompletedProcess:
@@ -35,15 +66,22 @@ def run_hz(args: list[str], *, env: dict[str, str], cwd: Path, stdin_text: str |
 
 
 def base_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("FREEHAND")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("HANDZ_")
+    }
     env["HANDZ_HOME"] = str(home)
+    hz_bin_dir = str(HZ.parent)
+    cur_path = env.get("PATH", "")
+    env["PATH"] = f"{hz_bin_dir}{os.pathsep}{cur_path}" if cur_path else hz_bin_dir
     if extra:
         env.update(extra)
     return env
 
 
 def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
-    print("  [1/6] OpenAI Responses SSE + bash + mid-turn transcript edit + trace verify + AGENTS.md-only ...")
+    print("  [1/17] OpenAI Responses SSE + bash + mid-turn transcript edit + trace verify + AGENTS.md-only ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-resp-") as td:
         root = Path(td)
         home = root / "home"
@@ -61,7 +99,7 @@ def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
             "json.dump(d,open(p,\"w\"))'"
         )
         srv = mp.FakeResponses([
-            [mp.call("bash", 1, command=edit_cmd, description="Create hello.txt and compact transcript")],
+            [mp.call("bash", 1, command=edit_cmd)],
             [mp.say("Created hello.txt cleanly.")],
         ])
         try:
@@ -82,13 +120,18 @@ def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
 
         # Exact User-Agent & custom header
         hdr0 = {k.lower(): v for k, v in srv.headers[0].items()}
-        assert hdr0["user-agent"] == "handz/0.1.0"
+        assert hdr0["user-agent"] == "handz/0.0.1"
         assert hdr0["x-custom"] == "ok"
 
-        # Exact prompt parity & single bash tool
+        # Exact native handz prompt contract & single bash tool schema
         req0 = srv.requests[0]
         assert [t["name"] for t in req0["tools"]] == ["bash"]
-        assert "To view an image, add it as an input_image part to " in req0["instructions"]
+        assert "To view an image, run `hz attach <path>` via bash" in req0["instructions"]
+        assert "Unchanged prefixes are cached across turns" in req0["instructions"]
+        bash_tool = req0["tools"][0]
+        assert "description" not in bash_tool["parameters"]["properties"]
+        assert bash_tool["parameters"]["required"] == ["command"]
+        assert "config.json" not in bash_tool["description"]
         first_user = req0["input"][0]["content"][0]["text"]
         assert "Always use Zig 0.17.1." in first_user
         assert "SECRET_CLAUDE_SHOULD_NOT_LOAD" not in first_user
@@ -106,6 +149,18 @@ def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
         assert "tool_start" in types and "tool_end" in types and "context_edit" in types
         assert events[-1]["status"] == "done" and events[-1]["summary"] == "Created hello.txt cleanly."
 
+        # Turn 0 journal.jsonl "user" entry stores clean task without <context>
+        sess_path = Path(events[0]["path"])
+        journal_entries = [
+            json.loads(line)
+            for line in (sess_path / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        user_entries = [e for e in journal_entries if e.get("kind") == "user"]
+        assert len(user_entries) >= 1, f"expected Turn 0 user entry in journal: {journal_entries}"
+        assert "Create hello.txt" in user_entries[0]["text"]
+        assert "<context>" not in user_entries[0]["text"]
+
         # Verify trace rebuilds bit-for-bit!
         tr = run_hz(["trace", "--verify"], env=base_env(home), cwd=work)
         assert tr.returncode == 0, tr.stderr
@@ -115,7 +170,6 @@ def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
         srv2 = mp.FakeResponses([[mp.say("Continued cleanly.")]])
         try:
             # Update session config api_base to srv2 (normally same server) via session dir
-            sess_path = Path(events[0]["path"])
             cfg = json.loads((sess_path / "config.json").read_text())
             cfg["api_base"] = srv2.url + "/v1"
             (sess_path / "config.json").write_text(json.dumps(cfg))
@@ -129,7 +183,7 @@ def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
 
 
 def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
-    print("  [2/6] Anthropic raw HTTP/SSE + thinking + rolling cache_control + 529/429/cut retry + refusal ...")
+    print("  [2/17] Anthropic raw HTTP/SSE + thinking + rolling cache_control + 529/429/cut retry + refusal ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-ant-") as td:
         root = Path(td)
         home = root / "home"
@@ -141,7 +195,7 @@ def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
             ("error", 529, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
             ("error", 429, {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}),
             ("cut", [mp.thinking("partial", "ignored")]),
-            [mp.thinking("Plan first.", "sig-xyz"), mp.tool_use("bash", 1, command="echo ant-ok", description="Print ant-ok")],
+            [mp.thinking("Plan first.", "sig-xyz"), mp.tool_use("bash", 1, command="echo ant-ok")],
             [mp.text("Anthropic done.")],
         ])
         try:
@@ -220,7 +274,7 @@ def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
 
 
 def test_chat_completions_sse_vendor_fields_and_fast_shell_mode() -> None:
-    print("  [3/6] OpenAI Chat Completions SSE + Gemini thought_signature + OpenRouter reasoning_details + fast shell ...")
+    print("  [3/17] OpenAI Chat Completions SSE + Gemini thought_signature + OpenRouter reasoning_details + fast shell ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-chat-") as td:
         root = Path(td)
         home = root / "home"
@@ -231,7 +285,7 @@ def test_chat_completions_sse_vendor_fields_and_fast_shell_mode() -> None:
             {
                 "reasoning": "check fast shell",
                 "reasoning_details": [{"index": 0, "type": "reasoning.text", "text": "detail-1"}],
-                "tool_calls": [("bash", {"command": "echo fast-ok", "description": "Print fast-ok"}, {"extra_content": {"google": {"thought_signature": "gem-sig-1"}}})],
+                "tool_calls": [("bash", {"command": "echo fast-ok"}, {"extra_content": {"google": {"thought_signature": "gem-sig-1"}}})],
             },
             {"content": "Chat completed."},
         ])
@@ -260,7 +314,7 @@ def test_chat_completions_sse_vendor_fields_and_fast_shell_mode() -> None:
 
 
 def test_responses_websocket_and_http_fallback() -> None:
-    print("  [4/6] OpenAI Responses WebSocket mode + HTTP fallback on 404 ...")
+    print("  [4/17] OpenAI Responses WebSocket mode + HTTP fallback on 404 ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-ws-") as td:
         root = Path(td)
         home = root / "home"
@@ -269,7 +323,7 @@ def test_responses_websocket_and_http_fallback() -> None:
 
         # 1. Live WebSocket call with tool execution
         ws_srv = mp.FakeResponsesWS([
-            [mp.call("bash", 1, command="echo ws-ok", description="Echo ws-ok")],
+            [mp.call("bash", 1, command="echo ws-ok")],
             [mp.say("WS finished.")],
         ])
         try:
@@ -318,7 +372,7 @@ def test_responses_websocket_and_http_fallback() -> None:
 
 
 def test_auth_login_keys_and_chatgpt_refresh() -> None:
-    print("  [5/6] Saved API keys (login/status/logout) + ChatGPT OAuth refresh against FakeAuth ...")
+    print("  [5/17] Saved API keys (login/status/logout) + ChatGPT OAuth refresh against FakeAuth ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-auth-") as td:
         root = Path(td)
         home = root / "home"
@@ -370,7 +424,7 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
 
 
 def test_hooks_pre_bash_blocking() -> None:
-    print("  [6/6] Lifecycle hooks: pre_bash blocks forbidden command and returns reason to model ...")
+    print("  [6/17] Lifecycle hooks: pre_bash blocks forbidden command and returns reason to model ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-hooks-") as td:
         root = Path(td)
         home = root / "home"
@@ -384,7 +438,7 @@ def test_hooks_pre_bash_blocking() -> None:
         (home / "config.json").write_text(json.dumps({"hooks": {"pre_bash": [str(hook_script)]}}))
 
         srv = mp.FakeResponses([
-            [mp.call("bash", 1, command="echo forbidden_cmd > nope.txt", description="Forbidden test")],
+            [mp.call("bash", 1, command="echo forbidden_cmd > nope.txt")],
             [mp.say("Understood, blocked.")],
         ])
         try:
@@ -402,6 +456,1701 @@ def test_hooks_pre_bash_blocking() -> None:
         assert "bash: blocked by hook: policy denied" in json.dumps(srv.requests[1]["input"])
 
 
+def test_attach_immutable_blob_and_ephemeral_mode() -> None:
+    print("  [7/17] `hz attach` immutable blob + delete/overwrite KV stability + ephemeral mode cleanup ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-attach-") as td:
+        root = Path(td)
+        home = root / "home"
+        work = root / "work"
+        work.mkdir()
+
+        png_bytes = _make_1x1_png((12, 34, 56, 255))
+        expected_b64 = base64.b64encode(png_bytes).decode("ascii")
+        expected_data_url = f"data:image/png;base64,{expected_b64}"
+        expected_sha = hashlib.sha256(png_bytes).hexdigest()
+
+        shot_path = work / "shot.png"
+        shot_path.write_bytes(png_bytes)
+
+        obs: dict[str, object] = {}
+
+        def turn2_handler(_body: dict) -> list[dict]:
+            obs["shot_exists_at_turn2"] = shot_path.exists()
+            return [mp.call("bash", 2, command="printf 'OVERWRITTEN_NOT_PNG' > shot.png && echo turn2-ok")]
+
+        def turn3_handler(_body: dict) -> list[dict]:
+            obs["shot_bytes_at_turn3"] = shot_path.read_bytes() if shot_path.exists() else None
+            return [mp.say("Immutable attachment verified across turns.")]
+
+        srv = mp.FakeResponses([
+            [mp.call("bash", 1, command="hz attach shot.png && rm -f shot.png")],
+            turn2_handler,
+            turn3_handler,
+        ])
+        try:
+            res = run_hz(
+                ["-p", "Attach and inspect shot.png", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv.url + "/v1", "--auth", "none"],
+                env=base_env(home),
+                cwd=work,
+            )
+            assert res.returncode == 0, f"hz attach test failed: {res.stderr}\nstdout: {res.stdout}"
+        finally:
+            srv.close()
+
+        assert len(srv.requests) == 3, f"expected 3 requests, got {len(srv.requests)}"
+        assert obs.get("shot_exists_at_turn2") is False, "original shot.png should have been deleted on Turn 1"
+        assert obs.get("shot_bytes_at_turn3") == b"OVERWRITTEN_NOT_PNG", "shot.png should have been overwritten on Turn 2"
+
+        # Turn 1 had no image; Turn 2 and Turn 3 both received exact original PNG base64 bytes
+        assert _extract_input_image_urls(srv.requests[0]) == []
+        assert _extract_input_image_urls(srv.requests[1]) == [expected_data_url]
+        assert _extract_input_image_urls(srv.requests[2]) == [expected_data_url]
+
+        events = [json.loads(line) for line in res.stdout.strip().splitlines()]
+        sess_path = Path(events[0]["path"])
+        blob_file = sess_path / ".state" / "blobs" / f"{expected_sha}.png"
+        assert blob_file.is_file(), f"immutable blob missing: {blob_file}"
+        assert blob_file.read_bytes() == png_bytes
+
+        # Ephemeral mode: `hz attach` still works, prompt omits editable context note, and /tmp/hz-ephemeral-* is cleaned up
+        home_eph = root / "home_eph"
+        eph_img = work / "eph.png"
+        eph_img.write_bytes(png_bytes)
+        before_eph = set(Path("/tmp").glob("hz-ephemeral-*"))
+
+        eph_srv = mp.FakeResponses([
+            [mp.call("bash", 1, command="hz attach eph.png && rm -f eph.png")],
+            [mp.say("Ephemeral attach done.")],
+        ])
+        try:
+            res_eph = run_hz(
+                ["-p", "Attach eph.png ephemerally", "--json", "--persist", "ephemeral",
+                 "--provider", "openai-responses", "--model", "gpt-6-astra",
+                 "--api-base", eph_srv.url + "/v1", "--auth", "none"],
+                env=base_env(home_eph),
+                cwd=work,
+            )
+            assert res_eph.returncode == 0, f"hz ephemeral attach failed: {res_eph.stderr}\nstdout: {res_eph.stdout}"
+        finally:
+            eph_srv.close()
+
+        assert len(eph_srv.requests) == 2
+        assert "Your editable context is stored in" not in eph_srv.requests[0]["instructions"]
+        assert "To view an image, run `hz attach <path>` via bash" in eph_srv.requests[0]["instructions"]
+        assert _extract_input_image_urls(eph_srv.requests[1]) == [expected_data_url]
+
+        eph_events = [json.loads(line) for line in res_eph.stdout.strip().splitlines()]
+        eph_sess_path = Path(eph_events[0]["path"])
+        assert str(eph_sess_path).startswith("/tmp/hz-ephemeral-")
+        assert not eph_sess_path.exists(), f"ephemeral temp dir was not cleaned up: {eph_sess_path}"
+        after_eph = set(Path("/tmp").glob("hz-ephemeral-*"))
+        assert after_eph - before_eph == set(), f"leaked ephemeral dirs: {after_eph - before_eph}"
+        assert not (home_eph / "sessions").exists()
+
+
+def test_virtual_memory_pager_sigint_depth_and_sqlite_hook() -> None:
+    print("  [8/17] 2-Stage Virtual Memory Pager + HANDZ_DEPTH guard + SIGINT cancel + SQLite FTS5 hook E2E ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-p8-") as td:
+        root = Path(td)
+
+        # ---- 1. Stage 1 (Zero-LLM Masking) -> Stage 2 (Pointer-Backed Compaction) E2E ----
+        # With --compaction-threshold 2200: eff_keep = 733 tok (~2932 chars), mask_goal = 1650 tok.
+        # Turn 1 produces a 6,000-char output (t001_c1.txt) + a 3,100-char hot-tail output (t001_c2.txt).
+        # Before Turn 2, Stage 1 evicts t001_c1.txt below mask_goal WITHOUT any LLM summary call.
+        # Turn 2 produces 6,000 chars of unmaskable assistant text so Turn 3 escalates to Stage 2 summary
+        # with pointer footer referencing log/journal.jsonl and log/outputs/.
+        home_pager = root / "home_pager"
+        work_pager = root / "work_pager"
+        work_pager.mkdir()
+
+        srv_pager = mp.FakeResponses([
+            [
+                mp.say("Inspecting logs: " + "t" * 300),
+                mp.call("bash", 1, command="python3 -c 'print(\"A\" * 6000)'"),
+                mp.call("bash", 2, command="python3 -c 'print(\"B\" * 3100)'"),
+            ],
+            [
+                mp.say("Unmaskable synthesis: " + "N" * 6000),
+                mp.call("bash", 3, command="echo step2-ok"),
+            ],
+            [mp.say("## Goal\nInspect build logs\n## Progress\nTurn 1 logs archived.")],
+            [mp.say("Pager Stage 1 and Stage 2 complete.")],
+        ])
+        try:
+            res_pager = run_hz(
+                ["-p", "Inspect build logs", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv_pager.url + "/v1", "--auth", "none",
+                 "--compaction", "auto", "--compaction-threshold", "2200"],
+                env=base_env(home_pager),
+                cwd=work_pager,
+            )
+            assert res_pager.returncode == 0, f"pager E2E failed: {res_pager.stderr}\nstdout: {res_pager.stdout}"
+        finally:
+            srv_pager.close()
+
+        assert len(srv_pager.requests) == 4, (
+            f"expected 4 requests (T1, T2 stage-1 masked, Stage-2 summary, T3 compacted), got {len(srv_pager.requests)}"
+        )
+
+        pager_events = [json.loads(line) for line in res_pager.stdout.strip().splitlines()]
+        sess_pager = Path(pager_events[0]["path"])
+        t1_out = sess_pager / "log" / "outputs" / "t001_c1.txt"
+        assert t1_out.is_file(), f"missing persisted Turn 1 output: {t1_out}"
+        assert ("A" * 6000) in t1_out.read_text(encoding="utf-8")
+
+        # Request 1 (Turn 2): Stage-1 zero-LLM masking applied directly without any LLM summary call!
+        req1 = srv_pager.requests[1]
+        assert "context summarization assistant" not in req1["instructions"]
+        assert [t["name"] for t in req1["tools"]] == ["bash"]
+        req1_input_json = json.dumps(req1["input"])
+        assert "[output evicted from context;" in req1_input_json
+        assert "log/outputs/t001_c1.txt" in req1_input_json
+        assert ("A" * 100) not in req1_input_json, "evicted 6000-char payload should not be resent"
+        assert ("B" * 100) in req1_input_json, "hot-tail output should remain unmasked on Turn 2"
+
+        # Request 2: Stage-2 LLM summary compaction call
+        req2 = srv_pager.requests[2]
+        assert "context summarization assistant" in req2["instructions"]
+        assert req2["tools"] == []
+
+        # Request 3 (Turn 3): Compacted pointer-backed summary pointing to immutable logs
+        req3 = srv_pager.requests[3]
+        assert "context summarization assistant" not in req3["instructions"]
+        req3_first_json = json.dumps(req3["input"][0])
+        assert "<summary>" in req3_first_json
+        assert "Turn 1 logs archived." in req3_first_json
+        assert "[Immutable raw log:" in req3_first_json
+        assert "log/journal.jsonl" in req3_first_json
+        assert "log/outputs/" in req3_first_json
+
+        pager_journal = [
+            json.loads(line)
+            for line in (sess_pager / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(e.get("kind") == "observation_mask" for e in pager_journal)
+        assert any(e.get("kind") == "model_call" and e.get("purpose") == "compaction" for e in pager_journal)
+
+        # ---- 2. HANDZ_DEPTH recursion guard ----
+        res_depth = run_hz(
+            ["-p", "hi"],
+            env=base_env(root / "home_depth", {"HANDZ_DEPTH": "3"}),
+            cwd=work_pager,
+        )
+        assert res_depth.returncode == 2, f"expected exit 2 for HANDZ_DEPTH=3, got {res_depth.returncode}: {res_depth.stderr}"
+        assert "max recursion depth" in res_depth.stderr.lower()
+
+        # ---- 3. SIGINT clean cancellation + no orphan grandchild ----
+        home_sig = root / "home_sig"
+        work_sig = root / "work_sig"
+        work_sig.mkdir()
+        pid_file = work_sig / "sleep.pid"
+        sleep_cmd = 'sleep 30 & pid=$!; echo "$pid" > sleep.pid.tmp && mv sleep.pid.tmp sleep.pid; wait "$pid"'
+
+        srv_sig = mp.FakeResponses([
+            [mp.call("bash", 1, command=sleep_cmd)],
+            [mp.say("should never reach turn 2")],
+        ])
+        proc: subprocess.Popen[str] | None = None
+        sleep_pid: int | None = None
+        try:
+            proc = subprocess.Popen(
+                [
+                    str(HZ), "-p", "sleep 30", "--provider", "openai-responses",
+                    "--model", "gpt-6-astra", "--api-base", srv_sig.url + "/v1", "--auth", "none",
+                ],
+                cwd=str(work_sig),
+                env=base_env(home_sig),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            wait_deadline = time.monotonic() + 10.0
+            while not pid_file.is_file():
+                assert proc.poll() is None, (
+                    f"hz exited before sleep child started (rc={proc.returncode}): {proc.stderr.read() if proc.stderr else ''}"
+                )
+                assert time.monotonic() < wait_deadline, "timed out waiting for sleep 30 grandchild to start"
+                time.sleep(0.02)
+
+            sleep_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            os.kill(sleep_pid, 0)  # confirm grandchild is alive before SIGINT
+
+            t_sig = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+            _sig_out, sig_err = proc.communicate(timeout=5.0)
+            sig_elapsed = time.monotonic() - t_sig
+
+            assert proc.returncode == 130, f"expected exit 130 on SIGINT, got {proc.returncode}: {sig_err}"
+            assert sig_elapsed <= 1.5, f"hz took {sig_elapsed:.2f}s to exit after SIGINT (limit 1.5s)"
+
+            dead = False
+            reap_deadline = time.monotonic() + 0.5
+            while time.monotonic() < reap_deadline:
+                try:
+                    os.kill(sleep_pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    dead = True
+                    break
+                time.sleep(0.02)
+            assert dead, f"sleep 30 grandchild (pid={sleep_pid}) survived SIGINT as an orphan!"
+        finally:
+            if sleep_pid is not None:
+                try:
+                    os.kill(sleep_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            srv_sig.close()
+
+        # ---- 4. External SQLite FTS5 post_turn hook E2E + path traversal / symlink / FIFO rejection ----
+        assert INDEX_MEMORY.is_file(), f"missing memory hook script: {INDEX_MEMORY}"
+        home_hook = root / "home_hook"
+        home_hook.mkdir()
+        work_hook = root / "work_hook"
+        work_hook.mkdir()
+        mem_db = root / "memory.db"
+
+        (work_hook / "AGENTS.md").write_text("SECRET_AGENTS_BLOAT_MARKER_999\n", encoding="utf-8")
+        hook_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(INDEX_MEMORY))}"
+        (home_hook / "config.json").write_text(
+            json.dumps({"hooks": {"post_turn": [{"command": hook_cmd, "timeout_s": 10}]}}),
+            encoding="utf-8",
+        )
+
+        srv_hook = mp.FakeResponses([
+            [mp.call("bash", 1, command="python3 -c 'print(\"UNIQUE_OUTPUT_\" + str(4000 + 242)); print(\"second_line_\" + str(8000 + 888))'")],
+            [mp.say("Memory hook indexing completed.")],
+        ])
+        try:
+            res_hook = run_hz(
+                ["-p", "Investigate memory hook alpha_task_77", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv_hook.url + "/v1", "--auth", "none"],
+                env=base_env(home_hook, {"HANDZ_MEMORY_DB": str(mem_db)}),
+                cwd=work_hook,
+            )
+            assert res_hook.returncode == 0, f"SQLite hook E2E failed: {res_hook.stderr}\nstdout: {res_hook.stdout}"
+        finally:
+            srv_hook.close()
+
+        assert mem_db.is_file(), f"post_turn hook did not create memory.db at {mem_db}"
+        hook_events = [json.loads(line) for line in res_hook.stdout.strip().splitlines()]
+        sess_hook = Path(hook_events[0]["path"])
+
+        conn = sqlite3.connect(str(mem_db))
+        try:
+            user_rows = conn.execute(
+                "SELECT text FROM events WHERE session_id = ? AND kind = 'user'",
+                (sess_hook.name,),
+            ).fetchall()
+            assert len(user_rows) == 1, f"expected 1 user row, got {user_rows}"
+            assert "Investigate memory hook alpha_task_77" in user_rows[0][0]
+            assert "<context>" not in user_rows[0][0]
+            assert "SECRET_AGENTS_BLOAT_MARKER_999" not in user_rows[0][0]
+
+            tool_rows = conn.execute(
+                "SELECT output_path, text FROM events WHERE session_id = ? AND kind = 'tool_result'",
+                (sess_hook.name,),
+            ).fetchall()
+            assert len(tool_rows) == 1, f"expected 1 tool_result row, got {tool_rows}"
+            assert tool_rows[0][0] is not None and tool_rows[0][0].endswith("t001_c1.txt")
+            assert "UNIQUE_OUTPUT_4242" in tool_rows[0][1]
+            assert "second_line_8888" in tool_rows[0][1]
+
+            asst_rows = conn.execute(
+                "SELECT text FROM events WHERE session_id = ? AND kind = 'assistant'",
+                (sess_hook.name,),
+            ).fetchall()
+            assert len(asst_rows) == 1 and "Memory hook indexing completed." in asst_rows[0][0]
+
+            fts_hit = conn.execute(
+                "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'UNIQUE_OUTPUT_4242'"
+            ).fetchone()[0]
+            assert fts_hit == 1, f"expected 1 FTS5 hit from t001_c1.txt, got {fts_hit}"
+            fts_task = conn.execute(
+                "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'alpha_task_77'"
+            ).fetchone()[0]
+            assert fts_task == 1, f"expected 1 FTS5 hit for Turn 0 user task, got {fts_task}"
+            fts_bloat = conn.execute(
+                "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'SECRET_AGENTS_BLOAT_MARKER_999'"
+            ).fetchone()[0]
+            assert fts_bloat == 0
+        finally:
+            conn.close()
+
+        # Inject path traversal (/etc/passwd, ../config.json), symlink escape, and FIFO into journal.jsonl
+        outputs_dir = sess_hook / "log" / "outputs"
+        (outputs_dir / "escape_link.txt").symlink_to("/etc/passwd")
+        os.mkfifo(outputs_dir / "hang_fifo.txt")
+
+        malicious_entries = [
+            {"turn": 99, "ts": 1700000001.0, "kind": "tool_result", "tool": "bash", "output": "/etc/passwd", "exit_code": 0},
+            {"turn": 99, "ts": 1700000002.0, "kind": "tool_result", "tool": "bash", "output": "../../config.json", "exit_code": 0},
+            {"turn": 99, "ts": 1700000003.0, "kind": "tool_result", "tool": "bash", "output": "escape_link.txt", "exit_code": 0},
+            {"turn": 99, "ts": 1700000004.0, "kind": "tool_result", "tool": "bash", "output": "hang_fifo.txt", "exit_code": 0},
+        ]
+        with open(sess_hook / "log" / "journal.jsonl", "a", encoding="utf-8") as jf:
+            for rec in malicious_entries:
+                jf.write(json.dumps(rec) + "\n")
+
+        hook_payload = json.dumps({
+            "event": "post_turn",
+            "session": sess_hook.name,
+            "session_dir": str(sess_hook),
+            "journal_path": str(sess_hook / "log" / "journal.jsonl"),
+            "outputs_dir": str(outputs_dir),
+            "cwd": str(work_hook),
+        })
+        r_sec = subprocess.run(
+            [sys.executable, str(INDEX_MEMORY), "--db", str(mem_db)],
+            input=hook_payload,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert r_sec.returncode == 0, f"index_memory security run failed: {r_sec.stderr}"
+
+        conn = sqlite3.connect(str(mem_db))
+        try:
+            t99_rows = conn.execute(
+                "SELECT output_path, text FROM events WHERE session_id = ? AND turn = 99 AND kind = 'tool_result' ORDER BY id",
+                (sess_hook.name,),
+            ).fetchall()
+            assert len(t99_rows) == 4, f"expected 4 turn-99 rows, got {t99_rows}"
+            # First 3 (absolute /etc/passwd, ../ traversal, escaping symlink) must resolve to output_path=None
+            for idx in range(3):
+                assert t99_rows[idx][0] is None, f"malicious path was not rejected: {t99_rows[idx]}"
+            for out_p, txt in t99_rows:
+                assert txt == "bash [exit 0]", f"unexpected leaked file content indexed: {txt!r}"
+                assert "root:" not in txt
+                assert "openai-responses" not in txt
+                assert out_p is None or "passwd" not in out_p
+            leaked = conn.execute(
+                "SELECT count(*) FROM events WHERE text LIKE '%root:%' OR output_path LIKE '%passwd%'"
+            ).fetchone()[0]
+            assert leaked == 0
+        finally:
+            conn.close()
+
+
+def test_attach_anthropic_chat_and_resume_fork_confinement() -> None:
+    print("  [9/17] `hz attach` on Anthropic (base64) & Chat (image_url) + `--resume --fork` blob confinement ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-attach-multi-") as td:
+        root = Path(td)
+        work = root / "work"
+        work.mkdir()
+
+        png_bytes = _make_1x1_png((77, 88, 99, 255))
+        expected_b64 = base64.b64encode(png_bytes).decode("ascii")
+        expected_data_url = f"data:image/png;base64,{expected_b64}"
+        expected_sha = hashlib.sha256(png_bytes).hexdigest()
+
+        # ---- 1. Anthropic `source.type="base64"` + `--resume --fork` blob preservation & confinement ----
+        home_ant = root / "home_ant"
+        ant_env = base_env(home_ant, {"HZ_TEST_ANT_KEY": "sk-ant-attach-test"})
+        (work / "ant_shot.png").write_bytes(png_bytes)
+
+        ant_srv = mp.FakeAnthropic([
+            [mp.tool_use("bash", 1, command="hz attach ant_shot.png && rm -f ant_shot.png")],
+            [mp.text("Anthropic attached image verified.")],
+        ])
+        try:
+            res_ant = run_hz(
+                ["-p", "Inspect ant_shot.png", "--json", "--provider", "anthropic",
+                 "--model", "claude-opus-5-5", "--api-base", ant_srv.url,
+                 "--api-key-env", "HZ_TEST_ANT_KEY", "--auth", "api_key"],
+                env=ant_env,
+                cwd=work,
+            )
+            assert res_ant.returncode == 0, f"anthropic attach failed: {res_ant.stderr}\n{res_ant.stdout}"
+        finally:
+            ant_srv.close()
+
+        assert len(ant_srv.requests) == 2
+        assert not (work / "ant_shot.png").exists()
+        assert mp.extract_anthropic_images(ant_srv.requests[0]) == []
+        ant_imgs = mp.extract_anthropic_images(ant_srv.requests[1])
+        assert ant_imgs == [{"type": "base64", "media_type": "image/png", "data": expected_b64}], (
+            f"unexpected Anthropic image blocks: {ant_imgs}"
+        )
+
+        ant_events = [json.loads(line) for line in res_ant.stdout.strip().splitlines()]
+        ant_sid = ant_events[0]["id"]
+        ant_sdir = Path(ant_events[0]["path"])
+        assert (ant_sdir / ".state" / "blobs" / f"{expected_sha}.png").read_bytes() == png_bytes
+
+        ant_fork_srv = mp.FakeAnthropic([[mp.text("Anthropic forked image verified.")]])
+        try:
+            res_ant_fork = run_hz(
+                ["--resume", ant_sid, "--fork", "--json", "--api-base", ant_fork_srv.url,
+                 "-p", "Confirm attached image survives fork"],
+                env=ant_env,
+                cwd=work,
+            )
+            assert res_ant_fork.returncode == 0, f"anthropic fork failed: {res_ant_fork.stderr}\n{res_ant_fork.stdout}"
+        finally:
+            ant_fork_srv.close()
+
+        ant_fork_events = [json.loads(line) for line in res_ant_fork.stdout.strip().splitlines()]
+        ant_fork_sdir = Path(ant_fork_events[0]["path"])
+        assert ant_fork_sdir != ant_sdir
+        fork_ant_blob = ant_fork_sdir / ".state" / "blobs" / f"{expected_sha}.png"
+        assert fork_ant_blob.is_file() and fork_ant_blob.read_bytes() == png_bytes
+        fork_ant_tr = (ant_fork_sdir / "transcript.json").read_text(encoding="utf-8")
+        assert str(ant_sdir / ".state" / "blobs") not in fork_ant_tr, "fork transcript leaked source blob path"
+        assert str((ant_sdir / ".state" / "blobs").resolve()) not in fork_ant_tr, "fork transcript leaked resolved blob path"
+        assert mp.extract_anthropic_images(ant_fork_srv.requests[0]) == [
+            {"type": "base64", "media_type": "image/png", "data": expected_b64}
+        ]
+
+        # ---- 2. OpenAI Chat `image_url` data URI + `--resume --fork` blob preservation & confinement ----
+        home_chat = root / "home_chat"
+        chat_env = base_env(home_chat)
+        (work / "chat_shot.png").write_bytes(png_bytes)
+
+        chat_srv = mp.FakeChat([
+            {"tool_calls": [("bash", {"command": "hz attach chat_shot.png && rm -f chat_shot.png"})]},
+            {"content": "Chat attached image verified."},
+        ])
+        try:
+            res_chat = run_hz(
+                ["-p", "Inspect chat_shot.png", "--json", "--provider", "openai-chat",
+                 "--model", "gpt-6-sol", "--api-base", chat_srv.url + "/v1", "--auth", "none"],
+                env=chat_env,
+                cwd=work,
+            )
+            assert res_chat.returncode == 0, f"chat attach failed: {res_chat.stderr}\n{res_chat.stdout}"
+        finally:
+            chat_srv.close()
+
+        assert len(chat_srv.requests) == 2
+        assert not (work / "chat_shot.png").exists()
+        assert mp.extract_chat_images(chat_srv.requests[0]) == []
+        assert mp.extract_chat_images(chat_srv.requests[1]) == [expected_data_url]
+
+        chat_events = [json.loads(line) for line in res_chat.stdout.strip().splitlines()]
+        chat_sid = chat_events[0]["id"]
+        chat_sdir = Path(chat_events[0]["path"])
+        assert (chat_sdir / ".state" / "blobs" / f"{expected_sha}.png").read_bytes() == png_bytes
+
+        chat_fork_srv = mp.FakeChat([{"content": "Chat forked image verified."}])
+        try:
+            res_chat_fork = run_hz(
+                ["--resume", chat_sid, "--fork", "--json", "--api-base", chat_fork_srv.url + "/v1",
+                 "-p", "Confirm attached image survives chat fork"],
+                env=chat_env,
+                cwd=work,
+            )
+            assert res_chat_fork.returncode == 0, f"chat fork failed: {res_chat_fork.stderr}\n{res_chat_fork.stdout}"
+        finally:
+            chat_fork_srv.close()
+
+        chat_fork_events = [json.loads(line) for line in res_chat_fork.stdout.strip().splitlines()]
+        chat_fork_sdir = Path(chat_fork_events[0]["path"])
+        assert chat_fork_sdir != chat_sdir
+        fork_chat_blob = chat_fork_sdir / ".state" / "blobs" / f"{expected_sha}.png"
+        assert fork_chat_blob.is_file() and fork_chat_blob.read_bytes() == png_bytes
+        fork_chat_tr = (chat_fork_sdir / "transcript.json").read_text(encoding="utf-8")
+        assert str(chat_sdir / ".state" / "blobs") not in fork_chat_tr, "chat fork transcript leaked source blob path"
+        assert str((chat_sdir / ".state" / "blobs").resolve()) not in fork_chat_tr, "chat fork transcript leaked resolved blob path"
+        assert mp.extract_chat_images(chat_fork_srv.requests[0]) == [expected_data_url]
+
+
+def test_virtual_memory_pager_anthropic_chat_resume_and_modes() -> None:
+    print("  [10/17] 2-Stage Pager on Anthropic & Chat (folded [harness]) + resumed rehydration + compaction modes ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-pager-ext-") as td:
+        root = Path(td)
+        work = root / "work"
+        work.mkdir()
+
+        # ---- 1. Anthropic 2-Stage Pager (Stage-1 zero-LLM masking -> Stage-2 pointer-backed summary) ----
+        # threshold=3000 => eff_keep=1000, mask_goal=2250.
+        # Turn 1 (500 in): bash prints A*5200 (~1300 tok). Before T2: ~1860 <= 3000 (no mask yet).
+        # Turn 2 (2000 in): bash prints B*4400 (~1100 tok). Before T3: ~3160 > 3000 -> masks t001_c1 (~1705 <= 2250).
+        # Turn 3 (1800 in): unmaskable text N*9600 (~2405 tok) + echo step3-ok -> Before T4: ~4255 > 3000;
+        #   Stage 1 masks t002_c1 but ~3065 > 2250 -> escalates to Stage-2 LLM summary (Req 3) -> T4 (Req 4).
+        home_ant = root / "home_ant"
+        ant_srv = mp.FakeAnthropic([
+            {
+                "blocks": [mp.tool_use("bash", 1, command="python3 -c 'print(\"A\" * 5200)'")],
+                "usage": {"input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+            },
+            {
+                "blocks": [mp.tool_use("bash", 2, command="python3 -c 'print(\"B\" * 4400)'")],
+                "usage": {"input_tokens": 2000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+            },
+            {
+                "blocks": [
+                    mp.text("Unmaskable synthesis: " + "N" * 9600),
+                    mp.tool_use("bash", 3, command="echo step3-ok"),
+                ],
+                "usage": {"input_tokens": 1800, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+            },
+            [mp.text("## Goal\nInspect Anthropic build logs\n## Progress\nEarlier outputs archived.")],
+            [mp.text("Anthropic pager complete.")],
+        ])
+        try:
+            res_ant = run_hz(
+                ["-p", "Inspect Anthropic logs", "--json", "--provider", "anthropic",
+                 "--model", "claude-opus-5-5", "--api-base", ant_srv.url,
+                 "--api-key-env", "HZ_TEST_ANT_KEY", "--auth", "api_key",
+                 "--compaction", "auto", "--compaction-threshold", "3000"],
+                env=base_env(home_ant, {"HZ_TEST_ANT_KEY": "sk-ant-pager"}),
+                cwd=work,
+            )
+            assert res_ant.returncode == 0, f"anthropic pager failed: {res_ant.stderr}\n{res_ant.stdout}"
+        finally:
+            ant_srv.close()
+
+        assert len(ant_srv.requests) == 5, f"expected 5 Anthropic requests, got {len(ant_srv.requests)}"
+        req2_ant = ant_srv.requests[2]
+        assert "context summarization assistant" not in json.dumps(req2_ant.get("system", ""))
+        req2_ant_json = json.dumps(req2_ant["messages"])
+        assert "[output evicted from context;" in req2_ant_json
+        assert "log/outputs/t001_c1.txt" in req2_ant_json
+        assert ("A" * 100) not in req2_ant_json
+        assert ("B" * 100) in req2_ant_json
+
+        req3_ant = ant_srv.requests[3]
+        assert "context summarization assistant" in json.dumps(req3_ant.get("system", ""))
+        assert not req3_ant.get("tools"), f"Anthropic summary call must omit tools: {req3_ant.get('tools')}"
+
+        req4_ant = ant_srv.requests[4]
+        assert "context summarization assistant" not in json.dumps(req4_ant.get("system", ""))
+        req4_ant_first = json.dumps(req4_ant["messages"][0])
+        assert "<summary>" in req4_ant_first and "Earlier outputs archived." in req4_ant_first
+        assert "[Immutable raw log:" in req4_ant_first
+        assert "log/journal.jsonl" in req4_ant_first and "log/outputs/" in req4_ant_first
+
+        ant_sdir = Path(json.loads(res_ant.stdout.splitlines()[0])["path"])
+        ant_journal = [
+            json.loads(line)
+            for line in (ant_sdir / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(e.get("kind") == "observation_mask" for e in ant_journal)
+        assert any(e.get("kind") == "model_call" and e.get("purpose") == "compaction" for e in ant_journal)
+
+        # ---- 2. OpenAI Chat 2-Stage Pager + folded `[harness]` note preserved during Stage-1 masking ----
+        home_chat = root / "home_chat"
+        chat_srv = mp.FakeChat([
+            {
+                "tool_calls": [("bash", {"command": "python3 -c 'print(\"A\" * 5200)'"})],
+                "usage": {"prompt_tokens": 500, "completion_tokens": 20},
+            },
+            {
+                "tool_calls": [("bash", {"command": "python3 -c 'print(\"B\" * 4400)'"})],
+                "usage": {"prompt_tokens": 2000, "completion_tokens": 20},
+            },
+            {
+                "content": "Unmaskable synthesis: " + "N" * 9600,
+                "tool_calls": [("bash", {"command": "echo step3-ok"})],
+                "usage": {"prompt_tokens": 1800, "completion_tokens": 2500},
+            },
+            {"content": "## Goal\nInspect Chat build logs\n## Progress\nChat logs archived."},
+            {"content": "Chat pager complete."},
+        ])
+        try:
+            res_chat = run_hz(
+                ["-p", "Inspect Chat logs", "--json", "--provider", "openai-chat",
+                 "--model", "gpt-6-sol", "--api-base", chat_srv.url + "/v1", "--auth", "none",
+                 "--compaction", "auto", "--compaction-threshold", "3000"],
+                env=base_env(home_chat),
+                cwd=work,
+            )
+            assert res_chat.returncode == 0, f"chat pager failed: {res_chat.stderr}\n{res_chat.stdout}"
+        finally:
+            chat_srv.close()
+
+        assert len(chat_srv.requests) == 5, f"expected 5 Chat requests, got {len(chat_srv.requests)}"
+        req2_chat = chat_srv.requests[2]
+        assert "context summarization assistant" not in req2_chat["messages"][0]["content"]
+        tool_msgs_t3 = [m for m in req2_chat["messages"] if m.get("role") == "tool"]
+        assert len(tool_msgs_t3) == 2, f"expected 2 tool messages on Chat T3: {tool_msgs_t3}"
+        masked_c1 = tool_msgs_t3[0]["content"]
+        assert "[output evicted from context;" in masked_c1
+        assert "log/outputs/t001_c1.txt" in masked_c1
+        assert "[harness] turn 1" in masked_c1, f"Chat folded [harness] note lost during Stage-1 mask: {masked_c1!r}"
+        assert ("A" * 100) not in masked_c1
+        assert ("B" * 100) in tool_msgs_t3[1]["content"]
+
+        req3_chat = chat_srv.requests[3]
+        assert "context summarization assistant" in req3_chat["messages"][0]["content"]
+        assert not req3_chat.get("tools"), f"Chat summary call must omit tools: {req3_chat.get('tools')}"
+
+        req4_chat = chat_srv.requests[4]
+        assert req4_chat["messages"][0]["role"] == "system"
+        assert "context summarization assistant" not in req4_chat["messages"][0]["content"]
+        req4_chat_first = json.dumps(req4_chat["messages"][1])
+        assert "<summary>" in req4_chat_first and "Chat logs archived." in req4_chat_first
+        assert "[Immutable raw log:" in req4_chat_first
+        assert "log/journal.jsonl" in req4_chat_first and "log/outputs/" in req4_chat_first
+
+        chat_sdir = Path(json.loads(res_chat.stdout.splitlines()[0])["path"])
+        chat_journal = [
+            json.loads(line)
+            for line in (chat_sdir / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(e.get("kind") == "observation_mask" for e in chat_journal)
+        assert any(e.get("kind") == "model_call" and e.get("purpose") == "compaction" for e in chat_journal)
+
+        # ---- 3. Resumed-session `rehydrateToolOutputPaths` references pre-resume `log/outputs/t001_c1.txt` ----
+        home_rehy = root / "home_rehy"
+        rehy_env = base_env(home_rehy)
+        srv_init = mp.FakeResponses([
+            [mp.call("bash", 1, command="python3 -c 'print(\"R\" * 5200)'")],
+            [mp.say("Initial durable run complete.")],
+        ])
+        try:
+            r_init = run_hz(
+                ["-p", "Produce large output", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv_init.url + "/v1", "--auth", "none",
+                 "--compaction", "off"],
+                env=rehy_env,
+                cwd=work,
+            )
+            assert r_init.returncode == 0, f"rehydrate init failed: {r_init.stderr}"
+        finally:
+            srv_init.close()
+
+        rehy_ev = json.loads(r_init.stdout.splitlines()[0])
+        rehy_sid = rehy_ev["id"]
+        rehy_sdir = Path(rehy_ev["path"])
+        assert (rehy_sdir / "log" / "outputs" / "t001_c1.txt").is_file()
+
+        srv_res = mp.FakeResponses([[mp.say("Resumed mask verified.")]])
+        try:
+            r_res = run_hz(
+                ["--resume", rehy_sid, "--api-base", srv_res.url + "/v1",
+                 "--compaction", "mask_only", "--compaction-threshold", "1500",
+                 "-p", "Continue with recent hot-tail context: " + "H" * 2400],
+                env=rehy_env,
+                cwd=work,
+            )
+            assert r_res.returncode == 0, f"rehydrate resume failed: {r_res.stderr}"
+        finally:
+            srv_res.close()
+
+        assert len(srv_res.requests) == 1
+        res_wire = json.dumps(srv_res.requests[0]["input"])
+        assert "[output evicted from context;" in res_wire
+        assert "log/outputs/t001_c1.txt" in res_wire, f"rehydrated output path missing: {res_wire[:600]}"
+        assert ("R" * 100) not in res_wire
+
+        # ---- 4. Explicit `--compaction mask_only`, `--compaction summarize`, and `--compaction off` ----
+        # 4a. mask_only: masks old tool outputs, NEVER makes a Stage-2 LLM summary call even when over threshold.
+        home_mo = root / "home_mask_only"
+        srv_mo = mp.FakeResponses([
+            [
+                mp.say("Gather logs: " + "t" * 300),
+                mp.call("bash", 1, command="python3 -c 'print(\"A\" * 6000)'"),
+                mp.call("bash", 2, command="python3 -c 'print(\"B\" * 3100)'"),
+            ],
+            [
+                mp.say("Heavy unmaskable text: " + "M" * 6000),
+                mp.call("bash", 3, command="echo mo-step2"),
+            ],
+            [mp.say("mask_only finished without summary.")],
+        ])
+        try:
+            r_mo = run_hz(
+                ["-p", "Test mask_only", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv_mo.url + "/v1", "--auth", "none",
+                 "--compaction", "mask_only", "--compaction-threshold", "2200"],
+                env=base_env(home_mo),
+                cwd=work,
+            )
+            assert r_mo.returncode == 0, f"mask_only failed: {r_mo.stderr}"
+        finally:
+            srv_mo.close()
+
+        assert len(srv_mo.requests) == 3, f"mask_only must not add summary request, got {len(srv_mo.requests)}"
+        for r in srv_mo.requests:
+            assert "context summarization assistant" not in r["instructions"]
+        mo_req2_json = json.dumps(srv_mo.requests[2]["input"])
+        assert "log/outputs/t001_c1.txt" in mo_req2_json and "log/outputs/t001_c2.txt" in mo_req2_json
+        assert ("A" * 100) not in mo_req2_json and ("B" * 100) not in mo_req2_json
+        mo_sdir = Path(json.loads(r_mo.stdout.splitlines()[0])["path"])
+        mo_journal = [
+            json.loads(line)
+            for line in (mo_sdir / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(e.get("kind") == "observation_mask" for e in mo_journal)
+        assert not any(e.get("kind") == "model_call" and e.get("purpose") == "compaction" for e in mo_journal)
+
+        # 4b. summarize: skips Stage-1 masking completely and jumps directly to Stage-2 LLM summary.
+        home_sum = root / "home_summarize"
+        home_sum.mkdir(parents=True, exist_ok=True)
+        (home_sum / "config.json").write_text(
+            json.dumps({"compaction": {"keep_recent_tokens": 200}}),
+            encoding="utf-8",
+        )
+        srv_sum = mp.FakeResponses([
+            [
+                mp.say("Step 1 logs: " + "t" * 200),
+                mp.call("bash", 1, command="python3 -c 'print(\"A\" * 6000)'"),
+            ],
+            {
+                "output": [
+                    mp.say("Step 2 logs: " + "u" * 200),
+                    mp.call("bash", 2, command="python3 -c 'print(\"B\" * 4000)'"),
+                ],
+                "usage": {"input_tokens": 2600, "output_tokens": 50},
+            },
+            [mp.say("## Goal\nDirect summarize\n## Progress\nSummarized directly.")],
+            [mp.say("summarize mode finished.")],
+        ])
+        try:
+            r_sum = run_hz(
+                ["-p", "Test summarize", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv_sum.url + "/v1", "--auth", "none",
+                 "--compaction", "summarize", "--compaction-threshold", "2800"],
+                env=base_env(home_sum),
+                cwd=work,
+            )
+            assert r_sum.returncode == 0, f"summarize mode failed: {r_sum.stderr}"
+        finally:
+            srv_sum.close()
+
+        assert len(srv_sum.requests) == 4, f"expected 4 requests in summarize mode, got {len(srv_sum.requests)}"
+        assert "context summarization assistant" in srv_sum.requests[2]["instructions"]
+        assert srv_sum.requests[2]["tools"] == []
+        req3_first = json.dumps(srv_sum.requests[3]["input"][0])
+        assert "<summary>" in req3_first and "Immutable raw log:" in req3_first, req3_first[:400]
+        sum_sdir = Path(json.loads(r_sum.stdout.splitlines()[0])["path"])
+        sum_journal = [
+            json.loads(line)
+            for line in (sum_sdir / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert not any(e.get("kind") == "observation_mask" for e in sum_journal)
+        assert any(e.get("kind") == "model_call" and e.get("purpose") == "compaction" for e in sum_journal)
+
+        # 4c. off: performs neither Stage-1 masking nor Stage-2 summarization.
+        home_off = root / "home_off"
+        srv_off = mp.FakeResponses([
+            [
+                mp.say("Gather logs: " + "t" * 300),
+                mp.call("bash", 1, command="python3 -c 'print(\"A\" * 6000)'"),
+                mp.call("bash", 2, command="python3 -c 'print(\"B\" * 3100)'"),
+            ],
+            [mp.say("off mode finished.")],
+        ])
+        try:
+            r_off = run_hz(
+                ["-p", "Test off", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv_off.url + "/v1", "--auth", "none",
+                 "--compaction", "off", "--compaction-threshold", "2200"],
+                env=base_env(home_off),
+                cwd=work,
+            )
+            assert r_off.returncode == 0, f"off mode failed: {r_off.stderr}"
+        finally:
+            srv_off.close()
+
+        assert len(srv_off.requests) == 2
+        off_req1_json = json.dumps(srv_off.requests[1]["input"])
+        assert ("A" * 100) in off_req1_json and "[output evicted from context;" not in off_req1_json
+        off_sdir = Path(json.loads(r_off.stdout.splitlines()[0])["path"])
+        off_journal = [
+            json.loads(line)
+            for line in (off_sdir / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert not any(e.get("kind") == "observation_mask" for e in off_journal)
+        assert not any(e.get("kind") == "model_call" and e.get("purpose") == "compaction" for e in off_journal)
+
+
+def test_cross_provider_resume_responses_to_anthropic_to_chat() -> None:
+    print("  [11/17] Cross-provider `--resume` E2E: openai-responses -> anthropic -> openai-chat ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-xprov-") as td:
+        root = Path(td)
+        home = root / "home"
+        work = root / "work"
+        work.mkdir()
+        env = base_env(home, {"HZ_TEST_ANT_KEY": "sk-ant-xprov"})
+
+        # 1. Start durable session on openai-responses (tool call + turn)
+        resp_srv = mp.FakeResponses([
+            [mp.call("bash", 1, command="echo step1-resp > cross.txt")],
+            [mp.say("Responses step 1 done.")],
+        ])
+        try:
+            r1 = run_hz(
+                ["-p", "Start cross-provider task", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--speed", "ultrafast", "--service-tier", "priority",
+                 "--api-base", resp_srv.url + "/v1", "--auth", "none"],
+                env=env,
+                cwd=work,
+            )
+            assert r1.returncode == 0, f"cross-provider step 1 failed: {r1.stderr}\n{r1.stdout}"
+        finally:
+            resp_srv.close()
+
+        ev1 = json.loads(r1.stdout.splitlines()[0])
+        sid = ev1["id"]
+        sdir = Path(ev1["path"])
+        assert (work / "cross.txt").read_text().strip() == "step1-resp"
+        cfg_resp = json.loads((sdir / "config.json").read_text())
+        assert cfg_resp["provider"] == "openai-responses"
+        assert cfg_resp.get("speed") == "ultrafast"
+        assert cfg_resp.get("service_tier") == "priority"
+
+        # 2. Resume on anthropic -> verify transcript converted to Anthropic Messages & config.json updated
+        ant_srv = mp.FakeAnthropic([
+            [mp.tool_use("bash", 2, command="echo step2-ant >> cross.txt")],
+            [mp.text("Anthropic step 2 done.")],
+        ])
+        try:
+            r2 = run_hz(
+                ["--resume", sid, "--provider", "anthropic", "--api-base", ant_srv.url,
+                 "--api-key-env", "HZ_TEST_ANT_KEY", "--auth", "api_key", "-p", "continue"],
+                env=env,
+                cwd=work,
+            )
+            assert r2.returncode == 0, f"cross-provider step 2 (anthropic) failed: {r2.stderr}\n{r2.stdout}"
+        finally:
+            ant_srv.close()
+
+        assert r2.stdout.strip() == "Anthropic step 2 done."
+        assert ant_srv.paths[0] == "/v1/messages"
+        assert ant_srv.headers[0]["x-api-key"] == "sk-ant-xprov"
+        assert "speed" not in ant_srv.requests[0], f"stale OpenAI speed leaked to Anthropic: {ant_srv.requests[0]}"
+        assert "service_tier" not in ant_srv.requests[0], f"stale OpenAI service_tier leaked to Anthropic: {ant_srv.requests[0]}"
+        ant_req0_json = json.dumps(ant_srv.requests[0]["messages"])
+        assert '"type": "tool_use"' in ant_req0_json and '"type": "tool_result"' in ant_req0_json
+        assert "continue" in ant_req0_json
+        assert "[harness] the person switched the model" in ant_req0_json
+
+        cfg_ant = json.loads((sdir / "config.json").read_text())
+        assert cfg_ant["provider"] == "anthropic"
+        assert cfg_ant["api_base"] == ant_srv.url
+        assert cfg_ant["api_key_env"] == "HZ_TEST_ANT_KEY"
+        assert cfg_ant["auth"] == "api_key"
+        assert "speed" not in cfg_ant and "service_tier" not in cfg_ant, f"stale speed/service_tier persisted: {cfg_ant}"
+
+        tr_ant = json.loads((sdir / "transcript.json").read_text())
+        tr_ant_json = json.dumps(tr_ant["items"])
+        assert '"type": "tool_use"' in tr_ant_json and '"type": "tool_result"' in tr_ant_json
+        assert '"type": "function_call"' not in tr_ant_json
+        assert '"type": "function_call_output"' not in tr_ant_json
+
+        # 3. Resume AGAIN on openai-chat -> verify conversion to Chat Completions & successful completion
+        chat_srv = mp.FakeChat([
+            {"tool_calls": [("bash", {"command": "echo step3-chat >> cross.txt"})]},
+            {"content": "Chat step 3 done."},
+        ])
+        try:
+            r3 = run_hz(
+                ["--resume", sid, "--provider", "openai-chat", "--model", "gpt-6-sol",
+                 "--api-base", chat_srv.url + "/v1", "--auth", "none", "-p", "finish on chat"],
+                env=env,
+                cwd=work,
+            )
+            assert r3.returncode == 0, f"cross-provider step 3 (chat) failed: {r3.stderr}\n{r3.stdout}"
+        finally:
+            chat_srv.close()
+
+        assert r3.stdout.strip() == "Chat step 3 done."
+        assert chat_srv.paths[0] == "/v1/chat/completions"
+        chat_msgs0 = chat_srv.requests[0]["messages"]
+        assert any(m.get("role") == "tool" for m in chat_msgs0)
+        assert any(m.get("role") == "assistant" and m.get("tool_calls") for m in chat_msgs0)
+        assert "finish on chat" in json.dumps(chat_msgs0)
+
+        cfg_chat = json.loads((sdir / "config.json").read_text())
+        assert cfg_chat["provider"] == "openai-chat"
+        assert cfg_chat["model"] == "gpt-6-sol"
+        assert cfg_chat["api_base"] == chat_srv.url + "/v1"
+        assert cfg_chat["auth"] == "none"
+
+        tr_chat = json.loads((sdir / "transcript.json").read_text())
+        tr_chat_items = tr_chat["items"]
+        assert any(it.get("role") == "tool" for it in tr_chat_items)
+        assert any(it.get("role") == "assistant" and it.get("tool_calls") for it in tr_chat_items)
+        tr_chat_json = json.dumps(tr_chat_items)
+        assert '"type": "tool_use"' not in tr_chat_json and '"type": "tool_result"' not in tr_chat_json
+        assert (work / "cross.txt").read_text().splitlines() == ["step1-resp", "step2-ant", "step3-chat"]
+
+
+def test_on_session_start_lifecycle_hook() -> None:
+    print("  [12/17] `on_session_start` lifecycle hook payload & injected note E2E ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-start-hook-") as td:
+        root = Path(td)
+        home = root / "home"
+        home.mkdir()
+        work = root / "work"
+        work.mkdir()
+        captured_path = root / "start_payload.json"
+
+        hook_py = root / "on_start.py"
+        hook_py.write_text(
+            "import json, sys\n"
+            f"data = json.load(sys.stdin)\n"
+            f"open({str(captured_path)!r}, 'w', encoding='utf-8').write(json.dumps(data))\n"
+            "print(json.dumps({'note': '[session-start] injected policy context'}))\n",
+            encoding="utf-8",
+        )
+        hook_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(hook_py))}"
+        (home / "config.json").write_text(
+            json.dumps({"hooks": {"on_session_start": [{"command": hook_cmd, "timeout_s": 10}]}}),
+            encoding="utf-8",
+        )
+
+        srv = mp.FakeResponses([[mp.say("Session start hook verified.")]])
+        try:
+            res = run_hz(
+                ["-p", "Verify session start hook", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv.url + "/v1", "--auth", "none"],
+                env=base_env(home),
+                cwd=work,
+            )
+            assert res.returncode == 0, f"on_session_start hook failed: {res.stderr}\n{res.stdout}"
+        finally:
+            srv.close()
+
+        assert captured_path.is_file(), "on_session_start hook did not run"
+        payload = json.loads(captured_path.read_text(encoding="utf-8"))
+        sess_ev = json.loads(res.stdout.splitlines()[0])
+        sess_path = Path(sess_ev["path"])
+
+        assert payload["event"] == "on_session_start"
+        assert payload["session"] == sess_path.name
+        assert Path(payload["cwd"]).resolve() == work.resolve()
+        assert Path(payload["session_dir"]).resolve() == sess_path.resolve()
+        assert Path(payload["journal_path"]).resolve() == (sess_path / "log" / "journal.jsonl").resolve()
+        assert Path(payload["outputs_dir"]).resolve() == (sess_path / "log" / "outputs").resolve()
+        assert "[session-start] injected policy context" in json.dumps(srv.requests[0]["input"])
+
+
+def test_cli_budget_hygiene_timeout_and_sigterm() -> None:
+    print("  [13/17] CLI flags (--max-turns, --max-cost, --context-window, --raw-output, --bash-timeout, SIGTERM) ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-flags-") as td:
+        root = Path(td)
+        work = root / "work"
+        work.mkdir()
+
+        # ---- 1. `--max-turns 2` + `--context-window 64000` ----
+        srv_mt = mp.FakeResponses([
+            [mp.call("bash", 1, command="echo turn1-ok")],
+            [mp.call("bash", 2, command="echo turn2-ok")],
+            [mp.say("should never reach turn 3")],
+        ])
+        try:
+            r_mt = run_hz(
+                ["-p", "Run capped turns", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv_mt.url + "/v1", "--auth", "none",
+                 "--max-turns", "2", "--context-window", "64000"],
+                env=base_env(root / "home_mt"),
+                cwd=work,
+            )
+            assert r_mt.returncode == 0, f"--max-turns failed: {r_mt.stderr}\n{r_mt.stdout}"
+        finally:
+            srv_mt.close()
+
+        assert len(srv_mt.requests) == 2, f"expected stop at 2 turns, got {len(srv_mt.requests)}"
+        mt_req1 = json.dumps(srv_mt.requests[1]["input"])
+        assert "[harness] turn 1/2" in mt_req1, f"missing turn 1/2 in status line: {mt_req1}"
+        assert "/ 64,000" in mt_req1, f"missing 64,000 context window in status line: {mt_req1}"
+        mt_events = [json.loads(line) for line in r_mt.stdout.strip().splitlines()]
+        assert mt_events[-1]["type"] == "result" and mt_events[-1]["status"] == "stopped_max_turns"
+
+        # ---- 2. `--max-cost 0.05` with USD-per-1M `pricing` in config.json ----
+        # Per call: 40 uncached * 500 + 160 cached * 50 + 10 out * 1000 = 38,000 / 1e6 = $0.038 (~$0.04).
+        # Turn 2 wire request shows `$0.04/$0.05`; after Turn 2 total is $0.076 >= $0.05 -> stopped_max_cost.
+        home_cost = root / "home_cost"
+        home_cost.mkdir()
+        (home_cost / "config.json").write_text(
+            json.dumps({"pricing": {"input": 500.0, "cached_input": 50.0, "output": 1000.0}}),
+            encoding="utf-8",
+        )
+        cost_usage = {
+            "input_tokens": 200,
+            "input_tokens_details": {"cached_tokens": 160},
+            "output_tokens": 10,
+        }
+        srv_cost = mp.FakeResponses([
+            {"output": [mp.call("bash", 1, command="echo cost1")], "usage": cost_usage},
+            {"output": [mp.call("bash", 2, command="echo cost2")], "usage": cost_usage},
+            [mp.say("should never reach turn 3")],
+        ])
+        try:
+            r_cost = run_hz(
+                ["-p", "Run cost capped task", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv_cost.url + "/v1", "--auth", "none",
+                 "--max-cost", "0.05"],
+                env=base_env(home_cost),
+                cwd=work,
+            )
+            assert r_cost.returncode == 0, f"--max-cost failed: {r_cost.stderr}\n{r_cost.stdout}"
+        finally:
+            srv_cost.close()
+
+        assert len(srv_cost.requests) == 2, f"expected cost cap stop after 2 calls, got {len(srv_cost.requests)}"
+        cost_req1 = json.dumps(srv_cost.requests[1]["input"])
+        assert "$0.04/$0.05" in cost_req1, f"missing $0.04/$0.05 meter in status line: {cost_req1}"
+        cost_events = [json.loads(line) for line in r_cost.stdout.strip().splitlines()]
+        assert cost_events[-1]["type"] == "result" and cost_events[-1]["status"] == "stopped_max_cost"
+        cost_sdir = Path(cost_events[0]["path"])
+        cost_meta = json.loads((cost_sdir / ".state" / "meta.json").read_text())
+        assert cost_meta["cost_usd"] >= 0.05 and abs(cost_meta["cost_usd"] - 0.076) < 1e-6
+
+        # ---- 3. `--raw-output` preserves raw ANSI and `\r` bytes vs default stripping ----
+        ansi_cmd = r"""python3 -c 'import sys; sys.stdout.write("\x1b[31mRED\x1b[0m\n10%\r100%\n")'"""
+        for raw_flag in (False, True):
+            srv_hyg = mp.FakeResponses([
+                [mp.call("bash", 1, command=ansi_cmd)],
+                [mp.say("hygiene checked")],
+            ])
+            try:
+                args = [
+                    "-p", "Check output hygiene", "--persist", "ephemeral",
+                    "--provider", "openai-responses", "--model", "gpt-6-astra",
+                    "--api-base", srv_hyg.url + "/v1", "--auth", "none",
+                ]
+                if raw_flag:
+                    args.append("--raw-output")
+                r_hyg = run_hz(args, env=base_env(root / f"home_hyg_{int(raw_flag)}"), cwd=work)
+                assert r_hyg.returncode == 0, f"hygiene raw={raw_flag} failed: {r_hyg.stderr}"
+            finally:
+                srv_hyg.close()
+
+            tool_outs = [
+                it["output"]
+                for it in srv_hyg.requests[1]["input"]
+                if isinstance(it, dict) and it.get("type") == "function_call_output"
+            ]
+            assert len(tool_outs) == 1
+            out_txt = tool_outs[0]
+            if raw_flag:
+                assert "\x1b[31mRED\x1b[0m" in out_txt, f"--raw-output stripped ANSI: {out_txt!r}"
+                assert "10%\r100%" in out_txt, f"--raw-output stripped CR: {out_txt!r}"
+            else:
+                assert "RED" in out_txt and "100%" in out_txt
+                assert "\x1b[31m" not in out_txt, f"default hygiene kept ANSI: {out_txt!r}"
+                assert "10%\r" not in out_txt, f"default hygiene kept CR overwrite: {out_txt!r}"
+
+        # ---- 4. `--bash-timeout 2`: schema says `(default 2s)` and kills `sleep 10` ----
+        srv_to = mp.FakeResponses([
+            [mp.call("bash", 1, command="sleep 10")],
+            [mp.say("Timeout handled.")],
+        ])
+        try:
+            r_to = run_hz(
+                ["-p", "Test bash timeout", "--persist", "ephemeral",
+                 "--provider", "openai-responses", "--model", "gpt-6-astra",
+                 "--api-base", srv_to.url + "/v1", "--auth", "none",
+                 "--bash-timeout", "2"],
+                env=base_env(root / "home_to"),
+                cwd=work,
+            )
+            assert r_to.returncode == 0, f"--bash-timeout failed: {r_to.stderr}"
+        finally:
+            srv_to.close()
+
+        assert len(srv_to.requests) == 2
+        assert "(default 2s)" in srv_to.requests[0]["tools"][0]["description"]
+        assert "[killed after 2s timeout]" in json.dumps(srv_to.requests[1]["input"])
+
+        # ---- 5. `SIGTERM` clean shutdown in `--persist ephemeral`: exit 143, ephemeral dir cleaned, no orphan ----
+        work_term = root / "work_term"
+        work_term.mkdir()
+        pid_file = work_term / "sleep_term.pid"
+        sleep_cmd = 'sleep 30 & pid=$!; echo "$pid" > sleep_term.pid.tmp && mv sleep_term.pid.tmp sleep_term.pid; wait "$pid"'
+        srv_term = mp.FakeResponses([
+            [mp.call("bash", 1, command=sleep_cmd)],
+            [mp.say("should never reach turn 2")],
+        ])
+        proc: subprocess.Popen[str] | None = None
+        sleep_pid: int | None = None
+        try:
+            proc = subprocess.Popen(
+                [
+                    str(HZ), "-p", "sleep 30 under SIGTERM", "--json", "--persist", "ephemeral",
+                    "--provider", "openai-responses", "--model", "gpt-6-astra",
+                    "--api-base", srv_term.url + "/v1", "--auth", "none",
+                ],
+                cwd=str(work_term),
+                env=base_env(root / "home_term"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 10.0
+            while not pid_file.is_file():
+                assert proc.poll() is None, (
+                    f"hz exited before sleep child started (rc={proc.returncode}): {proc.stderr.read() if proc.stderr else ''}"
+                )
+                assert time.monotonic() < deadline, "timed out waiting for SIGTERM sleep grandchild"
+                time.sleep(0.02)
+
+            sleep_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            os.kill(sleep_pid, 0)
+
+            t_term = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            term_out, term_err = proc.communicate(timeout=5.0)
+            term_elapsed = time.monotonic() - t_term
+
+            assert proc.returncode == 143, f"expected exit 143 on SIGTERM, got {proc.returncode}: {term_err}"
+            assert term_elapsed <= 1.5, f"hz took {term_elapsed:.2f}s to exit after SIGTERM"
+
+            term_lines = [line for line in term_out.splitlines() if line.strip()]
+            assert term_lines, "expected initial JSON session event before SIGTERM"
+            eph_path = Path(json.loads(term_lines[0])["path"])
+            assert str(eph_path).startswith("/tmp/hz-ephemeral-")
+            assert not eph_path.exists(), f"ephemeral dir leaked after SIGTERM: {eph_path}"
+
+            dead = False
+            reap_deadline = time.monotonic() + 0.5
+            while time.monotonic() < reap_deadline:
+                try:
+                    os.kill(sleep_pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    dead = True
+                    break
+                time.sleep(0.02)
+            assert dead, f"sleep 30 grandchild (pid={sleep_pid}) survived SIGTERM as an orphan!"
+        finally:
+            if sleep_pid is not None:
+                try:
+                    os.kill(sleep_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            srv_term.close()
+
+
+def test_ws_live_steer_and_reactive_401_oauth_refresh() -> None:
+    print("  [14/17] Live WebSocket `response.steer` E2E + Reactive HTTP 401 OAuth refresh E2E ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-ws-401-") as td:
+        root = Path(td)
+        work = root / "work"
+        work.mkdir()
+
+        # ---- 1. Live WebSocket `response.steer` E2E via `hz rpc` ----
+        ws_srv = mp.FakeResponsesWS([
+            {
+                "output": [mp.say("Initial WS draft.")],
+                "hold": True,
+                "continue": [mp.say("Steered WS final.")],
+            }
+        ])
+        rpc_proc: subprocess.Popen[str] | None = None
+        try:
+            rpc_proc = subprocess.Popen(
+                [str(HZ), "rpc"],
+                cwd=str(work),
+                env=base_env(root / "home_ws_steer"),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            assert rpc_proc.stdin is not None and rpc_proc.stdout is not None
+
+            def rpc_send(obj: dict) -> None:
+                rpc_proc.stdin.write(json.dumps(obj) + "\n")
+                rpc_proc.stdin.flush()
+
+            rpc_send({
+                "id": 1,
+                "op": "create",
+                "cwd": str(work),
+                "provider": "openai-responses",
+                "model": "gpt-6-astra",
+                "api_base": ws_srv.url + "/v1",
+                "auth": "none",
+                "ws_mode": "on",
+                "shell_mode": "fast",
+            })
+            r1 = json.loads(rpc_proc.stdout.readline())
+            assert r1["id"] == 1 and r1["ok"] is True, f"rpc create failed: {r1}"
+            sid = r1["session_id"]
+
+            rpc_send({"id": 2, "op": "submit", "session_id": sid, "text": "Start draft", "steerable": True})
+            assert ws_srv.holding.wait(timeout=10.0), "FakeResponsesWS never entered hold state"
+
+            rpc_send({"id": 3, "op": "steer", "session_id": sid, "text": "pivot to final"})
+            replies: dict[int, dict] = {}
+            events: list[dict] = []
+            while 2 not in replies or 3 not in replies:
+                line = rpc_proc.stdout.readline()
+                assert line, f"rpc stdout closed early; stderr={rpc_proc.stderr.read() if rpc_proc.stderr else ''}"
+                msg = json.loads(line)
+                if "id" in msg and msg["id"] in (2, 3):
+                    replies[msg["id"]] = msg
+                else:
+                    events.append(msg)
+
+            assert replies[3]["ok"] is True and replies[3].get("steered") is True
+            assert replies[2]["ok"] is True and replies[2]["status"] == "replied"
+            assert "Steered WS final." in replies[2]["summary"]
+            assert any(e.get("event") == "delivered" and "pivot to final" in e.get("text", "") for e in events)
+            assert len(ws_srv.creates) == 1 and len(ws_srv.http) == 0
+            assert len(ws_srv.steers) == 1
+            assert ws_srv.steers[0]["type"] == "response.steer"
+            assert ws_srv.steers[0]["previous_response_id"] == "resp1"
+            assert ws_srv.steers[0]["input"] == "pivot to final"
+
+            rpc_send({"id": 4, "op": "shutdown"})
+            r4 = json.loads(rpc_proc.stdout.readline())
+            assert r4["id"] == 4 and r4["ok"] is True
+        finally:
+            ws_srv.close()
+            if rpc_proc is not None:
+                if rpc_proc.stdin and not rpc_proc.stdin.closed:
+                    rpc_proc.stdin.close()
+                try:
+                    rpc_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    rpc_proc.kill()
+                    rpc_proc.wait()
+
+        # ---- 2. Reactive mid-run HTTP 401 -> OAuth refresh -> retry E2E ----
+        home_401 = root / "home_401"
+        auth_srv = mp.FakeAuth(rotate_refresh_tokens=True)
+        resp_srv = mp.FakeResponses([
+            ("error", 401, {"error": {"code": "invalid_api_key", "message": "token revoked"}}),
+            [mp.say("Recovered after reactive 401.")],
+        ])
+        try:
+            # Token is NOT expired locally so initial call uses stale-but-unexpired and triggers reactive 401 refresh!
+            mp.signed_in_store(home_401, access="stale-but-unexpired", expires_in=3600.0)
+            r_401 = run_hz(
+                ["-p", "Verify reactive 401 refresh", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", resp_srv.url + "/v1", "--auth", "chatgpt"],
+                env=base_env(home_401, {"HANDZ_AUTH_BASE": auth_srv.url}),
+                cwd=work,
+            )
+            assert r_401.returncode == 0, f"reactive 401 refresh failed: {r_401.stderr}\n{r_401.stdout}"
+        finally:
+            auth_srv.close()
+            resp_srv.close()
+
+        assert r_401.stdout.strip() == "Recovered after reactive 401."
+        assert len(resp_srv.requests) == 2
+        h0 = {k.lower(): v for k, v in resp_srv.headers[0].items()}
+        h1 = {k.lower(): v for k, v in resp_srv.headers[1].items()}
+        assert h0["authorization"] == "Bearer stale-but-unexpired"
+        assert h1["authorization"] == "Bearer access-1"
+        assert len(auth_srv.forms) == 1 and auth_srv.forms[0]["grant_type"] == "refresh_token"
+        saved = json.loads((home_401 / "auth.json").read_text(encoding="utf-8"))
+        assert saved["accounts"]["user-1"]["refresh_token"] == "refresh-1"
+
+
+def test_sqlite_memory_hook_edge_cases() -> None:
+    print("  [15/17] `index_memory.py` edge cases (partial line, truncation reset, >512 KiB cap, bad FTS5, ephemeral) ...")
+    assert INDEX_MEMORY.is_file(), f"missing memory hook script: {INDEX_MEMORY}"
+    with tempfile.TemporaryDirectory(prefix="hz-wire-mem-edge-") as td:
+        root = Path(td)
+        db = root / "edge_memory.db"
+        sdir = root / "sess_edge"
+        log_dir = sdir / "log"
+        out_dir = log_dir / "outputs"
+        out_dir.mkdir(parents=True)
+        jpath = log_dir / "journal.jsonl"
+
+        def run_indexer(payload: dict) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, str(INDEX_MEMORY), "--db", str(db)],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+        base_payload = {
+            "event": "post_turn",
+            "session": "sess_edge",
+            "session_dir": str(sdir),
+            "journal_path": str(jpath),
+            "outputs_dir": str(out_dir),
+            "cwd": str(root),
+        }
+
+        # 1. Partial non-`\n`-terminated trailing line cursor preservation
+        line1 = json.dumps({"turn": 1, "ts": 1700000001.0, "kind": "user", "text": "COMPLETE_LINE_ONE"}) + "\n"
+        part_a = '{"turn": 2, "ts": 1700000002.0, "kind": "user", "text": "SPLIT_LINE_'
+        part_b = 'TWO"}\n'
+        jpath.write_bytes(line1.encode("utf-8") + part_a.encode("utf-8"))
+
+        r1 = run_indexer(base_payload)
+        assert r1.returncode == 0, f"partial line run 1 failed: {r1.stderr}"
+
+        conn = sqlite3.connect(str(db))
+        try:
+            rows1 = [r[0] for r in conn.execute("SELECT text FROM events WHERE session_id = 'sess_edge' ORDER BY id")]
+            assert rows1 == ["COMPLETE_LINE_ONE"], f"unexpected rows after partial line: {rows1}"
+            off1 = conn.execute("SELECT byte_offset FROM cursors WHERE session_id = 'sess_edge'").fetchone()[0]
+            assert off1 == len(line1.encode("utf-8")), f"cursor should stay before partial line: {off1}"
+        finally:
+            conn.close()
+
+        with open(jpath, "ab") as jf:
+            jf.write(part_b.encode("utf-8"))
+        r2 = run_indexer(base_payload)
+        assert r2.returncode == 0, f"partial line run 2 failed: {r2.stderr}"
+
+        conn = sqlite3.connect(str(db))
+        try:
+            rows2 = [r[0] for r in conn.execute("SELECT text FROM events WHERE session_id = 'sess_edge' ORDER BY id")]
+            assert rows2 == ["COMPLETE_LINE_ONE", "SPLIT_LINE_TWO"], (
+                f"expected exact 2 rows without skipping or duplicating: {rows2}"
+            )
+            off2 = conn.execute("SELECT byte_offset FROM cursors WHERE session_id = 'sess_edge'").fetchone()[0]
+            assert off2 == jpath.stat().st_size
+        finally:
+            conn.close()
+
+        # 2. Journal truncation/rewrite (`current_size < offset`) resets cursor cleanly
+        rewritten = json.dumps({"turn": 1, "ts": 1700000010.0, "kind": "user", "text": "REWRITTEN_SHORT"}) + "\n"
+        assert len(rewritten.encode("utf-8")) < off2
+        jpath.write_bytes(rewritten.encode("utf-8"))
+        r3 = run_indexer(base_payload)
+        assert r3.returncode == 0, f"truncation reset run failed: {r3.stderr}"
+
+        conn = sqlite3.connect(str(db))
+        try:
+            rows3 = [r[0] for r in conn.execute("SELECT text FROM events WHERE session_id = 'sess_edge' ORDER BY id")]
+            assert rows3 == ["REWRITTEN_SHORT"], f"stale rows not cleared on journal truncation: {rows3}"
+            off3 = conn.execute("SELECT byte_offset FROM cursors WHERE session_id = 'sess_edge'").fetchone()[0]
+            assert off3 == len(rewritten.encode("utf-8"))
+        finally:
+            conn.close()
+
+        # 3. `>512 KiB` output file truncation cap
+        huge_payload = ("Z" * (520 * 1024)) + "\nTAIL_BEYOND_512K_MARKER\n"
+        (out_dir / "huge.txt").write_text(huge_payload, encoding="utf-8")
+        tool_line = json.dumps({
+            "turn": 2,
+            "ts": 1700000011.0,
+            "kind": "tool_result",
+            "tool": "bash",
+            "output": "huge.txt",
+            "exit_code": 0,
+        }) + "\n"
+        with open(jpath, "ab") as jf:
+            jf.write(tool_line.encode("utf-8"))
+        r4 = run_indexer(base_payload)
+        assert r4.returncode == 0, f">512 KiB run failed: {r4.stderr}"
+
+        conn = sqlite3.connect(str(db))
+        try:
+            huge_row = conn.execute(
+                "SELECT text FROM events WHERE session_id = 'sess_edge' AND kind = 'tool_result'"
+            ).fetchone()
+            assert huge_row is not None
+            huge_txt = huge_row[0]
+            assert "…[truncated at 512 KiB]" in huge_txt
+            assert "TAIL_BEYOND_512K_MARKER" not in huge_txt
+            assert len(huge_txt.encode("utf-8")) <= (512 * 1024) + 128
+            total_rows_before_eph = conn.execute("SELECT count(*) FROM events").fetchone()[0]
+        finally:
+            conn.close()
+
+        # 4. Invalid FTS5 query returns non-zero exit code cleanly
+        r_bad = subprocess.run(
+            [sys.executable, str(INDEX_MEMORY), "--db", str(db), "--query", "(((unclosed"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert r_bad.returncode != 0, "expected non-zero exit code for invalid FTS5 query"
+        assert "fts5" in r_bad.stderr.lower(), f"expected FTS5 error message on stderr: {r_bad.stderr!r}"
+
+        # 5. Ephemeral `post_turn` (`journal_path: null`) exits 0 as clean no-op
+        r_eph = run_indexer({
+            "event": "post_turn",
+            "session": "ephemeral-noop",
+            "session_dir": None,
+            "journal_path": None,
+            "outputs_dir": None,
+            "cwd": str(root),
+        })
+        assert r_eph.returncode == 0, f"ephemeral post_turn should exit 0: {r_eph.stderr}"
+        conn = sqlite3.connect(str(db))
+        try:
+            total_rows_after_eph = conn.execute("SELECT count(*) FROM events").fetchone()[0]
+            assert total_rows_after_eph == total_rows_before_eph
+        finally:
+            conn.close()
+
+
+def test_unix_socket_model_endpoint_and_keep_alive() -> None:
+    print("  [16/17] `AF_UNIX` model endpoint (`unix://<sock>`) + `SessionTransport` keep-alive connection reuse ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-unix-") as td:
+        root = Path(td)
+        home = root / "home"
+        work = root / "work"
+        work.mkdir()
+
+        sock_path = f"/tmp/hz-wire-ka-{os.getpid()}.sock"
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+
+        accept_count = 0
+        requests_seen: list[dict] = []
+        paths_seen: list[str] = []
+        headers_seen: list[dict[str, str]] = []
+        srv_errors: list[str] = []
+        lock = threading.Lock()
+        stop_ev = threading.Event()
+
+        def _chat_sse_bytes(chunks: list[dict]) -> bytes:
+            parts = [f"data: {json.dumps(c)}\n\n" for c in chunks]
+            parts.append("data: [DONE]\n\n")
+            return "".join(parts).encode("utf-8")
+
+        def _build_turn_body(req_idx: int, model: str) -> bytes:
+            if req_idx == 0:
+                cmd_args = json.dumps({"command": "echo unix-ka-ok > unix_ka.txt && echo unix-ka-ok"})
+                chunks = [
+                    {
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_unix_1",
+                                    "type": "function",
+                                    "function": {"name": "bash", "arguments": cmd_args},
+                                }],
+                            },
+                        }],
+                    },
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                    {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "model": model},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Unix keep-alive done."}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                    {"choices": [], "usage": {"prompt_tokens": 140, "completion_tokens": 12}, "model": model},
+                ]
+            return _chat_sse_bytes(chunks)
+
+        def _handle_conn(conn: socket.socket) -> None:
+            buf = bytearray()
+            conn.settimeout(0.1)
+            try:
+                while not stop_ev.is_set():
+                    while b"\r\n\r\n" not in buf:
+                        try:
+                            chunk = conn.recv(8192)
+                        except socket.timeout:
+                            if stop_ev.is_set():
+                                return
+                            continue
+                        if not chunk:
+                            return
+                        buf.extend(chunk)
+
+                    head_end = buf.index(b"\r\n\r\n")
+                    head_bytes = bytes(buf[:head_end])
+                    del buf[: head_end + 4]
+
+                    lines = head_bytes.decode("iso-8859-1").split("\r\n")
+                    req_parts = lines[0].split(" ")
+                    req_path = req_parts[1] if len(req_parts) >= 2 else "/"
+                    hdrs: dict[str, str] = {}
+                    for ln in lines[1:]:
+                        if ":" in ln:
+                            k, v = ln.split(":", 1)
+                            hdrs[k.strip().lower()] = v.strip()
+
+                    content_len = int(hdrs.get("content-length", "0"))
+                    while len(buf) < content_len:
+                        try:
+                            chunk = conn.recv(8192)
+                        except socket.timeout:
+                            if stop_ev.is_set():
+                                return
+                            continue
+                        if not chunk:
+                            return
+                        buf.extend(chunk)
+
+                    raw_body = bytes(buf[:content_len])
+                    del buf[:content_len]
+                    body_obj = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+
+                    with lock:
+                        req_idx = len(requests_seen)
+                        requests_seen.append(body_obj)
+                        paths_seen.append(req_path)
+                        headers_seen.append(hdrs)
+
+                    sse_body = _build_turn_body(req_idx, body_obj.get("model", "qwen4-35b-a3b"))
+                    resp = (
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        f"Content-Length: {len(sse_body)}\r\n"
+                        "Connection: keep-alive\r\n"
+                        "\r\n"
+                    ).encode("ascii") + sse_body
+                    conn.sendall(resp)
+
+                    if hdrs.get("connection", "").lower() == "close":
+                        return
+            except OSError as exc:
+                if not stop_ev.is_set():
+                    srv_errors.append(f"AF_UNIX conn error: {exc}")
+            finally:
+                conn.close()
+
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(sock_path)
+        srv_sock.listen(8)
+        srv_sock.settimeout(0.05)
+        conn_threads: list[threading.Thread] = []
+
+        def _accept_loop() -> None:
+            nonlocal accept_count
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with lock:
+                    accept_count += 1
+                ct = threading.Thread(target=_handle_conn, args=(conn,), daemon=True)
+                conn_threads.append(ct)
+                ct.start()
+
+        accept_thread = threading.Thread(target=_accept_loop, daemon=True)
+        accept_thread.start()
+        try:
+            res = run_hz(
+                [
+                    "-p", "Create unix_ka.txt",
+                    "--provider", "openai-chat",
+                    "--model", "qwen4-35b-a3b",
+                    "--api-base", f"unix://{sock_path}",
+                    "--auth", "none",
+                    "--shell-mode", "fast",
+                ],
+                env=base_env(home),
+                cwd=work,
+            )
+            assert res.returncode == 0, f"hz AF_UNIX failed (rc={res.returncode}): {res.stderr}\nstdout: {res.stdout}"
+        finally:
+            stop_ev.set()
+            srv_sock.close()
+            accept_thread.join(timeout=3.0)
+            for ct in conn_threads:
+                ct.join(timeout=2.0)
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+
+        assert not srv_errors, f"AF_UNIX server errors: {srv_errors}"
+        assert res.stdout.strip() == "Unix keep-alive done."
+        assert (work / "unix_ka.txt").read_text(encoding="utf-8").strip() == "unix-ka-ok"
+        assert len(requests_seen) == 2, f"expected 2 requests over AF_UNIX, got {len(requests_seen)}"
+        assert accept_count == 1, f"expected SessionTransport AF_UNIX keep-alive reuse (accept_count == 1), got {accept_count}"
+        assert paths_seen == ["/chat/completions", "/chat/completions"], f"unexpected AF_UNIX paths: {paths_seen}"
+        assert requests_seen[0]["model"] == "qwen4-35b-a3b"
+        assert headers_seen[0].get("connection", "").lower() == "keep-alive"
+        assert "unix-ka-ok" in json.dumps(requests_seen[1]["messages"])
+
+
+def test_cli_strict_flag_errors_and_subcommands() -> None:
+    print("  [17/17] Strict CLI flag validation, corrupt session config, and `sessions`/`trace` subcommands ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-cli-") as td:
+        root = Path(td)
+        home = root / "home"
+        work = root / "work"
+        work.mkdir()
+        env = base_env(home)
+
+        # 1. Unknown flag typo fails closed (NOT swallowed as task)
+        r_typo = run_hz(["--modle", "gpt-6.2-sol", "fix bug"], env=env, cwd=work)
+        assert r_typo.returncode == 2, f"expected rc=2 for --modle typo, got {r_typo.returncode}: {r_typo.stderr}"
+        assert "--modle" in r_typo.stderr
+
+        # 2. Missing value fails closed with rc == 2
+        r_miss = run_hz(["--model"], env=env, cwd=work)
+        assert r_miss.returncode == 2, f"expected rc=2 for missing --model value, got {r_miss.returncode}: {r_miss.stderr}"
+        assert "--model" in r_miss.stderr
+
+        # 3. Invalid numeric / enum flag values fail closed with rc == 2
+        for bad_args, flag_name in [
+            (["--max-turns", "abc", "hi"], "--max-turns"),
+            (["--compaction", "bogus", "hi"], "--compaction"),
+            (["--bash-timeout", "0", "hi"], "--bash-timeout"),
+        ]:
+            r_inv = run_hz(bad_args, env=env, cwd=work)
+            assert r_inv.returncode == 2, (
+                f"expected rc=2 for {bad_args}, got {r_inv.returncode}: {r_inv.stderr}"
+            )
+            assert flag_name in r_inv.stderr, f"expected {flag_name} in stderr: {r_inv.stderr!r}"
+
+        # 4. Corrupt config.json in --session <dir> exits cleanly with non-zero error status
+        corrupt_dir = root / "corrupt_sess"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "config.json").write_text("{corrupt json", encoding="utf-8")
+        (corrupt_dir / "task.md").write_text("hi\n", encoding="utf-8")
+        env_no_keys = {
+            k: v
+            for k, v in env.items()
+            if k not in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "CEREBRAS_API_KEY")
+        }
+        r_corrupt = run_hz(["run", "--session", str(corrupt_dir)], env=env_no_keys, cwd=work)
+        assert 0 < r_corrupt.returncode < 128, (
+            f"expected clean non-zero exit for corrupt config.json, got {r_corrupt.returncode}: {r_corrupt.stderr}"
+        )
+        assert r_corrupt.stderr.strip(), "expected diagnostic error output on stderr for corrupt config.json"
+
+        # 5. `hz sessions list`, `hz trace <id> --request 1`, `hz sessions --bogus`, `hz sessions rm <id>`
+        srv = mp.FakeResponses([[mp.say("Subcommand check done.")]])
+        try:
+            r_run = run_hz(
+                ["-p", "subcommand probe", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", srv.url + "/v1", "--auth", "none"],
+                env=env,
+                cwd=work,
+            )
+            assert r_run.returncode == 0, f"setup session failed: {r_run.stderr}\n{r_run.stdout}"
+        finally:
+            srv.close()
+
+        sid = json.loads(r_run.stdout.splitlines()[0])["id"]
+
+        r_list = run_hz(["sessions", "list"], env=env, cwd=work)
+        assert r_list.returncode == 0, f"hz sessions list failed: {r_list.stderr}"
+        assert sid in r_list.stdout, f"session {sid} missing from `hz sessions list`: {r_list.stdout!r}"
+
+        r_tr = run_hz(["trace", sid, "--request", "1"], env=env, cwd=work)
+        assert r_tr.returncode == 0, f"hz trace --request 1 failed: {r_tr.stderr}"
+        req1 = json.loads(r_tr.stdout)
+        assert isinstance(req1, dict) and req1.get("model") == "gpt-6-astra"
+        assert "subcommand probe" in json.dumps(req1)
+
+        r_bad_sub = run_hz(["sessions", "--bogus"], env=env, cwd=work)
+        assert r_bad_sub.returncode == 2, f"expected rc=2 for `hz sessions --bogus`, got {r_bad_sub.returncode}: {r_bad_sub.stderr}"
+        assert "--bogus" in r_bad_sub.stderr
+
+        r_rm = run_hz(["sessions", "rm", sid], env=env, cwd=work)
+        assert r_rm.returncode == 0, f"hz sessions rm failed: {r_rm.stderr}"
+        assert f"Removed {sid}" in r_rm.stdout
+        assert not (home / "sessions" / sid).exists()
+
+        r_list_after = run_hz(["sessions", "list"], env=env, cwd=work)
+        assert r_list_after.returncode == 0
+        assert sid not in r_list_after.stdout
+
+
 if __name__ == "__main__":
     assert HZ.is_file(), f"Build hz first: {HZ} not found"
     print(f"Running wire conformance suite against {HZ} ...")
@@ -412,4 +2161,15 @@ if __name__ == "__main__":
     test_responses_websocket_and_http_fallback()
     test_auth_login_keys_and_chatgpt_refresh()
     test_hooks_pre_bash_blocking()
-    print(f"ALL 6 WIRE CONFORMANCE SUITES PASSED in {time.monotonic() - t0:.2f}s!")
+    test_attach_immutable_blob_and_ephemeral_mode()
+    test_virtual_memory_pager_sigint_depth_and_sqlite_hook()
+    test_attach_anthropic_chat_and_resume_fork_confinement()
+    test_virtual_memory_pager_anthropic_chat_resume_and_modes()
+    test_cross_provider_resume_responses_to_anthropic_to_chat()
+    test_on_session_start_lifecycle_hook()
+    test_cli_budget_hygiene_timeout_and_sigterm()
+    test_ws_live_steer_and_reactive_401_oauth_refresh()
+    test_sqlite_memory_hook_edge_cases()
+    test_unix_socket_model_endpoint_and_keep_alive()
+    test_cli_strict_flag_errors_and_subcommands()
+    print(f"ALL 17 WIRE CONFORMANCE SUITES PASSED in {time.monotonic() - t0:.2f}s!")

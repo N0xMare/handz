@@ -1,6 +1,6 @@
 # `handz` User Guide
 
-This guide covers building `hz`, authenticating providers (cloud and local GPU), everyday CLI workflows, live `transcript.json` editing, host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, `rpc`), lifecycle hooks, and co-located `EnginePlugin` setups.
+This guide covers building `hz`, authenticating providers (cloud and local GPU), everyday CLI workflows & budget flags, the 2-stage virtual memory pager, `hz attach` multimodal images, live `transcript.json` editing, host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, `rpc`), lifecycle hooks, cross-session SQLite FTS5 memory, and co-located `EnginePlugin` setups. For the execution threat model, host hardening, and vulnerability reporting, see **[SECURITY.md](../SECURITY.md)**.
 
 ---
 
@@ -16,30 +16,46 @@ zig build -Doptimize=ReleaseFast
 # Smallest full binary
 zig build -Doptimize=ReleaseSmall
 
-# Local GPU only (HTTP / AF_UNIX, no TLS, no OAuth, CLI only — ~825 KiB)
+# Local GPU only (HTTP / AF_UNIX, no TLS, no OAuth, CLI only)
 zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=chat -Dno-tls=true -Dno-oauth=true
 
 # Dedicated ACP editor binary (CLI + ACP only, no daemon/MCP)
 zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,acp
 
-# Zero-network co-located GPU binary for dlopen EnginePlugin (~726 KiB on Linux glibc)
+# Zero-network co-located GPU binary for dlopen EnginePlugin (Linux glibc)
 zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=chat -Dno-net=true -Dlink-libc=true
 
 # Zero-network air-gapped ACP/RPC editor/orchestrator binary with dlopen EnginePlugin
 zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net=true -Dlink-libc=true
 ```
 
+See [docs/benchmarks.md](benchmarks.md) for verified binary, library, and WASM sizes across all compile-time profiles.
+
 ---
 
 ## 2. Authentication & Providers
 
-All credentials are stored in `~/.handz/auth.json` (mode `0600`). Environment variables always take precedence over saved keys, and you can isolate state anywhere via `$HANDZ_HOME`.
+Environment variables are the fastest way to authenticate and always take precedence over saved credentials. You can also store credentials in `~/.handz/auth.json` (mode `0600`) via `hz login`, or isolate all state anywhere via `$HANDZ_HOME`.
 
-### Built-In Cloud Providers
+### Environment Variables (Recommended First Step)
+
+```sh
+export OPENAI_API_KEY="sk-..."          # OpenAI Responses API (default model: gpt-6.2-sol)
+export ANTHROPIC_API_KEY="sk-ant-..."   # Anthropic Messages API (default model: claude-opus-5-5)
+export CEREBRAS_API_KEY="csk-..."       # Cerebras Inference     (default model: qwen-3.8-27b)
+export OPENROUTER_API_KEY="sk-or-..."   # OpenRouter Chat API    (default model: anthropic/claude-opus-5.5)
+export GEMINI_API_KEY="..."             # Google Gemini API      (default model: gemini-4-neon)
+```
+
+Override defaults globally in `~/.handz/config.json` or per shell with `HANDZ_PROVIDER`, `HANDZ_MODEL`, `HANDZ_API_BASE`, `HANDZ_API_KEY_ENV`, and `HANDZ_SHELL_MODE`.
+
+### Saved Keys & ChatGPT OAuth (`hz login`)
+
+When prompting for an API key on an interactive terminal, `hz login` disables POSIX TTY echo so secrets are never printed to screen or scrollback, and writes `~/.handz/auth.json` atomically with `0600` permissions:
 
 ```sh
 hz login                      # ChatGPT / Codex OAuth 2.0 + PKCE (default)
-hz login openai               # Saves OPENAI_API_KEY     (openai-responses)
+hz login openai               # Saves OPENAI_API_KEY     (openai-responses, default: gpt-6.2-sol)
 hz login anthropic            # Saves ANTHROPIC_API_KEY  (anthropic)
 hz login cerebras             # Saves CEREBRAS_API_KEY   (openai-chat -> api.cerebras.ai)
 hz login openrouter           # Saves OPENROUTER_API_KEY (openai-chat -> openrouter.ai)
@@ -49,6 +65,16 @@ hz login cerebras --default   # Save key AND set Cerebras as default provider
 hz status                     # Inspect active credentials and default provider
 hz logout cerebras            # Remove saved key
 ```
+
+### Built-In Model Registry & Defaults
+
+The OpenAI provider defaults to **`gpt-6.2-sol`** (`1,050,000` context window, tiered pricing above `272,000` tokens). `handz`'s unified built-in `ModelSpec` registry (`src/core/meter.zig`) provides automatic context windows, tiered/flat cost metering, and 3-rule compaction thresholds for:
+
+- **OpenAI:** `gpt-6.2-sol` (default), `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-{astra,sol,luna}`, `gpt-5.6-{sol,terra,luna}`, `gpt-5.4`, `gpt-5.2`, `gpt-5`, `gpt-5-mini`, `gpt-4.1`, `o3`, and `o4-mini`.
+- **Anthropic:** `claude-opus-5-5` (default), `claude-fable-5*`, `claude-opus-4-5..5`, `claude-sonnet-4-5..5-5`, and `claude-haiku-4-5`/`5-5` (with automatic dotted-slug normalization such as `anthropic/claude-sonnet-4.6`).
+- **Gemini, Qwen & Open-Weight Cloud/Local:** `gemini-4-*`, `gemini-3.8-flash`, `gemini-3.1-pro-preview`, `gemini-2.5-*`, `qwen4-max`, `qwen4-35b-a3b` (`262,144` ctx), `qwen3.8-{max,flash}`, `qwen-3.8-27b` (`131,072` ctx on `cerebras.ai`), `gpt-oss-120b`, `deepseek-*`, `kimi-*`, `glm-*`, `minimax-*`, `mistral-large-4`, `devstral-2512`, and `grok-4*`.
+
+For unlisted or custom-hosted models, pass `--context-window N` or configure custom `"pricing"` in `~/.handz/config.json`.
 
 ### Provider Usage Examples
 
@@ -69,6 +95,7 @@ hz -p "refactor parser" \
   --model qwen4-35b-a3b \
   --api-base http://127.0.0.1:8004/v1 \
   --auth none \
+  --context-window 131072 \
   --shell-mode persistent
 
 # Same over native AF_UNIX socket (zero TCP loopback overhead)
@@ -88,16 +115,22 @@ hz -p "refactor parser" \
 # Scrollback interactive-style output (streams progress to stderr, final answer to stdout)
 hz "find and fix the race condition in worker.py"
 
-# Headless / pipeable mode
-hz -p "summarize test failures"
+# Headless / pipeable mode with explicit turn & cost budgets
+hz -p "summarize test failures" --max-turns 15 --max-cost 0.50
 git diff | hz -p - --json
 
-# Session continuation, resuming, and forking
+# Session continuation, resuming, cross-provider switching, and forking
 hz -c "now add regression tests"
 hz --resume <id-prefix> "continue"
+hz --resume <id-prefix> --provider anthropic "continue with Claude"          # Converts transcript.json & updates config.json
+hz --resume <id-prefix> --provider cerebras --model qwen-3.8-27b "continue"  # Switch provider & model cleanly
 hz --resume <id-prefix> --fork "try an alternative approach"
 hz sessions list
 hz sessions rm <id>
+
+# Attach an image to the active session (also called by the agent via bash)
+hz attach screenshot.png                        # Uses $HANDZ_SESSION inside a run
+hz attach screenshot.png --session /path/to/dir # Explicit target session directory
 
 # Inspect & verify isolated content-addressed call traces
 hz trace <id>
@@ -109,54 +142,111 @@ hz trace <id> --verify
 
 | Flag | Values | When to Use |
 | --- | --- | --- |
-| `--shell-mode` | `login` (default), `fast`, `persistent` | Use `persistent` for fastest sequential bash + Tier-1 NOFORK (`~39 µs`); use `fast` with `--parallel-tools 4` for concurrent stateless bash calls. |
+| `--shell-mode` | `fast` (default), `login`, `persistent` | `fast` runs `bash --norc --noprofile -c` fronted by Tier-1 NOFORK (`~39 µs`) and direct `$PATH` spawn (safe with `--parallel-tools`); `login` runs `bash -lc`; `persistent` keeps a warm GNU Bash co-process preserving cwd/env and emitting `[exit N, X.Xs, cwd=/path]` when cwd changes. |
 | `--parallel-tools` | `1..8` | Runs multi-call turns concurrently in deterministic `call_id` order (active in `fast` / `login` modes). |
-| `--persist` | `durable` (default), `fast`, `ephemeral` | `durable` writes full `transcript.json` + journal + calltrace; `ephemeral` runs 100% in-memory for maximum batch throughput. |
+| `--persist` | `durable` (default), `fast`, `ephemeral` | `durable` writes full `transcript.json`, `log/journal.jsonl`, `log/outputs/`, and `calltrace`; `fast` skips per-turn `fsync`; `ephemeral` omits `transcript.json` editing instructions, writes nothing under `~/.handz`, still supports `hz attach`, and deletes its private `/tmp/hz-ephemeral-*` dir on exit/signal. |
 | `--effort` | `off`, `low`, `medium`, `high`, `xhigh`, `max` | Mapped automatically to vendor-native reasoning fields. |
-| `--max-tokens` | positive integer | Caps per-turn output tokens (`max_completion_tokens` on Cerebras / OpenAI reasoning models; useful for tight TPM buckets). |
+| `--max-tokens` | positive integer | Caps per-turn output tokens (`max_completion_tokens` / `max_tokens` / `max_output_tokens`). |
+| `--max-turns` | positive integer | Caps turns per run (displayed in the turn meter as `turn X/N` or `turn X (Y/N this run)` on resumed sessions). |
+| `--max-cost` | positive USD float | Caps total session spend in USD (displayed as `$X.XX/$Y.YY` in the turn meter). |
+| `--bash-timeout` | `1..86400` (default `120`) | Sets the default `bash` tool timeout in seconds and advertises it in the `bash` tool schema. |
+| `--context-window` | positive integer | Overrides the model's context window (tokens) for both the turn meter and automatic compaction trigger (useful for self-hosted local models). |
+| `--compaction` | `auto` (default), `mask_only`, `summarize`, `off` | Controls the 2-stage virtual memory pager (see Section 4). |
+| `--compaction-threshold` | positive integer | Overrides the automatic 3-rule compaction trigger threshold (tokens). |
+| `--raw-output` | flag | Preserves raw ANSI escape codes and `\r` progress bytes in tool output (binary guard and 25%/75% truncation still apply). |
 | `--ws` / `--no-ws` | `auto` (default), `on`, `off` | Controls OpenAI Responses WebSocket transport (falls back to HTTP SSE on 404). |
 | `--no-project-instructions` | flag | Skips loading `AGENTS.md` and project skills. |
-| `--json` | flag | Emits newline-delimited JSON events (`text`, `reasoning`, `tool_start`, `tool_end`, `retry`, `result`). |
+| `--json` | flag | Emits newline-delimited JSON events (`session`, `model_call`, `text`, `reasoning`, `tool_start`, `tool_end`, `context_edit`, `retry`, `transport_fallback`, `compaction_start`, `compaction`, `compaction_failed`, `result`). |
+
+### Strict CLI Validation & `--` Separator
+
+`hz` validates CLI arguments strictly: unknown options, missing or out-of-range option values, invalid enum values, and unexpected positional arguments fail closed immediately with exit code **`2`**. Use `--` to end option parsing when passing a task prompt or attachment path that starts with `-`:
+
+```sh
+hz --max-turns 10 -- "- check why negative flags failed"
+hz attach -- -weird-screenshot.png
+```
+
+### Cross-Provider `--resume`
+
+Pass `--provider <name>` (a wire provider like `openai-responses`, `anthropic`, `openai-chat`, or a service preset like `openai`, `cerebras`, `openrouter`, `gemini`) alongside `--resume`, `-c`, or `--session` to continue an existing session on a different provider. `handz` loads the prior `transcript.json` in its original provider format, converts it to the target provider, re-resolves endpoint/auth/context-window/compaction settings (honoring optional `--model`, `--api-base`, `--auth`, and `--context-window` overrides), and atomically updates `config.json`, `transcript.json`, and `prompt.md` so subsequent resumes stay on the new provider. Combine with `--fork` to keep the original session untouched.
+
+### Signals & Nested `hz -p` Composition
+
+- **Clean `SIGINT` / `SIGTERM` cancellation:** Pressing `Ctrl-C` (`SIGINT`) or sending `SIGTERM` triggers async-signal-safe cancellation (`130` / `143` exit code), sends `SIGTERM` → `300 ms` grace → `SIGKILL` to the active `bash` process group (`-pgid`) so zero orphan grandchildren survive, and cleans up `/tmp/hz-ephemeral-*` directories.
+- **Recursion guard for nested subagents:** An agent can safely delegate subtasks via `hz -p "..."` inside `bash`. `handz` automatically propagates `HANDZ_DEPTH` into child shells and refuses to start once `HANDZ_DEPTH >= HANDZ_MAX_DEPTH` (default `3`, configurable `1..16`, failing closed with exit code `2`).
 
 ---
 
-## 4. Context Management & Live `transcript.json` Editing
+## 4. Context Management, Virtual Memory Pager & Live `transcript.json`
 
-Each durable session lives in `~/.handz/sessions/<id>/` with `config.json`, `transcript.json`, `events.jsonl`, and sibling trace logs in `~/.handz/trace/<id>/`:
+Each durable session lives in `~/.handz/sessions/<id>/` with `config.json`, `session.json`, `prompt.md`, `transcript.json`, `log/journal.jsonl`, `log/outputs/tNNN_cK.txt`, `log/result.md`, `.state/meta.json`, `.state/blobs/<sha256>.<ext>`, and sibling call traces in `~/.handz/trace/<id>/`.
 
-- **Live transcript editing:** Both you and the agent (via `bash`) can edit `transcript.json` directly between or during turns. `handz` checks `FileStatSig` ($O(1)$ stat) and SHA-256 before each model call, adopts valid edits, logs the diff in `calltrace`, and automatically rolls back to `transcript.last_good.json` if an edit causes a provider rejection.
-- **Project instructions:** `handz` loads `AGENTS.md` (walking upward to git root) and never reads `CLAUDE.md`.
-- **Optional rolling compaction:** Off by default; enable in `~/.handz/config.json` or session `config.json` via `"compaction": {"enabled": true, "reserve_tokens": 16000}`.
-- **Custom pricing override:** Override cost metering per session in `config.json` via `"pricing": {"input": 0.35, "cached_input": 0.35, "output": 0.75}` (USD per 1M tokens).
+- **Budget-aware turn meter with `% cached`:** After each turn, `handz` appends a single factual meter line, e.g.:
+  ```text
+  [harness] turn 18/20 | context 18,240 / 131,072 (94% cached) | total in 52,100 out 2,140 | $0.06/$1.00 | 0.4 min
+  ```
+  Endpoints that report cache telemetry show exact per-turn cache hit percentages (including `(0% cached)` when a real prefix bust happens); endpoints without cache telemetry omit the `(% cached)` tag.
+- **2-Stage Virtual Memory Pager (`--compaction auto`, on by default):**
+  - *Automatic 3-rule trigger:* Derives a sensible trigger per model from `min(context_window, pricing_cliff)`, a flat-pricing mega-context soft cap (`400k` Claude / Gemini-4, `256k` catch-all), and headroom (`max(min(reserve_tokens, ceiling/4), ceiling/10)`): **`244,800`** on OpenAI GPT-5.6/6.x, **`360,000`** on flat 1M Claude/Gemini-4, **`83,616`** on Claude Haiku 5.5 (100k 5× cliff), **`114,688`** on Cerebras 131k, and automatically scales down to `24,576` / `12,288` on 32k / 16k local models.
+  - *Stage 1 (Zero-LLM Observation Masking):* Replaces old large tool outputs (`>= 1,000` chars outside the hot tail) with 1-line lossless pointers (`[output evicted from context; N chars — full output: <session>/log/outputs/tNNN_cK.txt]`), costing zero LLM tokens and preserving folded `[harness]` notes on `openai-chat`.
+  - *Stage 2 (Pointer-Backed Compaction Fallback):* In `auto` mode, fires only if masked context still exceeds 75% of the trigger (or on provider overflow). Embeds a pointer footer to immutable `log/journal.jsonl` and `log/outputs/` so the agent can retrieve exact earlier details via `rg`/`sed`.
+  - Override per run with `--compaction mask_only|summarize|off` or `--compaction-threshold N`, or configure defaults / per-model rules in `~/.handz/config.json`:
+    ```json
+    {
+      "compaction": {
+        "mode": "auto",
+        "reserve_tokens": 16384,
+        "keep_recent_tokens": 20000,
+        "mask_min_chars": 1000
+      }
+    }
+    ```
+- **Tool output hygiene:** Every `bash` result runs through a binary/non-UTF-8 guard → bounded ANSI strip → bare `\r` progress collapse → 25% head / 75% tail line-aligned truncation (`24,000` chars default). Raw untouched bytes are always preserved in `log/outputs/tNNN_cK.txt`. Pass `--raw-output` to keep raw ANSI/`\r` bytes.
+- **Immutable image attachments (`hz attach <path>`):** Agents run `hz attach chart.png` via `bash` to inspect PNG, JPEG, GIF, or WEBP images (max 4 MB). `handz` validates magic bytes, stores a content-addressed `0600` copy in `.state/blobs/<sha256>.<ext>`, and delivers it on the next turn across all 3 providers (cached in `WireCache`). Deleting or overwriting the source file never busts the KV cache; works in `--persist ephemeral` mode too.
+- **Live `transcript.json` editing:** Both you and the agent (via `bash`) can edit `transcript.json` between or during turns (keep in mind that editing earlier items invalidates prefix KV caching from that point forward). `handz` checks `FileStatSig` (O(1) stat) and SHA-256 before each model call, adopts valid edits, logs the diff in `calltrace`, and automatically rolls back to `transcript.last_good.json` if an edit causes a provider rejection.
+- **Project instructions & custom pricing:** `handz` loads `AGENTS.md` (walking upward to git root, never reading `CLAUDE.md`) and strips `<context>...</context>` from Turn 0 `log/journal.jsonl`. Override cost metering in `config.json` via `"pricing": {"input": 0.35, "cached_input": 0.35, "output": 0.75}` (USD per 1M tokens — `"pricing_per_million"` is an alias, and optional `"cache_write"`, `"long"`, and `"long_above"` fields are supported) or legacy raw per-token `"pricing_per_token"`.
 
 ---
 
 ## 5. Host Surfaces
 
+> **Security note:** Both `hz serve` and `hz mcp-serve --http` enforce `MAX_CONCURRENT_CONNS = 64` (returning `503 Service Unavailable` when saturated), `30 s` receive timeouts, and fail closed with exit code **`2`** if bound to a non-loopback `--host` without `--token <SECRET>` (unless `--allow-unauthenticated` is explicitly passed). See [SECURITY.md](../SECURITY.md) for the full threat model and recommended sandboxing.
+
 ### Multi-Session Daemon (`hz serve`)
 
 ```sh
-# Local AF_UNIX daemon (0600 permissions)
+# Local AF_UNIX daemon (0600 permissions — recommended locally)
 hz serve --socket ~/.handz/daemon.sock
 
-# Loopback HTTP+SSE daemon with bearer token auth
+# Loopback HTTP+SSE daemon with constant-time SHA-256 bearer token auth
 hz serve --host 127.0.0.1 --port 8765 --token "$HZ_TOKEN"
+
+# Non-loopback bind REQUIRES --token (or explicit --allow-unauthenticated on trusted networks)
+hz serve --host 0.0.0.0 --port 8765 --token "$HZ_TOKEN"
 ```
 
-Endpoints: `GET /health`, `POST /sessions`, `GET /sessions`, `GET /sessions/<id>`, `POST /sessions/<id>/turns` (`{"text": "..."}`), `PATCH /sessions/<id>/config`, `GET /sessions/<id>/events` (SSE), `POST /sessions/<id>/steer`, `POST /sessions/<id>/cancel`, `GET /sessions/<id>/transcript`.
+Endpoints: `GET /health` (unauthenticated liveness probe), `POST /sessions`, `GET /sessions`, `GET /sessions/<id>`, `POST /sessions/<id>/turns` (`{"text": "..."}`), `PATCH /sessions/<id>/config`, `GET /sessions/<id>/events` (SSE), `POST /sessions/<id>/steer`, `POST /sessions/<id>/cancel`, `GET /sessions/<id>/transcript`.
+
+- **Bounded SSE event window:** Each managed session retains up to **`4,096`** recent events in memory (`MAX_SESSION_EVENTS`). Subscribers can resume via `?since=<seq>` (or the `Last-Event-ID` header); if the requested sequence predates the oldest retained event, `hz serve` first emits an `event: history_truncated` SSE frame (`data: {"dropped_through":<N>,"next_seq":<N+1>}`) before streaming from the oldest retained sequence.
 
 ### Editor Integration (`hz acp`)
 
-Point Zed, Neovim, JetBrains, or Toad at `hz acp` as an Agent Client Protocol (JSON-RPC 2.0 over stdio) agent — zero custom TUI/GUI code required.
+Point Zed, Neovim, JetBrains, or Toad at `hz acp` as an Agent Client Protocol (JSON-RPC 2.0 over stdio) agent — zero custom TUI/GUI code required. For local co-located GPUs (including zero-network `-Dno-net=true -Dsurfaces=cli,acp -Dlink-libc=true` builds), pass `--engine-plugin <path>` (and optional `--engine-config <json>`) to load one shared in-process `EnginePlugin` reused across all ACP sessions and turns without re-`dlopen`ing:
+
+```sh
+hz acp --engine-plugin /path/to/libqwengine_hz.so --engine-config '{"ctx":131072,"greedy":true}'
+```
 
 ### Agent-to-Agent Delegation (`hz mcp-serve`)
 
 ```sh
-hz mcp-serve                        # Stdio MCP server
-hz mcp-serve --http 127.0.0.1:8766  # Streamable HTTP MCP server
+hz mcp-serve                                            # Stdio MCP server (16 MiB bounded NDJSON)
+hz mcp-serve --http 127.0.0.1:8766                      # Loopback Streamable HTTP MCP server
+hz mcp-serve --http 0.0.0.0:8766 --token "$HZ_TOKEN"    # Non-loopback HTTP (requires --token or --allow-unauthenticated)
 ```
 
-Exposes `hz_run`, `hz_start`, `hz_status`, `hz_steer`, and `hz_cancel`.
+Exposes `hz_run`, `hz_start`, `hz_status`, `hz_steer`, and `hz_cancel`. When `--token <SECRET>` is set, all HTTP endpoints except `GET /health` require `Authorization: Bearer <SECRET>` (constant-time SHA-256 comparison). Non-loopback HTTP binds without `--token` fail closed with exit code `2` unless `--allow-unauthenticated` is passed.
 
 ### Lean MCP Client & CodeMode Bridge (`hz mcp`)
 
@@ -178,20 +268,49 @@ Send newline-delimited JSON commands (`ping`, `create`, `configure`, `submit`, `
 
 ---
 
-## 6. Lifecycle Hooks & Co-Located `EnginePlugin`
+## 6. Lifecycle Hooks, Cross-Session Memory & Co-Located `EnginePlugin`
 
 ### System-1 Lifecycle Hooks (`~/.handz/config.json`)
 
-Hooks support shell commands or zero-fork HTTP / `AF_UNIX` JSON sidecars (`on_session_start`, `pre_turn`, `pre_bash`, `post_bash`, `post_turn`). See [examples/sys1_router.py](../examples/sys1_router.py) for a complete runnable `AF_UNIX` sidecar.
+Hooks support shell commands or zero-fork HTTP / `AF_UNIX` JSON sidecars (`on_session_start`, `pre_turn`, `pre_bash`, `post_bash`, `post_turn`). Both `on_session_start` and `post_turn` payloads include `session_dir`, `journal_path`, and `outputs_dir` (nullable in `ephemeral` mode) alongside `session` and `cwd` (plus `status`, `turn`, and `summary` on `post_turn`). See [examples/sys1_router.py](../examples/sys1_router.py) for a complete runnable `AF_UNIX` sidecar.
+
+Start the sidecar (`python3 examples/sys1_router.py /tmp/hz-sys1.sock`) and wire it into `~/.handz/config.json`:
 
 ```json
 {
   "hooks": {
-    "pre_turn": [{ "url": "unix:///tmp/sys1.sock:/pre_turn", "timeout_s": 5 }],
-    "post_bash": [{ "url": "unix:///tmp/sys1.sock:/post_bash", "timeout_s": 5 }]
+    "pre_turn":  [{ "url": "unix:///tmp/hz-sys1.sock:/route",  "timeout_ms": 1000 }],
+    "pre_bash":  [{ "url": "unix:///tmp/hz-sys1.sock:/guard",  "timeout_ms": 1000, "on_error": "block" }],
+    "post_bash": [{ "url": "unix:///tmp/hz-sys1.sock:/triage", "timeout_ms": 1000 }],
+    "post_turn": [{ "url": "unix:///tmp/hz-sys1.sock:/verify", "timeout_ms": 1000 }]
   }
 }
 ```
+
+### Cross-Session SQLite FTS5 Memory (`examples/sqlite-memory-hook/`)
+
+Keep immutable raw logs (`log/journal.jsonl` + `log/outputs/tNNN_cK.txt`) as your source of truth and search across sessions at query time via SQLite FTS5 BM25 — zero dependencies, zero lossy write-time memory extraction. Wire `examples/sqlite-memory-hook/index_memory.py` into `~/.handz/config.json`:
+
+```json
+{
+  "hooks": {
+    "post_turn": [
+      {
+        "command": "python3 /path/to/handz/examples/sqlite-memory-hook/index_memory.py",
+        "timeout_s": 10
+      }
+    ]
+  }
+}
+```
+
+```sh
+# Incrementally backfill existing sessions and search with BM25 snippets
+python3 examples/sqlite-memory-hook/index_memory.py --backfill
+python3 examples/sqlite-memory-hook/index_memory.py --query "compaction OR overflow" --limit 10
+```
+
+See [examples/sqlite-memory-hook/README.md](../examples/sqlite-memory-hook/README.md) for direct `sqlite3 -readonly` queries and an optional `AGENTS.md` one-liner.
 
 ### Zero-HTTP Co-Located GPU Inference (`--engine-plugin`)
 
@@ -204,8 +323,13 @@ hz --json --model qwen4-35b-a3b --shell-mode persistent \
   --engine-config '{"ctx":131072,"greedy":true}' \
   "fix the failing tests"
 
-# Share one in-process VRAM model across many concurrent sessions
+# Share one in-process VRAM model across many concurrent daemon sessions
 hz serve --socket /tmp/hz-gpu.sock \
+  --engine-plugin /path/to/libqwengine_hz.so \
+  --engine-config '{"ctx":131072,"greedy":true}'
+
+# Share one in-process VRAM model across ACP editor sessions/turns (zero HTTP)
+hz acp \
   --engine-plugin /path/to/libqwengine_hz.so \
   --engine-config '{"ctx":131072,"greedy":true}'
 ```

@@ -23,7 +23,6 @@ pub const DEFAULT_PORT: u16 = 1455;
 pub const USAGE_URL = "https://chatgpt.com/settings/usage";
 pub const SYNC_REFRESH_MARGIN_S: f64 = 60.0;
 pub const ASYNC_REFRESH_MARGIN_S: f64 = 600.0;
-pub const REFRESH_MARGIN_S: f64 = SYNC_REFRESH_MARGIN_S;
 pub const ASYNC_REFRESH_FAIL_COOLDOWN_S: i64 = 30;
 
 var async_refresh_inflight: std.atomic.Value(bool) = .init(false);
@@ -257,9 +256,8 @@ fn encodeForm(allocator: Allocator, fields: []const FormField) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Validates an OpenID Connect ID token's claims (`iss`, `aud`, `exp`, `nonce`, `sub`).
-/// Matches FreeHand `auth.py:check_id_token` (OIDC Core 3.1.3.7 over direct TLS token response,
-/// 60-second expiry clock-skew allowance).
+/// Validates an OpenID Connect ID token's claims (`iss`, `aud`, `exp`, `nonce`, `sub`)
+/// per OIDC Core 3.1.3.7 over a direct TLS token response with a 60-second clock-skew allowance.
 pub fn checkIdToken(
     allocator: Allocator,
     id_token: []const u8,
@@ -592,7 +590,7 @@ pub const AuthStore = struct {
         return self.getSavedApiKey(name);
     }
 
-    /// Exact FreeHand `agent.py:plan_signs` rule:
+    /// Determines whether a request should authenticate with the ChatGPT plan token:
     /// Only `.openai_responses` can use the ChatGPT plan token.
     /// Explicit `.chatgpt` returns true; `.api_key`/`.none` return false.
     /// `.auto` requires `api_base` to equal `https://api.openai.com/v1`, no custom `api_key_env`
@@ -1822,7 +1820,7 @@ test "accessToken cached hit, expiry refresh, and terminal refresh_token_reused 
     // Without auth.json -> NeedLogin
     try std.testing.expectError(error.NeedLogin, st.accessToken(false));
 
-    // 1. Cached hit (expires well past REFRESH_MARGIN_S)
+    // 1. Cached hit (expires well past ASYNC_REFRESH_MARGIN_S)
     const apath = try st.authPath(alloc);
     defer alloc.free(apath);
     const now_s = @as(f64, @floatFromInt(store.nowMs(io))) / 1000.0;

@@ -1,8 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const process = @import("process.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const ansi = @import("ansi.zig");
 
 const MAX_CMD_BYTES: usize = 4096;
 const MAX_STAGE_TOKENS: usize = 16;
@@ -19,7 +19,6 @@ pub const NoForkOptions = struct {
     output_file_path: ?[]const u8 = null,
     max_output_bytes: usize = 4_000_000,
     half_output_bytes: usize = 2_000_000,
-    strip_ansi: bool = false,
 };
 
 pub const NoForkResult = struct {
@@ -416,13 +415,12 @@ pub fn tryRunNoFork(allocator: Allocator, io: Io, opts: NoForkOptions) !?NoForkR
         }
     }
 
-    const capped = try capSanitizeAndStrip(
+    const capped = try process.capAndSanitize(
         allocator,
         raw,
         opts.output_file_path,
         opts.max_output_bytes,
         opts.half_output_bytes,
-        opts.strip_ansi,
     );
 
     const elapsed_ns = start_ts.untilNow(io, .awake).nanoseconds;
@@ -486,10 +484,6 @@ fn resolvePathInto(buf: *[std.posix.PATH_MAX]u8, cwd: []const u8, path: []const 
     return buf[0..need];
 }
 
-fn isPosixPlatform() bool {
-    return builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
-}
-
 fn isVirtualPseudoPath(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "/proc/") or std.mem.startsWith(u8, path, "/sys/");
 }
@@ -504,7 +498,7 @@ fn openRegularFile(io: Io, cwd: []const u8, path: []const u8) ?OpenedRegularFile
 
     if (isVirtualPseudoPath(full)) return null;
 
-    if (comptime isPosixPlatform()) {
+    if (comptime process.isPosixPlatform()) {
         const fd = std.posix.openat(
             std.posix.AT.FDCWD,
             full,
@@ -949,19 +943,19 @@ fn execLs(
 }
 
 // ---------------------------------------------------------------------------
-// Output Log Writer & Bounded Head+Tail Cap + UTF-8 Lossy Sanitization
+// Output Log Writer
 // ---------------------------------------------------------------------------
 
 fn writeOutputLogFile(allocator: Allocator, io: Io, path: []const u8, command: []const u8, raw: []const u8) !void {
     const prefix = try std.fmt.allocPrint(allocator, "$ {s}\n", .{command});
     defer allocator.free(prefix);
 
-    const f = createFileAuto(io, path, .{ .truncate = true, .read = false }) catch |err| switch (err) {
+    const f = process.createFileAuto(io, path, .{ .truncate = true, .read = false }) catch |err| switch (err) {
         error.FileNotFound => blk: {
             if (std.fs.path.dirname(path)) |parent| {
-                if (parent.len > 0) try ensureDir(io, parent);
+                if (parent.len > 0) try process.ensureDir(io, parent);
             }
-            break :blk try createFileAuto(io, path, .{ .truncate = true, .read = false });
+            break :blk try process.createFileAuto(io, path, .{ .truncate = true, .read = false });
         },
         else => return err,
     };
@@ -970,84 +964,6 @@ fn writeOutputLogFile(allocator: Allocator, io: Io, path: []const u8, command: [
     if (raw.len > 0) {
         try f.writeStreamingAll(io, raw);
     }
-}
-
-fn capSanitizeAndStrip(
-    allocator: Allocator,
-    raw: []const u8,
-    output_file_path: ?[]const u8,
-    max_output_bytes: usize,
-    half_output_bytes: usize,
-    strip_ansi_flag: bool,
-) ![]u8 {
-    var sanitized: []u8 = undefined;
-    if (raw.len <= max_output_bytes) {
-        sanitized = try sanitizeUtf8Lossy(allocator, raw);
-    } else {
-        const half = @min(half_output_bytes, max_output_bytes / 2);
-        const omitted: u64 = raw.len - @as(u64, max_output_bytes);
-        const label = output_file_path orelse "(in-memory)";
-        const marker = try std.fmt.allocPrint(
-            allocator,
-            "\n\xe2\x80\xa6[{d} bytes omitted here; full output: {s}]\xe2\x80\xa6\n",
-            .{ omitted, label },
-        );
-        defer allocator.free(marker);
-
-        const combined = try allocator.alloc(u8, half + marker.len + half);
-        defer allocator.free(combined);
-        @memcpy(combined[0..half], raw[0..half]);
-        @memcpy(combined[half .. half + marker.len], marker);
-        @memcpy(combined[half + marker.len ..], raw[raw.len - half ..]);
-        sanitized = try sanitizeUtf8Lossy(allocator, combined);
-    }
-
-    if (!strip_ansi_flag) return sanitized;
-    defer allocator.free(sanitized);
-    return ansi.stripAnsi(allocator, sanitized);
-}
-
-fn sanitizeUtf8Lossy(allocator: Allocator, bytes: []const u8) ![]u8 {
-    if (std.unicode.utf8ValidateSlice(bytes)) {
-        return allocator.dupe(u8, bytes);
-    }
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, bytes.len);
-
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 0;
-        if (seq_len > 0 and i + seq_len <= bytes.len) {
-            if (std.unicode.utf8Decode(bytes[i .. i + seq_len])) |_| {
-                try out.appendSlice(allocator, bytes[i .. i + seq_len]);
-                i += seq_len;
-                continue;
-            } else |_| {}
-        }
-        try out.appendSlice(allocator, "\xef\xbf\xbd");
-        i += 1;
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-fn ensureDir(io: Io, path: []const u8) !void {
-    if (path.len == 0) return;
-    var d = (if (std.fs.path.isAbsolute(path))
-        Io.Dir.openDirAbsolute(io, path, .{})
-    else
-        Io.Dir.cwd().openDir(io, path, .{})) catch {
-        try Io.Dir.cwd().createDirPath(io, path);
-        return;
-    };
-    d.close(io);
-}
-
-fn createFileAuto(io: Io, path: []const u8, flags: Io.Dir.CreateFileOptions) !Io.File {
-    if (std.fs.path.isAbsolute(path)) {
-        return Io.Dir.createFileAbsolute(io, path, flags);
-    }
-    return Io.Dir.cwd().createFile(io, path, flags);
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,27 +1074,27 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         }
         gpa.free(tmp);
     }
-    try ensureDir(io, tmp);
+    try process.ensureDir(io, tmp);
 
     // Create sample files
     const a_path = try std.fmt.allocPrint(gpa, "{s}/alpha.txt", .{tmp});
     defer gpa.free(a_path);
     {
-        const f = try createFileAuto(io, a_path, .{ .truncate = true });
+        const f = try process.createFileAuto(io, a_path, .{ .truncate = true });
         defer f.close(io);
         try f.writeStreamingAll(io, "line1\n\nline3\nline4\nline5\n");
     }
     const b_path = try std.fmt.allocPrint(gpa, "{s}/beta.txt", .{tmp});
     defer gpa.free(b_path);
     {
-        const f = try createFileAuto(io, b_path, .{ .truncate = true });
+        const f = try process.createFileAuto(io, b_path, .{ .truncate = true });
         defer f.close(io);
         try f.writeStreamingAll(io, "one\ntwo");
     }
     const hidden_path = try std.fmt.allocPrint(gpa, "{s}/.secret", .{tmp});
     defer gpa.free(hidden_path);
     {
-        const f = try createFileAuto(io, hidden_path, .{ .truncate = true });
+        const f = try process.createFileAuto(io, hidden_path, .{ .truncate = true });
         defer f.close(io);
         try f.writeStreamingAll(io, "shh\n");
     }
@@ -1281,25 +1197,25 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
     const missing = try tryRunNoFork(gpa, io, .{ .command = "cat does_not_exist.txt", .cwd = tmp });
     try std.testing.expect(missing == null);
 
-    // 8. ANSI stripping works when enabled
+    // 8. Raw bytes (including ANSI escape sequences) pass through unmodified
     const ansi_path = try std.fmt.allocPrint(gpa, "{s}/ansi.txt", .{tmp});
     defer gpa.free(ansi_path);
     {
-        const f = try createFileAuto(io, ansi_path, .{ .truncate = true });
+        const f = try process.createFileAuto(io, ansi_path, .{ .truncate = true });
         defer f.close(io);
         try f.writeStreamingAll(io, "\x1b[32mgreen\x1b[0m\n");
     }
     {
-        var r = (try tryRunNoFork(gpa, io, .{ .command = "cat ansi.txt", .cwd = tmp, .strip_ansi = true })) orelse return error.TestExpectedEqual;
+        var r = (try tryRunNoFork(gpa, io, .{ .command = "cat ansi.txt", .cwd = tmp })) orelse return error.TestExpectedEqual;
         defer r.deinit(gpa);
-        try std.testing.expectEqualStrings("green\n", r.output);
+        try std.testing.expectEqualStrings("\x1b[32mgreen\x1b[0m\n", r.output);
     }
 
     // 9. Head+tail truncation cap + full raw output logged to output_file_path
     const cap_in = try std.fmt.allocPrint(gpa, "{s}/cap_in.txt", .{tmp});
     defer gpa.free(cap_in);
     {
-        const f = try createFileAuto(io, cap_in, .{ .truncate = true });
+        const f = try process.createFileAuto(io, cap_in, .{ .truncate = true });
         defer f.close(io);
         var buf: [500]u8 = undefined;
         @memset(buf[0..100], 'A');
@@ -1366,13 +1282,13 @@ test "nofork fails open non-blockingly on FIFOs, devices, and /proc|/sys virtual
         }
         gpa.free(tmp);
     }
-    try ensureDir(io, tmp);
+    try process.ensureDir(io, tmp);
 
     // 1. Genuine 0-byte empty regular file is handled in-process.
     const empty_path = try std.fmt.allocPrint(gpa, "{s}/empty.txt", .{tmp});
     defer gpa.free(empty_path);
     {
-        const f = try createFileAuto(io, empty_path, .{ .truncate = true });
+        const f = try process.createFileAuto(io, empty_path, .{ .truncate = true });
         f.close(io);
     }
     {
@@ -1395,7 +1311,7 @@ test "nofork fails open non-blockingly on FIFOs, devices, and /proc|/sys virtual
     try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "cat /sys/kernel/ostype", .cwd = tmp })) == null);
     try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "cat cpuinfo", .cwd = "/proc" })) == null);
 
-    if (comptime isPosixPlatform()) {
+    if (comptime process.isPosixPlatform()) {
         // 4. Unopened FIFO MUST NOT block and MUST fail open cleanly (returns null immediately).
         const fifo_path = try std.fmt.allocPrint(gpa, "{s}/pipe.fifo", .{tmp});
         defer gpa.free(fifo_path);

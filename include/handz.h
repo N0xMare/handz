@@ -22,12 +22,14 @@ void hz_free(void* ptr, size_t size);
  * stream, is_chatgpt_plan, prompt_cache_key, reasoning_effort/effort,
  * reasoning_summary, service_tier, speed, ws_mode, shell_mode, progress_updates,
  * max_output_tokens, parallel_tool_calls, keep_reasoning_items, workdir,
- * bash_timeout_s, tool_output_max_chars, status_line, max_turns, max_cost_usd,
- * context_window, send_reasoning, mid_turn_steering, retry_budget_s,
- * request_max_retries, stream_max_retries, unbounded_connection_retries,
- * stream_idle_timeout_ms, interactive, steerable, transcript_path, user_name,
- * session_id, prompt_template, user_agent, now_ms, retry_delay_base_ms,
- * connection_retry_base_ms, compaction, request_extra).
+ * bash_timeout_s, tool_output_max_chars, raw_output, ephemeral, log_dir,
+ * status_line, max_turns, max_turns_explicit, max_cost_usd, pricing,
+ * pricing_per_million, pricing_per_token, context_window, send_reasoning,
+ * mid_turn_steering, retry_budget_s, request_max_retries, stream_max_retries,
+ * unbounded_connection_retries, stream_idle_timeout_ms, interactive, steerable,
+ * transcript_path, user_name, session_id, prompt_template, user_agent, now_ms,
+ * retry_delay_base_ms, connection_retry_base_ms, accounts, extra_headers,
+ * compaction, request_extra).
  * Pass (NULL, 0) for defaults. Returns NULL on invalid config or allocation failure.
  */
 hz_session_t* hz_create(const char* config_json, size_t config_len);
@@ -112,7 +114,8 @@ int32_t hz_feed_sse_eof(hz_session_t* sess);
  * Feeds a single JSON text frame received on an active Responses WebSocket stream.
  * Any outbound WebSocket frames produced (e.g. flushed early response.steer frames)
  * are queued and can be popped via hz_take_ws_frame.
- * Returns 0 on success, -1 on invalid arguments/JSON, -2 on session error.
+ * Malformed server JSON is routed through the session's stream retry handler (returning 0).
+ * Returns 0 on success, -1 on invalid arguments, -2 on session error.
  */
 int32_t hz_feed_ws_event(hz_session_t* sess, const char* json_ptr, size_t json_len);
 
@@ -157,6 +160,28 @@ int32_t hz_feed_tool_result(
     size_t output_len,
     int32_t exit_code,
     int32_t timed_out);
+
+/*
+ * Drains queued harness events (e.g. stream_text_delta, stream_reasoning_delta,
+ * tool_start, tool_end, retry, compaction, log) as a JSON array into out_buf.
+ * Returns 0 if no events are queued, >0 bytes written when drained, or
+ * -required_len if out_buf is NULL or out_cap is too small (the serialized
+ * batch is cached so retrying with a sufficient buffer returns the exact same
+ * bytes without losing events).
+ * Returns -1 on NULL session, -2 on session error, -3 on encoding error.
+ */
+int32_t hz_drain_events(hz_session_t* sess, char* out_buf, size_t out_cap);
+
+/*
+ * Drains queued NDJSON journal entries (newline-delimited JSON objects with a
+ * trailing '\n') into out_buf.
+ * Returns 0 if no journal entries are queued, >0 bytes written when drained, or
+ * -required_len if out_buf is NULL or out_cap is too small (the serialized
+ * batch is cached so retrying with a sufficient buffer returns the exact same
+ * bytes without losing entries).
+ * Returns -1 on NULL session, -2 on session error, -3 on encoding error.
+ */
+int32_t hz_drain_journal(hz_session_t* sess, char* out_buf, size_t out_cap);
 
 /*
  * Serializes the current transcript / session metadata JSON into out_buf.

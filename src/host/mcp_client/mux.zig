@@ -209,18 +209,20 @@ pub const DaemonMux = struct {
         const upstream: Upstream = if (spec.url != null)
             .{ .http = try HttpMuxState.init(allocator, spec, environ_map) }
         else
-            .{ .stdio = StdioTransport.init(allocator, io, spec, environ_map) catch |err| {
-                const desc = spec.describeAlloc(allocator) catch null;
-                defer if (desc) |d| allocator.free(d);
-                if (desc) |d| {
-                    if (std.fmt.allocPrint(allocator, "could not start `{s}` ({s})", .{ d, @errorName(err) })) |m| {
-                        config.setErrDetailOwned(allocator, err_detail, m);
-                    } else |_| {
-                        // OOM formatting optional detail; caller falls back to @errorName(err).
+            .{
+                .stdio = StdioTransport.init(allocator, io, spec, environ_map) catch |err| {
+                    const desc = spec.describeAlloc(allocator) catch null;
+                    defer if (desc) |d| allocator.free(d);
+                    if (desc) |d| {
+                        if (std.fmt.allocPrint(allocator, "could not start `{s}` ({s})", .{ d, @errorName(err) })) |m| {
+                            config.setErrDetailOwned(allocator, err_detail, m);
+                        } else |_| {
+                            // OOM formatting optional detail; caller falls back to @errorName(err).
+                        }
                     }
-                }
-                return err;
-            } };
+                    return err;
+                },
+            };
 
         self.* = .{
             .allocator = allocator,

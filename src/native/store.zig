@@ -26,7 +26,7 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .provider = .openai_responses,
         .api_key_env = "OPENAI_API_KEY",
         .api_base = "https://api.openai.com/v1",
-        .default_model = "gpt-6.1-sol",
+        .default_model = "gpt-6.2-sol",
     },
     .{
         .name = "anthropic",
@@ -63,8 +63,9 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
 };
 
 pub fn findServicePreset(name: []const u8) ?ServicePreset {
+    const canonical = if (std.ascii.eqlIgnoreCase(name, "google")) "gemini" else name;
     for (SERVICE_PRESETS) |p| {
-        if (std.ascii.eqlIgnoreCase(p.name, name)) return p;
+        if (std.ascii.eqlIgnoreCase(p.name, canonical)) return p;
     }
     return null;
 }
@@ -86,7 +87,7 @@ pub fn sessionsDir(allocator: Allocator, home: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/sessions", .{std.mem.trimEnd(u8, home, "/")});
 }
 
-/// Exact FreeHand `calltrace.trace_dir(root)` rule: sibling outside the session tree.
+/// Resolves the call-trace directory as a sibling outside the session tree:
 /// `<home>/sessions/<id>` -> `<home>/trace/<id>`, otherwise `<parent>/.<name>.trace`.
 pub fn traceDir(allocator: Allocator, session_dir: []const u8) ![]u8 {
     const clean = std.mem.trimEnd(u8, session_dir, "/");
@@ -511,33 +512,56 @@ pub fn saveSetting(allocator: Allocator, io: Io, home: []const u8, key: []const 
 
 // ---- Project Context & Skills Discovery (STRICTLY AGENTS.md ONLY — NEVER CLAUDE.md) ----
 
+fn hasGitMarker(io: Io, dir_path: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const candidate = if (std.mem.eql(u8, dir_path, "/"))
+        "/.git"
+    else
+        std.fmt.bufPrint(&path_buf, "{s}/.git", .{dir_path}) catch return false;
+
+    if (std.fs.path.isAbsolute(candidate)) {
+        if (Io.Dir.openDirAbsolute(io, candidate, .{})) |d| {
+            d.close(io);
+            return true;
+        } else |_| {}
+    } else {
+        if (Io.Dir.cwd().openDir(io, candidate, .{})) |d| {
+            d.close(io);
+            return true;
+        } else |_| {}
+    }
+    if (openFileAuto(io, candidate, .{ .mode = .read_only })) |f| {
+        f.close(io);
+        return true;
+    } else |_| {}
+    return false;
+}
+
+/// Pure-Zig upward directory walk to find the nearest enclosing git root (handling both `.git`
+/// directories and `.git` worktree/submodule files without spawning a `git` subprocess).
 pub fn gitRoot(allocator: Allocator, io: Io, cwd: []const u8) ?[]u8 {
-    const res = std.process.run(allocator, io, .{
-        .argv = &.{ "git", "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel" },
-        .cwd = .{ .path = cwd },
-    }) catch return null;
-    defer allocator.free(res.stderr);
-    switch (res.term) {
-        .exited => |code| if (code != 0) {
-            allocator.free(res.stdout);
-            return null;
-        },
-        else => {
-            allocator.free(res.stdout);
-            return null;
-        },
+    if (cwd.len == 0) return null;
+    const resolved: ?[:0]u8 = if (std.mem.indexOfScalar(u8, cwd, 0) == null)
+        Io.Dir.cwd().realPathFileAlloc(io, cwd, allocator) catch null
+    else
+        null;
+    defer if (resolved) |r| allocator.free(r);
+
+    const start: []const u8 = if (resolved) |r| r else cwd;
+    var cur: []const u8 = std.mem.trimEnd(u8, start, "/");
+    if (cur.len == 0) cur = "/";
+
+    while (true) {
+        if (hasGitMarker(io, cur)) {
+            return allocator.dupe(u8, cur) catch null;
+        }
+        const raw_parent = std.fs.path.dirname(cur) orelse break;
+        var parent = std.mem.trimEnd(u8, raw_parent, "/");
+        if (parent.len == 0) parent = "/";
+        if (parent.len == cur.len and std.mem.eql(u8, parent, cur)) break;
+        cur = parent;
     }
-    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-    if (trimmed.len == 0) {
-        allocator.free(res.stdout);
-        return null;
-    }
-    const dup = allocator.dupe(u8, trimmed) catch {
-        allocator.free(res.stdout);
-        return null;
-    };
-    allocator.free(res.stdout);
-    return dup;
+    return null;
 }
 
 /// Discovers `AGENTS.md` files from git root down to `cwd` (outermost first). Never reads `CLAUDE.md`.
@@ -546,8 +570,19 @@ pub fn findProjectAgentsFiles(allocator: Allocator, io: Io, cwd: []const u8, git
     var dirs: std.ArrayList([]const u8) = .empty;
     defer dirs.deinit(allocator);
 
-    var cur: []const u8 = std.mem.trimEnd(u8, cwd, "/");
     const root_clean = std.mem.trimEnd(u8, root, "/");
+    var cwd_real: ?[:0]u8 = null;
+    defer if (cwd_real) |r| allocator.free(r);
+
+    var cur: []const u8 = std.mem.trimEnd(u8, cwd, "/");
+    if (git_root_opt != null and !std.mem.startsWith(u8, cur, root_clean) and
+        cwd.len > 0 and std.mem.indexOfScalar(u8, cwd, 0) == null)
+    {
+        cwd_real = Io.Dir.cwd().realPathFileAlloc(io, cwd, allocator) catch null;
+        if (cwd_real) |r| {
+            cur = std.mem.trimEnd(u8, r, "/");
+        }
+    }
     while (true) {
         try dirs.append(allocator, cur);
         if (std.mem.eql(u8, cur, root_clean)) break;
@@ -657,12 +692,12 @@ pub fn discoverSkills(
             defer allocator.free(skill_path);
             const content = readFileAllocAuto(allocator, io, skill_path, 16 * 1024) catch continue;
             defer allocator.free(content);
-            var fm = try prompt_mod.parseFrontMatter(allocator, content[0..@min(content.len, 8000)]);
+            var fm = try prompt_mod.parseFrontMatter(allocator, content[0..core.output.utf8FloorBoundary(content, 8000)]);
             defer fm.deinit(allocator);
 
             const name = if (fm.name != null and fm.name.?.len > 0) fm.name.? else dname;
             const desc_raw = fm.description orelse "";
-            const desc = desc_raw[0..@min(desc_raw.len, 500)];
+            const desc = desc_raw[0..core.output.utf8FloorBoundary(desc_raw, 500)];
 
             if (map.getPtr(name)) |existing| {
                 const new_desc = try allocator.dupe(u8, desc);
@@ -768,6 +803,81 @@ pub fn buildContextBlockForCwd(
         .mcp_servers = mcp_server_names,
         .mcp_command = "hz mcp",
     });
+}
+
+fn parseShellModeOpt(allocator: Allocator, cfg_json: []const u8) ?prompt_mod.ShellMode {
+    if (json_util.parse(allocator, cfg_json)) |p_val| {
+        var p = p_val;
+        defer p.deinit();
+        if (json_util.getString(p.value, "shell_mode")) |sm| {
+            return prompt_mod.ShellMode.fromString(sm);
+        }
+    } else |_| {}
+    return null;
+}
+
+/// Parses `shell_mode` from raw session or global `config.json` text (defaults to `.fast`).
+pub fn parseShellModeFromConfigJson(allocator: Allocator, cfg_json: []const u8) prompt_mod.ShellMode {
+    return parseShellModeOpt(allocator, cfg_json) orelse .fast;
+}
+
+pub const SessionContextOptions = struct {
+    home: []const u8,
+    cwd: []const u8,
+    /// Explicit shell mode; when `null`, resolved from `config_json` (if provided) or `<home>/config.json` (default `.fast`).
+    shell_mode: ?prompt_mod.ShellMode = null,
+    /// Optional raw session `config.json` text used to resolve `shell_mode` when `shell_mode == null`.
+    config_json: ?[]const u8 = null,
+    include_project: bool = true,
+    environ_map: ?*const std.process.Environ.Map = null,
+};
+
+/// Shared `<context>` block builder for CLI, ACP, and MCP-serve surfaces.
+/// Resolves configured MCP server names and optional fallback `shell_mode` from `<home>/config.json`,
+/// discovers user/project `AGENTS.md` instructions and skills, and renders `core.prompt.buildContextBlock`.
+pub fn buildContextBlockForSession(
+    allocator: Allocator,
+    io: Io,
+    opts: SessionContextOptions,
+) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var mcp_names: std.ArrayList([]const u8) = .empty;
+    var settings_shell_mode: ?prompt_mod.ShellMode = null;
+
+    if (try loadSettingsRaw(aa, io, opts.home)) |sraw| {
+        if (json_util.parseLeaky(aa, sraw)) |sp_val| {
+            if (json_util.getObject(sp_val, "mcp_servers")) |ms| {
+                var it = ms.iterator();
+                while (it.next()) |e| {
+                    if (e.value_ptr.* == .object) {
+                        try mcp_names.append(aa, e.key_ptr.*);
+                    }
+                }
+            }
+            if (json_util.getString(sp_val, "shell_mode")) |sm| {
+                settings_shell_mode = prompt_mod.ShellMode.fromString(sm);
+            }
+        } else |_| {}
+    }
+
+    const effective_shell_mode: prompt_mod.ShellMode = opts.shell_mode orelse
+        (if (opts.config_json) |cj| parseShellModeOpt(aa, cj) else null) orelse
+        settings_shell_mode orelse
+        .fast;
+
+    return buildContextBlockForCwd(
+        allocator,
+        io,
+        opts.home,
+        opts.cwd,
+        effective_shell_mode,
+        opts.include_project,
+        opts.environ_map,
+        mcp_names.items,
+    );
 }
 
 // ---- Session Directory Lifecycle ----
@@ -985,13 +1095,231 @@ pub fn findSessionByPrefix(allocator: Allocator, io: Io, home: []const u8, prefi
     return match;
 }
 
+fn ensurePrivateDir(io: Io, path: []const u8) !void {
+    if (path.len == 0) return;
+    if (std.fs.path.dirname(path)) |parent| {
+        if (parent.len > 0) try ensureDir(io, parent);
+    }
+    if (std.fs.path.isAbsolute(path)) {
+        Io.Dir.createDirAbsolute(io, path, Io.File.Permissions.fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+    } else {
+        try ensureDir(io, path);
+    }
+    Io.Dir.cwd().setFilePermissions(io, path, Io.File.Permissions.fromMode(0o700), .{}) catch {};
+}
+
+fn copySessionBlobs(
+    allocator: Allocator,
+    io: Io,
+    src_session_dir: []const u8,
+    src_blobs_dir: []const u8,
+    dst_blobs_dir: []const u8,
+) !usize {
+    // Verify `src_blobs_dir` stays strictly confined inside `src_session_dir` before opening.
+    const real_session = Io.Dir.cwd().realPathFileAlloc(io, src_session_dir, allocator) catch return 0;
+    defer allocator.free(real_session);
+    const real_blobs = Io.Dir.cwd().realPathFileAlloc(io, src_blobs_dir, allocator) catch return 0;
+    defer allocator.free(real_blobs);
+    if (!isPathWithinDir(real_blobs, real_session)) return 0;
+
+    var src_dir: Io.Dir = if (comptime isPosixFs()) blk: {
+        const dir_fd = std.posix.openat(
+            std.posix.AT.FDCWD,
+            src_blobs_dir,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            0,
+        ) catch return 0;
+        break :blk .{ .handle = dir_fd };
+    } else (if (std.fs.path.isAbsolute(src_blobs_dir))
+        Io.Dir.openDirAbsolute(io, src_blobs_dir, .{ .iterate = true })
+    else
+        Io.Dir.cwd().openDir(io, src_blobs_dir, .{ .iterate = true })) catch return 0;
+    defer src_dir.close(io);
+
+    var copied: usize = 0;
+    var it = src_dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        if (ent.kind != .file and ent.kind != .unknown) continue;
+        if (ent.name.len == 0 or std.mem.indexOfAny(u8, ent.name, "/\\") != null) continue;
+
+        const f: Io.File = if (comptime isPosixFs()) blk: {
+            const fd = std.posix.openat(
+                src_dir.handle,
+                ent.name,
+                .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true },
+                0,
+            ) catch continue;
+            break :blk .{
+                .handle = fd,
+                .flags = .{ .nonblocking = true },
+            };
+        } else blk: {
+            const src_file_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src_blobs_dir, ent.name });
+            defer allocator.free(src_file_path);
+            break :blk openFileAuto(io, src_file_path, .{ .mode = .read_only }) catch continue;
+        };
+        defer f.close(io);
+
+        const st = f.stat(io) catch continue;
+        if (st.kind != .file) continue;
+        if (st.size > 64 * 1024 * 1024) continue;
+
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        try buf.ensureTotalCapacity(allocator, @intCast(st.size));
+        var tmp: [8192]u8 = undefined;
+        var read_ok = true;
+        while (true) {
+            var slices = [_][]u8{&tmp};
+            const n = f.readStreaming(io, &slices) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => {
+                    read_ok = false;
+                    break;
+                },
+            };
+            if (n == 0) break;
+            if (buf.items.len + n > 64 * 1024 * 1024) {
+                read_ok = false;
+                break;
+            }
+            try buf.appendSlice(allocator, tmp[0..n]);
+        }
+        if (!read_ok) continue;
+        // Only copy valid supported image blobs (never arbitrary non-image files).
+        if (core.transcript.imageMime(buf.items) == null) continue;
+
+        if (copied == 0) {
+            try ensurePrivateDir(io, dst_blobs_dir);
+        }
+        const dst_file_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst_blobs_dir, ent.name });
+        defer allocator.free(dst_file_path);
+        try writeFileAtomicOpts(allocator, io, dst_file_path, buf.items, true, false);
+        copied += 1;
+    }
+    return copied;
+}
+
+fn jsonStringInnerAlloc(allocator: Allocator, s: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    json_util.writeJsonString(&out.writer, s) catch return error.OutOfMemory;
+    const quoted = out.written();
+    if (quoted.len >= 2 and quoted[0] == '"' and quoted[quoted.len - 1] == '"') {
+        return allocator.dupe(u8, quoted[1 .. quoted.len - 1]);
+    }
+    return allocator.dupe(u8, quoted);
+}
+
+fn isBlobPrefixTerminator(bytes: []const u8, end_idx: usize) bool {
+    if (end_idx >= bytes.len) return true;
+    const ch = bytes[end_idx];
+    return ch == '/' or ch == '"' or ch == '\\' or ch == '\'' or ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+}
+
+/// Replaces occurrences of source blobs directory prefixes (both logical and resolved realpath,
+/// e.g. `/var` vs `/private/var` on macOS) with `dst_blobs_dir` inside JSON text using a single-pass
+/// scan. Returns `null` when no replacements are needed.
+fn rewriteBlobPathPrefixes(
+    allocator: Allocator,
+    bytes: []const u8,
+    src_prefixes: []const []const u8,
+    dst_blobs_dir: []const u8,
+) !?[]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const dst_clean = std.mem.trimEnd(u8, dst_blobs_dir, "/");
+    const esc_dst = try jsonStringInnerAlloc(aa, dst_clean);
+
+    var needles: std.ArrayList([]const u8) = .empty;
+    for (src_prefixes) |raw_p| {
+        const clean_p = std.mem.trimEnd(u8, raw_p, "/");
+        if (clean_p.len == 0) continue;
+        const esc = try jsonStringInnerAlloc(aa, clean_p);
+        var dup = false;
+        for (needles.items) |existing| {
+            if (std.mem.eql(u8, existing, esc)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try needles.append(aa, esc);
+    }
+    if (needles.items.len == 0) return null;
+
+    // Sort longest first so a realpath prefix (e.g. `/private/var/...`) takes precedence over
+    // a shorter logical suffix (`/var/...`).
+    std.mem.sort([]const u8, needles.items, {}, struct {
+        fn gt(_: void, a: []const u8, b: []const u8) bool {
+            return a.len > b.len;
+        }
+    }.gt);
+
+    var any_present = false;
+    for (needles.items) |n| {
+        if (std.mem.indexOf(u8, bytes, n) != null) {
+            any_present = true;
+            break;
+        }
+    }
+    if (!any_present) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var changed = false;
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        var best_idx: ?usize = null;
+        var best_len: usize = 0;
+        for (needles.items) |n| {
+            if (std.mem.indexOfPos(u8, bytes, pos, n)) |idx| {
+                if (best_idx == null or idx < best_idx.? or (idx == best_idx.? and n.len > best_len)) {
+                    best_idx = idx;
+                    best_len = n.len;
+                }
+            }
+        }
+        const idx = best_idx orelse {
+            if (changed) try out.appendSlice(allocator, bytes[pos..]);
+            break;
+        };
+        if (isBlobPrefixTerminator(bytes, idx + best_len)) {
+            if (!changed) {
+                try out.ensureTotalCapacity(allocator, bytes.len);
+                try out.appendSlice(allocator, bytes[0..idx]);
+                changed = true;
+            } else {
+                try out.appendSlice(allocator, bytes[pos..idx]);
+            }
+            try out.appendSlice(allocator, esc_dst);
+            pos = idx + best_len;
+        } else {
+            if (changed) try out.appendSlice(allocator, bytes[pos .. idx + 1]);
+            pos = idx + 1;
+        }
+    }
+
+    if (!changed) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []const u8) ![]u8 {
-    const cfg_src = try std.fmt.allocPrint(allocator, "{s}/config.json", .{src_dir});
+    const clean_src = std.mem.trimEnd(u8, src_dir, "/");
+    const cfg_src = try std.fmt.allocPrint(allocator, "{s}/config.json", .{clean_src});
     defer allocator.free(cfg_src);
     const cfg_raw = try readFileAllocAuto(allocator, io, cfg_src, 1024 * 1024);
     defer allocator.free(cfg_raw);
 
-    const sj_src = try std.fmt.allocPrint(allocator, "{s}/session.json", .{src_dir});
+    const sj_src = try std.fmt.allocPrint(allocator, "{s}/session.json", .{clean_src});
     defer allocator.free(sj_src);
     var cwd_buf: []const u8 = ".";
     var interactive = false;
@@ -1009,6 +1337,63 @@ pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []co
     const new_dir = try createSessionDir(allocator, io, home, cwd_buf, interactive, cfg_raw);
     errdefer allocator.free(new_dir);
 
+    const clean_dst = std.mem.trimEnd(u8, new_dir, "/");
+    const src_blobs_dir = try std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{clean_src});
+    defer allocator.free(src_blobs_dir);
+    const dst_blobs_dir = try std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{clean_dst});
+    defer allocator.free(dst_blobs_dir);
+
+    const src_blobs_real: ?[:0]u8 = if (std.mem.indexOfScalar(u8, src_blobs_dir, 0) == null)
+        Io.Dir.cwd().realPathFileAlloc(io, src_blobs_dir, allocator) catch null
+    else
+        null;
+    defer if (src_blobs_real) |r| allocator.free(r);
+
+    // Also include `<home>/sessions/<src_name>/.state/blobs` if `src_dir` was supplied via its
+    // resolved realpath (e.g. `/private/var/...`) while `transcript.json` recorded the logical
+    // symlinked `home` path (`/var/...`).
+    var home_src_blobs: ?[]u8 = null;
+    defer if (home_src_blobs) |p| allocator.free(p);
+    if (src_blobs_real) |real_b| {
+        const src_name = std.fs.path.basename(clean_src);
+        if (src_name.len > 0 and home.len > 0) {
+            const candidate = try std.fmt.allocPrint(allocator, "{s}/sessions/{s}/.state/blobs", .{
+                std.mem.trimEnd(u8, home, "/"),
+                src_name,
+            });
+            if (!std.mem.eql(u8, candidate, src_blobs_dir) and std.mem.indexOfScalar(u8, candidate, 0) == null) {
+                if (Io.Dir.cwd().realPathFileAlloc(io, candidate, allocator)) |cand_real| {
+                    defer allocator.free(cand_real);
+                    if (std.mem.eql(u8, cand_real, real_b)) {
+                        home_src_blobs = candidate;
+                    } else {
+                        allocator.free(candidate);
+                    }
+                } else |_| {
+                    allocator.free(candidate);
+                }
+            } else {
+                allocator.free(candidate);
+            }
+        }
+    }
+
+    const copied_blobs = try copySessionBlobs(allocator, io, src_dir, src_blobs_dir, dst_blobs_dir);
+
+    var prefix_buf: [3][]const u8 = undefined;
+    var prefix_count: usize = 0;
+    prefix_buf[prefix_count] = src_blobs_dir;
+    prefix_count += 1;
+    if (src_blobs_real) |r| {
+        prefix_buf[prefix_count] = r;
+        prefix_count += 1;
+    }
+    if (home_src_blobs) |h| {
+        prefix_buf[prefix_count] = h;
+        prefix_count += 1;
+    }
+    const blob_prefixes = prefix_buf[0..prefix_count];
+
     const copy_files = [_][]const u8{
         "prompt.md",
         "transcript.json",
@@ -1017,12 +1402,21 @@ pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []co
         "log/journal.jsonl",
     };
     for (copy_files) |rel| {
-        const sp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src_dir, rel });
+        const sp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_src, rel });
         defer allocator.free(sp);
-        const dp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ new_dir, rel });
+        const dp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dst, rel });
         defer allocator.free(dp);
         if (readFileAllocAuto(allocator, io, sp, 64 * 1024 * 1024)) |bytes| {
             defer allocator.free(bytes);
+            const is_transcript = std.mem.eql(u8, rel, "transcript.json") or
+                std.mem.eql(u8, rel, ".state/transcript.last_good.json");
+            if (is_transcript and copied_blobs > 0) {
+                if (try rewriteBlobPathPrefixes(allocator, bytes, blob_prefixes, dst_blobs_dir)) |rewritten| {
+                    defer allocator.free(rewritten);
+                    try writeFileAtomic(allocator, io, dp, rewritten, false);
+                    continue;
+                }
+            }
             try writeFileAtomic(allocator, io, dp, bytes, false);
         } else |_| {}
     }
@@ -1036,42 +1430,393 @@ pub fn removeSession(allocator: Allocator, io: Io, session_dir: []const u8) !voi
     deleteTreeAuto(io, tdir);
 }
 
-/// Anthropic local image path materialization hook (`materialize_images` on wire).
+pub const RegularImage = struct {
+    media_type: []const u8,
+    bytes: []u8,
+
+    pub fn deinit(self: *RegularImage, allocator: Allocator) void {
+        allocator.free(self.bytes);
+        self.bytes = &.{};
+    }
+};
+
+/// Returns true if `path` equals `root` or lies underneath `root/` (path-component safe).
+fn isPathWithinDir(path: []const u8, root: []const u8) bool {
+    if (root.len == 0) return false;
+    const clean_root = std.mem.trimEnd(u8, root, "/");
+    if (clean_root.len == 0) {
+        return path.len > 0 and path[0] == '/';
+    }
+    if (std.mem.eql(u8, path, clean_root)) return true;
+    return path.len > clean_root.len and
+        std.mem.startsWith(u8, path, clean_root) and
+        path[clean_root.len] == '/';
+}
+
+/// Returns true if `path` is strictly inside `root/` (not equal to `root` itself).
+fn isPathStrictlyWithinDir(path: []const u8, root: []const u8) bool {
+    if (root.len == 0) return false;
+    const clean_root = std.mem.trimEnd(u8, root, "/");
+    if (clean_root.len == 0) {
+        return path.len > 1 and path[0] == '/';
+    }
+    return path.len > clean_root.len + 1 and
+        std.mem.startsWith(u8, path, clean_root) and
+        path[clean_root.len] == '/';
+}
+
+/// Opens `abs_path` non-blockingly (`O_RDONLY | O_NONBLOCK | O_CLOEXEC` on POSIX so FIFOs never
+/// deadlock), verifies `fstat` reports a regular file on that single open descriptor (zero TOCTOU
+/// double-open), checks `max_bytes`, pre-sniffs the first 12 bytes via `core.transcript.imageMime`
+/// before reading the remainder, and returns the validated image bytes + MIME type.
+pub fn readRegularImageNonBlocking(
+    allocator: Allocator,
+    io: Io,
+    abs_path: []const u8,
+    max_bytes: usize,
+) !RegularImage {
+    if (abs_path.len == 0 or std.mem.indexOfScalar(u8, abs_path, 0) != null) {
+        return error.InvalidPath;
+    }
+
+    const f: Io.File = if (comptime isPosixFs()) blk: {
+        const fd = std.posix.openat(
+            std.posix.AT.FDCWD,
+            abs_path,
+            .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true },
+            0,
+        ) catch |err| switch (err) {
+            error.IsDir => return error.NotRegularFile,
+            else => return err,
+        };
+        break :blk .{
+            .handle = fd,
+            .flags = .{ .nonblocking = true },
+        };
+    } else openFileAuto(io, abs_path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.IsDir => return error.NotRegularFile,
+        else => return err,
+    };
+    defer f.close(io);
+
+    const st = try f.stat(io);
+    if (st.kind != .file) return error.NotRegularFile;
+    if (st.size > max_bytes) return error.ImageTooLarge;
+
+    var head: [12]u8 = undefined;
+    var head_len: usize = 0;
+    while (head_len < head.len) {
+        var slices = [_][]u8{head[head_len..]};
+        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        if (n == 0) break;
+        head_len += n;
+    }
+    if (head_len > max_bytes) return error.ImageTooLarge;
+    const media_type = core.transcript.imageMime(head[0..head_len]) orelse return error.UnsupportedImageFormat;
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const hint: usize = @intCast(@min(st.size, @as(u64, max_bytes)));
+    try buf.ensureTotalCapacity(allocator, @max(hint, head_len));
+    try buf.appendSlice(allocator, head[0..head_len]);
+
+    var tmp: [8192]u8 = undefined;
+    while (true) {
+        var slices = [_][]u8{&tmp};
+        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        if (n == 0) break;
+        if (n > max_bytes - buf.items.len) return error.ImageTooLarge;
+        try buf.appendSlice(allocator, tmp[0..n]);
+    }
+
+    return .{
+        .media_type = media_type,
+        .bytes = try buf.toOwnedSlice(allocator),
+    };
+}
+
+/// Local image path materialization hook (`materialize_images` on wire across all providers).
 pub const ImageLoaderCtx = struct {
     io: Io,
     workdir: []const u8,
+    session_dir: []const u8 = "",
 };
 
-pub fn loadImageForAnthropic(ctx_ptr: *anyopaque, allocator: Allocator, raw_path: []const u8) pmod.ImageLoadResult {
+pub fn loadImageBlob(ctx_ptr: *anyopaque, allocator: Allocator, raw_path: []const u8) pmod.ImageLoadResult {
     const ctx: *const ImageLoaderCtx = @ptrCast(@alignCast(ctx_ptr));
     if (raw_path.len == 0) return .{ .unavailable = "missing or invalid source and no local image path." };
     if (std.mem.indexOfScalar(u8, raw_path, 0) != null) return .{ .unavailable = "local image path contains a NUL byte." };
 
     const full_path = if (std.fs.path.isAbsolute(raw_path))
         allocator.dupe(u8, raw_path) catch return .{ .unavailable = "out of memory" }
+    else if (ctx.workdir.len > 0)
+        std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, ctx.workdir, "/"), raw_path }) catch return .{ .unavailable = "out of memory" }
     else
-        std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, ctx.workdir, "/"), raw_path }) catch return .{ .unavailable = "out of memory" };
+        allocator.dupe(u8, raw_path) catch return .{ .unavailable = "out of memory" };
+    defer allocator.free(full_path);
 
-    const f = openFileAuto(ctx.io, full_path, .{ .mode = .read_only }) catch {
+    const real_path = Io.Dir.cwd().realPathFileAlloc(ctx.io, full_path, allocator) catch {
         return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or could not be opened.", .{raw_path}) catch "unreadable image" };
     };
-    defer f.close(ctx.io);
+    defer allocator.free(real_path);
 
-    const st = f.stat(ctx.io) catch return .{ .unavailable = "could not stat local image" };
-    if (st.kind != .file) {
-        return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or is not a regular file.", .{raw_path}) catch "not a regular file" };
+    const workdir_real: ?[:0]u8 = if (ctx.workdir.len > 0 and std.mem.indexOfScalar(u8, ctx.workdir, 0) == null)
+        Io.Dir.cwd().realPathFileAlloc(ctx.io, ctx.workdir, allocator) catch null
+    else
+        null;
+    defer if (workdir_real) |p| allocator.free(p);
+
+    const blobs_real: ?[:0]u8 = if (ctx.session_dir.len > 0 and std.mem.indexOfScalar(u8, ctx.session_dir, 0) == null) blk: {
+        const blobs_dir = std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{std.mem.trimEnd(u8, ctx.session_dir, "/")}) catch break :blk null;
+        defer allocator.free(blobs_dir);
+        break :blk Io.Dir.cwd().realPathFileAlloc(ctx.io, blobs_dir, allocator) catch null;
+    } else null;
+    defer if (blobs_real) |p| allocator.free(p);
+
+    const in_blobs = blobs_real != null and isPathWithinDir(real_path, blobs_real.?);
+    const in_workdir = workdir_real != null and isPathWithinDir(real_path, workdir_real.?);
+    if (!in_blobs and !in_workdir) {
+        return .{ .unavailable = "image path is outside workdir and session blobs." };
     }
 
-    const bytes = readFileAllocAuto(allocator, ctx.io, full_path, 32 * 1024 * 1024) catch {
-        return .{ .unavailable = "could not read image file" };
+    var img = readRegularImageNonBlocking(allocator, ctx.io, real_path, 32 * 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or could not be opened.", .{raw_path}) catch "unreadable image" },
+        error.NotRegularFile => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or is not a regular file.", .{raw_path}) catch "not a regular file" },
+        error.ImageTooLarge => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' exceeds the maximum image size (32 MiB).", .{raw_path}) catch "image too large" },
+        error.UnsupportedImageFormat => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' is not a supported PNG, JPEG, GIF or WEBP image.", .{raw_path}) catch "unsupported image" },
+        error.OutOfMemory => return .{ .unavailable = "out of memory" },
+        else => return .{ .unavailable = "could not read image file" },
     };
-    const mime = core.transcript.imageMime(bytes) orelse {
-        return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' is not a supported PNG, JPEG, GIF or WEBP image.", .{raw_path}) catch "unsupported image" };
-    };
-    const enc_len = std.base64.standard.Encoder.calcSize(bytes.len);
+    defer img.deinit(allocator);
+
+    const enc_len = std.base64.standard.Encoder.calcSize(img.bytes.len);
     const b64 = allocator.alloc(u8, enc_len) catch return .{ .unavailable = "out of memory" };
-    _ = std.base64.standard.Encoder.encode(b64, bytes);
-    return .{ .ok = .{ .media_type = mime, .base64_data = b64 } };
+    _ = std.base64.standard.Encoder.encode(b64, img.bytes);
+    return .{ .ok = .{
+        .media_type = img.media_type,
+        .base64_data = b64,
+        .is_immutable_blob = in_blobs,
+    } };
+}
+
+// ---- Content-Addressed Immutable Attachment Blob Storage (`hz attach`) ----
+
+pub const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 4_000_000;
+
+pub const StoredBlob = struct {
+    blob_path: []u8,
+    sha256_hex: [64]u8,
+    media_type: []const u8,
+    bytes_len: usize,
+    width: ?u32,
+    height: ?u32,
+
+    pub fn deinit(self: *StoredBlob, allocator: Allocator) void {
+        allocator.free(self.blob_path);
+    }
+};
+
+/// Copies a local image into `{session_dir}/.state/blobs/{sha256}.{ext}` as a content-addressed
+/// immutable private (`0600`) blob, returning its metadata and parsed dimensions.
+pub fn storeAttachmentBlob(
+    allocator: Allocator,
+    io: Io,
+    session_dir: []const u8,
+    src_path: []const u8,
+    cwd: []const u8,
+    max_bytes: usize,
+) !StoredBlob {
+    if (src_path.len == 0 or
+        std.mem.indexOfScalar(u8, src_path, 0) != null or
+        std.mem.indexOfScalar(u8, cwd, 0) != null)
+    {
+        return error.InvalidPath;
+    }
+
+    const effective_max = if (max_bytes == 0) DEFAULT_MAX_ATTACHMENT_BYTES else max_bytes;
+
+    const full_src = if (std.fs.path.isAbsolute(src_path))
+        try allocator.dupe(u8, src_path)
+    else if (cwd.len > 0)
+        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), src_path })
+    else
+        try allocator.dupe(u8, src_path);
+    defer allocator.free(full_src);
+
+    var img = readRegularImageNonBlocking(allocator, io, full_src, effective_max) catch |err| switch (err) {
+        error.NotRegularFile => return error.InvalidImageFile,
+        else => return err,
+    };
+    defer img.deinit(allocator);
+    const data = img.bytes;
+    const media_type = img.media_type;
+    const ext: []const u8 = if (std.mem.eql(u8, media_type, "image/png"))
+        "png"
+    else if (std.mem.eql(u8, media_type, "image/jpeg"))
+        "jpg"
+    else if (std.mem.eql(u8, media_type, "image/gif"))
+        "gif"
+    else if (std.mem.eql(u8, media_type, "image/webp"))
+        "webp"
+    else
+        return error.UnsupportedImageFormat;
+
+    const sha256_hex = json_util.sha256Hex(data);
+    const clean_dir = std.mem.trimEnd(u8, session_dir, "/");
+    const blobs_dir = try std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{clean_dir});
+    defer allocator.free(blobs_dir);
+    try ensurePrivateDir(io, blobs_dir);
+
+    const blob_path = try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ blobs_dir, &sha256_hex, ext });
+    errdefer allocator.free(blob_path);
+
+    if (!fileExists(io, blob_path)) {
+        try writeFileAtomicOpts(allocator, io, blob_path, data, true, false);
+    }
+
+    const dims = core.transcript.imageDimsFromBytes(data);
+    return .{
+        .blob_path = blob_path,
+        .sha256_hex = sha256_hex,
+        .media_type = media_type,
+        .bytes_len = data.len,
+        .width = dims.w,
+        .height = dims.h,
+    };
+}
+
+pub fn enqueueAttachment(
+    allocator: Allocator,
+    io: Io,
+    session_dir: []const u8,
+    blob_path: []const u8,
+    orig_path: []const u8,
+    media_type: []const u8,
+) !void {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+
+    w.writeAll("{\"blob_path\":") catch return error.OutOfMemory;
+    json_util.writeJsonString(w, blob_path) catch return error.OutOfMemory;
+    w.writeAll(",\"orig_path\":") catch return error.OutOfMemory;
+    json_util.writeJsonString(w, orig_path) catch return error.OutOfMemory;
+    w.writeAll(",\"media_type\":") catch return error.OutOfMemory;
+    json_util.writeJsonString(w, media_type) catch return error.OutOfMemory;
+    w.writeAll("}\n") catch return error.OutOfMemory;
+
+    const line = try out.toOwnedSlice();
+    defer allocator.free(line);
+
+    const clean_dir = std.mem.trimEnd(u8, session_dir, "/");
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}/.state/attachments.lock", .{clean_dir});
+    defer allocator.free(lock_path);
+    var lk = try FileLock.acquire(io, lock_path);
+    defer lk.release();
+
+    const qpath = try std.fmt.allocPrint(allocator, "{s}/.state/attachments.jsonl", .{clean_dir});
+    defer allocator.free(qpath);
+    try appendFile(io, qpath, line);
+}
+
+pub const PendingAttachment = struct {
+    blob_path: []u8,
+    orig_path: []u8,
+    media_type: []u8,
+
+    pub fn deinit(self: *PendingAttachment, allocator: Allocator) void {
+        allocator.free(self.blob_path);
+        allocator.free(self.orig_path);
+        allocator.free(self.media_type);
+    }
+};
+
+pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []const u8) ![]PendingAttachment {
+    const clean_dir = std.mem.trimEnd(u8, session_dir, "/");
+    const qpath = try std.fmt.allocPrint(allocator, "{s}/.state/attachments.jsonl", .{clean_dir});
+    defer allocator.free(qpath);
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}/.state/attachments.lock", .{clean_dir});
+    defer allocator.free(lock_path);
+
+    // Avoid creating `.state/attachments.lock` when neither queue nor lock exists (preserves
+    // zero-file `.ephemeral` sessions while remaining race-free with `enqueueAttachment`, which
+    // creates and locks `attachments.lock` before appending to `attachments.jsonl`).
+    if (!fileExists(io, qpath) and !fileExists(io, lock_path)) {
+        return allocator.alloc(PendingAttachment, 0);
+    }
+
+    var lk = try FileLock.acquire(io, lock_path);
+    defer lk.release();
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const drain_path = try std.fmt.allocPrint(allocator, "{s}/.state/attachments.drain.{s}.jsonl", .{ clean_dir, &rand_hex });
+    defer allocator.free(drain_path);
+
+    renameAuto(io, qpath, drain_path) catch |err| switch (err) {
+        error.FileNotFound => return allocator.alloc(PendingAttachment, 0),
+        else => return err,
+    };
+    defer deleteFileAuto(io, drain_path);
+
+    const raw = readFileAllocAuto(allocator, io, drain_path, 4 * 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return allocator.alloc(PendingAttachment, 0),
+        else => return err,
+    };
+    defer allocator.free(raw);
+
+    const blobs_dir = try std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{clean_dir});
+    defer allocator.free(blobs_dir);
+    const blobs_real: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, blobs_dir, allocator) catch null;
+    defer if (blobs_real) |br| allocator.free(br);
+
+    var out: std.ArrayList(PendingAttachment) = .empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit(allocator);
+    }
+
+    const expected_blobs_root = blobs_real orelse return out.toOwnedSlice(allocator);
+
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        var parsed = json_util.parse(allocator, line) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+
+        const blob_path = json_util.getString(parsed.value, "blob_path") orelse continue;
+        if (blob_path.len == 0 or std.mem.indexOfScalar(u8, blob_path, 0) != null) continue;
+        const blob_real = Io.Dir.cwd().realPathFileAlloc(io, blob_path, allocator) catch continue;
+        defer allocator.free(blob_real);
+        if (!isPathStrictlyWithinDir(blob_real, expected_blobs_root)) continue;
+
+        const orig_path = json_util.getString(parsed.value, "orig_path") orelse "";
+        const media_type = json_util.getString(parsed.value, "media_type") orelse "";
+
+        const bp = try allocator.dupe(u8, blob_path);
+        errdefer allocator.free(bp);
+        const op = try allocator.dupe(u8, orig_path);
+        errdefer allocator.free(op);
+        const mt = try allocator.dupe(u8, media_type);
+        errdefer allocator.free(mt);
+
+        try out.append(allocator, .{
+            .blob_path = bp,
+            .orig_path = op,
+            .media_type = mt,
+        });
+    }
+
+    return out.toOwnedSlice(allocator);
 }
 
 test "store traceDir, atomic write, AGENTS.md-only discovery (ignoring CLAUDE.md), and session lock" {
@@ -1200,4 +1945,706 @@ test "store PersistMode, statFileSig, writeFileAtomicOpts(no fsync), and AppendH
     const trunc_raw = try readFileAllocAuto(gpa, io, log_path, 4096);
     defer gpa.free(trunc_raw);
     try std.testing.expectEqualStrings("{\"after_trunc\":true}\n", trunc_raw);
+}
+
+test "store pure-Zig gitRoot handles normal repo, worktree .git file, trailing slash, non-git dir, and UTF-8 safe skill slicing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const tmp_root = try std.fmt.allocPrint(gpa, "/tmp/hz-store-gitroot-{s}", .{&rh});
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    // 1. Normal git repo with `.git` directory
+    const normal_repo = try std.fmt.allocPrint(gpa, "{s}/normal_repo", .{tmp_root});
+    defer gpa.free(normal_repo);
+    const normal_git = try std.fmt.allocPrint(gpa, "{s}/.git", .{normal_repo});
+    defer gpa.free(normal_git);
+    const normal_sub = try std.fmt.allocPrint(gpa, "{s}/src/deep/", .{normal_repo});
+    defer gpa.free(normal_sub);
+    try ensureDir(io, normal_git);
+    try ensureDir(io, normal_sub);
+
+    const normal_repo_real = try Io.Dir.cwd().realPathFileAlloc(io, normal_repo, gpa);
+    defer gpa.free(normal_repo_real);
+    const found_normal = gitRoot(gpa, io, normal_sub) orelse return error.TestExpectedEqual;
+    defer gpa.free(found_normal);
+    try std.testing.expectEqualStrings(normal_repo_real, found_normal);
+
+    // 1b. Relative path ("." and relative path into normal_sub) & symlinked dir walk physical parents
+    const cwd_real = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd_real);
+    const gr_dot = gitRoot(gpa, io, ".");
+    defer if (gr_dot) |p| gpa.free(p);
+    const gr_cwd = gitRoot(gpa, io, cwd_real);
+    defer if (gr_cwd) |p| gpa.free(p);
+    if (gr_cwd) |expected| {
+        try std.testing.expect(gr_dot != null);
+        try std.testing.expectEqualStrings(expected, gr_dot.?);
+    } else {
+        try std.testing.expect(gr_dot == null);
+    }
+
+    const normal_sub_real = try Io.Dir.cwd().realPathFileAlloc(io, normal_sub, gpa);
+    defer gpa.free(normal_sub_real);
+    const rel_sub = try std.fs.path.relativeAlloc(gpa, cwd_real, null, cwd_real, normal_sub_real);
+    defer gpa.free(rel_sub);
+    try std.testing.expect(!std.fs.path.isAbsolute(rel_sub));
+    const found_rel = gitRoot(gpa, io, rel_sub) orelse return error.TestExpectedEqual;
+    defer gpa.free(found_rel);
+    try std.testing.expectEqualStrings(normal_repo_real, found_rel);
+
+    if (comptime isPosixFs()) {
+        const link_path = try std.fmt.allocPrint(gpa, "{s}/symlink_to_sub", .{tmp_root});
+        defer gpa.free(link_path);
+        try Io.Dir.symLinkAbsolute(io, normal_sub, link_path, .{ .is_directory = true });
+        const found_link = gitRoot(gpa, io, link_path) orelse return error.TestExpectedEqual;
+        defer gpa.free(found_link);
+        try std.testing.expectEqualStrings(normal_repo_real, found_link);
+    }
+
+    // 2. Git worktree / submodule with `.git` regular file
+    const wt_repo = try std.fmt.allocPrint(gpa, "{s}/wt_repo", .{tmp_root});
+    defer gpa.free(wt_repo);
+    const wt_git = try std.fmt.allocPrint(gpa, "{s}/.git", .{wt_repo});
+    defer gpa.free(wt_git);
+    const wt_sub = try std.fmt.allocPrint(gpa, "{s}/pkg/nested", .{wt_repo});
+    defer gpa.free(wt_sub);
+    try ensureDir(io, wt_sub);
+    try writeFileAtomicOpts(gpa, io, wt_git, "gitdir: /tmp/fake-bare/.git/worktrees/wt\n", false, false);
+
+    const wt_repo_real = try Io.Dir.cwd().realPathFileAlloc(io, wt_repo, gpa);
+    defer gpa.free(wt_repo_real);
+    const found_wt = gitRoot(gpa, io, wt_sub) orelse return error.TestExpectedEqual;
+    defer gpa.free(found_wt);
+    try std.testing.expectEqualStrings(wt_repo_real, found_wt);
+
+    // 3. Non-git directory returns null
+    const plain_dir = try std.fmt.allocPrint(gpa, "{s}/not_a_repo/sub", .{tmp_root});
+    defer gpa.free(plain_dir);
+    try ensureDir(io, plain_dir);
+    try std.testing.expect(gitRoot(gpa, io, plain_dir) == null);
+    try std.testing.expect(gitRoot(gpa, io, "") == null);
+
+    // 4. UTF-8 safe slicing in discoverSkills (multi-byte emoji crossing byte 500 never yields invalid UTF-8)
+    const home_dir = try std.fmt.allocPrint(gpa, "{s}/home", .{tmp_root});
+    defer gpa.free(home_dir);
+    const skill_path = try std.fmt.allocPrint(gpa, "{s}/skills/unicode-skill/SKILL.md", .{home_dir});
+    defer gpa.free(skill_path);
+    var desc_buf: std.ArrayList(u8) = .empty;
+    defer desc_buf.deinit(gpa);
+    try desc_buf.appendSlice(gpa, "---\nname: unicode-skill\ndescription: ");
+    try desc_buf.appendNTimes(gpa, 'a', 498);
+    try desc_buf.appendSlice(gpa, "🚀tail\n---\nbody\n");
+    try writeFileAtomicOpts(gpa, io, skill_path, desc_buf.items, false, false);
+
+    const skills = try discoverSkills(gpa, io, home_dir, plain_dir, null, false);
+    defer {
+        for (skills) |*s| s.deinit(gpa);
+        gpa.free(skills);
+    }
+    try std.testing.expectEqual(@as(usize, 1), skills.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(skills[0].description));
+    try std.testing.expectEqual(@as(usize, 498), skills[0].description.len);
+}
+
+test "store content-addressed attachment blobs, dedup, immutability, and pending queue drain" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const tmp_root = try std.fmt.allocPrint(gpa, "/tmp/hz-store-blobs-{s}", .{&rh});
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    const session_dir = try std.fmt.allocPrint(gpa, "{s}/sess", .{tmp_root});
+    defer gpa.free(session_dir);
+    const work_dir = try std.fmt.allocPrint(gpa, "{s}/work", .{tmp_root});
+    defer gpa.free(work_dir);
+    try ensureDir(io, session_dir);
+    try ensureDir(io, work_dir);
+
+    // Minimal PNG header (32x16)
+    const png_bytes = [_]u8{
+        0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+        0x00, 0x00, 0x00, 0x0D, // IHDR length
+        'I', 'H', 'D', 'R', // IHDR type
+        0x00, 0x00, 0x00, 0x20, // width = 32
+        0x00, 0x00, 0x00, 0x10, // height = 16
+        0x08, 0x02, 0x00, 0x00, 0x00, // bit depth/color/etc.
+    };
+
+    const img1 = try std.fmt.allocPrint(gpa, "{s}/shot.png", .{work_dir});
+    defer gpa.free(img1);
+    const img2 = try std.fmt.allocPrint(gpa, "{s}/duplicate.png", .{work_dir});
+    defer gpa.free(img2);
+    const txt_file = try std.fmt.allocPrint(gpa, "{s}/note.txt", .{work_dir});
+    defer gpa.free(txt_file);
+
+    try writeFileAtomicOpts(gpa, io, img1, &png_bytes, false, false);
+    try writeFileAtomicOpts(gpa, io, img2, &png_bytes, false, false);
+    try writeFileAtomicOpts(gpa, io, txt_file, "not an image\n", false, false);
+
+    // 1. Store via relative path resolved against cwd
+    var blob1 = try storeAttachmentBlob(gpa, io, session_dir, "shot.png", work_dir, 4_000_000);
+    defer blob1.deinit(gpa);
+    try std.testing.expectEqualStrings("image/png", blob1.media_type);
+    try std.testing.expectEqual(@as(usize, png_bytes.len), blob1.bytes_len);
+    try std.testing.expectEqual(@as(?u32, 32), blob1.width);
+    try std.testing.expectEqual(@as(?u32, 16), blob1.height);
+    try std.testing.expect(std.mem.endsWith(u8, blob1.blob_path, ".png"));
+    try std.testing.expect(std.mem.indexOf(u8, blob1.blob_path, &blob1.sha256_hex) != null);
+
+    // 2. Content-addressed dedup: storing identical bytes from another path produces same blob_path & hash
+    var blob2 = try storeAttachmentBlob(gpa, io, session_dir, img2, work_dir, 4_000_000);
+    defer blob2.deinit(gpa);
+    try std.testing.expectEqualStrings(blob1.blob_path, blob2.blob_path);
+    try std.testing.expectEqualStrings(&blob1.sha256_hex, &blob2.sha256_hex);
+
+    // 3. Immutability: modifying img1 and deleting img2 leaves stored blob untouched
+    try writeFileAtomicOpts(gpa, io, img1, "mutated content", false, false);
+    deleteFileAuto(io, img2);
+    const persisted = try readFileAllocAuto(gpa, io, blob1.blob_path, 4096);
+    defer gpa.free(persisted);
+    try std.testing.expectEqualSlices(u8, &png_bytes, persisted);
+
+    // 4. Error handling: size limit, unsupported format, NUL byte
+    try std.testing.expectError(error.ImageTooLarge, storeAttachmentBlob(gpa, io, session_dir, blob1.blob_path, work_dir, 10));
+    try std.testing.expectError(error.UnsupportedImageFormat, storeAttachmentBlob(gpa, io, session_dir, "note.txt", work_dir, 4_000_000));
+    try std.testing.expectError(error.InvalidPath, storeAttachmentBlob(gpa, io, session_dir, "bad\x00.png", work_dir, 4_000_000));
+
+    // 5. Enqueue & drain pending attachments (drains once, second drain returns empty slice)
+    const empty_before = try drainPendingAttachments(gpa, io, session_dir);
+    defer gpa.free(empty_before);
+    try std.testing.expectEqual(@as(usize, 0), empty_before.len);
+
+    try enqueueAttachment(gpa, io, session_dir, blob1.blob_path, "shot.png", blob1.media_type);
+    try enqueueAttachment(gpa, io, session_dir, blob2.blob_path, "dir/\"quoted\".png", blob2.media_type);
+
+    const drained = try drainPendingAttachments(gpa, io, session_dir);
+    defer {
+        for (drained) |*item| item.deinit(gpa);
+        gpa.free(drained);
+    }
+    try std.testing.expectEqual(@as(usize, 2), drained.len);
+    try std.testing.expectEqualStrings(blob1.blob_path, drained[0].blob_path);
+    try std.testing.expectEqualStrings("shot.png", drained[0].orig_path);
+    try std.testing.expectEqualStrings("image/png", drained[0].media_type);
+    try std.testing.expectEqualStrings("dir/\"quoted\".png", drained[1].orig_path);
+
+    const drained_again = try drainPendingAttachments(gpa, io, session_dir);
+    defer gpa.free(drained_again);
+    try std.testing.expectEqual(@as(usize, 0), drained_again.len);
+}
+
+test "loadImageBlob confines paths, flags immutable blobs, drops forged drain entries, and rejects FIFOs non-blockingly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const tmp_root = try std.fmt.allocPrint(gpa, "/tmp/hz-store-imgsec-{s}", .{&rh});
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    const session_dir = try std.fmt.allocPrint(gpa, "{s}/sess", .{tmp_root});
+    defer gpa.free(session_dir);
+    const work_dir = try std.fmt.allocPrint(gpa, "{s}/work", .{tmp_root});
+    defer gpa.free(work_dir);
+    const outside_dir = try std.fmt.allocPrint(gpa, "{s}/outside", .{tmp_root});
+    defer gpa.free(outside_dir);
+    try ensureDir(io, session_dir);
+    try ensureDir(io, work_dir);
+    try ensureDir(io, outside_dir);
+
+    const png_bytes = [_]u8{
+        0x89, 'P',  'N',  'G',  0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I',  'H',  'D',  'R',
+        0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08,
+        0x08, 0x02, 0x00, 0x00, 0x00,
+    };
+
+    const work_img = try std.fmt.allocPrint(gpa, "{s}/ok.png", .{work_dir});
+    defer gpa.free(work_img);
+    const outside_img = try std.fmt.allocPrint(gpa, "{s}/secret.png", .{outside_dir});
+    defer gpa.free(outside_img);
+    const work_txt = try std.fmt.allocPrint(gpa, "{s}/plain.txt", .{work_dir});
+    defer gpa.free(work_txt);
+
+    try writeFileAtomicOpts(gpa, io, work_img, &png_bytes, false, false);
+    try writeFileAtomicOpts(gpa, io, outside_img, &png_bytes, false, false);
+    try writeFileAtomicOpts(gpa, io, work_txt, "definitely not an image file", false, false);
+
+    var stored = try storeAttachmentBlob(gpa, io, session_dir, "ok.png", work_dir, DEFAULT_MAX_ATTACHMENT_BYTES);
+    defer stored.deinit(gpa);
+
+    var ctx = ImageLoaderCtx{
+        .io = io,
+        .workdir = work_dir,
+        .session_dir = session_dir,
+    };
+
+    // 1. Valid image in workdir -> ok with is_immutable_blob == false
+    {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const res = loadImageBlob(@ptrCast(&ctx), arena.allocator(), "ok.png");
+        switch (res) {
+            .ok => |img| {
+                try std.testing.expectEqualStrings("image/png", img.media_type);
+                try std.testing.expect(!img.is_immutable_blob);
+            },
+            .unavailable => return error.TestExpectedEqual,
+        }
+    }
+
+    // 2. Valid blob in {session_dir}/.state/blobs -> ok with is_immutable_blob == true
+    {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const res = loadImageBlob(@ptrCast(&ctx), arena.allocator(), stored.blob_path);
+        switch (res) {
+            .ok => |img| {
+                try std.testing.expectEqualStrings("image/png", img.media_type);
+                try std.testing.expect(img.is_immutable_blob);
+            },
+            .unavailable => return error.TestExpectedEqual,
+        }
+    }
+
+    // 3. Outside path and traversal escape -> unavailable
+    {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const res_out = loadImageBlob(@ptrCast(&ctx), arena.allocator(), outside_img);
+        try std.testing.expect(res_out == .unavailable);
+        try std.testing.expect(std.mem.indexOf(u8, res_out.unavailable, "outside workdir") != null);
+
+        const res_trav = loadImageBlob(@ptrCast(&ctx), arena.allocator(), "../outside/secret.png");
+        try std.testing.expect(res_trav == .unavailable);
+        try std.testing.expect(std.mem.indexOf(u8, res_trav.unavailable, "outside workdir") != null);
+
+        const res_txt = loadImageBlob(@ptrCast(&ctx), arena.allocator(), "plain.txt");
+        try std.testing.expect(res_txt == .unavailable);
+    }
+
+    // 4. Symlink inside workdir escaping outside -> unavailable; FIFO inside workdir -> non-blocking rejection
+    if (comptime isPosixFs()) {
+        const esc_link = try std.fmt.allocPrint(gpa, "{s}/escape.png", .{work_dir});
+        defer gpa.free(esc_link);
+        try Io.Dir.symLinkAbsolute(io, outside_img, esc_link, .{});
+        {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const res_sym = loadImageBlob(@ptrCast(&ctx), arena.allocator(), "escape.png");
+            try std.testing.expect(res_sym == .unavailable);
+            try std.testing.expect(std.mem.indexOf(u8, res_sym.unavailable, "outside workdir") != null);
+        }
+
+        const fifo_path = try std.fmt.allocPrint(gpa, "{s}/trap.fifo", .{work_dir});
+        defer gpa.free(fifo_path);
+        var mk_child = try std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", "mkfifo \"$1\"", "--", fifo_path },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const mk_term = try mk_child.wait(io);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, mk_term);
+
+        try std.testing.expectError(
+            error.InvalidImageFile,
+            storeAttachmentBlob(gpa, io, session_dir, fifo_path, work_dir, DEFAULT_MAX_ATTACHMENT_BYTES),
+        );
+        {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const res_fifo = loadImageBlob(@ptrCast(&ctx), arena.allocator(), "trap.fifo");
+            try std.testing.expect(res_fifo == .unavailable);
+        }
+    }
+
+    // 5. drainPendingAttachments drops forged entries outside {session_dir}/.state/blobs
+    try enqueueAttachment(gpa, io, session_dir, outside_img, "forged.png", "image/png");
+    try enqueueAttachment(gpa, io, session_dir, stored.blob_path, "legit.png", "image/png");
+    const drained = try drainPendingAttachments(gpa, io, session_dir);
+    defer {
+        for (drained) |*item| item.deinit(gpa);
+        gpa.free(drained);
+    }
+    try std.testing.expectEqual(@as(usize, 1), drained.len);
+    try std.testing.expectEqualStrings(stored.blob_path, drained[0].blob_path);
+    try std.testing.expectEqualStrings("legit.png", drained[0].orig_path);
+}
+
+test "forkSession copies .state/blobs with 0700/0600 modes, rewrites transcript.json paths, and passes loadImageBlob" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const tmp_root = try std.fmt.allocPrint(gpa, "/tmp/hz-store-fork-blobs-{s}", .{&rh});
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    const home_dir = try std.fmt.allocPrint(gpa, "{s}/home", .{tmp_root});
+    defer gpa.free(home_dir);
+    const work_dir = try std.fmt.allocPrint(gpa, "{s}/work", .{tmp_root});
+    defer gpa.free(work_dir);
+    const empty_work_dir = try std.fmt.allocPrint(gpa, "{s}/empty_work", .{tmp_root});
+    defer gpa.free(empty_work_dir);
+    try ensureDir(io, home_dir);
+    try ensureDir(io, work_dir);
+    try ensureDir(io, empty_work_dir);
+
+    const src_session = try createSessionDir(gpa, io, home_dir, work_dir, false, "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.2-sol\"}\n");
+    defer gpa.free(src_session);
+
+    const png_bytes = [_]u8{
+        0x89, 'P',  'N',  'G',  0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I',  'H',  'D',  'R',
+        0x00, 0x00, 0x00, 0x10, // width = 16
+        0x00, 0x00, 0x00, 0x0C, // height = 12
+        0x08, 0x02, 0x00, 0x00,
+        0x00,
+    };
+    const orig_img = try std.fmt.allocPrint(gpa, "{s}/chart.png", .{work_dir});
+    defer gpa.free(orig_img);
+    try writeFileAtomicOpts(gpa, io, orig_img, &png_bytes, false, false);
+
+    var stored = try storeAttachmentBlob(gpa, io, src_session, "chart.png", work_dir, DEFAULT_MAX_ATTACHMENT_BYTES);
+    defer stored.deinit(gpa);
+
+    // Resolve physical realpath (e.g. `/private/tmp/...` on macOS) to verify BOTH logical and
+    // realpath blob prefixes inside `transcript.json` are rewritten cleanly.
+    const stored_real = try Io.Dir.cwd().realPathFileAlloc(io, stored.blob_path, gpa);
+    defer gpa.free(stored_real);
+
+    const transcript_content = try std.fmt.allocPrint(
+        gpa,
+        "[{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"path\":\"{s}\"}},{{\"type\":\"image\",\"path\":\"{s}\"}}]}}]\n",
+        .{ stored.blob_path, stored_real },
+    );
+    defer gpa.free(transcript_content);
+
+    const src_tx_path = try std.fmt.allocPrint(gpa, "{s}/transcript.json", .{src_session});
+    defer gpa.free(src_tx_path);
+    try writeFileAtomicOpts(gpa, io, src_tx_path, transcript_content, false, false);
+
+    const src_last_good = try std.fmt.allocPrint(gpa, "{s}/.state/transcript.last_good.json", .{src_session});
+    defer gpa.free(src_last_good);
+    try writeFileAtomicOpts(gpa, io, src_last_good, transcript_content, false, false);
+
+    const forked_session = try forkSession(gpa, io, home_dir, src_session);
+    defer gpa.free(forked_session);
+
+    const blob_name = std.fs.path.basename(stored.blob_path);
+    const forked_blobs_dir = try std.fmt.allocPrint(gpa, "{s}/.state/blobs", .{forked_session});
+    defer gpa.free(forked_blobs_dir);
+    const forked_blob_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ forked_blobs_dir, blob_name });
+    defer gpa.free(forked_blob_path);
+
+    // 1. Blob file copied with identical bytes and 0700 dir / 0600 file modes on POSIX.
+    const copied_bytes = try readFileAllocAuto(gpa, io, forked_blob_path, 4096);
+    defer gpa.free(copied_bytes);
+    try std.testing.expectEqualSlices(u8, &png_bytes, copied_bytes);
+
+    if (comptime isPosixFs()) {
+        const dir_st = try Io.Dir.cwd().statFile(io, forked_blobs_dir, .{});
+        try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(dir_st.permissions.toMode() & 0o777)));
+        const file_st = try Io.Dir.cwd().statFile(io, forked_blob_path, .{});
+        try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(file_st.permissions.toMode() & 0o777)));
+    }
+
+    // 2. Both transcript.json and .state/transcript.last_good.json have paths rewritten to forked_blobs_dir.
+    const forked_tx_path = try std.fmt.allocPrint(gpa, "{s}/transcript.json", .{forked_session});
+    defer gpa.free(forked_tx_path);
+    const forked_tx_raw = try readFileAllocAuto(gpa, io, forked_tx_path, 64 * 1024);
+    defer gpa.free(forked_tx_raw);
+
+    var parsed = try json_util.parse(gpa, forked_tx_raw);
+    defer parsed.deinit();
+    const content_arr = parsed.value.array.items[0].object.get("content").?.array.items;
+    const rewritten_path_0 = json_util.getString(content_arr[0], "path").?;
+    const rewritten_path_1 = json_util.getString(content_arr[1], "path").?;
+    try std.testing.expectEqualStrings(forked_blob_path, rewritten_path_0);
+    try std.testing.expectEqualStrings(forked_blob_path, rewritten_path_1);
+
+    const forked_lg_path = try std.fmt.allocPrint(gpa, "{s}/.state/transcript.last_good.json", .{forked_session});
+    defer gpa.free(forked_lg_path);
+    const forked_lg_raw = try readFileAllocAuto(gpa, io, forked_lg_path, 64 * 1024);
+    defer gpa.free(forked_lg_raw);
+    try std.testing.expect(std.mem.indexOf(u8, forked_lg_raw, forked_blob_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, forked_lg_raw, stored.blob_path) == null);
+
+    // 3. loadImageBlob in the forked session succeeds on the rewritten path (strictly via blobs confinement)
+    //    and rejects the old source session's blob path.
+    var fork_ctx = ImageLoaderCtx{
+        .io = io,
+        .workdir = empty_work_dir,
+        .session_dir = forked_session,
+    };
+    {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const ok_res = loadImageBlob(@ptrCast(&fork_ctx), arena.allocator(), rewritten_path_0);
+        switch (ok_res) {
+            .ok => |img| {
+                try std.testing.expectEqualStrings("image/png", img.media_type);
+                try std.testing.expect(img.is_immutable_blob);
+            },
+            .unavailable => return error.TestExpectedEqual,
+        }
+
+        const old_res = loadImageBlob(@ptrCast(&fork_ctx), arena.allocator(), stored.blob_path);
+        try std.testing.expect(old_res == .unavailable);
+    }
+}
+
+test "storeAttachmentBlob parses WebP (VP8X, VP8L, VP8) dimensions via core.transcript.imageDimsFromBytes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const tmp_root = try std.fmt.allocPrint(gpa, "/tmp/hz-store-webp-{s}", .{&rh});
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+    const sess_dir = try std.fmt.allocPrint(gpa, "{s}/sess", .{tmp_root});
+    defer gpa.free(sess_dir);
+    try ensureDir(io, sess_dir);
+
+    // 1. VP8X WebP (640x480 -> w-1 = 639 = 0x00027F, h-1 = 479 = 0x0001DF)
+    const vp8x_bytes = [_]u8{
+        'R',  'I',  'F',  'F',
+        0x16, 0x00, 0x00, 0x00,
+        'W',  'E',  'B',  'P',
+        'V',  'P',  '8',  'X',
+        0x0A, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x7F, 0x02, 0x00, // width - 1 = 639
+        0xDF, 0x01, 0x00, // height - 1 = 479
+    };
+    const vp8x_path = try std.fmt.allocPrint(gpa, "{s}/ext.webp", .{tmp_root});
+    defer gpa.free(vp8x_path);
+    try writeFileAtomicOpts(gpa, io, vp8x_path, &vp8x_bytes, false, false);
+
+    var b_vp8x = try storeAttachmentBlob(gpa, io, sess_dir, vp8x_path, tmp_root, DEFAULT_MAX_ATTACHMENT_BYTES);
+    defer b_vp8x.deinit(gpa);
+    try std.testing.expectEqualStrings("image/webp", b_vp8x.media_type);
+    try std.testing.expect(std.mem.endsWith(u8, b_vp8x.blob_path, ".webp"));
+    try std.testing.expectEqual(@as(?u32, 640), b_vp8x.width);
+    try std.testing.expectEqual(@as(?u32, 480), b_vp8x.height);
+
+    // 2. VP8L lossless WebP (120x80 -> bits = (119) | (79 << 14))
+    const vp8l_bits: u32 = (120 - 1) | ((80 - 1) << 14);
+    var vp8l_bytes = [_]u8{
+        'R',  'I',  'F',  'F',
+        0x11, 0x00, 0x00, 0x00,
+        'W',  'E',  'B',  'P',
+        'V',  'P',  '8',  'L',
+        0x05, 0x00, 0x00, 0x00,
+        0x2F, 0x00, 0x00, 0x00,
+        0x00,
+    };
+    std.mem.writeInt(u32, vp8l_bytes[21..25], vp8l_bits, .little);
+    const vp8l_path = try std.fmt.allocPrint(gpa, "{s}/lossless.webp", .{tmp_root});
+    defer gpa.free(vp8l_path);
+    try writeFileAtomicOpts(gpa, io, vp8l_path, &vp8l_bytes, false, false);
+
+    var b_vp8l = try storeAttachmentBlob(gpa, io, sess_dir, vp8l_path, tmp_root, DEFAULT_MAX_ATTACHMENT_BYTES);
+    defer b_vp8l.deinit(gpa);
+    try std.testing.expectEqualStrings("image/webp", b_vp8l.media_type);
+    try std.testing.expectEqual(@as(?u32, 120), b_vp8l.width);
+    try std.testing.expectEqual(@as(?u32, 80), b_vp8l.height);
+
+    // 3. VP8 lossy WebP (320x240)
+    const vp8_bytes = [_]u8{
+        'R',  'I',  'F',  'F',
+        0x16, 0x00, 0x00, 0x00,
+        'W',  'E',  'B',  'P',
+        'V',  'P',  '8',  ' ',
+        0x0A, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, // frame tag
+        0x9D, 0x01, 0x2A, // VP8 start code
+        0x40, 0x01, // width = 320
+        0xF0, 0x00, // height = 240
+    };
+    const vp8_path = try std.fmt.allocPrint(gpa, "{s}/lossy.webp", .{tmp_root});
+    defer gpa.free(vp8_path);
+    try writeFileAtomicOpts(gpa, io, vp8_path, &vp8_bytes, false, false);
+
+    var b_vp8 = try storeAttachmentBlob(gpa, io, sess_dir, vp8_path, tmp_root, DEFAULT_MAX_ATTACHMENT_BYTES);
+    defer b_vp8.deinit(gpa);
+    try std.testing.expectEqualStrings("image/webp", b_vp8.media_type);
+    try std.testing.expectEqual(@as(?u32, 320), b_vp8.width);
+    try std.testing.expectEqual(@as(?u32, 240), b_vp8.height);
+}
+
+test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findServicePreset" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Service presets cover openai, anthropic, openrouter, gemini (+ google alias), cerebras
+    try std.testing.expectEqualStrings("gpt-6.2-sol", findServicePreset("openai").?.default_model);
+    try std.testing.expectEqualStrings("claude-opus-5-5", findServicePreset("ANTHROPIC").?.default_model);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5.5", findServicePreset("openrouter").?.default_model);
+    try std.testing.expectEqualStrings("gemini-4-neon", findServicePreset("gemini").?.default_model);
+    try std.testing.expectEqualStrings("gemini-4-neon", findServicePreset("Google").?.default_model);
+    try std.testing.expectEqualStrings("GEMINI_API_KEY", findServicePreset("google").?.api_key_env);
+    try std.testing.expectEqualStrings("qwen-3.8-27b", findServicePreset("cerebras").?.default_model);
+    try std.testing.expect(findServicePreset("unknown") == null);
+
+    // 2. parseShellModeFromConfigJson defaults to .fast and parses login/persistent/fast
+    try std.testing.expectEqual(prompt_mod.ShellMode.fast, parseShellModeFromConfigJson(gpa, "{}"));
+    try std.testing.expectEqual(prompt_mod.ShellMode.login, parseShellModeFromConfigJson(gpa, "{\"shell_mode\":\"login\"}"));
+    try std.testing.expectEqual(prompt_mod.ShellMode.persistent, parseShellModeFromConfigJson(gpa, "{\"shell_mode\":\"persistent\"}"));
+
+    // 3. buildContextBlockForSession loads mcp_servers + fallback shell_mode from <home>/config.json
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const tmp_root = try std.fmt.allocPrint(gpa, "/tmp/hz-store-ctx-{s}", .{&rh});
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+    const home_dir = try std.fmt.allocPrint(gpa, "{s}/home", .{tmp_root});
+    defer gpa.free(home_dir);
+    const proj_dir = try std.fmt.allocPrint(gpa, "{s}/proj", .{tmp_root});
+    defer gpa.free(proj_dir);
+    try ensureDir(io, home_dir);
+    try ensureDir(io, proj_dir);
+
+    const cfg_path = try settingsPath(gpa, home_dir);
+    defer gpa.free(cfg_path);
+    try writeFileAtomicOpts(
+        gpa,
+        io,
+        cfg_path,
+        "{\"shell_mode\":\"login\",\"mcp_servers\":{\"docs\":{\"url\":\"http://localhost:8080\"},\"ignored\":\"not-an-obj\"}}\n",
+        false,
+        false,
+    );
+
+    const proj_agents = try std.fmt.allocPrint(gpa, "{s}/AGENTS.md", .{proj_dir});
+    defer gpa.free(proj_agents);
+    try writeFileAtomicOpts(gpa, io, proj_agents, "Project rule XYZ\n", false, false);
+
+    // Fallback to global config.json shell_mode (`login`) + MCP servers + project AGENTS.md
+    const ctx1 = try buildContextBlockForSession(gpa, io, .{
+        .home = home_dir,
+        .cwd = proj_dir,
+        .include_project = true,
+    });
+    defer gpa.free(ctx1);
+    try std.testing.expect(std.mem.indexOf(u8, ctx1, "bash -lc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx1, "docs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx1, "ignored") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx1, "Project rule XYZ") != null);
+
+    // Session config_json shell_mode overrides global config.json; include_project=false omits project AGENTS.md
+    const ctx2 = try buildContextBlockForSession(gpa, io, .{
+        .home = home_dir,
+        .cwd = proj_dir,
+        .config_json = "{\"shell_mode\":\"persistent\"}\n",
+        .include_project = false,
+    });
+    defer gpa.free(ctx2);
+    try std.testing.expect(std.mem.indexOf(u8, ctx2, "persistent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx2, "Project rule XYZ") == null);
+
+    // Explicit shell_mode overrides both config_json and global config.json
+    const ctx3 = try buildContextBlockForSession(gpa, io, .{
+        .home = home_dir,
+        .cwd = proj_dir,
+        .shell_mode = .fast,
+        .config_json = "{\"shell_mode\":\"login\"}\n",
+        .include_project = false,
+    });
+    defer gpa.free(ctx3);
+    try std.testing.expect(std.mem.indexOf(u8, ctx3, "bash --norc --noprofile -c") != null);
+}
+
+test "forkSession rejects symlinks and non-image files inside .state/blobs" {
+    if (comptime !isPosixFs()) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [4]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const root = try std.fmt.allocPrint(gpa, "/tmp/hz-fork-symlink-{s}", .{&hex});
+    defer {
+        deleteTreeAuto(io, root);
+        gpa.free(root);
+    }
+    const home = try std.fmt.allocPrint(gpa, "{s}/home", .{root});
+    defer gpa.free(home);
+    const work = try std.fmt.allocPrint(gpa, "{s}/work", .{root});
+    defer gpa.free(work);
+    const secret_path = try std.fmt.allocPrint(gpa, "{s}/secret.png", .{root});
+    defer gpa.free(secret_path);
+    try ensureDir(io, work);
+
+    // Valid minimal 1x1 PNG bytes written outside workdir (must NEVER be copied via symlink).
+    const png_bytes = [_]u8{
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE,
+    };
+    try writeFileAtomicOpts(gpa, io, secret_path, &png_bytes, false, false);
+
+    const src_sdir = try createSessionDir(gpa, io, home, work, false, "{}");
+    defer gpa.free(src_sdir);
+
+    const src_blobs = try std.fmt.allocPrint(gpa, "{s}/.state/blobs", .{src_sdir});
+    defer gpa.free(src_blobs);
+    try ensurePrivateDir(io, src_blobs);
+
+    const valid_blob = try std.fmt.allocPrint(gpa, "{s}/valid.png", .{src_blobs});
+    defer gpa.free(valid_blob);
+    try writeFileAtomicOpts(gpa, io, valid_blob, &png_bytes, true, false);
+
+    const non_img_blob = try std.fmt.allocPrint(gpa, "{s}/notes.txt", .{src_blobs});
+    defer gpa.free(non_img_blob);
+    try writeFileAtomicOpts(gpa, io, non_img_blob, "not an image\n", true, false);
+
+    const sym_blob = try std.fmt.allocPrint(gpa, "{s}/escape.png", .{src_blobs});
+    defer gpa.free(sym_blob);
+    try Io.Dir.cwd().symLink(io, secret_path, sym_blob, .{});
+
+    const dst_sdir = try forkSession(gpa, io, home, src_sdir);
+    defer gpa.free(dst_sdir);
+
+    const dst_valid = try std.fmt.allocPrint(gpa, "{s}/.state/blobs/valid.png", .{dst_sdir});
+    defer gpa.free(dst_valid);
+    const dst_non_img = try std.fmt.allocPrint(gpa, "{s}/.state/blobs/notes.txt", .{dst_sdir});
+    defer gpa.free(dst_non_img);
+    const dst_sym = try std.fmt.allocPrint(gpa, "{s}/.state/blobs/escape.png", .{dst_sdir});
+    defer gpa.free(dst_sym);
+
+    try std.testing.expect(fileExists(io, dst_valid));
+    try std.testing.expect(!fileExists(io, dst_non_img));
+    try std.testing.expect(!fileExists(io, dst_sym));
 }

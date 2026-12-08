@@ -93,7 +93,7 @@ int main(void) {
     /* Version & allocator sanity */
     size_t vlen = hz_version_len();
     const char* vptr = hz_version_ptr();
-    CHECK(vlen > 0 && vptr != NULL, "version must be non-empty");
+    CHECK(vlen == 5 && vptr != NULL && memcmp(vptr, "0.0.1", 5) == 0, "version must be 0.0.1");
     void* mem = hz_alloc(64);
     CHECK(mem != NULL, "hz_alloc(64) must succeed");
     memset(mem, 0x42, 64);
@@ -111,6 +111,8 @@ int main(void) {
     CHECK(hz_take_ws_frame(NULL, NULL, 0) == -1, "hz_take_ws_frame(NULL) == -1");
     CHECK(hz_feed_auth_refreshed(NULL, NULL, 0, NULL, 0) == -1, "hz_feed_auth_refreshed(NULL) == -1");
     CHECK(hz_feed_auth_error(NULL, NULL, 0) == -1, "hz_feed_auth_error(NULL) == -1");
+    CHECK(hz_drain_events(NULL, NULL, 0) == -1, "hz_drain_events(NULL) == -1");
+    CHECK(hz_drain_journal(NULL, NULL, 0) == -1, "hz_drain_journal(NULL) == -1");
 
     /* Session 1: complete multi-turn flow with overrides, note, tool call, transcript & meta */
     const char* cfg1 =
@@ -163,7 +165,7 @@ int main(void) {
                     "{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6.1-sol\","
                     "\"output\":[{\"type\":\"function_call\",\"id\":\"fc1\","
                     "\"call_id\":\"call_c_1\",\"name\":\"bash\","
-                    "\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\",\\\"description\\\":\\\"greet\\\"}\"}],"
+                    "\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}],"
                     "\"usage\":{\"input_tokens\":120,\"output_tokens\":18}}";
                 CHECK(hz_feed_http_response(s1, 200, NULL, 0, resp1, strlen(resp1)) == 0,
                       "hz_feed_http_response(1) failed");
@@ -322,10 +324,103 @@ int main(void) {
     }
     CHECK(saw_comp_req == 1, "s4 did not emit compaction http_request");
 
-    /* Emit JSON payload so Python harness also parses transcript & meta */
-    printf("{\"version\":\"%.*s\",\"transcript\":%s,\"meta1\":%s,\"meta2\":%s}\n",
-           (int)vlen, vptr, tr1, meta1, meta2);
+    /* Session 5: streaming SSE (`hz_feed_sse_chunk` + `hz_feed_sse_eof`), `hz_drain_events`, and `hz_drain_journal` */
+    const char* cfg5 =
+        "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.2-sol\","
+        "\"stream\":true,\"ws_mode\":\"off\",\"now_ms\":1000}";
+    hz_session_t* s5 = hz_create(cfg5, strlen(cfg5));
+    CHECK(s5 != NULL, "hz_create(cfg5) failed");
+    CHECK(hz_drain_events(s5, NULL, 0) == 0, "s5 initial hz_drain_events must be 0");
+    CHECK(hz_drain_journal(s5, NULL, 0) == 0, "s5 initial hz_drain_journal must be 0");
+    CHECK(hz_submit(s5, "stream hello", 12) == 0, "hz_submit(s5) failed");
 
+    char* s5_delta_events = NULL;
+    int s5_done = 0;
+    for (int i = 0; i < 25; ++i) {
+        char* act = step_alloc(s5, NULL);
+        CHECK(act != NULL, "s5 step_alloc failed");
+        if (strstr(act, "\"action\":\"check_transcript_edit\"") != NULL) {
+            CHECK(hz_feed_transcript_unchanged(s5) == 0, "s5 unchanged failed");
+        } else if (strstr(act, "\"action\":\"http_request\"") != NULL) {
+            /* Drain pre-SSE events (model_call) first */
+            int32_t pre_probe = hz_drain_events(s5, NULL, 0);
+            CHECK(pre_probe < 0, "s5 expected pre-SSE model_call event");
+            size_t pre_need = (size_t)(-pre_probe);
+            char* pre_buf = (char*)malloc(pre_need + 1);
+            CHECK(pre_buf != NULL, "s5 pre_buf alloc failed");
+            CHECK(hz_drain_events(s5, pre_buf, pre_need) == (int32_t)pre_need, "s5 pre_buf drain failed");
+            pre_buf[pre_need] = '\0';
+            CHECK(strstr(pre_buf, "\"kind\":\"model_call\"") != NULL, "s5 missing model_call event");
+            free(pre_buf);
+            CHECK(hz_drain_events(s5, NULL, 0) == 0, "s5 events queue should be empty after pre-SSE drain");
+
+            /* Feed incremental SSE deltas and immediately drain events via (NULL, 0) size probe */
+            const char* sse_deltas =
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n"
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo!\"}\n\n";
+            CHECK(hz_feed_sse_chunk(s5, sse_deltas, strlen(sse_deltas)) == 0, "s5 feed sse_deltas failed");
+
+            int32_t ev_probe = hz_drain_events(s5, NULL, 0);
+            CHECK(ev_probe < 0, "s5 expected negative size probe from hz_drain_events(NULL, 0)");
+            char tiny[4];
+            CHECK(hz_drain_events(s5, tiny, sizeof(tiny)) == ev_probe,
+                  "s5 undersized hz_drain_events must return exact same -required_len");
+            size_t ev_need = (size_t)(-ev_probe);
+            s5_delta_events = (char*)malloc(ev_need + 1);
+            CHECK(s5_delta_events != NULL, "s5_delta_events alloc failed");
+            CHECK(hz_drain_events(s5, s5_delta_events, ev_need) == (int32_t)ev_need, "s5 drain events failed");
+            s5_delta_events[ev_need] = '\0';
+            CHECK(s5_delta_events[0] == '[', "s5 events payload must be a JSON array");
+            CHECK(strstr(s5_delta_events, "\"kind\":\"stream_text_delta\"") != NULL,
+                  "s5 missing stream_text_delta");
+            CHECK(strstr(s5_delta_events, "\"text\":\"Hel\"") != NULL, "s5 missing Hel delta");
+            CHECK(strstr(s5_delta_events, "\"text\":\"lo!\"") != NULL, "s5 missing lo! delta");
+            CHECK(hz_drain_events(s5, NULL, 0) == 0, "s5 subsequent hz_drain_events must return 0");
+
+            /* Complete SSE stream + EOF */
+            const char* sse_done =
+                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,"
+                "\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\","
+                "\"content\":[{\"type\":\"output_text\",\"text\":\"Hello!\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\","
+                "\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"output\":[],"
+                "\"usage\":{\"input_tokens\":30,\"output_tokens\":4}}}\n\n";
+            CHECK(hz_feed_sse_chunk(s5, sse_done, strlen(sse_done)) == 0, "s5 feed sse_done failed");
+            CHECK(hz_feed_sse_eof(s5) == 0, "s5 hz_feed_sse_eof failed");
+        } else if (strstr(act, "\"action\":\"done\"") != NULL) {
+            CHECK(strstr(act, "\"summary\":\"Hello!\"") != NULL, "s5 unexpected summary");
+            s5_done = 1;
+            free(act);
+            break;
+        }
+        free(act);
+    }
+    CHECK(s5_done == 1 && s5_delta_events != NULL, "s5 streaming session did not finish");
+
+    /* Drain NDJSON journal via size probe -> undersized probe -> exact read -> 0 */
+    int32_t j_probe = hz_drain_journal(s5, NULL, 0);
+    CHECK(j_probe < 0, "s5 expected negative size probe from hz_drain_journal(NULL, 0)");
+    char j_tiny[4];
+    CHECK(hz_drain_journal(s5, j_tiny, sizeof(j_tiny)) == j_probe,
+          "s5 undersized hz_drain_journal must return exact same -required_len");
+    size_t j_need = (size_t)(-j_probe);
+    char* j_buf = (char*)malloc(j_need + 1);
+    CHECK(j_buf != NULL, "s5 j_buf alloc failed");
+    CHECK(hz_drain_journal(s5, j_buf, j_need) == (int32_t)j_need, "s5 hz_drain_journal read failed");
+    j_buf[j_need] = '\0';
+    CHECK(j_need > 0 && j_buf[j_need - 1] == '\n', "s5 journal NDJSON must end with newline");
+    CHECK(strstr(j_buf, "\"kind\":\"user\"") != NULL, "s5 journal missing user entry");
+    CHECK(strstr(j_buf, "\"kind\":\"model_call\"") != NULL, "s5 journal missing model_call entry");
+    CHECK(strstr(j_buf, "\"kind\":\"finish\"") != NULL, "s5 journal missing finish entry");
+    CHECK(hz_drain_journal(s5, NULL, 0) == 0, "s5 subsequent hz_drain_journal must return 0");
+
+    /* Emit JSON payload so Python harness also parses transcript, meta & streamed events */
+    printf("{\"version\":\"%.*s\",\"transcript\":%s,\"meta1\":%s,\"meta2\":%s,"
+           "\"stream_events\":%s,\"journal_ok\":true}\n",
+           (int)vlen, vptr, tr1, meta1, meta2, s5_delta_events);
+
+    free(j_buf);
+    free(s5_delta_events);
     free(tr1);
     free(meta1);
     free(meta2);
@@ -333,6 +428,7 @@ int main(void) {
     hz_destroy(s2);
     hz_destroy(s3);
     hz_destroy(s4);
+    hz_destroy(s5);
     return 0;
 }
 """
@@ -386,7 +482,7 @@ async function main() {
 
     // Version check
     const version = readStr(ex.hz_version_ptr(), ex.hz_version_len());
-    assert(version.length > 0, 'empty version');
+    assert.strictEqual(version, '0.0.1', `unexpected version: ${version}`);
 
     // Null handle checks
     assert.strictEqual(ex.hz_step(0, 0, 0), -1);
@@ -396,6 +492,8 @@ async function main() {
     assert.strictEqual(ex.hz_take_ws_frame(0, 0, 0), -1);
     assert.strictEqual(ex.hz_feed_auth_refreshed(0, 0, 0, 0, 0), -1);
     assert.strictEqual(ex.hz_feed_auth_error(0, 0, 0), -1);
+    assert.strictEqual(ex.hz_drain_events(0, 0, 0), -1);
+    assert.strictEqual(ex.hz_drain_journal(0, 0, 0), -1);
 
     // Session 1: full multi-turn + overrides + note + tool_exec + transcript + meta
     const cfg1 = JSON.stringify({
@@ -457,7 +555,7 @@ async function main() {
                         id: 'fc1',
                         call_id: 'call_wasm_1',
                         name: 'bash',
-                        arguments: JSON.stringify({ command: 'echo hi', description: 'greet' }),
+                        arguments: JSON.stringify({ command: 'echo hi' }),
                     }],
                     usage: { input_tokens: 120, output_tokens: 18 },
                 });
@@ -629,12 +727,97 @@ async function main() {
     assert(sawCompReq, 'WASM session 4 did not emit compaction http_request');
     ex.hz_destroy(s4);
 
+    // Session 5: streaming SSE (hz_feed_sse_chunk + hz_feed_sse_eof) + hz_drain_events + hz_drain_journal
+    const cfg5 = JSON.stringify({
+        provider: 'openai-responses',
+        model: 'gpt-6.2-sol',
+        stream: true,
+        ws_mode: 'off',
+        now_ms: 1000,
+    });
+    const s5 = withBytes(cfg5, (p, n) => ex.hz_create(p, n));
+    assert(s5 !== 0, 'hz_create(cfg5) failed');
+    assert.strictEqual(ex.hz_drain_events(s5, 0, 0), 0);
+    assert.strictEqual(ex.hz_drain_journal(s5, 0, 0), 0);
+    assert.strictEqual(withBytes('stream hello', (p, n) => ex.hz_submit(s5, p, n)), 0);
+
+    let streamDeltas = [];
+    let s5Done = false;
+    for (let i = 0; i < 25; i++) {
+        const act = JSON.parse(readSized((p, cap) => ex.hz_step(s5, p, cap)));
+        if (act.action === 'check_transcript_edit') {
+            assert.strictEqual(ex.hz_feed_transcript_unchanged(s5), 0);
+        } else if (act.action === 'http_request') {
+            // Drain pre-SSE model_call event first
+            const preEvents = JSON.parse(readSized((p, cap) => ex.hz_drain_events(s5, p, cap)));
+            assert(Array.isArray(preEvents) && preEvents.some((e) => e.kind === 'model_call'));
+            assert.strictEqual(ex.hz_drain_events(s5, 0, 0), 0);
+
+            // Feed incremental SSE text deltas -> immediately drain via (0, 0) probe
+            const sseDeltas =
+                'data: {"type":"response.output_text.delta","delta":"Hel"}\n\n' +
+                'data: {"type":"response.output_text.delta","delta":"lo!"}\n\n';
+            assert.strictEqual(withBytes(sseDeltas, (p, n) => ex.hz_feed_sse_chunk(s5, p, n)), 0);
+
+            const evProbe = ex.hz_drain_events(s5, 0, 0);
+            assert(evProbe < 0, `expected negative size probe from hz_drain_events, got ${evProbe}`);
+            const tinyPtr = ex.hz_alloc(4);
+            assert(tinyPtr !== 0);
+            try {
+                assert.strictEqual(ex.hz_drain_events(s5, tinyPtr, 4), evProbe);
+            } finally {
+                ex.hz_free(tinyPtr, 4);
+            }
+            const evJson = readSized((p, cap) => ex.hz_drain_events(s5, p, cap));
+            const drainedEvs = JSON.parse(evJson);
+            assert(Array.isArray(drainedEvs) && drainedEvs.length === 2);
+            assert.strictEqual(drainedEvs[0].kind, 'stream_text_delta');
+            assert.strictEqual(drainedEvs[0].text, 'Hel');
+            assert.strictEqual(drainedEvs[1].kind, 'stream_text_delta');
+            assert.strictEqual(drainedEvs[1].text, 'lo!');
+            streamDeltas = drainedEvs.map((e) => e.text);
+            assert.strictEqual(ex.hz_drain_events(s5, 0, 0), 0);
+
+            // Finish SSE stream + EOF
+            const sseDone =
+                'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"Hello!"}]}}\n\n' +
+                'data: {"type":"response.completed","response":{"id":"r1","status":"completed","model":"gpt-6.2-sol","output":[],"usage":{"input_tokens":30,"output_tokens":4}}}\n\n';
+            assert.strictEqual(withBytes(sseDone, (p, n) => ex.hz_feed_sse_chunk(s5, p, n)), 0);
+            assert.strictEqual(ex.hz_feed_sse_eof(s5), 0);
+        } else if (act.action === 'done') {
+            assert.strictEqual(act.summary, 'Hello!');
+            s5Done = true;
+            break;
+        }
+    }
+    assert(s5Done, 'WASM session 5 did not finish');
+
+    const jProbe = ex.hz_drain_journal(s5, 0, 0);
+    assert(jProbe < 0, `expected negative size probe from hz_drain_journal, got ${jProbe}`);
+    const jTinyPtr = ex.hz_alloc(4);
+    assert(jTinyPtr !== 0);
+    try {
+        assert.strictEqual(ex.hz_drain_journal(s5, jTinyPtr, 4), jProbe);
+    } finally {
+        ex.hz_free(jTinyPtr, 4);
+    }
+    const journalRaw = readSized((p, cap) => ex.hz_drain_journal(s5, p, cap));
+    assert(journalRaw.endsWith('\n'), 'journal NDJSON must end with newline');
+    const journalEntries = journalRaw.trimEnd().split('\n').map((l) => JSON.parse(l));
+    const jKinds = new Set(journalEntries.map((e) => e.kind));
+    assert(jKinds.has('user') && jKinds.has('model_call') && jKinds.has('finish'),
+        `missing expected journal kinds: ${Array.from(jKinds)}`);
+    assert.strictEqual(ex.hz_drain_journal(s5, 0, 0), 0);
+    ex.hz_destroy(s5);
+
     console.log(JSON.stringify({
         version,
         wasm_bytes: bytes.length,
         transcript_items: transcript.items.length,
         meta1_status: meta1.status,
         meta2_status: meta2.status,
+        stream_deltas: streamDeltas,
+        journal_lines: journalEntries.length,
     }));
 }
 
@@ -692,13 +875,15 @@ def test_c_consumer() -> None:
             )
 
         payload = json.loads(res.stdout.strip())
-        assert payload["version"], "empty version"
+        assert payload["version"] == "0.0.1", f"unexpected C ABI version: {payload['version']!r}"
         assert isinstance(payload["transcript"].get("items"), list), "invalid transcript JSON"
         assert payload["meta1"]["status"] == "done", f"unexpected meta1: {payload['meta1']}"
         assert payload["meta1"]["model_calls"] == 2
         assert payload["meta1"]["bash_calls"] == 1
         assert payload["meta2"]["status"] == "stopped_max_turns"
         assert payload["meta2"]["finish_summary"] == "halted by C policy"
+        assert [e["text"] for e in payload["stream_events"] if e.get("kind") == "stream_text_delta"] == ["Hel", "lo!"]
+        assert payload["journal_ok"] is True
         print(
             f"[PASS] C ABI consumer ({SHARED_LIB.name}, version={payload['version']}, "
             f"transcript_items={len(payload['transcript']['items'])})"
@@ -728,8 +913,11 @@ def test_wasm_node_consumer() -> None:
                 f"Node WASM smoke failed ({res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
             )
         summary = json.loads(res.stdout.strip())
+        assert summary["version"] == "0.0.1", f"unexpected WASM version: {summary['version']!r}"
         assert summary["meta1_status"] == "done"
         assert summary["meta2_status"] == "stopped_max_cost"
+        assert summary["stream_deltas"] == ["Hel", "lo!"]
+        assert summary["journal_lines"] >= 3
         kib = summary["wasm_bytes"] / 1024.0
         print(
             f"[PASS] WASM32-freestanding Node consumer ({WASM_PATH.name}, "
@@ -759,7 +947,7 @@ def test_wasi_wasmtime() -> None:
             f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         )
     vlen = int(res.stdout.strip())
-    assert vlen > 0, f"unexpected hz_version_len from wasmtime: {vlen}"
+    assert vlen == len("0.0.1"), f"unexpected hz_version_len from wasmtime: {vlen}"
 
     res2 = subprocess.run(
         [wasmtime, "run", "--invoke", "hz_create", str(WASI_PATH), "0", "0"],

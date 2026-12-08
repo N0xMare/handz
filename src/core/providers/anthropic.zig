@@ -6,16 +6,15 @@ const meter = @import("../meter.zig");
 const transcript = @import("../transcript.zig");
 const calltrace = @import("../calltrace.zig");
 const mod = @import("mod.zig");
+const common = @import("common.zig");
 
 pub const Value = json_util.Value;
 
 pub const MAX_TOKENS: u64 = 128_000;
 pub const OLD_MAX_TOKENS: u64 = 64_000;
 pub const CACHE_BREAKPOINTS: usize = 4;
+pub const MAX_CONTENT_BLOCKS: usize = 4096;
 pub const ANTHROPIC_VERSION = "2023-06-01";
-pub const DEFAULT_API_BASE = "https://api.anthropic.com";
-pub const DEFAULT_API_KEY_ENV = "ANTHROPIC_API_KEY";
-pub const IMAGE_PART = "an image block";
 
 pub const CUT_OFF_TOOL_CALL_REASON = "the response was cut off before this call was complete; it was not run";
 
@@ -43,23 +42,9 @@ pub const NO_ADAPTIVE_THINKING = [_][]const u8{
     "claude-3",
 };
 
-fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0 or needle.len > haystack.len) return null;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
-    }
-    return null;
-}
-
-fn startsWithIgnoreCase(s: []const u8, prefix: []const u8) bool {
-    if (s.len < prefix.len) return false;
-    return std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix);
-}
-
 /// The Claude model name inside a gateway's (`my-gateway-claude-opus-5-5` -> `claude-opus-5-5`).
 pub fn claudeName(model: []const u8) []const u8 {
-    if (indexOfIgnoreCase(model, "claude-")) |idx| {
+    if (common.indexOfIgnoreCase(model, "claude-")) |idx| {
         return model[idx..];
     }
     return model;
@@ -70,13 +55,13 @@ pub fn claudeName(model: []const u8) []const u8 {
 pub fn takesSystem(model: []const u8) bool {
     const name = claudeName(model);
     for (SYSTEM_MESSAGES) |prefix| {
-        if (startsWithIgnoreCase(name, prefix)) return true;
+        if (common.startsWithIgnoreCase(name, prefix)) return true;
     }
-    if (!startsWithIgnoreCase(name, "claude-")) return false;
+    if (!common.startsWithIgnoreCase(name, "claude-")) return false;
     const after_claude = name["claude-".len..];
     const families = [_][]const u8{ "opus-", "sonnet-", "haiku-", "fable-" };
     for (families) |fam| {
-        if (startsWithIgnoreCase(after_claude, fam)) {
+        if (common.startsWithIgnoreCase(after_claude, fam)) {
             const ver = after_claude[fam.len..];
             var digits: usize = 0;
             while (digits < ver.len and std.ascii.isDigit(ver[digits])) : (digits += 1) {}
@@ -92,7 +77,7 @@ pub fn takesSystem(model: []const u8) bool {
 pub fn isOldNoAdaptiveThinking(model: []const u8) bool {
     const name = claudeName(model);
     for (NO_ADAPTIVE_THINKING) |prefix| {
-        if (startsWithIgnoreCase(name, prefix)) return true;
+        if (common.startsWithIgnoreCase(name, prefix)) return true;
     }
     return false;
 }
@@ -119,6 +104,13 @@ pub fn user(allocator: Allocator, parts: []const Value) !Value {
                         continue;
                     }
                 }
+                if (p.object.contains("path")) {
+                    try content.append(try json_util.clone(allocator, p));
+                    continue;
+                }
+            } else if (std.mem.eql(u8, t, "image") or (std.mem.eql(u8, t, "image_url") and p.object.contains("path"))) {
+                try content.append(try json_util.clone(allocator, p));
+                continue;
             }
         }
         var blk: json_util.ObjectMap = .empty;
@@ -151,7 +143,7 @@ pub fn note(allocator: Allocator, text: []const u8) !Value {
 /// - If `takesSystem(model)` and the trailing message is `system` with string content, merges with `"\n"`.
 /// - Else if `takesSystem(model)` and the trailing message is `user`, appends `{"role":"system","content":text}`.
 /// - Otherwise appends `note(allocator, text)`.
-pub fn addNote(allocator: Allocator, items: *json_util.Array, model: []const u8, text: []const u8) !void {
+pub fn addNote(allocator: Allocator, items: *std.ArrayList(Value), model: []const u8, text: []const u8) !void {
     const system = takesSystem(model);
     if (system and items.items.len > 0) {
         const last = &items.items[items.items.len - 1];
@@ -169,12 +161,12 @@ pub fn addNote(allocator: Allocator, items: *json_util.Array, model: []const u8,
                 var msg: json_util.ObjectMap = .empty;
                 try json_util.putString(allocator, &msg, "role", "system");
                 try json_util.putString(allocator, &msg, "content", text);
-                try items.append(.{ .object = msg });
+                try items.append(allocator, .{ .object = msg });
                 return;
             }
         }
     }
-    try items.append(try note(allocator, text));
+    try items.append(allocator, try note(allocator, text));
 }
 
 /// Builds a `tool_result` user message (`{"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":output}]}`).
@@ -241,7 +233,7 @@ pub fn openCalls(allocator: Allocator, items: []const Value) ![][]u8 {
 
 /// Pairs any open `tool_use` calls by inserting an error `tool_result` user message immediately after
 /// each assistant message containing unanswered calls. Returns the number of synthetic results inserted.
-pub fn pairCalls(allocator: Allocator, items: *json_util.Array, text: []const u8) !usize {
+pub fn pairCalls(allocator: Allocator, items: *std.ArrayList(Value), text: []const u8) !usize {
     const open = try openCalls(allocator, items.items);
     defer {
         for (open) |s| allocator.free(s);
@@ -282,7 +274,7 @@ pub fn pairCalls(allocator: Allocator, items: *json_util.Array, text: []const u8
             var msg: json_util.ObjectMap = .empty;
             try json_util.putString(allocator, &msg, "role", "user");
             try json_util.putValue(allocator, &msg, "content", .{ .array = blocks });
-            try items.insert(i + 1, .{ .object = msg });
+            try items.insert(allocator, i + 1, .{ .object = msg });
             added += blocks.items.len;
             i += 1;
         } else {
@@ -294,7 +286,7 @@ pub fn pairCalls(allocator: Allocator, items: *json_util.Array, text: []const u8
 
 /// Replaces top-level `image` blocks and `image` blocks nested inside `tool_result.content` with
 /// `transcript.IMAGE_REMOVED` text blocks in-place. Returns the count of images replaced.
-pub fn stripImages(allocator: Allocator, items: *json_util.Array) !usize {
+pub fn stripImages(allocator: Allocator, items: *std.ArrayList(Value)) !usize {
     var removed: usize = 0;
     for (items.items) |*it| {
         if (it.* != .object) continue;
@@ -313,6 +305,44 @@ pub fn stripImages(allocator: Allocator, items: *json_util.Array) !usize {
     return removed;
 }
 
+/// Stage-1 observation masking for an Anthropic user message containing `tool_result` blocks.
+/// Replaces large string `tool_result.content` (>= `min_chars` and not already evicted) in-place
+/// with an evicted stub referencing the full persisted output path if available. Returns total chars saved.
+pub fn maskToolOutputItem(
+    allocator: Allocator,
+    item: *Value,
+    min_chars: usize,
+    lookup: mod.OutputPathLookup,
+) Allocator.Error!usize {
+    if (item.* != .object) return 0;
+    const role = json_util.getString(item.*, "role") orelse return 0;
+    if (!std.mem.eql(u8, role, "user")) return 0;
+    const c_ptr = item.object.getPtr("content") orelse return 0;
+    if (c_ptr.* != .array) return 0;
+
+    var saved: usize = 0;
+    for (c_ptr.array.items) |*blk| {
+        if (blk.* != .object) continue;
+        const bt = json_util.getString(blk.*, "type") orelse continue;
+        if (!std.mem.eql(u8, bt, "tool_result")) continue;
+        const bc_ptr = blk.object.getPtr("content") orelse continue;
+        if (bc_ptr.* != .string) continue;
+        const orig = bc_ptr.string;
+        if (orig.len < min_chars or std.mem.startsWith(u8, orig, mod.EVICTED_PREFIX)) continue;
+
+        const call_id = json_util.getString(blk.*, "tool_use_id") orelse "";
+        const output_path = if (call_id.len > 0) lookup.lookup(call_id) else null;
+        const evicted = try mod.formatEvictedOutput(allocator, orig.len, output_path);
+        if (evicted.len >= orig.len) {
+            allocator.free(evicted);
+            continue;
+        }
+        bc_ptr.* = .{ .string = evicted };
+        saved += orig.len - evicted.len;
+    }
+    return saved;
+}
+
 fn stripImagesFromBlocks(allocator: Allocator, blocks: []const Value, removed: *usize) Allocator.Error!json_util.Array {
     return stripImagesFromBlocksDepth(allocator, blocks, removed, 0);
 }
@@ -329,7 +359,7 @@ fn stripImagesFromBlocksDepth(
     for (blocks) |b| {
         if (b == .object) {
             const t = json_util.getString(b, "type") orelse "";
-            if (std.mem.eql(u8, t, "image")) {
+            if (transcript.isImagePartType(t)) {
                 removed.* += 1;
                 var repl: json_util.ObjectMap = .empty;
                 try json_util.putString(allocator, &repl, "type", "text");
@@ -365,8 +395,7 @@ fn isThinkingBlock(b: Value) bool {
 }
 
 /// Removes `thinking` and `redacted_thinking` blocks from assistant messages in-place.
-pub fn stripReasoning(allocator: Allocator, items: *json_util.Array) !usize {
-    _ = allocator;
+pub fn stripReasoning(items: *std.ArrayList(Value)) usize {
     var removed: usize = 0;
     for (items.items) |*it| {
         if (it.* != .object) continue;
@@ -388,19 +417,6 @@ pub fn stripReasoning(allocator: Allocator, items: *json_util.Array) !usize {
         }
     }
     return removed;
-}
-
-fn isTruthyValue(v: Value) bool {
-    return switch (v) {
-        .null => false,
-        .bool => |b| b,
-        .integer => |i| i != 0,
-        .float => |f| f != 0.0,
-        .number_string => |s| s.len > 0,
-        .string => |s| s.len > 0,
-        .array => |a| a.items.len > 0,
-        .object => |o| o.count() > 0,
-    };
 }
 
 fn isSendableBlock(b: Value) bool {
@@ -445,7 +461,7 @@ pub fn sendable(allocator: Allocator, items: []const Value) !json_util.Array {
             const cloned_msg = try cloneObjectReplacingField(allocator, m.object, "content", .{ .array = kept });
             try out.append(.{ .object = cloned_msg });
         } else {
-            if (!isTruthyValue(c)) continue;
+            if (!common.isTruthy(c)) continue;
             try out.append(try json_util.clone(allocator, m));
         }
     }
@@ -453,102 +469,100 @@ pub fn sendable(allocator: Allocator, items: []const Value) !json_util.Array {
 }
 
 /// Checks whether an Anthropic `image.source` object matches the API's schema (`url` or `base64` with allowed media type).
-pub fn validImageSource(source: ?Value) bool {
-    const src = source orelse return false;
-    if (src != .object) return false;
-    const t = json_util.getString(src, "type") orelse return false;
-    if (std.mem.eql(u8, t, "url")) {
-        const u = json_util.getString(src, "url") orelse return false;
-        return u.len > 0;
+pub const validImageSource = common.validImageSource;
+
+fn hasInlineDataUrl(block: Value) bool {
+    if (block != .object) return false;
+    const iu = block.object.get("image_url") orelse return false;
+    const url: []const u8 = switch (iu) {
+        .string => |s| s,
+        .object => json_util.getString(iu, "url") orelse return false,
+        else => return false,
+    };
+    return mod.parseDataUrl(url) != null;
+}
+
+fn isPathImagePart(block: Value) bool {
+    if (block != .object) return false;
+    const t = json_util.getString(block, "type") orelse return false;
+    if (std.mem.eql(u8, t, "image")) {
+        return !validImageSource(block.object.get("source"));
     }
-    if (std.mem.eql(u8, t, "base64")) {
-        const mt = json_util.getString(src, "media_type") orelse return false;
-        const ok_mt = std.mem.eql(u8, mt, "image/png") or
-            std.mem.eql(u8, mt, "image/jpeg") or
-            std.mem.eql(u8, mt, "image/gif") or
-            std.mem.eql(u8, mt, "image/webp");
-        if (!ok_mt) return false;
-        const data = json_util.getString(src, "data") orelse return false;
-        return data.len > 0;
+    if (std.mem.eql(u8, t, "input_image") or std.mem.eql(u8, t, "image_url")) {
+        if (hasInlineDataUrl(block)) return false;
+        return block.object.contains("path");
     }
     return false;
 }
 
-fn unavailableImageBlock(allocator: Allocator, reason: []const u8, cache_control: ?Value) Allocator.Error!Value {
-    const msg = try std.fmt.allocPrint(allocator, "[harness] image not sent: {s}", .{reason});
-    var obj: json_util.ObjectMap = .empty;
-    try json_util.putString(allocator, &obj, "type", "text");
-    try obj.put(allocator, try allocator.dupe(u8, "text"), .{ .string = msg });
-    if (cache_control) |cc| {
-        try json_util.putValue(allocator, &obj, "cache_control", try json_util.clone(allocator, cc));
-    }
-    return .{ .object = obj };
-}
-
-fn materializeImageBlock(allocator: Allocator, block: Value, ctx: mod.RequestContext) Allocator.Error!Value {
+fn materializeImageBlockTracked(
+    allocator: Allocator,
+    block: Value,
+    ctx: mod.RequestContext,
+    all_blobs_immutable: *bool,
+) Allocator.Error!Value {
     if (validImageSource(block.object.get("source"))) {
         return json_util.clone(allocator, block);
     }
     const cc = block.object.get("cache_control");
-    const raw = json_util.getString(block, "path") orelse {
-        return unavailableImageBlock(allocator, "missing or invalid source and no local image path.", cc);
-    };
-    if (raw.len == 0) {
-        return unavailableImageBlock(allocator, "missing or invalid source and no local image path.", cc);
-    }
-    if (std.mem.indexOfScalar(u8, raw, 0) != null) {
-        return unavailableImageBlock(allocator, "local image path contains a NUL byte.", cc);
-    }
-    if (ctx.image_loader_fn) |loader_fn| {
-        if (ctx.image_loader_ctx) |loader_ctx| {
-            switch (loader_fn(loader_ctx, allocator, raw)) {
-                .ok => |img| {
-                    var src: json_util.ObjectMap = .empty;
-                    try json_util.putString(allocator, &src, "type", "base64");
-                    try json_util.putString(allocator, &src, "media_type", img.media_type);
-                    try json_util.putString(allocator, &src, "data", img.base64_data);
+    switch (common.loadLocalImageFromPart(
+        allocator,
+        block,
+        ctx.image_loader_ctx,
+        ctx.image_loader_fn,
+        all_blobs_immutable,
+    )) {
+        .ok => |img| {
+            var src: json_util.ObjectMap = .empty;
+            try json_util.putString(allocator, &src, "type", "base64");
+            try json_util.putString(allocator, &src, "media_type", img.media_type);
+            try json_util.putString(allocator, &src, "data", img.base64_data);
 
-                    var out: json_util.ObjectMap = .empty;
-                    try json_util.putString(allocator, &out, "type", "image");
-                    try json_util.putValue(allocator, &out, "source", .{ .object = src });
-                    if (cc) |cval| {
-                        try json_util.putValue(allocator, &out, "cache_control", try json_util.clone(allocator, cval));
-                    }
-                    return .{ .object = out };
-                },
-                .unavailable => |reason| {
-                    return unavailableImageBlock(allocator, reason, cc);
-                },
+            var out: json_util.ObjectMap = .empty;
+            try json_util.putString(allocator, &out, "type", "image");
+            try json_util.putValue(allocator, &out, "source", .{ .object = src });
+            if (cc) |cval| {
+                try json_util.putValue(allocator, &out, "cache_control", try json_util.clone(allocator, cval));
             }
-        }
+            return .{ .object = out };
+        },
+        .unavailable => |reason| return common.unavailableImagePart(allocator, "text", reason, cc),
     }
-    return unavailableImageBlock(allocator, "local image loader is not available.", cc);
 }
 
-fn materializeBlocks(allocator: Allocator, blocks: []const Value, ctx: mod.RequestContext) Allocator.Error!json_util.Array {
-    return materializeBlocksDepth(allocator, blocks, ctx, 0);
+fn materializeBlocksTracked(
+    allocator: Allocator,
+    blocks: []const Value,
+    ctx: mod.RequestContext,
+    all_blobs_immutable: *bool,
+) Allocator.Error!json_util.Array {
+    return materializeBlocksDepthTracked(allocator, blocks, ctx, 0, all_blobs_immutable);
 }
 
-fn materializeBlocksDepth(
+fn materializeBlocksDepthTracked(
     allocator: Allocator,
     blocks: []const Value,
     ctx: mod.RequestContext,
     depth: u16,
+    all_blobs_immutable: *bool,
 ) Allocator.Error!json_util.Array {
     var out = json_util.Array.init(allocator);
-    if (depth >= json_util.MAX_JSON_DEPTH) return out;
+    if (depth >= json_util.MAX_JSON_DEPTH) {
+        all_blobs_immutable.* = false;
+        return out;
+    }
     try out.ensureTotalCapacity(blocks.len);
     for (blocks) |b| {
         if (b == .object) {
             const t = json_util.getString(b, "type") orelse "";
-            if (std.mem.eql(u8, t, "image")) {
-                try out.append(try materializeImageBlock(allocator, b, ctx));
+            if (std.mem.eql(u8, t, "image") or isPathImagePart(b)) {
+                try out.append(try materializeImageBlockTracked(allocator, b, ctx, all_blobs_immutable));
                 continue;
             }
             if (std.mem.eql(u8, t, "tool_result")) {
                 if (b.object.get("content")) |sub| {
                     if (sub == .array) {
-                        const sub_mat = try materializeBlocksDepth(allocator, sub.array.items, ctx, depth + 1);
+                        const sub_mat = try materializeBlocksDepthTracked(allocator, sub.array.items, ctx, depth + 1, all_blobs_immutable);
                         const updated = try cloneObjectReplacingField(allocator, b.object, "content", .{ .array = sub_mat });
                         try out.append(.{ .object = updated });
                         continue;
@@ -561,16 +575,19 @@ fn materializeBlocksDepth(
     return out;
 }
 
-/// Resolves local `{"type":"image","path":"..."}` blocks on the wire via `ctx.image_loader_fn`,
-/// preserving `cache_control` and recursing into `tool_result.content`. Never mutates `items`.
-pub fn materializeImages(allocator: Allocator, items: []const Value, ctx: mod.RequestContext) !json_util.Array {
+fn materializeImagesTracked(
+    allocator: Allocator,
+    items: []const Value,
+    ctx: mod.RequestContext,
+    all_blobs_immutable: *bool,
+) Allocator.Error!json_util.Array {
     var out = json_util.Array.init(allocator);
     try out.ensureTotalCapacity(items.len);
     for (items) |m| {
         if (m == .object) {
             if (m.object.get("content")) |c| {
                 if (c == .array) {
-                    const mat = try materializeBlocks(allocator, c.array.items, ctx);
+                    const mat = try materializeBlocksTracked(allocator, c.array.items, ctx, all_blobs_immutable);
                     const cloned_msg = try cloneObjectReplacingField(allocator, m.object, "content", .{ .array = mat });
                     try out.append(.{ .object = cloned_msg });
                     continue;
@@ -580,6 +597,14 @@ pub fn materializeImages(allocator: Allocator, items: []const Value, ctx: mod.Re
         try out.append(try json_util.clone(allocator, m));
     }
     return out;
+}
+
+/// Resolves local `{"type":"image","path":"..."}` (and path-backed `input_image`/`image_url`) blocks
+/// on the wire via `ctx.image_loader_fn`, preserving `cache_control` and recursing into `tool_result.content`.
+/// Never mutates `items`.
+pub fn materializeImages(allocator: Allocator, items: []const Value, ctx: mod.RequestContext) !json_util.Array {
+    var all_blobs_immutable = true;
+    return materializeImagesTracked(allocator, items, ctx, &all_blobs_immutable);
 }
 
 fn isCacheableMessage(m: Value) bool {
@@ -600,24 +625,16 @@ fn isCacheableMessage(m: Value) bool {
     return true;
 }
 
-/// Computes rolling explicit prompt-cache breakpoint indices (ascending) matching FreeHand's `Anthropic.cache_points`.
-/// Respects `CACHE_BREAKPOINTS` (4 total including the top-level automatic breakpoint and any existing `cache_control`
-/// blocks in `messages`), skips non-cacheable messages (`system`, `thinking`/`redacted_thinking`/empty-text tails),
-/// and never marks the final message.
-pub fn cachePoints(allocator: Allocator, ends: []const usize, messages: []const Value) ![]usize {
-    var used: usize = 0;
-    for (messages) |m| {
-        if (json_util.getArray(m, "content")) |blocks| {
-            for (blocks) |b| {
-                if (b == .object and b.object.contains("cache_control")) {
-                    used += 1;
-                }
-            }
-        }
-    }
-
+fn selectCachePoints(
+    allocator: Allocator,
+    ends: []const usize,
+    len: usize,
+    used: usize,
+    ctx: anytype,
+    comptime isCacheableFn: fn (@TypeOf(ctx), usize) bool,
+) Allocator.Error![]usize {
     const budget: usize = if (CACHE_BREAKPOINTS - 1 > used) (CACHE_BREAKPOINTS - 1) - used else 0;
-    if (budget == 0 or messages.len < 2 or ends.len == 0) {
+    if (budget == 0 or len < 2 or ends.len == 0) {
         return allocator.alloc(usize, 0);
     }
 
@@ -633,8 +650,8 @@ pub fn cachePoints(allocator: Allocator, ends: []const usize, messages: []const 
         if (points.items.len >= budget) break;
         if (end == 0) continue;
 
-        var idx: isize = @intCast(@min(end - 1, messages.len - 2));
-        while (idx >= 0 and !isCacheableMessage(messages[@intCast(idx)])) : (idx -= 1) {}
+        var idx: isize = @intCast(@min(end - 1, len - 2));
+        while (idx >= 0 and !isCacheableFn(ctx, @intCast(idx))) : (idx -= 1) {}
         if (idx >= 0) {
             const u_idx: usize = @intCast(idx);
             var exists = false;
@@ -652,6 +669,30 @@ pub fn cachePoints(allocator: Allocator, ends: []const usize, messages: []const 
 
     std.sort.heap(usize, points.items, {}, std.sort.asc(usize));
     return points.toOwnedSlice(allocator);
+}
+
+/// Computes rolling explicit prompt-cache breakpoint indices (ascending) across recent turn boundaries.
+/// Respects `CACHE_BREAKPOINTS` (4 total including the top-level automatic breakpoint and any existing `cache_control`
+/// blocks in `messages`), skips non-cacheable messages (`system`, `thinking`/`redacted_thinking`/empty-text tails),
+/// and never marks the final message.
+pub fn cachePoints(allocator: Allocator, ends: []const usize, messages: []const Value) ![]usize {
+    var used: usize = 0;
+    for (messages) |m| {
+        if (json_util.getArray(m, "content")) |blocks| {
+            for (blocks) |b| {
+                if (b == .object and b.object.contains("cache_control")) {
+                    used += 1;
+                }
+            }
+        }
+    }
+    const Ctx = struct {
+        messages: []const Value,
+        fn check(self: @This(), i: usize) bool {
+            return isCacheableMessage(self.messages[i]);
+        }
+    };
+    return selectCachePoints(allocator, ends, messages.len, used, Ctx{ .messages = messages }, Ctx.check);
 }
 
 /// Converts Responses-shaped tool specs into Anthropic Messages `tools` with `eager_input_streaming: true`.
@@ -678,23 +719,22 @@ pub fn convertTools(allocator: Allocator, specs: Value) !Value {
 const SentMeta = struct {
     orig_idx: usize,
     is_system: bool,
-    has_dynamic_image: bool,
+    needs_image_materialization: bool,
     all_blocks_sendable: bool,
     cc_count: usize,
     tail_cacheable: bool,
 };
 
-fn blocksHaveDynamicImageDepth(blocks: []const Value, depth: u16) bool {
+fn blocksNeedsImageMaterializationDepth(blocks: []const Value, depth: u16) bool {
     if (depth >= json_util.MAX_JSON_DEPTH) return true;
     for (blocks) |b| {
         if (b != .object) continue;
         const t = json_util.getString(b, "type") orelse "";
-        if (std.mem.eql(u8, t, "image")) {
-            if (!validImageSource(b.object.get("source"))) return true;
-        } else if (std.mem.eql(u8, t, "tool_result")) {
+        if (isPathImagePart(b)) return true;
+        if (std.mem.eql(u8, t, "tool_result")) {
             if (b.object.get("content")) |sub| {
-                if (sub == .array) {
-                    if (blocksHaveDynamicImageDepth(sub.array.items, depth + 1)) return true;
+                if (sub == .array and blocksNeedsImageMaterializationDepth(sub.array.items, depth + 1)) {
+                    return true;
                 }
             }
         }
@@ -728,42 +768,22 @@ fn cachePointsFromMeta(
     var used: usize = 0;
     for (sent) |meta| used += meta.cc_count;
 
-    const budget: usize = if (CACHE_BREAKPOINTS - 1 > used) (CACHE_BREAKPOINTS - 1) - used else 0;
-    if (budget == 0 or sent.len < 2 or ends.len == 0) {
-        return allocator.alloc(usize, 0);
-    }
-
-    const sorted_ends = try allocator.dupe(usize, ends);
-    defer allocator.free(sorted_ends);
-    std.sort.heap(usize, sorted_ends, {}, std.sort.desc(usize));
-
-    var points: std.ArrayList(usize) = .empty;
-    errdefer points.deinit(allocator);
-
-    for (sorted_ends, 0..) |end, e_idx| {
-        if (e_idx > 0 and end == sorted_ends[e_idx - 1]) continue;
-        if (points.items.len >= budget) break;
-        if (end == 0) continue;
-
-        var idx: isize = @intCast(@min(end - 1, sent.len - 2));
-        while (idx >= 0 and !isCacheableSent(sent, @intCast(idx), system, items)) : (idx -= 1) {}
-        if (idx >= 0) {
-            const u_idx: usize = @intCast(idx);
-            var exists = false;
-            for (points.items) |p| {
-                if (p == u_idx) {
-                    exists = true;
-                    break;
-                }
-            }
-            if (!exists) {
-                try points.append(allocator, u_idx);
-            }
+    const Ctx = struct {
+        sent: []const SentMeta,
+        system: bool,
+        items: []const Value,
+        fn check(self: @This(), i: usize) bool {
+            return isCacheableSent(self.sent, i, self.system, self.items);
         }
-    }
-
-    std.sort.heap(usize, points.items, {}, std.sort.asc(usize));
-    return points.toOwnedSlice(allocator);
+    };
+    return selectCachePoints(
+        allocator,
+        ends,
+        sent.len,
+        used,
+        Ctx{ .sent = sent, .system = system, .items = items },
+        Ctx.check,
+    );
 }
 
 /// Serializes an Anthropic message object directly to minified JSON while skipping non-sendable
@@ -823,9 +843,22 @@ fn addCacheControl(ta: Allocator, msg: *Value) Allocator.Error!void {
     }
 }
 
+fn addCacheControlToWireJson(gpa: Allocator, aa: Allocator, wire_json: []const u8) Allocator.Error![]u8 {
+    var tmp = std.heap.ArenaAllocator.init(gpa);
+    defer tmp.deinit();
+    const ta = tmp.allocator();
+    var parsed = json_util.parseLeaky(ta, wire_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return aa.dupe(u8, wire_json),
+    };
+    try addCacheControl(ta, &parsed);
+    return json_util.stringify(aa, parsed);
+}
+
 const DynamicWireResult = struct {
     unmarked: []u8,
     marked: ?[]u8,
+    all_blobs_immutable: bool = true,
 };
 
 /// Materializes and optionally role-rewrites / cache_control-marks a single Anthropic message into `aa`,
@@ -834,7 +867,8 @@ const DynamicWireResult = struct {
 /// unmarked wire JSON, applies `addCacheControl` on that exact same DOM value, and serializes marked JSON.
 fn serializeDynamicWireMessage(
     gpa: Allocator,
-    aa: Allocator,
+    unmarked_alloc: Allocator,
+    marked_alloc: Allocator,
     m: Value,
     ctx: mod.RequestContext,
     force_user_role: bool,
@@ -847,19 +881,22 @@ fn serializeDynamicWireMessage(
 
     const one = try sendable(ta, &.{m});
     std.debug.assert(one.items.len == 1);
-    var mat = try materializeImages(ta, one.items, ctx);
+    var all_blobs_immutable = true;
+    var mat = try materializeImagesTracked(ta, one.items, ctx, &all_blobs_immutable);
     var msg = &mat.items[0];
     if (force_user_role and msg.* == .object) {
         try json_util.putString(ta, &msg.object, "role", "user");
     }
-    const unmarked: []u8 = if (want_unmarked) try json_util.stringify(aa, msg.*) else &.{};
+    const unmarked: []u8 = if (want_unmarked) try json_util.stringify(unmarked_alloc, msg.*) else &.{};
+    errdefer if (want_unmarked and unmarked.len > 0) unmarked_alloc.free(unmarked);
     const marked: ?[]u8 = if (want_marked) blk: {
         try addCacheControl(ta, msg);
-        break :blk try json_util.stringify(aa, msg.*);
+        break :blk try json_util.stringify(marked_alloc, msg.*);
     } else null;
     return .{
         .unmarked = unmarked,
         .marked = marked,
+        .all_blobs_immutable = all_blobs_immutable,
     };
 }
 
@@ -875,7 +912,8 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     const default_max = if (old) OLD_MAX_TOKENS else MAX_TOKENS;
     const max_tokens: u64 = if (ctx.max_output_tokens) |m| (if (m > 0) m else default_max) else default_max;
     const system = takesSystem(ctx.model);
-    const use_fast = ctx.wire_cache != null;
+    const extra_overrides_messages = common.extraOverridesKey(ctx.request_extra, "messages");
+    const use_fast = ctx.wire_cache != null and !extra_overrides_messages;
 
     var wire_message_count: usize = 0;
     var points: []usize = &.{};
@@ -885,7 +923,8 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     var messages_val: Value = .{ .string = "<items>" };
     var dom_messages: json_util.Array = json_util.Array.init(aa);
 
-    if (ctx.wire_cache) |wc| {
+    if (use_fast) {
+        const wc = ctx.wire_cache.?;
         try wc.prepare(.anthropic_plain, ctx.items.len);
 
         var sent: std.ArrayList(SentMeta) = .empty;
@@ -919,20 +958,21 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
                     if (std.mem.eql(u8, t, "thinking") or std.mem.eql(u8, t, "redacted_thinking")) break :blk false;
                     break :blk true;
                 };
+                const needs_mat = blocksNeedsImageMaterializationDepth(c.array.items, 0);
                 try sent.append(aa, .{
                     .orig_idx = orig_idx,
                     .is_system = is_system,
-                    .has_dynamic_image = blocksHaveDynamicImageDepth(c.array.items, 0),
+                    .needs_image_materialization = needs_mat,
                     .all_blocks_sendable = kept_count == c.array.items.len,
                     .cc_count = cc_count,
                     .tail_cacheable = tail_cacheable,
                 });
             } else {
-                if (!isTruthyValue(c)) continue;
+                if (!common.isTruthy(c)) continue;
                 try sent.append(aa, .{
                     .orig_idx = orig_idx,
                     .is_system = is_system,
-                    .has_dynamic_image = false,
+                    .needs_image_materialization = false,
                     .all_blocks_sendable = true,
                     .cc_count = 0,
                     .tail_cacheable = false,
@@ -951,29 +991,60 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
             const orig_idx = meta.orig_idx;
             const is_cp = points.len > 0 and isCachePoint(points, msg_idx);
 
-            if (!meta.is_system and !meta.has_dynamic_image) {
-                const entry: transcript.WireEntry = if (wc.entries.items[orig_idx]) |cached|
-                    cached
-                else blk: {
+            if (!meta.is_system) {
+                if (wc.entries.items[orig_idx]) |cached| {
+                    unm_slices_buf[msg_idx] = cached.bytes;
+                    unm_hashes_buf[msg_idx] = cached.sha256;
+                    if (marked_buf) |mb| {
+                        if (is_cp) {
+                            if (meta.needs_image_materialization) {
+                                mb[msg_idx] = try addCacheControlToWireJson(gpa, aa, cached.bytes);
+                            } else {
+                                const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, false, false, true);
+                                mb[msg_idx] = res.marked.?;
+                            }
+                        } else {
+                            mb[msg_idx] = cached.bytes;
+                        }
+                    }
+                } else if (meta.needs_image_materialization) {
+                    const res = try serializeDynamicWireMessage(gpa, wc.gpa, aa, ctx.items[orig_idx], ctx, false, true, is_cp);
+                    if (res.all_blobs_immutable) {
+                        const entry = wc.put(orig_idx, res.unmarked);
+                        unm_slices_buf[msg_idx] = entry.bytes;
+                        unm_hashes_buf[msg_idx] = entry.sha256;
+                        if (marked_buf) |mb| {
+                            mb[msg_idx] = res.marked orelse entry.bytes;
+                        }
+                    } else {
+                        defer wc.gpa.free(res.unmarked);
+                        const unm_aa = try aa.dupe(u8, res.unmarked);
+                        unm_slices_buf[msg_idx] = unm_aa;
+                        unm_hashes_buf[msg_idx] = json_util.sha256Hex(unm_aa);
+                        if (marked_buf) |mb| {
+                            mb[msg_idx] = res.marked orelse unm_aa;
+                        }
+                    }
+                } else {
                     const raw_bytes = if (meta.all_blocks_sendable)
                         try json_util.stringify(wc.gpa, ctx.items[orig_idx])
                     else
                         try stringifySendableMessage(wc.gpa, ctx.items[orig_idx]);
-                    break :blk wc.put(orig_idx, raw_bytes);
-                };
-                unm_slices_buf[msg_idx] = entry.bytes;
-                unm_hashes_buf[msg_idx] = entry.sha256;
-                if (marked_buf) |mb| {
-                    if (is_cp) {
-                        const res = try serializeDynamicWireMessage(gpa, aa, ctx.items[orig_idx], ctx, false, false, true);
-                        mb[msg_idx] = res.marked.?;
-                    } else {
-                        mb[msg_idx] = entry.bytes;
+                    const entry = wc.put(orig_idx, raw_bytes);
+                    unm_slices_buf[msg_idx] = entry.bytes;
+                    unm_hashes_buf[msg_idx] = entry.sha256;
+                    if (marked_buf) |mb| {
+                        if (is_cp) {
+                            const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, false, false, true);
+                            mb[msg_idx] = res.marked.?;
+                        } else {
+                            mb[msg_idx] = entry.bytes;
+                        }
                     }
                 }
             } else {
                 const force_user = meta.is_system and !keepSystemAt(sent.items, msg_idx, system, ctx.items);
-                const res = try serializeDynamicWireMessage(gpa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
+                const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
                 unm_slices_buf[msg_idx] = res.unmarked;
                 unm_hashes_buf[msg_idx] = json_util.sha256Hex(res.unmarked);
                 if (marked_buf) |mb| {
@@ -1015,7 +1086,7 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     var params: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &params, "model", dep);
-    try json_util.putInt(aa, &params, "max_tokens", @intCast(max_tokens));
+    try json_util.putInt(aa, &params, "max_tokens", @intCast(@min(max_tokens, @as(u64, std.math.maxInt(i64)))));
     try json_util.putString(aa, &params, "system", ctx.system_prompt);
     try json_util.putValue(aa, &params, "messages", messages_val);
     try json_util.putValue(aa, &params, "tools", tools);
@@ -1050,12 +1121,27 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         try json_util.putValue(aa, &params, "tool_choice", .{ .object = tc });
     }
 
+    try common.applyRequestExtra(aa, &params, ctx.request_extra);
+    if (extra_overrides_messages) {
+        points = &.{};
+        if (json_util.getArray(.{ .object = params }, "messages")) |override_msgs| {
+            wire_message_count = override_msgs.len;
+        }
+    }
+
+    const effective_stream = json_util.getBool(.{ .object = params }, "stream") orelse ctx.stream;
+    const effective_system = json_util.getString(.{ .object = params }, "system") orelse try aa.dupe(u8, ctx.system_prompt);
+    const tools_json: ?[]const u8 = if (params.get("tools")) |tv|
+        try json_util.stringify(aa, tv)
+    else
+        null;
+
     const trace_body: Value = if (use_fast) .null else Value{ .object = params };
     const trace_frame: Value = if (use_fast) Value{ .object = params } else .null;
 
     const body_json = if (use_fast)
         try json_util.stringifyObjectWithRawArray(aa, params, "messages", wire_slices)
-    else if (points.len > 0) blk: {
+    else if (points.len > 0 and !extra_overrides_messages) blk: {
         const marked = try calltrace.markCachePoints(aa, dom_messages.items, points);
         // Preserve exact field order of `params` so `calltrace.TraceReader.verify` matches wire SHA bit-for-bit.
         var wire_obj: json_util.ObjectMap = .empty;
@@ -1071,7 +1157,7 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         break :blk try json_util.stringify(aa, Value{ .object = wire_obj });
     } else try json_util.stringify(aa, trace_body);
 
-    const raw_base = if (ctx.api_base.len > 0) ctx.api_base else DEFAULT_API_BASE;
+    const raw_base = if (ctx.api_base.len > 0) ctx.api_base else mod.ProviderKind.anthropic.defaultApiBase();
     const base = std.mem.trimEnd(u8, raw_base, "/");
     const url = if (std.mem.endsWith(u8, base, "/v1"))
         try std.fmt.allocPrint(aa, "{s}/messages", .{base})
@@ -1079,16 +1165,16 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         try std.fmt.allocPrint(aa, "{s}/v1/messages", .{base});
 
     var hdrs: std.ArrayList(mod.Header) = .empty;
-    try appendHeader(aa, &hdrs, "Content-Type", "application/json");
-    try appendHeader(aa, &hdrs, "User-Agent", ctx.user_agent);
+    try common.upsertHeader(aa, &hdrs, "Content-Type", "application/json");
+    try common.upsertHeader(aa, &hdrs, "User-Agent", ctx.user_agent);
     if (ctx.token) |tok| {
         if (tok.len > 0) {
-            try appendHeader(aa, &hdrs, "x-api-key", tok);
+            try common.upsertHeader(aa, &hdrs, "x-api-key", tok);
         }
     }
-    try appendHeader(aa, &hdrs, "anthropic-version", ANTHROPIC_VERSION);
+    try common.upsertHeader(aa, &hdrs, "anthropic-version", ANTHROPIC_VERSION);
     for (ctx.extra_headers) |h| {
-        try appendHeader(aa, &hdrs, h.name, h.value);
+        try common.upsertHeader(aa, &hdrs, h.name, h.value);
     }
 
     const headers_slice = try hdrs.toOwnedSlice(aa);
@@ -1101,18 +1187,13 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         .trace_frame = trace_frame,
         .wire_items_json = unmarked_slices,
         .wire_item_hashes = unmarked_hashes,
+        .tools_json = tools_json,
+        .system_prompt = effective_system,
         .trace_key = "messages",
         .cache_points = points,
         .wire_message_count = wire_message_count,
-        .stream = ctx.stream,
+        .stream = effective_stream,
     };
-}
-
-fn appendHeader(allocator: Allocator, list: *std.ArrayList(mod.Header), name: []const u8, value: []const u8) !void {
-    try list.append(allocator, .{
-        .name = try allocator.dupe(u8, name),
-        .value = try allocator.dupe(u8, value),
-    });
 }
 
 /// Removes top-level null fields from an Anthropic content block (preserving all non-null fields).
@@ -1348,7 +1429,7 @@ pub const StreamAssembler = struct {
     stop_details: ?Value = null,
     input_transformations: ?Value = null,
     raw_input_tokens: u64 = 0,
-    cache_read_tokens: u64 = 0,
+    cache_read_tokens: ?u64 = null,
     cache_write_tokens: u64 = 0,
     output_tokens: u64 = 0,
     blocks: std.ArrayList(BlockState) = .empty,
@@ -1513,17 +1594,19 @@ pub const StreamAssembler = struct {
                         if (sr.len > 0) self.stop_reason = try aa.dupe(u8, sr);
                     }
                     if (msg.object.get("stop_details")) |sd| {
-                        if (isTruthyValue(sd)) self.stop_details = try json_util.clone(aa, sd);
+                        if (common.isTruthy(sd)) self.stop_details = try json_util.clone(aa, sd);
                     }
                     if (msg.object.get("input_transformations")) |itf| {
                         if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
                     }
                     if (msg.object.get("usage")) |u| {
                         if (u == .object) {
-                            self.raw_input_tokens = nonNegU64(json_util.getInt(u, "input_tokens"));
-                            self.cache_read_tokens = nonNegU64(json_util.getInt(u, "cache_read_input_tokens"));
-                            self.cache_write_tokens = nonNegU64(json_util.getInt(u, "cache_creation_input_tokens"));
-                            self.output_tokens = nonNegU64(json_util.getInt(u, "output_tokens"));
+                            self.raw_input_tokens = common.getU64(u, "input_tokens");
+                            if (common.getOptU64(u, "cache_read_input_tokens")) |cr| {
+                                self.cache_read_tokens = cr;
+                            }
+                            self.cache_write_tokens = common.getU64(u, "cache_creation_input_tokens");
+                            self.output_tokens = common.getU64(u, "output_tokens");
                         }
                     }
                 }
@@ -1535,6 +1618,7 @@ pub const StreamAssembler = struct {
             const idx_i = json_util.getInt(payload, "index") orelse return;
             if (idx_i < 0) return;
             const idx: usize = @intCast(idx_i);
+            if (idx >= MAX_CONTENT_BLOCKS) return;
             const cb_val = payload.object.get("content_block") orelse return;
             if (cb_val != .object) return;
 
@@ -1629,7 +1713,7 @@ pub const StreamAssembler = struct {
                         if (sr.len > 0) self.stop_reason = try aa.dupe(u8, sr);
                     }
                     if (delta.object.get("stop_details")) |sd| {
-                        if (isTruthyValue(sd)) self.stop_details = try json_util.clone(aa, sd);
+                        if (common.isTruthy(sd)) self.stop_details = try json_util.clone(aa, sd);
                     }
                     if (delta.object.get("input_transformations")) |itf| {
                         if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
@@ -1641,19 +1725,18 @@ pub const StreamAssembler = struct {
             }
             if (payload.object.get("usage")) |u| {
                 if (u == .object) {
-                    if (json_util.getInt(u, "output_tokens")) |ot| {
-                        self.output_tokens = nonNegU64(ot);
+                    if (json_util.getInt(u, "output_tokens")) |_| {
+                        self.output_tokens = common.getU64(u, "output_tokens");
                     }
-                    if (json_util.getInt(u, "input_tokens")) |it| {
-                        const v = nonNegU64(it);
+                    if (json_util.getInt(u, "input_tokens")) |_| {
+                        const v = common.getU64(u, "input_tokens");
                         if (v > 0 or self.raw_input_tokens == 0) self.raw_input_tokens = v;
                     }
-                    if (json_util.getInt(u, "cache_read_input_tokens")) |cr| {
-                        const v = nonNegU64(cr);
-                        if (v > 0 or self.cache_read_tokens == 0) self.cache_read_tokens = v;
+                    if (common.getOptU64(u, "cache_read_input_tokens")) |v| {
+                        if (v > 0 or (self.cache_read_tokens orelse 0) == 0) self.cache_read_tokens = v;
                     }
-                    if (json_util.getInt(u, "cache_creation_input_tokens")) |cw| {
-                        const v = nonNegU64(cw);
+                    if (json_util.getInt(u, "cache_creation_input_tokens")) |_| {
+                        const v = common.getU64(u, "cache_creation_input_tokens");
                         if (v > 0 or self.cache_write_tokens == 0) self.cache_write_tokens = v;
                     }
                 }
@@ -1768,7 +1851,7 @@ pub fn parseNonStreamJson(
 
     const model_name = json_util.getString(parsed, "model");
     const stop_details: ?Value = if (parsed.object.get("stop_details")) |sd|
-        (if (isTruthyValue(sd)) sd else null)
+        (if (common.isTruthy(sd)) sd else null)
     else
         null;
     const input_tx: ?Value = if (parsed.object.get("input_transformations")) |itf|
@@ -1777,15 +1860,15 @@ pub fn parseNonStreamJson(
         null;
 
     var raw_in: u64 = 0;
-    var cache_read: u64 = 0;
+    var cache_read: ?u64 = null;
     var cache_write: u64 = 0;
     var out_tok: u64 = 0;
     if (parsed.object.get("usage")) |u| {
         if (u == .object) {
-            raw_in = nonNegU64(json_util.getInt(u, "input_tokens"));
-            cache_read = nonNegU64(json_util.getInt(u, "cache_read_input_tokens"));
-            cache_write = nonNegU64(json_util.getInt(u, "cache_creation_input_tokens"));
-            out_tok = nonNegU64(json_util.getInt(u, "output_tokens"));
+            raw_in = common.getU64(u, "input_tokens");
+            cache_read = common.getOptU64(u, "cache_read_input_tokens");
+            cache_write = common.getU64(u, "cache_creation_input_tokens");
+            out_tok = common.getU64(u, "output_tokens");
         }
     }
 
@@ -1811,7 +1894,7 @@ fn buildModelResponse(
     stop_details: ?Value,
     input_transformations: ?Value,
     raw_input_tokens: u64,
-    cache_read_tokens: u64,
+    cache_read_tokens: ?u64,
     cache_write_tokens: u64,
     output_tokens: u64,
 ) Allocator.Error!mod.ModelResponse {
@@ -1847,11 +1930,12 @@ fn buildModelResponse(
 
     const model_s: ?[]const u8 = if (model) |m| try ra.dupe(u8, m) else null;
     const stop_s = try ra.dupe(u8, stop);
+    const cache_read_val = cache_read_tokens orelse 0;
     return .{
         .arena = resp_arena.*,
         .output = output,
         .usage = .{
-            .input_tokens = raw_input_tokens + cache_read_tokens + cache_write_tokens,
+            .input_tokens = raw_input_tokens + cache_read_val + cache_write_tokens,
             .cached_tokens = cache_read_tokens,
             .cache_write_tokens = cache_write_tokens,
             .output_tokens = output_tokens,
@@ -1864,11 +1948,6 @@ fn buildModelResponse(
         .refusal = refusal_val,
         .input_transformations = input_tx_val,
     };
-}
-
-fn nonNegU64(v: ?i64) u64 {
-    const x = v orelse return 0;
-    return if (x > 0) @intCast(x) else 0;
 }
 
 fn cloneObjectReplacingField(
@@ -1964,9 +2043,9 @@ test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stri
     );
 
     // openCalls, stripImages (top-level + nested inside tool_result), stripReasoning
-    var items = json_util.Array.init(aa);
-    try items.append(umsg);
-    try items.append(try json_util.parseLeaky(
+    var items: std.ArrayList(Value) = .empty;
+    try items.append(aa, umsg);
+    try items.append(aa, try json_util.parseLeaky(
         aa,
         "{\"role\":\"assistant\",\"content\":[" ++
             "{\"type\":\"thinking\",\"thinking\":\"x\",\"signature\":\"s\"}," ++
@@ -1974,8 +2053,8 @@ test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stri
             "{\"type\":\"tool_use\",\"id\":\"toolu_bash_1\",\"name\":\"bash\",\"input\":{\"command\":\"a\"}}," ++
             "{\"type\":\"tool_use\",\"id\":\"toolu_bash_2\",\"name\":\"bash\",\"input\":{\"command\":\"b\"}}]}",
     ));
-    try items.append(try toolResult(aa, "toolu_bash_1", "ok"));
-    try items.append(try json_util.parseLeaky(
+    try items.append(aa, try toolResult(aa, "toolu_bash_1", "ok"));
+    try items.append(aa, try json_util.parseLeaky(
         aa,
         "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"x\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"QUJD\"}}]}]}",
     ));
@@ -1990,23 +2069,25 @@ test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stri
 
     const imgs_removed = try stripImages(aa, &items);
     try std.testing.expectEqual(@as(usize, 2), imgs_removed);
-    const items_json = try json_util.stringify(aa, Value{ .array = items });
+    var items_arr_view = json_util.Array.init(aa);
+    try items_arr_view.appendSlice(items.items);
+    const items_json = try json_util.stringify(aa, Value{ .array = items_arr_view });
     try std.testing.expect(std.mem.indexOf(u8, items_json, "\"type\":\"image\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, items_json, transcript.IMAGE_REMOVED) != null);
 
-    const reasoning_removed = try stripReasoning(aa, &items);
+    const reasoning_removed = stripReasoning(&items);
     try std.testing.expectEqual(@as(usize, 2), reasoning_removed);
     const after_r = try json_util.stringify(aa, items.items[1]);
     try std.testing.expect(std.mem.indexOf(u8, after_r, "thinking") == null);
 
     // pairCalls inserts error tool_result immediately after assistant message
-    var p_items = json_util.Array.init(aa);
-    try p_items.append(try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"go\"}"));
-    try p_items.append(try json_util.parseLeaky(
+    var p_items: std.ArrayList(Value) = .empty;
+    try p_items.append(aa, try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"go\"}"));
+    try p_items.append(aa, try json_util.parseLeaky(
         aa,
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_bash_1\",\"name\":\"bash\",\"input\":{\"command\":\"a\"}}]}",
     ));
-    try p_items.append(try json_util.parseLeaky(aa, "{\"role\":\"system\",\"content\":\"status\"}"));
+    try p_items.append(aa, try json_util.parseLeaky(aa, "{\"role\":\"system\",\"content\":\"status\"}"));
 
     try std.testing.expectEqual(@as(usize, 1), try pairCalls(aa, &p_items, "none"));
     try std.testing.expectEqual(@as(usize, 0), try pairCalls(aa, &p_items, "none"));
@@ -2017,16 +2098,16 @@ test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stri
     );
 
     // addNote: system message after user on Opus 5.5, merged with \n; user text on Sonnet 5
-    var o_notes = json_util.Array.init(aa);
-    try o_notes.append(try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"hi\"}"));
+    var o_notes: std.ArrayList(Value) = .empty;
+    try o_notes.append(aa, try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"hi\"}"));
     try addNote(aa, &o_notes, "claude-opus-5-5", "one");
     try addNote(aa, &o_notes, "claude-opus-5-5", "two");
     try std.testing.expectEqual(@as(usize, 2), o_notes.items.len);
     try std.testing.expectEqualStrings("system", json_util.getString(o_notes.items[1], "role").?);
     try std.testing.expectEqualStrings("one\ntwo", json_util.getString(o_notes.items[1], "content").?);
 
-    var s5_notes = json_util.Array.init(aa);
-    try s5_notes.append(try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"hi\"}"));
+    var s5_notes: std.ArrayList(Value) = .empty;
+    try s5_notes.append(aa, try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"hi\"}"));
     try addNote(aa, &s5_notes, "claude-sonnet-5", "three");
     try std.testing.expectEqualStrings("user", json_util.getString(s5_notes.items[1], "role").?);
     const s5_last = try json_util.stringify(aa, s5_notes.items[1]);
@@ -2098,7 +2179,7 @@ test "materializeImages and validImageSource resolve local images, preserve cach
     const ctx = mod.RequestContext{
         .provider = .anthropic,
         .model = "claude-opus-5-5",
-        .api_base = DEFAULT_API_BASE,
+        .api_base = mod.ProviderKind.anthropic.defaultApiBase(),
         .system_prompt = "sys",
         .tools_spec = json_util.newArray(aa),
         .items = input_items.array.items,
@@ -2135,7 +2216,7 @@ test "cachePoints rolling 4-breakpoint logic respects existing cache_control and
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // FreeHand canonical test: [user, assistant(thinking), user, user] with ends=[2,3,4] -> [0, 2]
+    // Canonical rolling cache-point case: [user, assistant(thinking), user, user] with ends=[2,3,4] -> [0, 2]
     const msgs = try json_util.parseLeaky(
         aa,
         "[" ++
@@ -2407,7 +2488,7 @@ test "StreamAssembler FakeAnthropic parity: thinking, signature, redacted_thinki
     try std.testing.expect(resp.incomplete_details == null);
     try std.testing.expect(resp.input_transformations != null);
     try std.testing.expectEqual(@as(u64, 1000), resp.usage.input_tokens);
-    try std.testing.expectEqual(@as(u64, 850), resp.usage.cached_tokens);
+    try std.testing.expectEqual(@as(?u64, 850), resp.usage.cached_tokens);
     try std.testing.expectEqual(@as(u64, 50), resp.usage.cache_write_tokens);
     try std.testing.expectEqual(@as(u64, 40), resp.usage.output_tokens);
 
@@ -2532,7 +2613,7 @@ test "StreamAssembler refusal, max_tokens cut-off, cut stream without stop_reaso
         defer ok_resp.deinit();
         try std.testing.expect(fail_info == null);
         try std.testing.expectEqual(@as(u64, 110), ok_resp.usage.input_tokens);
-        try std.testing.expectEqual(@as(u64, 80), ok_resp.usage.cached_tokens);
+        try std.testing.expectEqual(@as(?u64, 80), ok_resp.usage.cached_tokens);
         try std.testing.expectEqual(@as(u64, 10), ok_resp.usage.cache_write_tokens);
         try std.testing.expectEqual(@as(u64, 7), ok_resp.usage.output_tokens);
 
@@ -2587,15 +2668,15 @@ test "StreamAssembler refusal, max_tokens cut-off, cut stream without stop_reaso
         try json_util.putString(da, &msg, "role", "user");
         try json_util.putValue(da, &msg, "content", .{ .array = msg_content });
 
-        var items_arr = json_util.Array.init(da);
-        try items_arr.append(.{ .object = msg });
+        var items_arr: std.ArrayList(Value) = .empty;
+        try items_arr.append(da, .{ .object = msg });
         const removed = try stripImages(da, &items_arr);
         try std.testing.expectEqual(@as(usize, 0), removed);
 
         const mat = try materializeImages(da, items_arr.items, .{
             .provider = .anthropic,
             .model = "claude-opus-5-5",
-            .api_base = DEFAULT_API_BASE,
+            .api_base = mod.ProviderKind.anthropic.defaultApiBase(),
             .system_prompt = "",
             .tools_spec = json_util.newArray(da),
             .items = items_arr.items,
@@ -2632,8 +2713,7 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     var tr = transcript.Transcript.init(gpa);
     defer tr.deinit();
 
-    const seed = try json_util.parseLeaky(
-        aa,
+    const seed = try json_util.parseLeaky(aa,
         \\[
         \\ {"role":"user","content":[{"type":"text","text":"hello"}]},
         \\ {"role":"assistant","content":[{"type":"thinking","thinking":"unsig"},{"type":"thinking","thinking":"ok","signature":"sig1"},{"type":"text","text":""},{"type":"text","text":"hi"}]},
@@ -2647,7 +2727,7 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     const base_ctx = mod.RequestContext{
         .provider = .anthropic,
         .model = "claude-opus-5-5",
-        .api_base = DEFAULT_API_BASE,
+        .api_base = mod.ProviderKind.anthropic.defaultApiBase(),
         .system_prompt = "sys",
         .tools_spec = tools,
         .items = tr.items.items,
@@ -2712,8 +2792,7 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     {
         var tr_img_tail = transcript.Transcript.init(gpa);
         defer tr_img_tail.deinit();
-        const tail_seed = try json_util.parseLeaky(
-            aa,
+        const tail_seed = try json_util.parseLeaky(aa,
             \\[
             \\ {"role":"user","content":[{"type":"text","text":"inspect"},{"type":"image","path":"img.png"}]},
             \\ {"role":"assistant","content":[{"type":"text","text":"done"}]}
@@ -2724,7 +2803,7 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
         const tail_ctx = mod.RequestContext{
             .provider = .anthropic,
             .model = "claude-opus-5-5",
-            .api_base = DEFAULT_API_BASE,
+            .api_base = mod.ProviderKind.anthropic.defaultApiBase(),
             .system_prompt = "sys",
             .tools_spec = tools,
             .items = tr_img_tail.items.items,
@@ -2790,4 +2869,270 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     try std.testing.expect(tryScanFastContentBlockDelta("{\"type\":\"content_block_delta\",\"error\":{\"type\":\"overloaded\"},\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}", null, &tbuf) == null);
     try std.testing.expect(tryScanFastContentBlockDelta("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}", null, &tbuf) == null);
     try std.testing.expect(tryScanFastContentBlockDelta("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{", null, &tbuf) == null);
+}
+
+test "anthropic optional cached_tokens, immutable image WireCache caching, and maskToolOutputItem" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // 1. cached_tokens: null when omitted, 0 when explicitly 0 (non-stream & stream)
+    {
+        var fail: ?mod.StreamFailureInfo = null;
+        var r_omitted = try parseNonStreamJson(
+            gpa,
+            "{\"type\":\"message\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}",
+            &fail,
+        );
+        defer r_omitted.deinit();
+        try std.testing.expectEqual(@as(?u64, null), r_omitted.usage.cached_tokens);
+        try std.testing.expectEqual(@as(u64, 50), r_omitted.usage.input_tokens);
+
+        var r_zero = try parseNonStreamJson(
+            gpa,
+            "{\"type\":\"message\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":10,\"output_tokens\":5}}",
+            &fail,
+        );
+        defer r_zero.deinit();
+        try std.testing.expectEqual(@as(?u64, 0), r_zero.usage.cached_tokens);
+        try std.testing.expectEqual(@as(u64, 60), r_zero.usage.input_tokens);
+
+        var sa = StreamAssembler.init(gpa);
+        defer sa.deinit();
+        try sa.feed(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":40,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\n" ++
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" ++
+                "data: {\"type\":\"message_stop\"}\n\n",
+            null,
+        );
+        var s_resp = try sa.finish(null);
+        defer s_resp.deinit();
+        try std.testing.expectEqual(@as(?u64, 0), s_resp.usage.cached_tokens);
+        try std.testing.expectEqual(@as(u64, 40), s_resp.usage.input_tokens);
+    }
+
+    // 2. Immutable image cached in WireCache: loader called ONCE across 2 buildRequest calls (even as a cache breakpoint!)
+    {
+        const Loader = struct {
+            calls: usize = 0,
+            fn load(ctx_ptr: *anyopaque, _: Allocator, path: []const u8) mod.ImageLoadResult {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                self.calls += 1;
+                if (std.mem.eql(u8, path, "/tmp/fake.png")) {
+                    return .{ .ok = .{ .media_type = "image/png", .base64_data = "QUJD", .is_immutable_blob = true } };
+                }
+                if (std.mem.eql(u8, path, "/tmp/mutable.png")) {
+                    return .{ .ok = .{ .media_type = "image/png", .base64_data = "REVGRw==", .is_immutable_blob = false } };
+                }
+                return .{ .unavailable = "missing" };
+            }
+        };
+        var loader = Loader{};
+
+        const tools = try json_util.parseLeaky(aa, "[{\"type\":\"function\",\"name\":\"bash\",\"description\":\"run\",\"parameters\":{\"type\":\"object\"}}]");
+        var tr = transcript.Transcript.init(gpa);
+        defer tr.deinit();
+
+        const seed = try json_util.parseLeaky(aa,
+            \\[
+            \\ {"role":"user","content":[{"type":"text","text":"look"},{"type":"image","path":"/tmp/fake.png","immutable":true}]},
+            \\ {"role":"assistant","content":[{"type":"text","text":"ok"}]}
+            \\]
+        );
+        for (seed.array.items) |it| try tr.appendClone(it);
+
+        const base_ctx = mod.RequestContext{
+            .provider = .anthropic,
+            .model = "claude-opus-5-5",
+            .api_base = mod.ProviderKind.anthropic.defaultApiBase(),
+            .system_prompt = "sys",
+            .tools_spec = tools,
+            .items = tr.items.items,
+            .session_id = "s-imm",
+            .request_ends = &.{1},
+            .image_loader_ctx = &loader,
+            .image_loader_fn = Loader.load,
+        };
+
+        var uncached = try buildRequest(gpa, base_ctx);
+        defer uncached.deinit();
+        try std.testing.expectEqual(@as(usize, 1), loader.calls);
+
+        var cached_ctx = base_ctx;
+        cached_ctx.wire_cache = &tr.wire_cache;
+        loader.calls = 0;
+        var req1 = try buildRequest(gpa, cached_ctx);
+        defer req1.deinit();
+        var req2 = try buildRequest(gpa, cached_ctx);
+        defer req2.deinit();
+
+        try std.testing.expectEqual(@as(usize, 1), loader.calls);
+        try std.testing.expect(tr.wire_cache.entries.items[0] != null);
+        try std.testing.expectEqualStrings(uncached.body_json, req1.body_json);
+        try std.testing.expectEqualStrings(req1.body_json, req2.body_json);
+        try std.testing.expect(std.mem.indexOf(u8, req1.wire_items_json[0], "cache_control") == null);
+        try std.testing.expect(std.mem.indexOf(u8, req1.body_json, "\"data\":\"QUJD\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, req1.body_json, "\"cache_control\":{\"type\":\"ephemeral\"}") != null);
+
+        // Fake `"immutable": true` in JSON with loader returning `is_immutable_blob = false` MUST NOT be cached
+        const fake_imm = try json_util.parseLeaky(
+            aa,
+            "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"path\":\"/tmp/mutable.png\",\"immutable\":true}]}",
+        );
+        try tr.appendClone(fake_imm);
+        cached_ctx.items = tr.items.items;
+        loader.calls = 0;
+        var m1 = try buildRequest(gpa, cached_ctx);
+        defer m1.deinit();
+        var m2 = try buildRequest(gpa, cached_ctx);
+        defer m2.deinit();
+        try std.testing.expectEqual(@as(usize, 2), loader.calls);
+        try std.testing.expect(tr.wire_cache.entries.items[2] == null);
+
+        // Huge max_output_tokens (> maxInt(i64)) clamps cleanly without @intCast overflow
+        var clamp_ctx = base_ctx;
+        clamp_ctx.items = &.{};
+        clamp_ctx.request_ends = &.{};
+        clamp_ctx.max_output_tokens = std.math.maxInt(u64);
+        var clamped = try buildRequest(gpa, clamp_ctx);
+        defer clamped.deinit();
+        try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), json_util.getInt(clamped.trace_body, "max_tokens"));
+    }
+
+    // 3. maskToolOutputItem masks string tool_result blocks, skips short/already-evicted/non-string blocks
+    {
+        const LookupImpl = struct {
+            fn get(_: *const anyopaque, cid: []const u8) ?[]const u8 {
+                if (std.mem.eql(u8, cid, "tu_1")) return "/tmp/outputs/tu_1.txt";
+                return null;
+            }
+        };
+        const dummy: u8 = 0;
+        const lookup = mod.OutputPathLookup{ .ctx = &dummy, .get = LookupImpl.get };
+
+        const big = try aa.alloc(u8, 1200);
+        @memset(big, 'y');
+
+        var msg = try json_util.parseLeaky(
+            aa,
+            "{\"role\":\"user\",\"content\":[" ++
+                "{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":\"\"}," ++
+                "{\"type\":\"tool_result\",\"tool_use_id\":\"tu_2\",\"content\":\"small\"}," ++
+                "{\"type\":\"tool_result\",\"tool_use_id\":\"tu_3\",\"content\":[{\"type\":\"text\",\"text\":\"arr\"}]}" ++
+                "]}",
+        );
+        // Set tu_1 content to big string
+        msg.object.getPtr("content").?.array.items[0].object.getPtr("content").?.* = .{ .string = big };
+
+        const saved = try maskToolOutputItem(aa, &msg, 1000, lookup);
+        try std.testing.expect(saved > 1100);
+        const blocks = json_util.getArray(msg, "content").?;
+        try std.testing.expectEqualStrings(
+            "[output evicted from context; 1200 chars — full output: /tmp/outputs/tu_1.txt]",
+            json_util.getString(blocks[0], "content").?,
+        );
+        try std.testing.expectEqualStrings("small", json_util.getString(blocks[1], "content").?);
+        try std.testing.expect(blocks[2].object.get("content").? == .array);
+
+        // Already evicted -> 0 saved
+        try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &msg, 10, lookup));
+
+        // When evicted stub would not shrink output (evicted.len >= orig.len), skip WITHOUT mutating block!
+        var no_shrink = try toolResult(aa, "tu_1", "twenty chars payload");
+        try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &no_shrink, 10, lookup));
+        try std.testing.expectEqualStrings(
+            "twenty chars payload",
+            json_util.getString(json_util.getArray(no_shrink, "content").?[0], "content").?,
+        );
+    }
+}
+
+test "anthropic request_extra, header dedup, tools_json, and MAX_CONTENT_BLOCKS DoS cap" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const tools = try json_util.parseLeaky(
+        aa,
+        "[{\"type\":\"function\",\"name\":\"bash\",\"description\":\"run\",\"parameters\":{\"type\":\"object\"}}]",
+    );
+    const items = try json_util.parseLeaky(
+        aa,
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]",
+    );
+    const extra_body = try json_util.parseLeaky(
+        aa,
+        "{\"temperature\":0.2,\"metadata\":{\"user_id\":\"u1\"},\"stream\":false}",
+    );
+    const extra_hdrs = [_]mod.Header{
+        .{ .name = @constCast("anthropic-version"), .value = @constCast("2099-01-01") },
+        .{ .name = @constCast("user-agent"), .value = @constCast("custom-agent/2") },
+        .{ .name = @constCast("X-Trace"), .value = @constCast("ok") },
+    };
+
+    var tr = transcript.Transcript.init(gpa);
+    defer tr.deinit();
+    try tr.appendClone(items.array.items[0]);
+
+    var req = try buildRequest(gpa, .{
+        .provider = .anthropic,
+        .model = "claude-opus-5-5",
+        .api_base = mod.ProviderKind.anthropic.defaultApiBase(),
+        .system_prompt = "sys prompt",
+        .tools_spec = tools,
+        .items = tr.items.items,
+        .session_id = "s-extra",
+        .stream = true,
+        .token = "sk-ant",
+        .extra_headers = &extra_hdrs,
+        .request_extra = extra_body,
+        .wire_cache = &tr.wire_cache,
+    });
+    defer req.deinit();
+
+    try std.testing.expect(!req.stream);
+    try std.testing.expectEqualStrings("sys prompt", req.system_prompt);
+    try std.testing.expect(req.tools_json != null);
+    try std.testing.expect(std.mem.indexOf(u8, req.tools_json.?, "\"eager_input_streaming\":true") != null);
+
+    const parsed = try json_util.parseLeaky(aa, req.body_json);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), json_util.getFloat(parsed, "temperature").?, 1e-9);
+    try std.testing.expectEqualStrings("u1", json_util.getString(parsed.object.get("metadata").?, "user_id").?);
+    try std.testing.expectEqual(@as(?bool, false), json_util.getBool(parsed, "stream"));
+
+    // Case-insensitive header dedup: anthropic-version and User-Agent overridden in place
+    var av_count: usize = 0;
+    var ua_count: usize = 0;
+    for (req.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-version")) {
+            av_count += 1;
+            try std.testing.expectEqualStrings("2099-01-01", h.value);
+        }
+        if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+            ua_count += 1;
+            try std.testing.expectEqualStrings("custom-agent/2", h.value);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), av_count);
+    try std.testing.expectEqual(@as(usize, 1), ua_count);
+
+    // content_block_start index >= MAX_CONTENT_BLOCKS is safely ignored without allocating
+    var sa = StreamAssembler.init(gpa);
+    defer sa.deinit();
+    const evil_stream =
+        "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":5}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":99999999,\"content_block\":{\"type\":\"text\",\"text\":\"dos\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":4096,\"content_block\":{\"type\":\"text\",\"text\":\"edge\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":99999999,\"delta\":{\"type\":\"text_delta\",\"text\":\"ignored\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    try sa.feed(evil_stream, null);
+    try std.testing.expectEqual(@as(usize, 1), sa.blocks.items.len);
+    var resp = try sa.finish(null);
+    defer resp.deinit();
+    try std.testing.expectEqual(@as(usize, 1), resp.output.array.items.len);
+    try std.testing.expectEqualStrings("ok", json_util.getString(resp.output.array.items[0], "text").?);
 }

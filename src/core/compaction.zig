@@ -3,13 +3,20 @@ const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 const json_util = @import("json_util.zig");
 const errors = @import("errors.zig");
+const meter = @import("meter.zig");
+const transcript = @import("transcript.zig");
+const output_mod = @import("output.zig");
 const pmod = @import("providers/mod.zig");
+const responses = @import("providers/responses.zig");
+const anthropic = @import("providers/anthropic.zig");
+const chat = @import("providers/chat.zig");
 const convert = @import("providers/convert.zig");
 
 pub const Value = json_util.Value;
 
 pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
 pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
+pub const DEFAULT_MASK_MIN_CHARS: usize = 1_000;
 
 pub const PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 pub const SUFFIX = "\n</summary>";
@@ -39,11 +46,41 @@ pub const SPLIT_FORMAT =
     "Use headings: Original Request, Early Progress, Context Needed to Continue. " ++
     "Preserve exact paths, decisions, constraints and pending work. Do not infer later messages.";
 
+pub const CompactionMode = enum {
+    auto,
+    mask_only,
+    summarize,
+    off,
+
+    pub fn fromString(s: []const u8) ?CompactionMode {
+        if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+        if (std.ascii.eqlIgnoreCase(s, "mask_only") or std.ascii.eqlIgnoreCase(s, "mask-only")) return .mask_only;
+        if (std.ascii.eqlIgnoreCase(s, "summarize")) return .summarize;
+        if (std.ascii.eqlIgnoreCase(s, "off")) return .off;
+        return null;
+    }
+
+    pub fn toString(self: CompactionMode) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .mask_only => "mask_only",
+            .summarize => "summarize",
+            .off => "off",
+        };
+    }
+};
+
 pub const Settings = struct {
-    enabled: bool = false,
+    mode: CompactionMode = .auto,
+    enabled: bool = true,
     threshold_tokens: ?u64 = null,
     reserve_tokens: u64 = DEFAULT_RESERVE_TOKENS,
     keep_recent_tokens: u64 = DEFAULT_KEEP_RECENT_TOKENS,
+    mask_min_chars: usize = DEFAULT_MASK_MIN_CHARS,
+
+    pub fn isEnabled(self: Settings) bool {
+        return self.mode != .off and self.enabled;
+    }
 };
 
 pub const ValidateError = error{
@@ -52,6 +89,7 @@ pub const ValidateError = error{
 };
 
 const MAX_SAFE_INT: i64 = (1 << 53) - 1;
+const MAX_MASK_CHARS_INT: i64 = @intCast(@min(@as(u64, @intCast(MAX_SAFE_INT)), @as(u64, std.math.maxInt(usize))));
 
 /// Validates a `compaction` JSON config object and resolves provider/model overrides.
 pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const u8) ValidateError!Settings {
@@ -60,13 +98,19 @@ pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const 
     if (raw == .null) return out;
     if (raw != .object) return error.InvalidCompactionConfig;
 
+    var explicit_mode: ?CompactionMode = null;
+    var explicit_enabled: ?bool = null;
+
     var it = raw.object.iterator();
     while (it.next()) |entry| {
         const k = entry.key_ptr.*;
         const v = entry.value_ptr.*;
         if (std.mem.eql(u8, k, "enabled")) {
             if (v != .bool) return error.InvalidCompactionConfig;
-            out.enabled = v.bool;
+            explicit_enabled = v.bool;
+        } else if (std.mem.eql(u8, k, "mode")) {
+            if (v != .string) return error.InvalidCompactionConfig;
+            explicit_mode = CompactionMode.fromString(v.string) orelse return error.InvalidCompactionConfig;
         } else if (std.mem.eql(u8, k, "threshold_tokens")) {
             if (v == .null) {
                 out.threshold_tokens = null;
@@ -81,6 +125,10 @@ pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const 
             if (v == .integer and v.integer >= 0 and v.integer <= MAX_SAFE_INT) {
                 out.keep_recent_tokens = @intCast(v.integer);
             } else return error.InvalidCompactionConfig;
+        } else if (std.mem.eql(u8, k, "mask_min_chars")) {
+            if (v == .integer and v.integer >= 0 and v.integer <= MAX_MASK_CHARS_INT) {
+                out.mask_min_chars = @intCast(v.integer);
+            } else return error.InvalidCompactionConfig;
         } else if (std.mem.eql(u8, k, "model_overrides")) {
             if (v != .object) return error.InvalidCompactionConfig;
             var oit = v.object.iterator();
@@ -91,12 +139,22 @@ pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const 
                 while (sub.next()) |se| {
                     const sk = se.key_ptr.*;
                     const sv = se.value_ptr.*;
-                    if (std.mem.eql(u8, sk, "threshold_tokens")) {
+                    if (std.mem.eql(u8, sk, "mode")) {
+                        if (sv != .string or CompactionMode.fromString(sv.string) == null) {
+                            return error.InvalidCompactionConfig;
+                        }
+                    } else if (std.mem.eql(u8, sk, "enabled")) {
+                        if (sv != .bool) return error.InvalidCompactionConfig;
+                    } else if (std.mem.eql(u8, sk, "threshold_tokens")) {
                         if (sv != .null and !(sv == .integer and sv.integer >= 1 and sv.integer <= MAX_SAFE_INT)) {
                             return error.InvalidCompactionConfig;
                         }
                     } else if (std.mem.eql(u8, sk, "reserve_tokens") or std.mem.eql(u8, sk, "keep_recent_tokens")) {
                         if (!(sv == .integer and sv.integer >= 0 and sv.integer <= MAX_SAFE_INT)) {
+                            return error.InvalidCompactionConfig;
+                        }
+                    } else if (std.mem.eql(u8, sk, "mask_min_chars")) {
+                        if (!(sv == .integer and sv.integer >= 0 and sv.integer <= MAX_MASK_CHARS_INT)) {
                             return error.InvalidCompactionConfig;
                         }
                     } else return error.InvalidCompactionConfig;
@@ -107,6 +165,19 @@ pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const 
         }
     }
 
+    if (explicit_mode) |m| {
+        if (explicit_enabled != null and explicit_enabled.? == false) {
+            out.mode = .off;
+            out.enabled = false;
+        } else {
+            out.mode = m;
+            out.enabled = (m != .off);
+        }
+    } else if (explicit_enabled) |en| {
+        out.enabled = en;
+        out.mode = if (en) .auto else .off;
+    }
+
     // Apply model override if `provider/model` matches
     if (raw.object.get("model_overrides")) |mo| {
         if (mo == .object) {
@@ -114,6 +185,26 @@ pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const 
             if (std.fmt.bufPrint(&key_buf, "{s}/{s}", .{ provider_name, model })) |key| {
                 if (mo.object.get(key)) |entry| {
                     if (entry == .object) {
+                        var ov_mode: ?CompactionMode = null;
+                        var ov_enabled: ?bool = null;
+                        if (entry.object.get("mode")) |mv| {
+                            if (mv == .string) ov_mode = CompactionMode.fromString(mv.string);
+                        }
+                        if (entry.object.get("enabled")) |ev| {
+                            if (ev == .bool) ov_enabled = ev.bool;
+                        }
+                        if (ov_mode) |m| {
+                            if (ov_enabled != null and ov_enabled.? == false) {
+                                out.mode = .off;
+                                out.enabled = false;
+                            } else {
+                                out.mode = m;
+                                out.enabled = (m != .off);
+                            }
+                        } else if (ov_enabled) |en| {
+                            out.enabled = en;
+                            out.mode = if (en) .auto else .off;
+                        }
                         if (entry.object.get("threshold_tokens")) |tv| {
                             out.threshold_tokens = if (tv == .integer) @intCast(tv.integer) else null;
                         }
@@ -123,12 +214,31 @@ pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const 
                         if (entry.object.get("keep_recent_tokens")) |kv| {
                             if (kv == .integer) out.keep_recent_tokens = @intCast(kv.integer);
                         }
+                        if (entry.object.get("mask_min_chars")) |mmv| {
+                            if (mmv == .integer) out.mask_min_chars = @intCast(mmv.integer);
+                        }
                     }
                 }
             } else |_| {}
         }
     }
     return out;
+}
+
+/// Unified 3-rule effective compaction threshold delegating to `meter.effectiveCompactionThreshold`.
+pub fn effectiveThreshold(
+    api_base: []const u8,
+    model: []const u8,
+    context_window: ?u64,
+    resolved: Settings,
+) u64 {
+    return meter.effectiveCompactionThreshold(
+        api_base,
+        model,
+        context_window,
+        resolved.threshold_tokens,
+        resolved.reserve_tokens,
+    );
 }
 
 pub fn threshold(context_window: ?u64, resolved: Settings) ?u64 {
@@ -157,40 +267,7 @@ pub fn estimateText(s: []const u8) u64 {
 }
 
 fn countChars(v: Value) u64 {
-    return countCharsDepth(v, 0);
-}
-
-fn countCharsDepth(v: Value, depth: u16) u64 {
-    if (depth >= json_util.MAX_JSON_DEPTH) return 0;
-    return switch (v) {
-        .string => |s| s.len,
-        .array => |arr| blk: {
-            var sum: u64 = 0;
-            for (arr.items) |x| sum += countCharsDepth(x, depth + 1);
-            break :blk sum;
-        },
-        .object => |obj| blk: {
-            const t = json_util.getString(v, "type") orelse "";
-            if (std.mem.eql(u8, t, "image") or std.mem.eql(u8, t, "input_image") or std.mem.eql(u8, t, "image_url")) {
-                break :blk 4800;
-            }
-            var sum: u64 = 0;
-            var it = obj.iterator();
-            while (it.next()) |entry| {
-                const k = entry.key_ptr.*;
-                if (std.mem.eql(u8, k, "id") or
-                    std.mem.eql(u8, k, "signature") or
-                    std.mem.eql(u8, k, "encrypted_content") or
-                    std.mem.eql(u8, k, "thought_signature"))
-                {
-                    continue;
-                }
-                sum += countCharsDepth(entry.value_ptr.*, depth + 1);
-            }
-            break :blk sum;
-        },
-        else => 0,
-    };
+    return transcript.countItemChars(v);
 }
 
 pub fn fingerprintValue(allocator: Allocator, val: Value) ![64]u8 {
@@ -208,7 +285,7 @@ pub fn fingerprintItems(allocator: Allocator, items: []const Value) ![64]u8 {
 
 pub const UsageCheckpoint = struct {
     count: usize,
-    prefix_sha: [64]u8,
+    prefix_stamp: transcript.PrefixStamp,
     request_sha: [64]u8,
     tokens: u64,
 };
@@ -231,25 +308,99 @@ pub fn computeRequestFingerprint(
     return fingerprintValue(aa, .{ .array = arr });
 }
 
-pub fn contextTokens(
-    allocator: Allocator,
+/// O(delta) context token estimator using `Transcript`'s O(1) prefix stamp and per-item char cache.
+/// Zero DOM serialization and zero SHA-256 on steady-state append-only turns.
+pub fn contextTokensFast(
+    tr: *transcript.Transcript,
     checkpoint: ?UsageCheckpoint,
-    items: []const Value,
-    model: []const u8,
-    provider_name: []const u8,
-    system_prompt: []const u8,
-    tools_spec: Value,
+    request_sha: [64]u8,
+    prompt_and_tools_tokens: u64,
 ) !u64 {
     if (checkpoint) |cp| {
-        if (cp.tokens > 0 and cp.count <= items.len) {
-            const psha = try fingerprintItems(allocator, items[0..cp.count]);
-            const rsha = try computeRequestFingerprint(allocator, model, provider_name, system_prompt, tools_spec);
-            if (std.mem.eql(u8, &psha, &cp.prefix_sha) and std.mem.eql(u8, &rsha, &cp.request_sha)) {
-                return cp.tokens + estimateItems(items[cp.count..]);
-            }
+        if (cp.tokens > 0 and
+            cp.count <= tr.items.items.len and
+            tr.isPrefixUnchanged(cp.prefix_stamp) and
+            std.mem.eql(u8, &request_sha, &cp.request_sha))
+        {
+            return cp.tokens + try tr.estimateItemsCached(cp.count);
         }
     }
-    return estimateText(system_prompt) + estimateValue(tools_spec) + estimateItems(items);
+    return prompt_and_tools_tokens + try tr.estimateItemsCached(0);
+}
+
+pub const MaskResult = struct {
+    masked_count: usize = 0,
+    chars_saved: usize = 0,
+    tokens_after_est: u64 = 0,
+};
+
+/// Stage-1 zero-LLM observation masking: evicts large tool outputs outside the hot tail
+/// (`keep_recent_tokens`) in-place via provider-native `maskToolOutputItem` helpers,
+/// invalidating only modified items in `tr`.
+pub fn maskOldToolOutputs(
+    tr: *transcript.Transcript,
+    provider: pmod.ProviderKind,
+    keep_recent_tokens: u64,
+    min_chars: usize,
+    lookup: pmod.OutputPathLookup,
+    prompt_and_tools_tokens: u64,
+) !MaskResult {
+    if (!provider.isEnabled()) return error.ProviderDisabled;
+
+    var result = MaskResult{};
+    var hot_start: usize = tr.items.items.len;
+    if (keep_recent_tokens > 0) {
+        var recent_tokens: u64 = 0;
+        var idx: usize = tr.items.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const chars = if (idx < tr.item_chars.items.len)
+                tr.item_chars.items[idx] orelse transcript.countItemChars(tr.items.items[idx])
+            else
+                transcript.countItemChars(tr.items.items[idx]);
+            recent_tokens += (chars + 3) / 4;
+            hot_start = idx;
+            if (recent_tokens >= keep_recent_tokens) break;
+        }
+    }
+
+    for (0..hot_start) |i| {
+        const saved: usize = switch (provider) {
+            .openai_responses => if (comptime build_options.enable_responses)
+                try responses.maskToolOutputItem(tr.allocator(), &tr.items.items[i], min_chars, lookup)
+            else
+                return error.ProviderDisabled,
+            .anthropic => if (comptime build_options.enable_anthropic)
+                try anthropic.maskToolOutputItem(tr.allocator(), &tr.items.items[i], min_chars, lookup)
+            else
+                return error.ProviderDisabled,
+            .openai_chat => if (comptime build_options.enable_chat)
+                try chat.maskToolOutputItem(tr.allocator(), &tr.items.items[i], min_chars, lookup)
+            else
+                return error.ProviderDisabled,
+        };
+        if (saved > 0) {
+            result.masked_count += 1;
+            result.chars_saved += saved;
+            tr.invalidateItem(i);
+        }
+    }
+
+    result.tokens_after_est = prompt_and_tools_tokens + try tr.estimateItemsCached(0);
+    return result;
+}
+
+/// Builds the Stage-2 summary pointer footer directing the model to the immutable journal and
+/// persisted full tool output files when `log_dir` is available.
+pub fn buildPointerFooter(allocator: Allocator, log_dir: ?[]const u8) ![]u8 {
+    const raw = log_dir orelse return allocator.dupe(u8, "");
+    if (raw.len == 0) return allocator.dupe(u8, "");
+    const dir = if (raw.len > 1) std.mem.trimEnd(u8, raw, "/") else raw;
+    return std.fmt.allocPrint(
+        allocator,
+        "\n\n[Immutable raw log: {s}/journal.jsonl | Full command outputs: {s}/outputs/ — inspect via bash (rg/sed) if exact earlier details are needed.]",
+        .{ dir, dir },
+    );
 }
 
 fn callsAndResults(
@@ -393,7 +544,7 @@ pub fn prepare(allocator: Allocator, items: []const Value, keep_tokens: u64) !?P
     return .{
         .cut = cut,
         .previous = try allocator.dupe(u8, prev_slice),
-        .history = items[start .. if (split) turn_start else cut],
+        .history = items[start..if (split) turn_start else cut],
         .prefix = if (split) items[turn_start..cut] else &.{},
         .kept = items[cut..],
     };
@@ -442,8 +593,9 @@ pub fn serializeForSummary(allocator: Allocator, items: []const Value, provider:
             first = false;
             try out.appendSlice(allocator, "[Tool result]: ");
             if (txt.len > 2000) {
-                try out.appendSlice(allocator, txt[0..2000]);
-                try out.print(allocator, "\n[... {d} more characters truncated]", .{txt.len - 2000});
+                const cut = output_mod.utf8FloorBoundary(txt, 2000);
+                try out.appendSlice(allocator, txt[0..cut]);
+                try out.print(allocator, "\n[... {d} more characters truncated]", .{txt.len - cut});
             } else {
                 try out.appendSlice(allocator, txt);
             }
@@ -499,27 +651,64 @@ test "compaction settings validation, cut point preserving tool pairs, and split
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // Default off
+    // Default auto (enabled in native handz)
     const def = try parseSettings(null, "openai-responses", "gpt-6-astra");
-    try std.testing.expect(!def.enabled);
+    try std.testing.expectEqual(CompactionMode.auto, def.mode);
+    try std.testing.expect(def.enabled);
+    try std.testing.expect(def.isEnabled());
+    try std.testing.expectEqual(@as(usize, DEFAULT_MASK_MIN_CHARS), def.mask_min_chars);
     try std.testing.expectEqual(@as(?u64, 255_616), threshold(272_000, def));
+    try std.testing.expectEqual(@as(u64, 244_800), effectiveThreshold("", "gpt-6.2-sol", null, def));
+
+    // Mode parsing + legacy enabled compatibility
+    try std.testing.expectEqual(CompactionMode.auto, CompactionMode.fromString("auto").?);
+    try std.testing.expectEqual(CompactionMode.mask_only, CompactionMode.fromString("mask_only").?);
+    try std.testing.expectEqual(CompactionMode.mask_only, CompactionMode.fromString("mask-only").?);
+    try std.testing.expectEqual(CompactionMode.summarize, CompactionMode.fromString("summarize").?);
+    try std.testing.expectEqual(CompactionMode.off, CompactionMode.fromString("off").?);
+    try std.testing.expect(CompactionMode.fromString("bogus") == null);
+
+    const legacy_off = try parseSettings(try json_util.parseLeaky(aa, "{\"enabled\":false}"), "openai-responses", "gpt-6-astra");
+    try std.testing.expectEqual(CompactionMode.off, legacy_off.mode);
+    try std.testing.expect(!legacy_off.enabled);
+    try std.testing.expect(!legacy_off.isEnabled());
+
+    const mode_mask = try parseSettings(try json_util.parseLeaky(aa, "{\"mode\":\"mask_only\",\"mask_min_chars\":2048}"), "openai-responses", "gpt-6-astra");
+    try std.testing.expectEqual(CompactionMode.mask_only, mode_mask.mode);
+    try std.testing.expect(mode_mask.isEnabled());
+    try std.testing.expectEqual(@as(usize, 2048), mode_mask.mask_min_chars);
+
+    const mode_off = try parseSettings(try json_util.parseLeaky(aa, "{\"mode\":\"off\"}"), "openai-responses", "gpt-6-astra");
+    try std.testing.expectEqual(CompactionMode.off, mode_off.mode);
+    try std.testing.expect(!mode_off.enabled);
+    try std.testing.expect(!mode_off.isEnabled());
+
+    const mode_and_enabled = try parseSettings(
+        try json_util.parseLeaky(aa, "{\"mode\":\"summarize\",\"enabled\":true}"),
+        "openai-responses",
+        "gpt-6-astra",
+    );
+    try std.testing.expectEqual(CompactionMode.summarize, mode_and_enabled.mode);
+    try std.testing.expect(mode_and_enabled.isEnabled());
 
     // Invalid compaction setting rejected
     const bad = try json_util.parseLeaky(aa, "{\"enabled\":\"yes\"}");
     try std.testing.expectError(error.InvalidCompactionConfig, parseSettings(bad, "openai-responses", "gpt-6-astra"));
+    const bad_mode = try json_util.parseLeaky(aa, "{\"mode\":\"invalid\"}");
+    try std.testing.expectError(error.InvalidCompactionConfig, parseSettings(bad_mode, "openai-responses", "gpt-6-astra"));
 
-    // Model override
+    // Model override (including mode override)
     const cfg = try json_util.parseLeaky(
         aa,
-        "{\"enabled\":true,\"reserve_tokens\":10000,\"model_overrides\":{\"openai-chat/qwen4\":{\"threshold_tokens\":50000}}}",
+        "{\"enabled\":true,\"reserve_tokens\":10000,\"model_overrides\":{\"openai-chat/qwen4\":{\"threshold_tokens\":50000,\"mode\":\"mask_only\"}}}",
     );
     const resolved = try parseSettings(cfg, "openai-chat", "qwen4");
-    try std.testing.expect(resolved.enabled);
+    try std.testing.expect(resolved.isEnabled());
+    try std.testing.expectEqual(CompactionMode.mask_only, resolved.mode);
     try std.testing.expectEqual(@as(?u64, 50_000), resolved.threshold_tokens);
 
     // Parallel tool calls cannot be split between call and results
-    const items = try json_util.parseLeaky(
-        aa,
+    const items = try json_util.parseLeaky(aa,
         \\[{"type":"message","role":"user","content":[{"type":"input_text","text":"task 1"}]},
         \\ {"type":"function_call","call_id":"c1","name":"bash","arguments":"{\"command\":\"echo 1\"}"},
         \\ {"type":"function_call","call_id":"c2","name":"bash","arguments":"{\"command\":\"echo 2\"}"},
@@ -542,4 +731,159 @@ test "compaction settings validation, cut point preserving tool pairs, and split
         deep = .{ .array = wrap };
     }
     try std.testing.expectEqual(@as(u64, 0), estimateValue(deep));
+}
+
+test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, buildPointerFooter, and UTF-8 safe truncation" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // 1. O(1) contextTokensFast: append preserves prefix_stamp; prefix edit or request_sha change falls back
+    {
+        var tr = transcript.Transcript.init(gpa);
+        defer tr.deinit();
+        try tr.appendClone(try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello world\"}]}"));
+
+        const req_sha = try computeRequestFingerprint(gpa, "gpt-6-astra", "openai-responses", "sys", json_util.newArray(aa));
+        const cp = UsageCheckpoint{
+            .count = tr.items.items.len,
+            .prefix_stamp = tr.stampPrefix(),
+            .request_sha = req_sha,
+            .tokens = 5000,
+        };
+
+        // Append new item (400 chars -> 100 tokens delta) -> uses O(delta) checkpoint!
+        const delta_txt = try aa.alloc(u8, 400);
+        @memset(delta_txt, 'a');
+        var new_item: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &new_item, "type", "function_call_output");
+        try json_util.putString(aa, &new_item, "call_id", "c1");
+        try json_util.putString(aa, &new_item, "output", delta_txt);
+        try tr.appendClone(.{ .object = new_item });
+
+        const fast_est = try contextTokensFast(&tr, cp, req_sha, 100);
+        const expected_delta = try tr.estimateItemsCached(1);
+        try std.testing.expectEqual(@as(u64, 5000) + expected_delta, fast_est);
+
+        // Request fingerprint change falls back to prompt_and_tools_tokens + full estimate
+        var other_sha = req_sha;
+        other_sha[0] ^= 1;
+        const req_changed_est = try contextTokensFast(&tr, cp, other_sha, 100);
+        try std.testing.expectEqual(@as(u64, 100) + try tr.estimateItemsCached(0), req_changed_est);
+
+        // Prefix edit (invalidateItem(0)) invalidates stamp and falls back cleanly
+        tr.invalidateItem(0);
+        const edited_est = try contextTokensFast(&tr, cp, req_sha, 100);
+        try std.testing.expectEqual(@as(u64, 100) + try tr.estimateItemsCached(0), edited_est);
+    }
+
+    // 2. Stage-1 maskOldToolOutputs across Responses, Anthropic, and Chat (preserving hot tail & Chat harness notes!)
+    const LookupImpl = struct {
+        fn get(_: *const anyopaque, cid: []const u8) ?[]const u8 {
+            if (std.mem.eql(u8, cid, "old_c1")) return "/tmp/state/outputs/old_c1.txt";
+            return null;
+        }
+    };
+    const dummy: u8 = 0;
+    const lookup = pmod.OutputPathLookup{ .ctx = &dummy, .get = LookupImpl.get };
+
+    const big_out = try aa.alloc(u8, 2000);
+    @memset(big_out, 'o');
+    const hot_out = try aa.alloc(u8, 2000);
+    @memset(hot_out, 'h');
+
+    if (comptime build_options.enable_responses) {
+        var tr = transcript.Transcript.init(gpa);
+        defer tr.deinit();
+        try tr.appendClone(try responses.toolResult(aa, "old_c1", big_out));
+        try tr.appendClone(try responses.toolResult(aa, "hot_c2", hot_out));
+
+        // keep_recent_tokens=400 keeps hot_c2 (500 tok) intact and masks old_c1
+        const res = try maskOldToolOutputs(&tr, .openai_responses, 400, 1000, lookup, 50);
+        try std.testing.expectEqual(@as(usize, 1), res.masked_count);
+        try std.testing.expect(res.chars_saved > 1800);
+        try std.testing.expectEqualStrings(
+            "[output evicted from context; 2000 chars — full output: /tmp/state/outputs/old_c1.txt]",
+            json_util.getString(tr.items.items[0], "output").?,
+        );
+        try std.testing.expectEqualStrings(hot_out, json_util.getString(tr.items.items[1], "output").?);
+
+        // Second pass is idempotent (0 masked)
+        const res2 = try maskOldToolOutputs(&tr, .openai_responses, 400, 1000, lookup, 50);
+        try std.testing.expectEqual(@as(usize, 0), res2.masked_count);
+    }
+
+    if (comptime build_options.enable_anthropic) {
+        var tr = transcript.Transcript.init(gpa);
+        defer tr.deinit();
+        try tr.appendClone(try anthropic.toolResult(aa, "old_c1", big_out));
+        try tr.appendClone(try anthropic.toolResult(aa, "hot_c2", hot_out));
+
+        const res = try maskOldToolOutputs(&tr, .anthropic, 400, 1000, lookup, 50);
+        try std.testing.expectEqual(@as(usize, 1), res.masked_count);
+        try std.testing.expect(res.chars_saved > 1800);
+        const blk0 = json_util.getArray(tr.items.items[0], "content").?[0];
+        try std.testing.expectEqualStrings(
+            "[output evicted from context; 2000 chars — full output: /tmp/state/outputs/old_c1.txt]",
+            json_util.getString(blk0, "content").?,
+        );
+        const blk1 = json_util.getArray(tr.items.items[1], "content").?[0];
+        try std.testing.expectEqualStrings(hot_out, json_util.getString(blk1, "content").?);
+    }
+
+    if (comptime build_options.enable_chat) {
+        var tr = transcript.Transcript.init(gpa);
+        defer tr.deinit();
+        var chat_arr: std.ArrayList(Value) = .empty;
+        try chat_arr.append(aa, try chat.toolResult(aa, "old_c1", big_out));
+        try chat.addNote(aa, &chat_arr, "[harness] turn 2 | context 20,000 / 131,072 (92% cached)");
+        try chat_arr.append(aa, try chat.toolResult(aa, "hot_c2", hot_out));
+        for (chat_arr.items) |it| try tr.appendClone(it);
+
+        const res = try maskOldToolOutputs(&tr, .openai_chat, 400, 1000, lookup, 50);
+        try std.testing.expectEqual(@as(usize, 1), res.masked_count);
+        try std.testing.expect(res.chars_saved > 1800);
+        try std.testing.expectEqualStrings(
+            "[output evicted from context; 2000 chars — full output: /tmp/state/outputs/old_c1.txt]\n" ++
+                "[harness] turn 2 | context 20,000 / 131,072 (92% cached)",
+            json_util.getString(tr.items.items[0], "content").?,
+        );
+        try std.testing.expectEqualStrings(hot_out, json_util.getString(tr.items.items[1], "content").?);
+    }
+
+    // 3. buildPointerFooter
+    {
+        const with_dir = try buildPointerFooter(gpa, "/tmp/sess/.state/");
+        defer gpa.free(with_dir);
+        try std.testing.expectEqualStrings(
+            "\n\n[Immutable raw log: /tmp/sess/.state/journal.jsonl | Full command outputs: /tmp/sess/.state/outputs/ — inspect via bash (rg/sed) if exact earlier details are needed.]",
+            with_dir,
+        );
+
+        const empty_dir = try buildPointerFooter(gpa, "");
+        defer gpa.free(empty_dir);
+        try std.testing.expectEqualStrings("", empty_dir);
+
+        const null_dir = try buildPointerFooter(gpa, null);
+        defer gpa.free(null_dir);
+        try std.testing.expectEqualStrings("", null_dir);
+    }
+
+    // 4. UTF-8 multi-byte safe truncation at byte 2000 in serializeForSummary
+    if (comptime build_options.enable_responses) {
+        // 1999 ASCII bytes + 4-byte emoji (straddles byte 2000!) + trailing text
+        var utf8_out: std.ArrayList(u8) = .empty;
+        defer utf8_out.deinit(gpa);
+        try utf8_out.appendNTimes(gpa, 'a', 1999);
+        try utf8_out.appendSlice(gpa, "🔥"); // bytes 1999..2003
+        try utf8_out.appendNTimes(gpa, 'b', 100);
+
+        const fco = try responses.toolResult(aa, "c_utf8", utf8_out.items);
+        const summary_conv = try serializeForSummary(gpa, &.{fco}, .openai_responses);
+        defer gpa.free(summary_conv);
+
+        try std.testing.expect(std.unicode.utf8ValidateSlice(summary_conv));
+        try std.testing.expect(std.mem.indexOf(u8, summary_conv, "[... 104 more characters truncated]") != null);
+    }
 }

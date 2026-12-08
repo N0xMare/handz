@@ -1,10 +1,10 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
 const cli = @import("cli.zig");
 const http_server = @import("http_server.zig");
+const signal_guard = @import("signal_guard.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -17,49 +17,42 @@ pub const Value = json_util.Value;
 
 pub const DEFAULT_HOST = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 7842;
+pub const MAX_SESSION_EVENTS: usize = 4096;
+pub const MAX_CONCURRENT_CONNS: usize = 64;
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SSE_WAIT_TIMEOUT_MS: i64 = 100;
 const SOCKET_RECV_TIMEOUT_S: f64 = 30.0;
-
-var g_signal_stop: std.atomic.Value(bool) = .init(false);
-
-fn handleStopSignal(_: std.posix.SIG) callconv(.c) void {
-    g_signal_stop.store(true, .seq_cst);
-}
-
-fn ignoreSigPipe() void {
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
-    const act: std.posix.Sigaction = .{
-        .handler = .{ .handler = std.posix.SIG.IGN },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
-}
-
-fn installStopSignals() void {
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
-    g_signal_stop.store(false, .seq_cst);
-    const act: std.posix.Sigaction = .{
-        .handler = .{ .handler = handleStopSignal },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
-    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
-}
+const SERVER_BUSY_BODY = "{\"error\":\"server_busy\"}\n";
+const SERVER_BUSY_HTTP_RESPONSE = std.fmt.comptimePrint(
+    "HTTP/1.1 503 Service Unavailable\r\n" ++
+        "Content-Type: application/json\r\n" ++
+        "Content-Length: {d}\r\n" ++
+        "Connection: close\r\n\r\n" ++
+        "{s}",
+    .{ SERVER_BUSY_BODY.len, SERVER_BUSY_BODY },
+);
 
 pub const ServeFlags = struct {
     host: []const u8 = DEFAULT_HOST,
     port: u16 = DEFAULT_PORT,
     socket: ?[]const u8 = null,
     token: ?[]const u8 = null,
+    allow_unauthenticated: bool = false,
     engine_plugin: ?[]const u8 = null,
     engine_config: ?[]const u8 = null,
     as_json: bool = false,
     show_help: bool = false,
 };
+
+pub fn requiresTokenForBind(flags: ServeFlags) bool {
+    if (flags.socket != null) return false;
+    if (flags.allow_unauthenticated) return false;
+    if (flags.token) |t| {
+        if (t.len > 0) return false;
+    }
+    return !native.net_util.isLoopbackHost(flags.host);
+}
 
 pub fn parseServeFlags(args: []const []const u8) error{ InvalidFlag, InvalidPort, MissingValue }!ServeFlags {
     var flags = ServeFlags{};
@@ -70,6 +63,8 @@ pub fn parseServeFlags(args: []const []const u8) error{ InvalidFlag, InvalidPort
             flags.show_help = true;
         } else if (std.mem.eql(u8, a, "--json")) {
             flags.as_json = true;
+        } else if (std.mem.eql(u8, a, "--allow-unauthenticated")) {
+            flags.allow_unauthenticated = true;
         } else if (std.mem.eql(u8, a, "--host")) {
             if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
@@ -108,14 +103,15 @@ pub fn printServeUsage(w: *Io.Writer) !void {
         \\Multi-session HTTP+SSE / AF_UNIX agent daemon.
         \\
         \\Options:
-        \\  --host ADDR           Bind address for TCP listener (default: 127.0.0.1)
-        \\  --port N              TCP port (default: 7842; 0 for ephemeral port)
-        \\  --socket PATH         Listen on AF_UNIX socket instead of TCP (mode 0600)
-        \\  --token SECRET        Require Authorization: Bearer <SECRET> (except GET /health)
-        \\  --engine-plugin PATH  Load one shared C-ABI engine plugin (.dylib/.so) for all sessions
-        \\  --engine-config JSON  JSON config passed to --engine-plugin
-        \\  --json                Print single JSON readiness line to stdout
-        \\  -h, --help            Show this help
+        \\  --host ADDR              Bind address for TCP listener (default: 127.0.0.1)
+        \\  --port N                 TCP port (default: 7842; 0 for ephemeral port)
+        \\  --socket PATH            Listen on AF_UNIX socket instead of TCP (mode 0600)
+        \\  --token SECRET           Require Authorization: Bearer <SECRET> (except GET /health)
+        \\  --allow-unauthenticated  Allow binding non-loopback host without --token
+        \\  --engine-plugin PATH     Load one shared C-ABI engine plugin (.dylib/.so) for all sessions
+        \\  --engine-config JSON     JSON config passed to --engine-plugin
+        \\  --json                   Print single JSON readiness line to stdout
+        \\  -h, --help               Show this help
         \\
     );
 }
@@ -148,6 +144,9 @@ pub const ManagedSession = struct {
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     events: std.ArrayList(RecordedEvent) = .empty,
+    events_head: usize = 0,
+    max_events: usize = MAX_SESSION_EVENTS,
+    dropped_through_seq: u64 = 0,
     next_seq: u64 = 1,
     turn_gen: u64 = 0,
     cancel_requested_gen: std.atomic.Value(u64) = .init(0),
@@ -204,6 +203,41 @@ pub const ManagedSession = struct {
         self.mutex.unlock(self.io);
     }
 
+    pub fn retainedCount(self: *const ManagedSession) usize {
+        return self.events.items.len;
+    }
+
+    pub fn oldestRetainedSeq(self: *const ManagedSession) u64 {
+        if (self.events.items.len == 0) return self.next_seq;
+        return self.events.items[self.events_head].seq;
+    }
+
+    fn eventAtLogical(self: *const ManagedSession, logical_idx: usize) *const RecordedEvent {
+        const len = self.events.items.len;
+        const phys = (self.events_head + logical_idx) % len;
+        return &self.events.items[phys];
+    }
+
+    fn nextEventAfter(self: *const ManagedSession, last_sent_seq: u64) ?*const RecordedEvent {
+        const len = self.events.items.len;
+        if (len == 0) return null;
+        const first_seq = self.events.items[self.events_head].seq;
+        const last_seq = self.eventAtLogical(len - 1).seq;
+        if (last_sent_seq >= last_seq) return null;
+        if (last_sent_seq < first_seq) return self.eventAtLogical(0);
+
+        const offset: usize = @intCast(last_sent_seq - first_seq + 1);
+        if (offset < len) {
+            const ev = self.eventAtLogical(offset);
+            if (ev.seq == last_sent_seq + 1) return ev;
+        }
+        for (0..len) |i| {
+            const ev = self.eventAtLogical(i);
+            if (ev.seq > last_sent_seq) return ev;
+        }
+        return null;
+    }
+
     pub fn pushEvent(
         self: *ManagedSession,
         turn_gen: u64,
@@ -232,17 +266,45 @@ pub const ManagedSession = struct {
             return;
         };
 
-        self.events.append(self.allocator, .{
+        const new_ev: RecordedEvent = .{
             .seq = seq,
             .turn_gen = turn_gen,
             .kind = kind_dup,
             .data_json = data_json,
             .is_terminal = is_terminal,
-        }) catch {
-            self.allocator.free(kind_dup);
-            self.allocator.free(data_json);
-            return;
         };
+        const cap = @max(@as(usize, 1), self.max_events);
+
+        if (self.events.items.len < cap and self.events_head == 0) {
+            self.events.append(self.allocator, new_ev) catch {
+                self.allocator.free(kind_dup);
+                self.allocator.free(data_json);
+                return;
+            };
+        } else if (self.events.items.len == cap) {
+            // Steady-state O(1) ring eviction: free oldest slot in place and advance head.
+            var oldest = &self.events.items[self.events_head];
+            self.dropped_through_seq = oldest.seq;
+            oldest.deinit(self.allocator);
+            oldest.* = new_ev;
+            self.events_head = (self.events_head + 1) % cap;
+        } else {
+            // Defensive path when `max_events` was changed after events were already appended.
+            if (self.events_head > 0) {
+                std.mem.rotate(RecordedEvent, self.events.items, self.events_head);
+                self.events_head = 0;
+            }
+            while (self.events.items.len >= cap) {
+                var oldest = self.events.orderedRemove(0);
+                self.dropped_through_seq = oldest.seq;
+                oldest.deinit(self.allocator);
+            }
+            self.events.append(self.allocator, new_ev) catch {
+                self.allocator.free(kind_dup);
+                self.allocator.free(data_json);
+                return;
+            };
+        }
         self.next_seq = seq + 1;
         self.cond.broadcast(self.io);
     }
@@ -998,30 +1060,12 @@ pub const DaemonHub = struct {
             "openai-chat"
         else
             core.providers.mod.defaultEnabledProvider().toString();
-        const parallel_tools: ?u8 = if (json_util.getInt(parsed_val, "parallel_tools")) |pt|
-            @as(u8, @intCast(std.math.clamp(pt, 1, 8)))
-        else
-            null;
-        const overrides = cli.CliOverrides{
-            .model = json_util.getString(parsed_val, "model"),
-            .effort = json_util.getString(parsed_val, "effort") orelse json_util.getString(parsed_val, "reasoning_effort"),
-            .speed = json_util.getString(parsed_val, "speed"),
-            .service_tier = json_util.getString(parsed_val, "service_tier"),
-            .provider = json_util.getString(parsed_val, "provider") orelse if (self.shared_engine != null) default_shared_engine_provider else null,
-            .api_base = json_util.getString(parsed_val, "api_base"),
-            .api_key_env = json_util.getString(parsed_val, "api_key_env"),
-            .auth_mode = json_util.getString(parsed_val, "auth") orelse if (self.shared_engine != null) "none" else null,
-            .shell_mode = json_util.getString(parsed_val, "shell_mode"),
-            .persist_mode = json_util.getString(parsed_val, "persist_mode"),
-            .ws_mode = json_util.getString(parsed_val, "ws_mode"),
-            .parallel_tools = parallel_tools,
-            .engine_plugin = json_util.getString(parsed_val, "engine_plugin"),
-            .engine_config = json_util.getString(parsed_val, "engine_config"),
-            .no_stream = if (json_util.getBool(parsed_val, "stream")) |b| !b else false,
-            .no_project_instructions = json_util.getBool(parsed_val, "no_project_instructions") orelse false,
-            .steerable = json_util.getBool(parsed_val, "steerable") orelse false,
-            .headers = extra_headers.items,
-        };
+        var overrides: cli.CliOverrides = .{ .headers = extra_headers.items };
+        overrides.applyJson(parsed_val);
+        if (self.shared_engine != null) {
+            if (overrides.provider == null) overrides.provider = default_shared_engine_provider;
+            if (overrides.auth_mode == null) overrides.auth_mode = "none";
+        }
         const interactive = json_util.getBool(parsed_val, "interactive") orelse true;
 
         const created = self.createSession(cwd, interactive, overrides) catch |err| {
@@ -1352,38 +1396,51 @@ pub const DaemonHub = struct {
         var body_buf: [1024]u8 = undefined;
         var bw = http_server.beginSseStream(req, &body_buf) catch return;
 
-        var cursor: usize = 0;
         var last_sent_seq: u64 = since;
+        var frame_buf: std.ArrayList(u8) = .empty;
+        defer frame_buf.deinit(self.allocator);
 
         sess.mutex.lockUncancelable(self.io);
         const min_terminal_gen: u64 = @max(@as(u64, 1), sess.turn_gen);
         sess.mutex.unlock(self.io);
 
+        const eliding = bw.isEliding();
         var write_failed = false;
         while (true) {
-            var next_seq: u64 = 0;
             var next_turn_gen: u64 = 0;
             var next_is_terminal = false;
-            var next_kind: ?[]u8 = null;
-            var next_data: ?[]u8 = null;
+            var frame_oom = false;
+            frame_buf.clearRetainingCapacity();
 
             {
                 sess.mutex.lockUncancelable(self.io);
                 defer sess.mutex.unlock(self.io);
 
-                while (cursor < sess.events.items.len and sess.events.items[cursor].seq <= last_sent_seq) {
-                    cursor += 1;
-                }
-
-                if (cursor < sess.events.items.len) {
-                    const ev = &sess.events.items[cursor];
-                    cursor += 1;
-                    next_seq = ev.seq;
+                if (sess.dropped_through_seq > 0 and last_sent_seq < sess.dropped_through_seq) {
+                    const dropped = sess.dropped_through_seq;
+                    last_sent_seq = dropped;
+                    if (!eliding) {
+                        frame_buf.print(
+                            self.allocator,
+                            "id: {d}\nevent: history_truncated\ndata: {{\"dropped_through\":{d},\"next_seq\":{d}}}\n\n",
+                            .{ dropped, dropped, dropped + 1 },
+                        ) catch {
+                            frame_oom = true;
+                        };
+                    }
+                } else if (sess.nextEventAfter(last_sent_seq)) |ev| {
+                    last_sent_seq = ev.seq;
                     next_turn_gen = ev.turn_gen;
                     next_is_terminal = ev.is_terminal;
-                    next_kind = self.allocator.dupe(u8, ev.kind) catch null;
-                    next_data = self.allocator.dupe(u8, ev.data_json) catch null;
-                    last_sent_seq = next_seq;
+                    if (!eliding) {
+                        frame_buf.print(
+                            self.allocator,
+                            "id: {d}\nevent: {s}\ndata: {s}\n\n",
+                            .{ ev.seq, ev.kind, ev.data_json },
+                        ) catch {
+                            frame_oom = true;
+                        };
+                    }
                 } else {
                     if (self.shutting_down.load(.seq_cst)) break;
                     if (!follow and !sess.running.load(.seq_cst)) break;
@@ -1396,29 +1453,20 @@ pub const DaemonHub = struct {
                 }
             }
 
-            defer if (next_kind) |k| self.allocator.free(k);
-            defer if (next_data) |d| self.allocator.free(d);
-
-            if (next_kind == null or next_data == null) {
+            if (frame_oom) {
                 write_failed = true;
                 break;
             }
 
-            if (!bw.isEliding()) {
-                const frame = std.fmt.allocPrint(
-                    self.allocator,
-                    "id: {d}\nevent: {s}\ndata: {s}\n\n",
-                    .{ next_seq, next_kind.?, next_data.? },
-                ) catch {
+            if (!eliding) {
+                http_server.writeSseChunk(&bw, frame_buf.items) catch {
                     write_failed = true;
                     break;
                 };
-                defer self.allocator.free(frame);
-
-                http_server.writeSseChunk(&bw, frame) catch {
-                    write_failed = true;
-                    break;
-                };
+                if (frame_buf.capacity > 64 * 1024) {
+                    frame_buf.deinit(self.allocator);
+                    frame_buf = .empty;
+                }
             }
 
             if (next_is_terminal and next_turn_gen >= min_terminal_gen) {
@@ -1541,12 +1589,13 @@ pub const DaemonServer = struct {
     accept_thread: ?std.Thread = null,
 
     active_conns: std.atomic.Value(usize) = .init(0),
+    max_concurrent_conns: usize = MAX_CONCURRENT_CONNS,
     conn_mutex: Io.Mutex = .init,
     conn_cond: Io.Condition = .init,
     open_fds: std.ArrayList(std.posix.fd_t) = .empty,
 
     pub fn init(allocator: Allocator, io: Io, hub: *DaemonHub, bind: ListenBind) !*DaemonServer {
-        ignoreSigPipe();
+        signal_guard.ignoreSigPipe();
 
         const self = try allocator.create(DaemonServer);
         errdefer allocator.destroy(self);
@@ -1635,7 +1684,14 @@ pub const DaemonServer = struct {
                 break;
             }
 
+            if (self.active_conns.load(.seq_cst) >= self.max_concurrent_conns) {
+                http_server.writeStreamBestEffort(self.io, stream, SERVER_BUSY_HTTP_RESPONSE);
+                stream.close(self.io);
+                continue;
+            }
+
             const ctx = self.allocator.create(ConnCtx) catch {
+                http_server.writeStreamBestEffort(self.io, stream, SERVER_BUSY_HTTP_RESPONSE);
                 stream.close(self.io);
                 continue;
             };
@@ -1647,6 +1703,7 @@ pub const DaemonServer = struct {
             _ = self.active_conns.fetchAdd(1, .seq_cst);
             const th = std.Thread.spawn(.{}, handleConnThread, .{ctx}) catch {
                 self.allocator.destroy(ctx);
+                http_server.writeStreamBestEffort(self.io, stream, SERVER_BUSY_HTTP_RESPONSE);
                 stream.close(self.io);
                 self.conn_mutex.lockUncancelable(self.io);
                 const prev = self.active_conns.fetchSub(1, .seq_cst);
@@ -1762,7 +1819,6 @@ pub const DaemonServer = struct {
         if (!srv.is_unix) {
             http_server.setTcpNoDelay(fd);
         }
-        http_server.setSocketRecvTimeout(fd, SOCKET_RECV_TIMEOUT_S);
 
         srv.registerOpenFd(fd);
 
@@ -1784,11 +1840,14 @@ pub const DaemonServer = struct {
 
         var read_buf: [16 * 1024]u8 = undefined;
         var write_buf: [16 * 1024]u8 = undefined;
-        var sr = stream.reader(io, &read_buf);
+        const read_timeout_ms = native.net_util.timeoutSecondsToMs(SOCKET_RECV_TIMEOUT_S);
+        var read_deadline = native.net_util.DeadlineIo.init(io, read_timeout_ms);
+        var sr = stream.reader(read_deadline.io(), &read_buf);
         var sw = stream.writer(io, &write_buf);
         var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
 
         while (!srv.stopping.load(.seq_cst)) {
+            read_deadline.reset(read_timeout_ms);
             var req = http_srv.receiveHead() catch break;
             srv.hub.handleHttpRequest(&req);
             if (http_srv.reader.state == .closing) break;
@@ -1817,6 +1876,15 @@ pub fn cmdServe(
         try printServeUsage(&w.interface);
         try w.interface.flush();
         return 0;
+    }
+
+    if (requiresTokenForBind(flags)) {
+        logServeStderr(
+            io,
+            "hz serve: refusing to bind non-loopback host '{s}' without --token (pass --token SECRET or --allow-unauthenticated)\n",
+            .{flags.host},
+        );
+        return 2;
     }
 
     const home = try store.homeDir(allocator, environ_map);
@@ -1848,7 +1916,23 @@ pub fn cmdServe(
         };
     }
 
-    installStopSignals();
+    // Watch for SIGINT/SIGTERM via zero-wakeup self-pipe so the accept loop exits cleanly
+    // and unlinks any AF_UNIX socket. Registered after `defer srv.deinit()` so `sig_guard.deinit()`
+    // joins the watcher thread before `srv` is freed.
+    const StopBridge = struct {
+        fn onSignal(ctx: *anyopaque, _: u8) void {
+            const s: *DaemonServer = @ptrCast(@alignCast(ctx));
+            s.stop();
+        }
+    };
+    var sig_guard = signal_guard.SignalGuard.init(.{
+        .on_signal = .{
+            .ctx = @ptrCast(srv),
+            .func = StopBridge.onSignal,
+        },
+    });
+    sig_guard.install();
+    defer sig_guard.deinit();
 
     // Emit readiness announcement so orchestrators / tests know the exact bound address/port.
     if (flags.as_json) {
@@ -1871,30 +1955,6 @@ pub fn cmdServe(
         var w: Io.File.Writer = .init(.stderr(), io, &buf);
         try w.interface.print("hz serve {s} listening on {s}\n", .{ core.version, srv.url });
         try w.interface.flush();
-    }
-
-    // Watch for SIGINT/SIGTERM so the accept loop exits cleanly and unlinks AF_UNIX socket.
-    var watcher_done = std.atomic.Value(bool).init(false);
-    const WatchCtx = struct {
-        srv: *DaemonServer,
-        io: Io,
-        done: *std.atomic.Value(bool),
-
-        fn run(c: *@This()) void {
-            while (!c.done.load(.seq_cst)) {
-                if (g_signal_stop.load(.seq_cst)) {
-                    c.srv.stop();
-                    return;
-                }
-                c.io.sleep(.fromMilliseconds(50), .awake) catch return;
-            }
-        }
-    };
-    var wctx = WatchCtx{ .srv = srv, .io = io, .done = &watcher_done };
-    const watch_thread = std.Thread.spawn(.{}, WatchCtx.run, .{&wctx}) catch null;
-    defer {
-        watcher_done.store(true, .seq_cst);
-        if (watch_thread) |wt| wt.join();
     }
 
     srv.serveLoop();
@@ -1955,6 +2015,17 @@ fn isValidSessionId(id: []const u8) bool {
 
 test {
     _ = http_server;
+    _ = signal_guard;
+}
+
+fn testReadHttpRequestBody(allocator: Allocator, io: Io, conn: Io.net.Stream) ![]u8 {
+    var rbuf: [16 * 1024]u8 = undefined;
+    var wbuf: [1024]u8 = undefined;
+    var sr = conn.reader(io, &rbuf);
+    var sw = conn.writer(io, &wbuf);
+    var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
+    var req = try http_srv.receiveHead();
+    return http_server.readServerRequestBody(allocator, &req, MAX_REQUEST_BODY_BYTES);
 }
 
 fn makeTempRoot(allocator: Allocator, io: Io, prefix: []const u8) ![]u8 {
@@ -1972,6 +2043,7 @@ test "parseServeFlags parses host, port, socket, token, json, and defaults" {
     try std.testing.expectEqual(DEFAULT_PORT, def.port);
     try std.testing.expect(def.socket == null);
     try std.testing.expect(def.token == null);
+    try std.testing.expect(!def.allow_unauthenticated);
     try std.testing.expect(!def.as_json);
 
     const custom = try parseServeFlags(&.{
@@ -1983,6 +2055,7 @@ test "parseServeFlags parses host, port, socket, token, json, and defaults" {
         "/tmp/hz.sock",
         "--token",
         "s3cr3t",
+        "--allow-unauthenticated",
         "--engine-plugin",
         "/tmp/libmock_engine_plugin.dylib",
         "--engine-config",
@@ -1993,6 +2066,7 @@ test "parseServeFlags parses host, port, socket, token, json, and defaults" {
     try std.testing.expectEqual(@as(u16, 0), custom.port);
     try std.testing.expectEqualStrings("/tmp/hz.sock", custom.socket.?);
     try std.testing.expectEqualStrings("s3cr3t", custom.token.?);
+    try std.testing.expect(custom.allow_unauthenticated);
     try std.testing.expectEqualStrings("/tmp/libmock_engine_plugin.dylib", custom.engine_plugin.?);
     try std.testing.expectEqualStrings("{\"delay_ms\":5}", custom.engine_config.?);
     try std.testing.expect(custom.as_json);
@@ -2217,8 +2291,8 @@ test "Full POST /turns + live SSE /events streaming against mock OpenAI Response
         fn run(ctx: *@This()) !void {
             const conn = try ctx.srv.accept(ctx.io);
             defer conn.close(ctx.io);
-            var parsed_req = try http_server.readRequestFromStream(ctx.alloc, ctx.io, conn, .{});
-            parsed_req.deinit(ctx.alloc);
+            const req_body = try testReadHttpRequestBody(ctx.alloc, ctx.io, conn);
+            ctx.alloc.free(req_body);
 
             var wbuf: [4096]u8 = undefined;
             var sw = conn.writer(ctx.io, &wbuf);
@@ -2376,8 +2450,8 @@ test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and 
         fn run(ctx: *@This()) !void {
             const conn = try ctx.srv.accept(ctx.io);
             defer conn.close(ctx.io);
-            var parsed_req = try http_server.readRequestFromStream(ctx.alloc, ctx.io, conn, .{});
-            parsed_req.deinit(ctx.alloc);
+            const req_body = try testReadHttpRequestBody(ctx.alloc, ctx.io, conn);
+            ctx.alloc.free(req_body);
 
             var wbuf: [1024]u8 = undefined;
             var sw = conn.writer(ctx.io, &wbuf);
@@ -2630,9 +2704,7 @@ test "PATCH/PUT /sessions/<id>/config (200 idle, 409 running) and per-turn POST 
         fn run(ctx: *@This()) !void {
             const conn = try ctx.srv.accept(ctx.io);
             defer conn.close(ctx.io);
-            var parsed_req = try http_server.readRequestFromStream(ctx.alloc, ctx.io, conn, .{});
-            defer parsed_req.deinit(ctx.alloc);
-            ctx.captured.* = try ctx.alloc.dupe(u8, parsed_req.body);
+            ctx.captured.* = try testReadHttpRequestBody(ctx.alloc, ctx.io, conn);
 
             var wbuf: [4096]u8 = undefined;
             var sw = conn.writer(ctx.io, &wbuf);
@@ -2798,7 +2870,7 @@ test "H5: early 401/404/405 rejections close immediately without 100 Continue or
     {
         const conn = try addr.connect(io, .{ .mode = .stream });
         defer conn.close(io);
-        http_server.setSocketRecvTimeout(conn.socket.handle, 5.0);
+        var dl = native.net_util.DeadlineIo.init(io, 5_000);
         try http_server.writeAllStream(
             io,
             conn,
@@ -2814,7 +2886,7 @@ test "H5: early 401/404/405 rejections close immediately without 100 Continue or
         var tmp: [1024]u8 = undefined;
         while (true) {
             var slices = [_][]u8{&tmp};
-            const n = conn.read(io, &slices) catch break;
+            const n = conn.read(dl.io(), &slices) catch break;
             if (n == 0) break;
             try resp_buf.appendSlice(gpa, tmp[0..n]);
         }
@@ -2827,7 +2899,7 @@ test "H5: early 401/404/405 rejections close immediately without 100 Continue or
     {
         const conn = try addr.connect(io, .{ .mode = .stream });
         defer conn.close(io);
-        http_server.setSocketRecvTimeout(conn.socket.handle, 5.0);
+        var dl = native.net_util.DeadlineIo.init(io, 5_000);
         try http_server.writeAllStream(
             io,
             conn,
@@ -2844,7 +2916,7 @@ test "H5: early 401/404/405 rejections close immediately without 100 Continue or
         var tmp: [1024]u8 = undefined;
         while (true) {
             var slices = [_][]u8{&tmp};
-            const n = conn.read(io, &slices) catch break;
+            const n = conn.read(dl.io(), &slices) catch break;
             if (n == 0) break;
             try resp_buf.appendSlice(gpa, tmp[0..n]);
         }
@@ -2857,7 +2929,7 @@ test "H5: early 401/404/405 rejections close immediately without 100 Continue or
     {
         const conn = try addr.connect(io, .{ .mode = .stream });
         defer conn.close(io);
-        http_server.setSocketRecvTimeout(conn.socket.handle, 5.0);
+        var dl = native.net_util.DeadlineIo.init(io, 5_000);
         try http_server.writeAllStream(
             io,
             conn,
@@ -2872,11 +2944,185 @@ test "H5: early 401/404/405 rejections close immediately without 100 Continue or
         var tmp: [1024]u8 = undefined;
         while (true) {
             var slices = [_][]u8{&tmp};
-            const n = conn.read(io, &slices) catch break;
+            const n = conn.read(dl.io(), &slices) catch break;
             if (n == 0) break;
             try resp_buf.appendSlice(gpa, tmp[0..n]);
         }
         try std.testing.expect(std.mem.startsWith(u8, resp_buf.items, "HTTP/1.1 405 "));
+        try std.testing.expect(core.errors.containsIgnoreCase(resp_buf.items, "connection: close"));
+    }
+}
+
+test "ManagedSession bounded event window caps retained events leak-free and emits history_truncated" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-evcap");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const created = try hub.createSession(home, true, .{});
+    const sess = created.session;
+    sess.max_events = 5;
+
+    // Push 7 streaming text deltas + 1 terminal turn_end = 8 total events.
+    // With max_events = 5, seqs 1..3 must be evicted and freed cleanly while seqs 4..8 are retained.
+    var msg_buf: [32]u8 = undefined;
+    for (1..8) |i| {
+        const delta = try std.fmt.bufPrint(&msg_buf, "chunk-{d}", .{i});
+        const ev = harness.HarnessEvent{
+            .kind = .stream_text_delta,
+            .turn = 1,
+            .text = delta,
+        };
+        sess.recordHarnessEvent(1, &ev);
+    }
+    sess.recordTurnEnd(1, .replied, "done", "test-model", .{}, null);
+
+    try std.testing.expectEqual(@as(usize, 5), sess.retainedCount());
+    try std.testing.expectEqual(@as(u64, 3), sess.dropped_through_seq);
+    try std.testing.expectEqual(@as(u64, 4), sess.oldestRetainedSeq());
+    try std.testing.expectEqual(@as(u64, 9), sess.next_seq);
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const transport = native.http.Transport.init(gpa, io, null);
+    const base = srv.url;
+
+    // 1. ?since=0&follow=0 must emit history_truncated BEFORE retained events 4..8.
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?since=0&follow=0", .{ base, created.id });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+
+        const trunc_frame =
+            "id: 3\n" ++
+            "event: history_truncated\n" ++
+            "data: {\"dropped_through\":3,\"next_seq\":4}\n\n";
+        const trunc_pos = std.mem.indexOf(u8, resp.body, trunc_frame) orelse return error.TestUnexpectedResult;
+        const seq4_pos = std.mem.indexOf(u8, resp.body, "id: 4\nevent: text\n") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(trunc_pos < seq4_pos);
+
+        // Evicted events 1..3 must not appear as normal text events; retained 4..8 must appear.
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 1\n") == null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 2\n") == null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"delta\":\"chunk-3\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"delta\":\"chunk-4\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"delta\":\"chunk-7\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 8\nevent: turn_end\n") != null);
+    }
+
+    // 2. Last-Event-ID: 1 (< dropped_through_seq 3) also emits history_truncated before 4..8.
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?follow=0", .{ base, created.id });
+        defer gpa.free(url);
+        const hdrs = [_]core.providers.mod.Header{
+            .{ .name = @constCast("Last-Event-ID"), .value = @constCast("1") },
+        };
+        var resp = try transport.get(url, &hdrs, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "event: history_truncated\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 4\nevent: text\n") != null);
+    }
+
+    // 3. ?since=3&follow=0 missed nothing (3 == dropped_through_seq) -> no history_truncated, streams 4..8.
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?since=3&follow=0", .{ base, created.id });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "history_truncated") == null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 4\nevent: text\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 8\nevent: turn_end\n") != null);
+    }
+}
+
+test "non-loopback bind requires --token or --allow-unauthenticated; AF_UNIX and loopback allowed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Loopback hosts allowed without token
+    try std.testing.expect(!requiresTokenForBind(.{ .host = "127.0.0.1" }));
+    try std.testing.expect(!requiresTokenForBind(.{ .host = "localhost" }));
+    try std.testing.expect(!requiresTokenForBind(.{ .host = "::1" }));
+    try std.testing.expect(!requiresTokenForBind(.{ .host = "[::1]" }));
+
+    // Non-loopback hosts rejected without token or --allow-unauthenticated
+    try std.testing.expect(requiresTokenForBind(.{ .host = "0.0.0.0" }));
+    try std.testing.expect(requiresTokenForBind(.{ .host = "::" }));
+    try std.testing.expect(requiresTokenForBind(.{ .host = "192.168.1.10" }));
+    // Empty token must NOT bypass non-loopback guard
+    try std.testing.expect(requiresTokenForBind(.{ .host = "0.0.0.0", .token = "" }));
+
+    // --token allows non-loopback
+    try std.testing.expect(!requiresTokenForBind(.{ .host = "0.0.0.0", .token = "secret" }));
+    // --allow-unauthenticated allows non-loopback
+    try std.testing.expect(!requiresTokenForBind(.{ .host = "0.0.0.0", .allow_unauthenticated = true }));
+    // AF_UNIX socket mode is unaffected by host
+    try std.testing.expect(!requiresTokenForBind(.{ .host = "0.0.0.0", .socket = "/tmp/hz.sock" }));
+
+    // cmdServe fails closed with exit code 2 on non-loopback without auth
+    try std.testing.expectEqual(@as(u8, 2), try cmdServe(gpa, io, null, &.{ "--host", "0.0.0.0", "--port", "0" }));
+    try std.testing.expectEqual(@as(u8, 2), try cmdServe(gpa, io, null, &.{ "--host", "0.0.0.0", "--token", "" }));
+}
+
+test "DaemonServer caps concurrent connections at max_concurrent_conns and replies 503 server_busy" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-cap");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    srv.max_concurrent_conns = 1;
+    try srv.startBackground();
+
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(srv.port()) };
+
+    // Hold 1 active connection slot open
+    const held = try addr.connect(io, .{ .mode = .stream });
+    defer held.close(io);
+    var waited: usize = 0;
+    while (srv.active_conns.load(.seq_cst) < 1 and waited < 500) : (waited += 1) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 1), srv.active_conns.load(.seq_cst));
+
+    // Second concurrent connection must immediately receive 503 Service Unavailable
+    {
+        const extra = try addr.connect(io, .{ .mode = .stream });
+        defer extra.close(io);
+        var dl = native.net_util.DeadlineIo.init(io, 5_000);
+
+        var resp_buf: std.ArrayList(u8) = .empty;
+        defer resp_buf.deinit(gpa);
+        var tmp: [256]u8 = undefined;
+        while (true) {
+            var slices = [_][]u8{&tmp};
+            const n = extra.read(dl.io(), &slices) catch break;
+            if (n == 0) break;
+            try resp_buf.appendSlice(gpa, tmp[0..n]);
+        }
+        try std.testing.expect(std.mem.startsWith(u8, resp_buf.items, "HTTP/1.1 503 Service Unavailable\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, resp_buf.items, "{\"error\":\"server_busy\"}\n") != null);
         try std.testing.expect(core.errors.containsIgnoreCase(resp_buf.items, "connection: close"));
     }
 }

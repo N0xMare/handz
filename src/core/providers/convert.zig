@@ -8,7 +8,7 @@ pub const Value = json_util.Value;
 pub const OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format";
 
 /// Converts transcript items between `openai-responses`, `anthropic`, and `openai-chat`
-/// by pivoting through Responses, matching FreeHand's `providers.convert()`.
+/// by pivoting through the canonical Responses item representation.
 pub fn convert(allocator: Allocator, items: []const Value, src: mod.ProviderKind, dst: mod.ProviderKind) !json_util.Array {
     if (!src.isEnabled() or !dst.isEnabled()) return error.ProviderDisabled;
     if (src == dst) {
@@ -93,6 +93,25 @@ pub fn anthropicId(
     return cand;
 }
 
+fn clonePathImagePart(allocator: Allocator, src: Value) !?Value {
+    if (src != .object) return null;
+    const path = json_util.getString(src, "path") orelse return null;
+    if (path.len == 0) return null;
+    var obj: json_util.ObjectMap = .empty;
+    try json_util.putString(allocator, &obj, "type", "image");
+    try json_util.putString(allocator, &obj, "path", path);
+    if (json_util.getBool(src, "immutable")) |imm| {
+        try json_util.putBool(allocator, &obj, "immutable", imm);
+    }
+    if (json_util.getString(src, "detail")) |det| {
+        try json_util.putString(allocator, &obj, "detail", det);
+    }
+    if (src.object.get("cache_control")) |cc| {
+        try json_util.putValue(allocator, &obj, "cache_control", try json_util.clone(allocator, cc));
+    }
+    return .{ .object = obj };
+}
+
 fn responsesPartsFromBlocks(allocator: Allocator, blocks: []const Value) !json_util.Array {
     var out = json_util.Array.init(allocator);
     for (blocks) |b| {
@@ -120,11 +139,16 @@ fn responsesPartsFromBlocks(allocator: Allocator, blocks: []const Value) !json_u
                     continue;
                 }
             }
+            if (try clonePathImagePart(allocator, b)) |img_part| {
+                try out.append(img_part);
+                continue;
+            }
             var obj: json_util.ObjectMap = .empty;
             try json_util.putString(allocator, &obj, "type", "input_text");
             try json_util.putString(allocator, &obj, "text", OTHER_URL_IMAGE);
             try out.append(.{ .object = obj });
         } else if (std.mem.eql(u8, t, "image_url")) {
+            var emitted = false;
             if (b.object.get("image_url")) |iu| {
                 const url = if (iu == .string) iu.string else if (iu == .object) (json_util.getString(iu, "url") orelse "") else "";
                 if (url.len > 0) {
@@ -132,15 +156,28 @@ fn responsesPartsFromBlocks(allocator: Allocator, blocks: []const Value) !json_u
                     try json_util.putString(allocator, &obj, "type", "input_image");
                     try json_util.putString(allocator, &obj, "image_url", url);
                     try out.append(.{ .object = obj });
+                    emitted = true;
+                }
+            }
+            if (!emitted) {
+                if (try clonePathImagePart(allocator, b)) |img_part| {
+                    try out.append(img_part);
                 }
             }
         } else if (std.mem.eql(u8, t, "input_image")) {
+            var emitted = false;
             if (json_util.getString(b, "image_url")) |url| {
                 if (url.len > 0) {
                     var obj: json_util.ObjectMap = .empty;
                     try json_util.putString(allocator, &obj, "type", "input_image");
                     try json_util.putString(allocator, &obj, "image_url", url);
                     try out.append(.{ .object = obj });
+                    emitted = true;
+                }
+            }
+            if (!emitted) {
+                if (try clonePathImagePart(allocator, b)) |img_part| {
+                    try out.append(img_part);
                 }
             }
         }
@@ -182,6 +219,24 @@ fn anthropicPartsFromContent(allocator: Allocator, content: ?Value) !json_util.A
                     try out.append(.{ .object = obj });
                 }
             }
+        } else if (std.mem.eql(u8, t, "image")) {
+            if (p.object.get("source")) |src| {
+                if (src == .object) {
+                    const st = json_util.getString(src, "type") orelse "";
+                    if (std.mem.eql(u8, st, "base64") or std.mem.eql(u8, st, "url")) {
+                        try out.append(try json_util.clone(allocator, p));
+                        continue;
+                    }
+                }
+            }
+            if (try clonePathImagePart(allocator, p)) |img_part| {
+                try out.append(img_part);
+                continue;
+            }
+            var obj: json_util.ObjectMap = .empty;
+            try json_util.putString(allocator, &obj, "type", "text");
+            try json_util.putString(allocator, &obj, "text", OTHER_URL_IMAGE);
+            try out.append(.{ .object = obj });
         } else if (std.mem.eql(u8, t, "input_image") or std.mem.eql(u8, t, "image_url")) {
             const raw_url = blk: {
                 if (p.object.get("image_url")) |iu| {
@@ -199,6 +254,15 @@ fn anthropicPartsFromContent(allocator: Allocator, content: ?Value) !json_util.A
                 try json_util.putString(allocator, &obj, "type", "image");
                 try json_util.putValue(allocator, &obj, "source", .{ .object = src });
                 try out.append(.{ .object = obj });
+            } else if (raw_url.len == 0) {
+                if (try clonePathImagePart(allocator, p)) |img_part| {
+                    try out.append(img_part);
+                } else {
+                    var obj: json_util.ObjectMap = .empty;
+                    try json_util.putString(allocator, &obj, "type", "text");
+                    try json_util.putString(allocator, &obj, "text", OTHER_URL_IMAGE);
+                    try out.append(.{ .object = obj });
+                }
             } else {
                 var obj: json_util.ObjectMap = .empty;
                 try json_util.putString(allocator, &obj, "type", "text");
@@ -380,7 +444,8 @@ pub fn anthropicToResponses(allocator: Allocator, items: []const Value) !json_ut
 
                     var imgs = json_util.Array.init(allocator);
                     for (sub.items) |sp| {
-                        if (std.mem.eql(u8, json_util.getString(sp, "type") orelse "", "input_image")) {
+                        const st = json_util.getString(sp, "type") orelse "";
+                        if (std.mem.eql(u8, st, "input_image") or std.mem.eql(u8, st, "image")) {
                             try imgs.append(sp);
                         }
                     }
@@ -483,13 +548,28 @@ pub fn responsesToChat(allocator: Allocator, items: []const Value) !json_util.Ar
                 } else {
                     var cparts = json_util.Array.init(allocator);
                     for (rparts.items) |p| {
-                        if (std.mem.eql(u8, json_util.getString(p, "type") orelse "", "input_image")) {
-                            var iu: json_util.ObjectMap = .empty;
-                            try json_util.putString(allocator, &iu, "url", json_util.getString(p, "image_url") orelse "");
-                            var block: json_util.ObjectMap = .empty;
-                            try json_util.putString(allocator, &block, "type", "image_url");
-                            try json_util.putValue(allocator, &block, "image_url", .{ .object = iu });
-                            try cparts.append(.{ .object = block });
+                        const pt = json_util.getString(p, "type") orelse "";
+                        if (std.mem.eql(u8, pt, "input_image")) {
+                            if (json_util.getString(p, "image_url")) |u| {
+                                if (u.len > 0) {
+                                    var iu: json_util.ObjectMap = .empty;
+                                    try json_util.putString(allocator, &iu, "url", u);
+                                    var block: json_util.ObjectMap = .empty;
+                                    try json_util.putString(allocator, &block, "type", "image_url");
+                                    try json_util.putValue(allocator, &block, "image_url", .{ .object = iu });
+                                    try cparts.append(.{ .object = block });
+                                    continue;
+                                }
+                            }
+                            if (try clonePathImagePart(allocator, p)) |img_part| {
+                                try cparts.append(img_part);
+                                continue;
+                            }
+                        } else if (std.mem.eql(u8, pt, "image")) {
+                            if (try clonePathImagePart(allocator, p)) |img_part| {
+                                try cparts.append(img_part);
+                                continue;
+                            }
                         } else {
                             var block: json_util.ObjectMap = .empty;
                             try json_util.putString(allocator, &block, "type", "text");
@@ -604,8 +684,7 @@ test "cross-provider conversion sanitizes Anthropic tool IDs and drops reasoning
     defer arena.deinit();
     const aa = arena.allocator();
 
-    const resp_items = try json_util.parseLeaky(
-        aa,
+    const resp_items = try json_util.parseLeaky(aa,
         \\[{"type":"message","role":"user","content":[{"type":"input_text","text":"run ls"}]},
         \\ {"type":"reasoning","id":"r1","encrypted_content":"enc"},
         \\ {"type":"function_call","call_id":"fc|weird|id|with|pipes","name":"bash","arguments":"{\"command\":\"ls\"}"},
@@ -624,4 +703,69 @@ test "cross-provider conversion sanitizes Anthropic tool IDs and drops reasoning
     const chat_msgs = try convert(aa, ant.items, .anthropic, .openai_chat);
     try std.testing.expectEqual(@as(usize, 3), chat_msgs.items.len);
     try std.testing.expectEqualStrings("tool", json_util.getString(chat_msgs.items[2], "role").?);
+}
+
+test "cross-provider conversion preserves immutable path image blobs across Responses, Anthropic, and Chat" {
+    if (comptime !(build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat)) return;
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const resp_items = try json_util.parseLeaky(aa,
+        \\[
+        \\ {"type":"message","role":"user","content":[
+        \\   {"type":"input_text","text":"check screenshot"},
+        \\   {"type":"image","path":"/tmp/fake.png","immutable":true}
+        \\ ]}
+        \\]
+    );
+
+    // Responses -> Anthropic
+    const ant = try convert(aa, resp_items.array.items, .openai_responses, .anthropic);
+    const ant_parts = json_util.getArray(ant.items[0], "content").?;
+    try std.testing.expectEqual(@as(usize, 2), ant_parts.len);
+    try std.testing.expectEqualStrings("image", json_util.getString(ant_parts[1], "type").?);
+    try std.testing.expectEqualStrings("/tmp/fake.png", json_util.getString(ant_parts[1], "path").?);
+    try std.testing.expectEqual(@as(?bool, true), json_util.getBool(ant_parts[1], "immutable"));
+
+    // Anthropic -> Chat
+    const chat_msgs = try convert(aa, ant.items, .anthropic, .openai_chat);
+    const chat_parts = json_util.getArray(chat_msgs.items[0], "content").?;
+    try std.testing.expectEqual(@as(usize, 2), chat_parts.len);
+    try std.testing.expectEqualStrings("image", json_util.getString(chat_parts[1], "type").?);
+    try std.testing.expectEqualStrings("/tmp/fake.png", json_util.getString(chat_parts[1], "path").?);
+    try std.testing.expectEqual(@as(?bool, true), json_util.getBool(chat_parts[1], "immutable"));
+
+    // Chat -> Responses
+    const back_resp = try convert(aa, chat_msgs.items, .openai_chat, .openai_responses);
+    const resp_parts = json_util.getArray(back_resp.items[0], "content").?;
+    try std.testing.expectEqual(@as(usize, 2), resp_parts.len);
+    try std.testing.expectEqualStrings("image", json_util.getString(resp_parts[1], "type").?);
+    try std.testing.expectEqualStrings("/tmp/fake.png", json_util.getString(resp_parts[1], "path").?);
+    try std.testing.expectEqual(@as(?bool, true), json_util.getBool(resp_parts[1], "immutable"));
+
+    // Responses -> Chat directly + Chat -> Anthropic directly
+    const r2c = try convert(aa, resp_items.array.items, .openai_responses, .openai_chat);
+    const c2a = try convert(aa, r2c.items, .openai_chat, .anthropic);
+    const c2a_parts = json_util.getArray(c2a.items[0], "content").?;
+    try std.testing.expectEqualStrings("/tmp/fake.png", json_util.getString(c2a_parts[1], "path").?);
+    try std.testing.expectEqual(@as(?bool, true), json_util.getBool(c2a_parts[1], "immutable"));
+
+    // Anthropic tool_result containing immutable path image survives Anthropic -> Responses
+    const ant_tr = try json_util.parseLeaky(aa,
+        \\[
+        \\ {"role":"user","content":[
+        \\   {"type":"tool_result","tool_use_id":"t1","content":[
+        \\     {"type":"text","text":"screenshot saved"},
+        \\     {"type":"image","path":"/tmp/tool.png","immutable":true}
+        \\   ]}
+        \\ ]}
+        \\]
+    );
+    const tr_resp = try convert(aa, ant_tr.array.items, .anthropic, .openai_responses);
+    try std.testing.expectEqual(@as(usize, 2), tr_resp.items.len);
+    const tr_img = json_util.getArray(tr_resp.items[1], "content").?[0];
+    try std.testing.expectEqualStrings("/tmp/tool.png", json_util.getString(tr_img, "path").?);
+    try std.testing.expectEqual(@as(?bool, true), json_util.getBool(tr_img, "immutable"));
 }

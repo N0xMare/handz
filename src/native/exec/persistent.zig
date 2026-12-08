@@ -2,7 +2,6 @@ const std = @import("std");
 const core = @import("core");
 const process = @import("process.zig");
 const nofork = @import("nofork.zig");
-const ansi = @import("ansi.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -43,7 +42,7 @@ pub const PersistentShell = struct {
     ctrl_buf: std.ArrayList(u8) = .empty,
     last_cwd: std.ArrayList(u8) = .empty,
     has_shell_overrides: bool = false,
-    strip_ansi: bool = false,
+    handz_depth: ?u32 = null,
     is_bash: bool = true,
 
     pub fn init(
@@ -121,7 +120,6 @@ pub const PersistentShell = struct {
                     .output_file_path = persist_out,
                     .max_output_bytes = process.MAX_OUTPUT_READ_BYTES,
                     .half_output_bytes = process.HALF_OUTPUT_READ_BYTES,
-                    .strip_ansi = self.strip_ansi,
                 })) |nf| {
                     return .{
                         .output = nf.output,
@@ -144,6 +142,10 @@ pub const PersistentShell = struct {
         try self.ensureAlive();
         self.ctrl_buf.clearRetainingCapacity();
 
+        const had_last_cwd = self.last_cwd.items.len > 0;
+        const prev_cwd = try allocator.dupe(u8, if (had_last_cwd) self.last_cwd.items else self.workdir);
+        defer allocator.free(prev_cwd);
+
         // Prepare a fresh per-turn output inode so lingering background jobs from prior turns
         // can never corrupt this turn's captured output.
         var turn_out = try openPerTurnOutput(allocator, self.io, persist_out, command);
@@ -165,7 +167,7 @@ pub const PersistentShell = struct {
                 ap.registerCancelFd(cp[1]);
             }
             if (ap.cancelled.load(.seq_cst)) {
-                process.killProcessGroup(@intCast(shell_pid));
+                process.sendTermProcessGroup(@intCast(shell_pid));
             }
         }
         defer if (active_proc) |ap| {
@@ -207,6 +209,7 @@ pub const PersistentShell = struct {
         var exit_code: i32 = 0;
         var timed_out = false;
         var was_cancelled = false;
+        var saw_sentinel = false;
 
         switch (write_outcome) {
             .ok => {
@@ -222,6 +225,7 @@ pub const PersistentShell = struct {
                 switch (wait_outcome) {
                     .exited_cmd => |rc| {
                         exit_code = rc;
+                        saw_sentinel = true;
                     },
                     .timed_out => {
                         timed_out = true;
@@ -286,8 +290,14 @@ pub const PersistentShell = struct {
         else
             0.0;
 
+        var changed_cwd: ?[]u8 = null;
+        errdefer if (changed_cwd) |c| allocator.free(c);
+        if (saw_sentinel and cwdChanged(self.io, had_last_cwd, prev_cwd, self.last_cwd.items)) {
+            changed_cwd = try allocator.dupe(u8, self.last_cwd.items);
+        }
+
         const label_path = persist_out orelse "(ephemeral)";
-        const raw_output = try process.readOutputCappedFromFile(
+        const output = try process.readOutputCappedFromFile(
             allocator,
             self.io,
             turn_out.file,
@@ -297,29 +307,26 @@ pub const PersistentShell = struct {
             process.HALF_OUTPUT_READ_BYTES,
         );
 
-        const output = if (self.strip_ansi) blk: {
-            defer allocator.free(raw_output);
-            break :blk try ansi.stripAnsi(allocator, raw_output);
-        } else raw_output;
-
         return .{
             .output = output,
             .exit_code = exit_code,
             .timed_out = timed_out,
             .cancelled = was_cancelled,
             .duration_s = duration_s,
+            .cwd = changed_cwd,
         };
     }
 
     fn ensureAlive(self: *PersistentShell) !void {
         if (self.pid) |p| {
             if (process.waitpidNoHang(p)) |_| {
-                // Previous shell exited between commands; clean up and respawn.
+                // Previous shell exited between commands; clean up remaining `-pgid` members
+                // without ever signaling positive `p` (which may have been recycled after waitpid).
                 self.closePipesOnly();
                 self.pid = null;
                 self.last_cwd.clearRetainingCapacity();
                 self.has_shell_overrides = false;
-                process.killProcessGroup(@intCast(p));
+                process.killProcessGroupOnly(p, .KILL);
             } else {
                 return;
             }
@@ -341,8 +348,10 @@ pub const PersistentShell = struct {
     fn killAndReap(self: *PersistentShell) void {
         self.closePipesOnly();
         if (self.pid) |p| {
-            process.killProcessGroup(@intCast(p));
-            _ = process.waitpidBlocking(p);
+            const reaped = process.terminateProcessGroupGracefulReap(p, process.DEFAULT_GRACEFUL_TERM_MS);
+            if (reaped == null) {
+                _ = process.waitpidBlocking(p);
+            }
             self.pid = null;
         }
         self.ctrl_buf.clearRetainingCapacity();
@@ -358,9 +367,9 @@ pub const PersistentShell = struct {
         const p = self.pid orelse return null;
         self.pid = null;
         // Bash closes fd 3 as part of exiting; waitpidBlocking retrieves the exact exit code
-        // (e.g. `exit 7`) before killing any lingering background descendants in `-pgid`.
+        // (e.g. `exit 7`) before cleaning up any lingering background descendants in `-pgid`.
         const term = process.waitpidBlocking(p);
-        process.killProcessGroup(@intCast(p));
+        process.terminateProcessGroupGraceful(p, process.DEFAULT_GRACEFUL_TERM_MS);
         return term;
     }
 
@@ -371,7 +380,14 @@ pub const PersistentShell = struct {
             try process.ensureDir(self.io, self.workdir);
         }
 
-        var env_map = try process.buildFilteredEnvMap(self.allocator, self.io, self.base_environ, self.env_policy, self.session_dir);
+        var env_map = try process.buildFilteredEnvMap(
+            self.allocator,
+            self.io,
+            self.base_environ,
+            self.env_policy,
+            self.session_dir,
+            self.handz_depth,
+        );
         defer env_map.deinit();
 
         // All allocations for child argv, envp, executable path, and cwd happen BEFORE fork().
@@ -656,6 +672,36 @@ pub const PersistentShell = struct {
         return null;
     }
 };
+
+fn cwdChanged(io: Io, had_last_cwd: bool, prev_cwd: []const u8, after_cwd: []const u8) bool {
+    if (after_cwd.len == 0) return false;
+    if (std.mem.eql(u8, prev_cwd, after_cwd)) return false;
+    if (!had_last_cwd) {
+        var prev_buf: [std.posix.PATH_MAX]u8 = undefined;
+        const prev_real: ?[]const u8 = if (prev_cwd.len == 0) blk: {
+            const n = Io.Dir.cwd().realPath(io, &prev_buf) catch break :blk null;
+            break :blk prev_buf[0..n];
+        } else if (std.fs.path.isAbsolute(prev_cwd)) blk: {
+            const n = Io.Dir.realPathFileAbsolute(io, prev_cwd, &prev_buf) catch break :blk null;
+            break :blk prev_buf[0..n];
+        } else blk: {
+            const n = Io.Dir.cwd().realPathFile(io, prev_cwd, &prev_buf) catch break :blk null;
+            break :blk prev_buf[0..n];
+        };
+        if (prev_real) |pr| {
+            if (std.mem.eql(u8, pr, after_cwd)) return false;
+            var after_buf: [std.posix.PATH_MAX]u8 = undefined;
+            const after_real: ?[]const u8 = if (std.fs.path.isAbsolute(after_cwd)) blk: {
+                const n = Io.Dir.realPathFileAbsolute(io, after_cwd, &after_buf) catch break :blk null;
+                break :blk after_buf[0..n];
+            } else null;
+            if (after_real) |ar| {
+                if (std.mem.eql(u8, pr, ar)) return false;
+            }
+        }
+    }
+    return true;
+}
 
 fn isEphemeralOutputPath(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "/tmp/hz-ephem-");
@@ -1271,4 +1317,71 @@ test "commandContainsShellOverride detects alias, unalias, function, POSIX funct
     try std.testing.expect(!commandContainsShellOverride("cat my_alias_file.txt"));
     try std.testing.expect(!commandContainsShellOverride("MY_PATH=/tmp echo hi"));
     try std.testing.expect(!commandContainsShellOverride("cat ./env.sh"));
+}
+
+test "PersistentShell reports BashResult.cwd only when cwd changes and propagates HANDZ_DEPTH" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = try process.makeTestDir(gpa, io, "cwdchange");
+    defer {
+        process.deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    const sub_dir = try std.fmt.allocPrint(gpa, "{s}/subdir", .{tmp_root});
+    defer gpa.free(sub_dir);
+    try process.ensureDir(io, sub_dir);
+
+    var base_env = try std.testing.environ.createMap(gpa);
+    defer base_env.deinit();
+
+    var sh = PersistentShell.init(gpa, io, tmp_root, tmp_root, null, &base_env);
+    sh.handz_depth = 3;
+    defer sh.deinit();
+
+    // 1. Initial command without `cd` reports cwd == null (even across macOS /tmp -> /private/tmp)
+    //    and inherits HANDZ_DEPTH=3.
+    {
+        var r0 = try sh.run(gpa, "echo START DEPTH=$HANDZ_DEPTH", "", 15, null);
+        defer r0.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r0.exit_code);
+        try std.testing.expectEqualStrings("START DEPTH=3\n", r0.output);
+        try std.testing.expect(r0.cwd == null);
+    }
+
+    // 2. `cd subdir` reports the new cwd on BashResult.cwd.
+    {
+        var r1 = try sh.run(gpa, "cd subdir", "", 15, null);
+        defer r1.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r1.exit_code);
+        try std.testing.expect(r1.cwd != null);
+        try std.testing.expect(std.mem.endsWith(u8, r1.cwd.?, "/subdir"));
+    }
+
+    // 3. Subsequent command in the same directory returns res.cwd == null (no spam).
+    {
+        var r2 = try sh.run(gpa, "echo hi", "", 15, null);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r2.exit_code);
+        try std.testing.expectEqualStrings("hi\n", r2.output);
+        try std.testing.expect(r2.cwd == null);
+    }
+
+    // 4. Tier-1 NOFORK read-only command also returns res.cwd == null.
+    {
+        var r3 = try sh.run(gpa, "ls", "", 15, null);
+        defer r3.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r3.exit_code);
+        try std.testing.expect(r3.cwd == null);
+    }
+
+    // 5. `cd ..` reports the changed parent directory again.
+    {
+        var r4 = try sh.run(gpa, "cd ..", "", 15, null);
+        defer r4.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r4.exit_code);
+        try std.testing.expect(r4.cwd != null);
+        try std.testing.expect(!std.mem.endsWith(u8, r4.cwd.?, "/subdir"));
+    }
 }

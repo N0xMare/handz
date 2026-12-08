@@ -46,6 +46,38 @@ static int32_t step_json(hz_session_t *sess, char **buf, size_t *cap) {
     }
 }
 
+/* Drain queued harness events (`stream_text_delta`, `model_call`, `tool_start`, etc.) and print them. */
+static void drain_and_print_events(hz_session_t *sess, char **buf, size_t *cap) {
+    for (;;) {
+        int32_t n = hz_drain_events(sess, *buf, *cap);
+        if (n == 0) {
+            return;
+        }
+        if (n > 0) {
+            if ((size_t)n >= *cap) {
+                size_t next_cap = (size_t)n + 1;
+                char *grown = (char *)realloc(*buf, next_cap);
+                if (!grown) return;
+                *buf = grown;
+                *cap = next_cap;
+            }
+            (*buf)[n] = '\0';
+            printf("  [events] %s\n", *buf);
+            return;
+        }
+        if (n < -3) {
+            size_t need = (size_t)(-n) + 1;
+            char *grown = (char *)realloc(*buf, need);
+            if (!grown) return;
+            *buf = grown;
+            *cap = need;
+            continue;
+        }
+        fprintf(stderr, "hz_drain_events error: %d\n", n);
+        return;
+    }
+}
+
 /* Tiny helper to extract a simple JSON string field (sufficient for this demo). */
 static int extract_json_string(const char *json, const char *key, char *out, size_t out_cap) {
     char pattern[128];
@@ -69,7 +101,8 @@ int main(void) {
     printf("libhandz version: %.*s\n", (int)hz_version_len(), hz_version_ptr());
 
     const char *cfg =
-        "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"stream\":false}";
+        "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\","
+        "\"stream\":true,\"ws_mode\":\"off\"}";
     hz_session_t *sess = hz_create(cfg, strlen(cfg));
     if (!sess) {
         fprintf(stderr, "hz_create failed\n");
@@ -88,7 +121,11 @@ int main(void) {
 
     size_t cap = 16384;
     char *buf = (char *)malloc(cap);
-    if (!buf) {
+    size_t ev_cap = 4096;
+    char *ev_buf = (char *)malloc(ev_cap);
+    if (!buf || !ev_buf) {
+        free(buf);
+        free(ev_buf);
         hz_destroy(sess);
         return 1;
     }
@@ -109,6 +146,7 @@ int main(void) {
             break;
         }
         printf("[step %d] action=%s\n", iter, action);
+        drain_and_print_events(sess, &ev_buf, &ev_cap);
 
         if (strcmp(action, "check_transcript_edit") == 0) {
             /* In-memory host: report no external disk modification. */
@@ -122,25 +160,57 @@ int main(void) {
 
             /*
              * A real host performs the HTTP/SSE request described by `url`,
-             * `headers`, and `body` in `buf`. Here we feed two scripted
-             * OpenAI Responses JSON replies to demonstrate a complete tool loop.
+             * `headers`, and `body` in `buf`, feeding each SSE chunk into
+             * `hz_feed_sse_chunk()` and calling `hz_drain_events()` to stream
+             * live `stream_text_delta` / lifecycle events immediately.
              */
-            const char *resp = (turn == 1)
-                ? "{\"id\":\"resp_1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\","
-                  "\"output\":[{\"type\":\"function_call\",\"id\":\"fc_1\","
-                  "\"call_id\":\"call_bash_1\",\"name\":\"bash\","
-                  "\"arguments\":\"{\\\"command\\\":\\\"echo hello from libhandz\\\","
-                  "\\\"description\\\":\\\"Print greeting\\\"}\"}],"
-                  "\"usage\":{\"input_tokens\":120,\"output_tokens\":24}}"
-                : "{\"id\":\"resp_2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\","
-                  "\"output\":[{\"type\":\"message\",\"id\":\"msg_2\",\"role\":\"assistant\","
-                  "\"status\":\"completed\",\"content\":[{\"type\":\"output_text\","
-                  "\"text\":\"Greeting printed cleanly from embedded libhandz.\",\"annotations\":[]}]}],"
-                  "\"usage\":{\"input_tokens\":165,\"output_tokens\":14}}";
-
-            if (hz_feed_http_response(sess, 200, NULL, 0, resp, strlen(resp)) != 0) {
-                fprintf(stderr, "hz_feed_http_response failed\n");
-                break;
+            if (turn == 1) {
+                const char *sse_turn1 =
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\","
+                    "\"status\":\"in_progress\",\"output\":[]}}\n\n"
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,"
+                    "\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\","
+                    "\"call_id\":\"call_bash_1\",\"name\":\"bash\","
+                    "\"arguments\":\"{\\\"command\\\":\\\"echo hello from libhandz\\\"}\"}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\","
+                    "\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],"
+                    "\"usage\":{\"input_tokens\":120,\"output_tokens\":24}}}\n\n";
+                if (hz_feed_sse_chunk(sess, sse_turn1, strlen(sse_turn1)) != 0 ||
+                    hz_feed_sse_eof(sess) != 0) {
+                    fprintf(stderr, "SSE feed failed on turn 1\n");
+                    break;
+                }
+                drain_and_print_events(sess, &ev_buf, &ev_cap);
+            } else {
+                static const char *const sse_chunks[] = {
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\","
+                    "\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,"
+                    "\"delta\":\"Greeting printed cleanly \"}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,"
+                    "\"delta\":\"from embedded libhandz.\"}\n\n",
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,"
+                    "\"item\":{\"type\":\"message\",\"id\":\"msg_2\",\"role\":\"assistant\","
+                    "\"status\":\"completed\",\"content\":[{\"type\":\"output_text\","
+                    "\"text\":\"Greeting printed cleanly from embedded libhandz.\","
+                    "\"annotations\":[]}]}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\","
+                    "\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],"
+                    "\"usage\":{\"input_tokens\":165,\"output_tokens\":14}}}\n\n",
+                };
+                int sse_err = 0;
+                for (size_t ci = 0; ci < sizeof(sse_chunks) / sizeof(sse_chunks[0]); ci++) {
+                    if (hz_feed_sse_chunk(sess, sse_chunks[ci], strlen(sse_chunks[ci])) != 0) {
+                        sse_err = 1;
+                        break;
+                    }
+                    drain_and_print_events(sess, &ev_buf, &ev_cap);
+                }
+                if (sse_err || hz_feed_sse_eof(sess) != 0) {
+                    fprintf(stderr, "SSE feed failed on turn 2\n");
+                    break;
+                }
+                drain_and_print_events(sess, &ev_buf, &ev_cap);
             }
         } else if (strcmp(action, "tool_exec") == 0) {
             char call_id[128] = {0};
@@ -159,6 +229,7 @@ int main(void) {
                 fprintf(stderr, "hz_feed_tool_result failed\n");
                 break;
             }
+            drain_and_print_events(sess, &ev_buf, &ev_cap);
         } else if (strcmp(action, "sleep") == 0) {
             now_ms += 100;
             hz_set_now_ms(sess, now_ms);
@@ -177,6 +248,7 @@ int main(void) {
         }
     }
 
+    free(ev_buf);
     free(buf);
     hz_destroy(sess);
     return finished ? 0 : 1;

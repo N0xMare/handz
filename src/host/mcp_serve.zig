@@ -4,6 +4,8 @@ const core = @import("core");
 const native = @import("native");
 const cli = @import("cli.zig");
 const http_server = @import("http_server.zig");
+const signal_guard = @import("signal_guard.zig");
+const stdio_rpc = @import("stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -19,6 +21,18 @@ pub const SERVER_NAME = "handz";
 pub const SERVER_VERSION = core.version;
 pub const MAX_RECENT_EVENTS: usize = 64;
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CONCURRENT_CONNS: usize = 64;
+
+const SOCKET_RECV_TIMEOUT_S: f64 = 30.0;
+const SERVER_BUSY_BODY = "{\"error\":\"server_busy\"}\n";
+const SERVER_BUSY_HTTP_RESPONSE = std.fmt.comptimePrint(
+    "HTTP/1.1 503 Service Unavailable\r\n" ++
+        "Content-Type: application/json\r\n" ++
+        "Content-Length: {d}\r\n" ++
+        "Connection: close\r\n\r\n" ++
+        "{s}",
+    .{ SERVER_BUSY_BODY.len, SERVER_BUSY_BODY },
+);
 
 // -------------------------------------------------------------------------
 // JSON-RPC 2.0 Error Codes
@@ -48,6 +62,7 @@ pub const ToolRunArgs = struct {
     stream: ?bool = null,
     steerable: ?bool = null,
     no_project_instructions: ?bool = null,
+    raw_args: ?Value = null,
 };
 
 pub const SyncRunResult = struct {
@@ -198,10 +213,12 @@ const AsyncJob = struct {
                 if (std.mem.eql(u8, last.event, kind) and last.turn == turn) {
                     const max_preview: usize = 512;
                     if (last.detail.len < max_preview and detail.len > 0) {
-                        const add_len = @min(detail.len, max_preview - last.detail.len);
-                        const merged = std.fmt.allocPrint(alloc, "{s}{s}", .{ last.detail, detail[0..add_len] }) catch return;
-                        alloc.free(last.detail);
-                        last.detail = merged;
+                        const add_len = core.output.utf8FloorBoundary(detail, max_preview - last.detail.len);
+                        if (add_len > 0) {
+                            const merged = std.fmt.allocPrint(alloc, "{s}{s}", .{ last.detail, detail[0..add_len] }) catch return;
+                            alloc.free(last.detail);
+                            last.detail = merged;
+                        }
                     }
                     last.timestamp_ms = now;
                     return;
@@ -214,7 +231,7 @@ const AsyncJob = struct {
             oldest.deinit(alloc);
         }
 
-        const clipped = detail[0..@min(detail.len, 256)];
+        const clipped = detail[0..core.output.utf8FloorBoundary(detail, 256)];
         const ev_name = alloc.dupe(u8, kind) catch return;
         const ev_detail = alloc.dupe(u8, clipped) catch {
             alloc.free(ev_name);
@@ -269,22 +286,22 @@ const JobSinkBridge = struct {
             .tool_start => std.fmt.bufPrint(
                 &detail_buf,
                 "{s} {s}",
-                .{ ev.tool_name, ev.tool_args_json[0..@min(ev.tool_args_json.len, 200)] },
+                .{ ev.tool_name, ev.tool_args_json[0..core.output.utf8FloorBoundary(ev.tool_args_json, 200)] },
             ) catch ev.tool_name,
             .tool_end => std.fmt.bufPrint(
                 &detail_buf,
                 "{s}: {s}",
-                .{ ev.tool_name, ev.text[0..@min(ev.text.len, 200)] },
+                .{ ev.tool_name, ev.text[0..core.output.utf8FloorBoundary(ev.text, 200)] },
             ) catch ev.tool_name,
             .retry => std.fmt.bufPrint(
                 &detail_buf,
                 "{s} (attempt {d}, wait {d}ms)",
-                .{ ev.text[0..@min(ev.text.len, 160)], ev.attempt, ev.wait_ms },
+                .{ ev.text[0..core.output.utf8FloorBoundary(ev.text, 160)], ev.attempt, ev.wait_ms },
             ) catch ev.text,
             .transcript_edit => std.fmt.bufPrint(
                 &detail_buf,
                 "{s} ({d} -> {d} items)",
-                .{ ev.text[0..@min(ev.text.len, 160)], ev.items_before, ev.items_after },
+                .{ ev.text[0..core.output.utf8FloorBoundary(ev.text, 160)], ev.items_before, ev.items_after },
             ) catch ev.text,
             else => ev.text,
         };
@@ -382,6 +399,18 @@ pub const JobManager = struct {
         };
     }
 
+    /// Cancels all active async jobs immediately (safe to call from signal watcher thread).
+    pub fn cancelAll(self: *JobManager) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var it = self.jobs.valueIterator();
+        while (it.next()) |job_ptr| {
+            const job = job_ptr.*;
+            job.cancel_requested.store(true, .seq_cst);
+            job.control.cancel();
+        }
+    }
+
     /// Cancels every active async job in parallel, joins all worker threads, and frees resources.
     pub fn deinit(self: *JobManager) void {
         // Pass 1: cancel all active jobs immediately so they unwind concurrently.
@@ -473,6 +502,7 @@ pub const JobManager = struct {
         };
 
         var overrides = self.default_overrides;
+        if (args.raw_args) |rv| overrides.applyJson(rv);
         if (args.model) |m| overrides.model = m;
         if (args.effort) |e| overrides.effort = e;
         if (args.provider) |p| overrides.provider = p;
@@ -500,47 +530,13 @@ pub const JobManager = struct {
         const sid = try self.allocator.dupe(u8, std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/")));
         errdefer self.allocator.free(sid);
 
-        // Collect configured MCP server names for <context>
-        var mcp_names: std.ArrayList([]u8) = .empty;
-        defer {
-            for (mcp_names.items) |n| self.allocator.free(n);
-            mcp_names.deinit(self.allocator);
-        }
-        if (try store.loadSettingsRaw(self.allocator, self.io, self.home)) |sraw| {
-            defer self.allocator.free(sraw);
-            if (json_util.parse(self.allocator, sraw)) |sp_val| {
-                var sp = sp_val;
-                defer sp.deinit();
-                if (json_util.getObject(sp.value, "mcp_servers")) |ms| {
-                    var it = ms.iterator();
-                    while (it.next()) |e| {
-                        if (e.value_ptr.* == .object) {
-                            try mcp_names.append(self.allocator, try self.allocator.dupe(u8, e.key_ptr.*));
-                        }
-                    }
-                }
-            } else |err| {
-                var wbuf: [256]u8 = undefined;
-                if (std.fmt.bufPrint(&wbuf, "hz mcp-serve: warning: failed to parse config.json ({s})\n", .{@errorName(err)})) |msg| {
-                    http_server.writeStderrBestEffort(self.io, msg);
-                } else |_| {}
-            }
-        }
-        const mcp_slices = try self.allocator.alloc([]const u8, mcp_names.items.len);
-        defer self.allocator.free(mcp_slices);
-        for (mcp_names.items, 0..) |n, idx| mcp_slices[idx] = n;
-
-        const sm = if (overrides.shell_mode) |s| core.prompt.ShellMode.fromString(s) else .login;
-        const ctx_block = try store.buildContextBlockForCwd(
-            self.allocator,
-            self.io,
-            self.home,
-            cwd,
-            sm,
-            !overrides.no_project_instructions,
-            self.environ_map,
-            mcp_slices,
-        );
+        const ctx_block = try store.buildContextBlockForSession(self.allocator, self.io, .{
+            .home = self.home,
+            .cwd = cwd,
+            .config_json = cfg_json,
+            .include_project = !overrides.no_project_instructions,
+            .environ_map = self.environ_map,
+        });
         defer self.allocator.free(ctx_block);
 
         const full_task = try std.fmt.allocPrint(self.allocator, "{s}{s}\n", .{ ctx_block, task_trimmed });
@@ -792,6 +788,10 @@ pub const McpServer = struct {
         };
     }
 
+    pub fn cancelAllJobs(self: *McpServer) void {
+        self.jobs.cancelAll();
+    }
+
     pub fn deinit(self: *McpServer) void {
         self.jobs.deinit();
     }
@@ -873,7 +873,7 @@ pub const McpServer = struct {
 
         if (is_notification) return null;
         var err_buf: [160]u8 = undefined;
-        const msg = std.fmt.bufPrint(&err_buf, "Method not found: {s}", .{method[0..@min(method.len, 120)]}) catch "Method not found";
+        const msg = std.fmt.bufPrint(&err_buf, "Method not found: {s}", .{method[0..core.output.utf8FloorBoundary(method, 120)]}) catch "Method not found";
         return try buildJsonRpcError(self.allocator, id_val, ERR_METHOD_NOT_FOUND, msg);
     }
 
@@ -940,7 +940,7 @@ pub const McpServer = struct {
         }
 
         var err_buf: [160]u8 = undefined;
-        const msg = std.fmt.bufPrint(&err_buf, "Unknown tool: {s}", .{raw_name[0..@min(raw_name.len, 120)]}) catch "Unknown tool";
+        const msg = std.fmt.bufPrint(&err_buf, "Unknown tool: {s}", .{raw_name[0..core.output.utf8FloorBoundary(raw_name, 120)]}) catch "Unknown tool";
         return try buildJsonRpcError(self.allocator, id_val, ERR_INVALID_PARAMS, msg);
     }
 
@@ -960,6 +960,7 @@ pub const McpServer = struct {
             .stream = json_util.getBool(args_val, "stream"),
             .steerable = json_util.getBool(args_val, "steerable"),
             .no_project_instructions = json_util.getBool(args_val, "no_project_instructions"),
+            .raw_args = args_val,
         };
     }
 
@@ -1224,10 +1225,10 @@ fn buildRunInputSchema(a: Allocator) !Value {
     try putStringProp(a, &props, "task", "Task prompt or follow-up instruction to execute.", null);
     try putStringProp(a, &props, "cwd", "Working directory for the session (defaults to server cwd).", null);
     try putStringProp(a, &props, "model", "Model slug override (e.g. gpt-6.1-sol, claude-opus-5-5, local model).", null);
-    try putStringProp(a, &props, "provider", "Provider wire format.", &.{ "openai-responses", "anthropic", "openai-chat" });
+    try putStringProp(a, &props, "provider", "Provider wire format or preset.", &.{ "openai-responses", "anthropic", "openai-chat", "openrouter", "gemini", "cerebras" });
     try putStringProp(a, &props, "api_base", "Provider API base URL (http://, https://, or unix:///path.sock).", null);
-    try putStringProp(a, &props, "effort", "Reasoning effort level.", &.{ "low", "medium", "high", "xhigh", "max" });
-    try putStringProp(a, &props, "shell_mode", "Bash tool shell startup mode.", &.{ "login", "fast" });
+    try putStringProp(a, &props, "effort", "Reasoning effort level.", &.{ "off", "low", "medium", "high", "xhigh", "max" });
+    try putStringProp(a, &props, "shell_mode", "Bash tool shell startup mode.", &.{ "fast", "login", "persistent" });
     try putStringProp(a, &props, "session_id", "Existing session ID (or unique prefix) to continue.", null);
     try putStringProp(a, &props, "auth", "Authentication mode override.", &.{ "auto", "chatgpt", "api_key", "none" });
     try putStringProp(a, &props, "api_key_env", "Environment variable holding the provider API key.", null);
@@ -1316,65 +1317,45 @@ fn buildToolsListResult(a: Allocator) !Value {
 // Transport 1: Stdio NDJSON JSON-RPC 2.0
 // -------------------------------------------------------------------------
 
-pub const StdioWriter = struct {
-    io: Io,
-    mutex: Io.Mutex = .init,
-    out_file: ?Io.File = null,
-    mem_buf: ?*std.ArrayList(u8) = null,
-    mem_alloc: ?Allocator = null,
-
-    pub fn writeLine(self: *StdioWriter, line: []const u8) !void {
-        try self.mutex.lock(self.io);
-        defer self.mutex.unlock(self.io);
-
-        if (self.mem_buf) |mb| {
-            const alloc = self.mem_alloc orelse return;
-            try mb.appendSlice(alloc, line);
-            try mb.append(alloc, '\n');
-            return;
-        }
-        const f = self.out_file orelse Io.File.stdout();
-        var buf: [4096]u8 = undefined;
-        var w: Io.File.Writer = .init(f, self.io, &buf);
-        try w.interface.writeAll(line);
-        try w.interface.writeByte('\n');
-        try w.interface.flush();
-    }
-};
-
-fn runStdioLoop(allocator: Allocator, io: Io, mcp: *McpServer) !u8 {
-    var writer = StdioWriter{ .io = io, .out_file = Io.File.stdout() };
-
-    const stdin = Io.File.stdin();
+fn serveStdioReader(
+    allocator: Allocator,
+    mcp: *McpServer,
+    reader: *Io.Reader,
+    writer: *stdio_rpc.LockedLineWriter,
+    max_line_bytes: usize,
+) !void {
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(allocator);
-    var tmp: [4096]u8 = undefined;
 
     while (true) {
-        var slices = [_][]u8{&tmp};
-        const n = stdin.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
-        if (n == 0) break;
-        for (tmp[0..n]) |b| {
-            if (b == '\n') {
-                if (try mcp.handleJsonRpc(line_buf.items)) |reply| {
+        const res = try stdio_rpc.readLineBounded(allocator, reader, &line_buf, max_line_bytes);
+        switch (res) {
+            .eof => break,
+            .too_long => {
+                const err_reply = try buildJsonRpcError(
+                    allocator,
+                    null,
+                    ERR_PARSE,
+                    "Parse error: request line exceeds maximum length",
+                );
+                defer allocator.free(err_reply);
+                try writer.writeLine(err_reply);
+            },
+            .line => |line| {
+                if (try mcp.handleJsonRpc(line)) |reply| {
                     defer allocator.free(reply);
                     try writer.writeLine(reply);
                 }
-                line_buf.clearRetainingCapacity();
-            } else {
-                try line_buf.append(allocator, b);
-            }
+            },
         }
     }
-    if (line_buf.items.len > 0) {
-        if (try mcp.handleJsonRpc(line_buf.items)) |reply| {
-            defer allocator.free(reply);
-            try writer.writeLine(reply);
-        }
-    }
+}
+
+fn runStdioLoop(allocator: Allocator, io: Io, mcp: *McpServer) !u8 {
+    var writer = stdio_rpc.LockedLineWriter{ .io = io, .out_file = Io.File.stdout() };
+    var in_buf: [8192]u8 = undefined;
+    var stdin_r = Io.File.stdin().readerStreaming(io, &in_buf);
+    try serveStdioReader(allocator, mcp, &stdin_r.interface, &writer, stdio_rpc.MAX_LINE_BYTES);
     return 0;
 }
 
@@ -1395,8 +1376,13 @@ pub const HttpMcpServer = struct {
     mcp: *McpServer,
     net_server: Io.net.Server,
     default_session_id: [36]u8,
+    token: ?[]u8 = null,
     stop: std.atomic.Value(bool) = .init(false),
+    active_conns: std.atomic.Value(usize) = .init(0),
+    max_concurrent_conns: usize = MAX_CONCURRENT_CONNS,
     workers: std.ArrayList(*ConnWorker) = .empty,
+    conn_mutex: Io.Mutex = .init,
+    open_fds: std.ArrayList(std.posix.fd_t) = .empty,
 
     pub fn init(
         allocator: Allocator,
@@ -1404,6 +1390,23 @@ pub const HttpMcpServer = struct {
         mcp: *McpServer,
         bind_addr: Io.net.IpAddress,
     ) !HttpMcpServer {
+        return initWithToken(allocator, io, mcp, bind_addr, null);
+    }
+
+    pub fn initWithToken(
+        allocator: Allocator,
+        io: Io,
+        mcp: *McpServer,
+        bind_addr: Io.net.IpAddress,
+        token: ?[]const u8,
+    ) !HttpMcpServer {
+        signal_guard.ignoreSigPipe();
+        const tok_dup: ?[]u8 = if (token) |t|
+            (if (t.len > 0) try allocator.dupe(u8, t) else null)
+        else
+            null;
+        errdefer if (tok_dup) |td| allocator.free(td);
+
         const net_srv = try bind_addr.listen(io, .{ .reuse_address = true });
         const hex32 = store.generateUuidHex32(io);
         return .{
@@ -1412,26 +1415,84 @@ pub const HttpMcpServer = struct {
             .mcp = mcp,
             .net_server = net_srv,
             .default_session_id = json_util.formatUuid36(&hex32),
+            .token = tok_dup,
         };
+    }
+
+    pub fn isAuthorized(self: *const HttpMcpServer, auth_header: ?[]const u8) bool {
+        const expected = self.token orelse return true;
+        const raw = auth_header orelse return false;
+        const trimmed = std.mem.trim(u8, raw, " \t");
+        if (trimmed.len < 7) return false;
+        if (!std.ascii.eqlIgnoreCase(trimmed[0..7], "Bearer ")) return false;
+        const provided = std.mem.trim(u8, trimmed[7..], " \t");
+        var h_expected: [32]u8 = undefined;
+        var h_provided: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(expected, &h_expected, .{});
+        std.crypto.hash.sha2.Sha256.hash(provided, &h_provided, .{});
+        return std.crypto.timing_safe.eql([32]u8, h_expected, h_provided);
     }
 
     pub fn port(self: *const HttpMcpServer) u16 {
         return self.net_server.socket.address.getPort();
     }
 
+    fn registerOpenFd(self: *HttpMcpServer, fd: std.posix.fd_t) bool {
+        self.conn_mutex.lockUncancelable(self.io);
+        defer self.conn_mutex.unlock(self.io);
+        if (self.stop.load(.seq_cst)) return false;
+        self.open_fds.append(self.allocator, fd) catch |err| {
+            var wbuf: [160]u8 = undefined;
+            if (std.fmt.bufPrint(&wbuf, "hz mcp-serve: warning: failed to track open connection fd ({s})\n", .{@errorName(err)})) |msg| {
+                writeStderr(self.io, msg);
+            } else |_| {}
+        };
+        return true;
+    }
+
+    fn unregisterOpenFd(self: *HttpMcpServer, fd: std.posix.fd_t) void {
+        self.conn_mutex.lockUncancelable(self.io);
+        for (self.open_fds.items, 0..) |item, idx| {
+            if (item == fd) {
+                _ = self.open_fds.swapRemove(idx);
+                break;
+            }
+        }
+        self.conn_mutex.unlock(self.io);
+    }
+
+    fn shutdownOpenFds(self: *HttpMcpServer) void {
+        self.conn_mutex.lockUncancelable(self.io);
+        for (self.open_fds.items) |fd| {
+            const s: Io.net.Stream = .{ .socket = .{ .handle = fd, .address = undefined } };
+            // Best-effort shutdown; peer may have already closed the socket.
+            s.shutdown(self.io, .both) catch {};
+        }
+        self.conn_mutex.unlock(self.io);
+    }
+
     pub fn shutdown(self: *HttpMcpServer) void {
         self.stop.store(true, .seq_cst);
+        self.mcp.cancelAllJobs();
+        self.shutdownOpenFds();
         http_server.pokeTcpListener(self.io, self.net_server.socket.address);
     }
 
-    /// Joins all active HTTP connection worker threads and closes the listening socket.
+    /// Cancels active jobs, shuts down active client sockets, joins all HTTP connection worker
+    /// threads, and closes the listening socket.
     pub fn deinit(self: *HttpMcpServer) void {
         self.stop.store(true, .seq_cst);
+        self.mcp.cancelAllJobs();
+        self.shutdownOpenFds();
         for (self.workers.items) |w| {
             if (w.thread) |t| t.join();
             self.allocator.destroy(w);
         }
         self.workers.deinit(self.allocator);
+        self.conn_mutex.lockUncancelable(self.io);
+        self.open_fds.deinit(self.allocator);
+        self.conn_mutex.unlock(self.io);
+        if (self.token) |t| self.allocator.free(t);
         self.net_server.deinit(self.io);
     }
 
@@ -1449,18 +1510,29 @@ pub const HttpMcpServer = struct {
         }
     }
 
-    /// Accept loop; returns once `shutdown()` is called or the listening socket errors.
+    /// Accept loop; returns once `shutdown()` is called.
     pub fn serve(self: *HttpMcpServer) void {
         while (!self.stop.load(.acquire)) {
-            const conn = self.net_server.accept(self.io) catch break;
+            const conn = self.net_server.accept(self.io) catch |err| {
+                if (self.stop.load(.acquire)) break;
+                if (err == error.ConnectionAborted) continue;
+                self.io.sleep(Io.Duration.fromMilliseconds(10), .awake) catch {};
+                continue;
+            };
             if (self.stop.load(.acquire)) {
                 conn.close(self.io);
                 break;
             }
             self.reapFinishedWorkers();
 
+            if (self.active_conns.load(.seq_cst) >= self.max_concurrent_conns) {
+                http_server.writeStreamBestEffort(self.io, conn, SERVER_BUSY_HTTP_RESPONSE);
+                conn.close(self.io);
+                continue;
+            }
+
             const worker = self.allocator.create(ConnWorker) catch {
-                self.handleConnection(conn);
+                http_server.writeStreamBestEffort(self.io, conn, SERVER_BUSY_HTTP_RESPONSE);
                 conn.close(self.io);
                 continue;
             };
@@ -1468,9 +1540,11 @@ pub const HttpMcpServer = struct {
                 .server = self,
                 .conn = conn,
             };
+            _ = self.active_conns.fetchAdd(1, .seq_cst);
             worker.thread = std.Thread.spawn(.{}, connWorkerMain, .{worker}) catch {
+                _ = self.active_conns.fetchSub(1, .seq_cst);
                 self.allocator.destroy(worker);
-                self.handleConnection(conn);
+                http_server.writeStreamBestEffort(self.io, conn, SERVER_BUSY_HTTP_RESPONSE);
                 conn.close(self.io);
                 continue;
             };
@@ -1482,15 +1556,32 @@ pub const HttpMcpServer = struct {
     }
 
     fn connWorkerMain(w: *ConnWorker) void {
-        defer w.finished.store(true, .release);
-        defer w.conn.close(w.server.io);
-        w.server.handleConnection(w.conn);
+        const srv = w.server;
+        const fd = w.conn.socket.handle;
+        defer {
+            _ = srv.active_conns.fetchSub(1, .seq_cst);
+            w.finished.store(true, .release);
+        }
+
+        http_server.setTcpNoDelay(fd);
+        if (!srv.registerOpenFd(fd)) {
+            w.conn.close(srv.io);
+            return;
+        }
+        defer {
+            // Unregister BEFORE closing fd so `shutdown()`/`deinit()` never shuts down a closed/reused fd.
+            srv.unregisterOpenFd(fd);
+            w.conn.close(srv.io);
+        }
+        srv.handleConnection(w.conn);
     }
 
     fn handleConnection(self: *HttpMcpServer, conn: Io.net.Stream) void {
         var rbuf: [16 * 1024]u8 = undefined;
         var wbuf: [16 * 1024]u8 = undefined;
-        var sr = conn.reader(self.io, &rbuf);
+        const read_timeout_ms = native.net_util.timeoutSecondsToMs(SOCKET_RECV_TIMEOUT_S);
+        var read_deadline = native.net_util.DeadlineIo.init(self.io, read_timeout_ms);
+        var sr = conn.reader(read_deadline.io(), &rbuf);
         var sw = conn.writer(self.io, &wbuf);
         var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
 
@@ -1518,7 +1609,7 @@ pub const HttpMcpServer = struct {
         else
             null;
 
-        // GET /health -> 200 {"ok":true}
+        // GET /health -> 200 {"ok":true} (exempt from bearer auth)
         if (method == .GET and std.mem.eql(u8, path, "/health")) {
             try http_server.respondJsonWithHeaders(
                 req,
@@ -1527,6 +1618,15 @@ pub const HttpMcpServer = struct {
                 &.{.{ .name = "Cache-Control", .value = "no-store" }},
                 "{\"ok\":true}",
             );
+            return;
+        }
+
+        // Bearer token enforcement on all other routes (close without draining unread body)
+        if (!self.isAuthorized(head.header("authorization"))) {
+            try http_server.respond(req, .unauthorized, false, &.{
+                .{ .name = "content-type", .value = "application/json" },
+                .{ .name = "www-authenticate", .value = "Bearer" },
+            }, "{\"error\":\"unauthorized\"}");
             return;
         }
 
@@ -1580,7 +1680,7 @@ pub const HttpMcpServer = struct {
         // Determine Mcp-Session-Id: echo client's header, or mint a fresh UUID on `initialize`.
         var fresh_sid_buf: [36]u8 = undefined;
         const session_id_hdr: []const u8 = if (client_sid) |cs| cs else blk: {
-            if (isInitializeRequest(body)) {
+            if (isInitializeJsonRpcRequest(self.allocator, body)) {
                 const hex32 = store.generateUuidHex32(self.io);
                 fresh_sid_buf = json_util.formatUuid36(&hex32);
                 break :blk &fresh_sid_buf;
@@ -1626,8 +1726,37 @@ pub const HttpMcpServer = struct {
     }
 };
 
-fn isInitializeRequest(body: []const u8) bool {
-    return std.mem.indexOf(u8, body, "\"initialize\"") != null;
+fn isInitializeObject(val: Value) bool {
+    if (val != .object) return false;
+    const method = json_util.getString(val, "method") orelse return false;
+    return std.mem.eql(u8, method, "initialize");
+}
+
+pub fn isInitializeJsonRpcRequest(allocator: Allocator, body: []const u8) bool {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len == 0) return false;
+
+    var parsed = json_util.parse(allocator, trimmed) catch return false;
+    defer parsed.deinit();
+
+    return switch (parsed.value) {
+        .object => isInitializeObject(parsed.value),
+        .array => |arr| blk: {
+            for (arr.items) |item| {
+                if (isInitializeObject(item)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+pub fn requiresTokenForHttpBind(bind_host: []const u8, token: ?[]const u8, allow_unauthenticated: bool) bool {
+    if (allow_unauthenticated) return false;
+    if (token) |t| {
+        if (t.len > 0) return false;
+    }
+    return !native.net_util.isLoopbackHost(bind_host);
 }
 
 pub fn parseBindAddress(spec_raw: []const u8) !Io.net.IpAddress {
@@ -1661,6 +1790,26 @@ pub fn parseBindAddress(spec_raw: []const u8) !Io.net.IpAddress {
     return .{ .ip4 = .loopback(port_val) };
 }
 
+fn resolveBindHost(http_spec: ?[]const u8, host_opt: []const u8) []const u8 {
+    if (http_spec) |spec_raw| {
+        const spec = std.mem.trim(u8, spec_raw, " \t\r\n");
+        if (spec.len > 0 and spec[0] == '[') {
+            if (std.mem.indexOfScalar(u8, spec, ']')) |close_idx| {
+                return spec[1..close_idx];
+            }
+        } else if (spec.len > 0 and spec[0] == ':') {
+            return "127.0.0.1";
+        } else if (std.mem.lastIndexOfScalar(u8, spec, ':')) |colon| {
+            const h = spec[0..colon];
+            if (h.len == 0 or std.ascii.eqlIgnoreCase(h, "localhost")) return "127.0.0.1";
+            return h;
+        }
+        return "127.0.0.1";
+    }
+    if (std.ascii.eqlIgnoreCase(host_opt, "localhost")) return "127.0.0.1";
+    return host_opt;
+}
+
 // -------------------------------------------------------------------------
 // CLI Entry Point (`hz mcp-serve`)
 // -------------------------------------------------------------------------
@@ -1686,11 +1835,13 @@ fn printMcpServeUsage(io: Io) void {
         \\  --http HOST:PORT            Bind Streamable HTTP server (POST /mcp, POST /, GET /health)
         \\  --port PORT                 Bind Streamable HTTP server on 127.0.0.1:PORT
         \\  --host HOST                 Host to pair with --port (default 127.0.0.1)
+        \\  --token SECRET              Require Authorization: Bearer <SECRET> for HTTP endpoints (except GET /health)
+        \\  --allow-unauthenticated     Allow binding non-loopback HTTP host without --token
         \\  --model MODEL               Default model override for delegated runs
-        \\  --provider NAME             Default provider (openai-responses | anthropic | openai-chat)
+        \\  --provider NAME             Default provider (openai-responses | anthropic | openai-chat | openrouter | gemini | cerebras)
         \\  --api-base URL              Default provider API base URL
-        \\  --effort LEVEL              Default reasoning effort (low|medium|high|xhigh|max)
-        \\  --shell-mode MODE           Default shell mode (login | fast)
+        \\  --effort LEVEL              Default reasoning effort (off|low|medium|high|xhigh|max)
+        \\  --shell-mode MODE           Default shell mode (fast | login | persistent)
         \\  --auth MODE                 Default auth mode (auto | chatgpt | api_key | none)
         \\  --api-key-env VAR           Default API key environment variable
         \\  --no-stream                 Disable provider streaming by default
@@ -1709,6 +1860,8 @@ pub fn cmdMcpServe(
     var http_spec: ?[]const u8 = null;
     var port_opt: ?u16 = null;
     var host_opt: []const u8 = "127.0.0.1";
+    var token_opt: ?[]const u8 = null;
+    var allow_unauthenticated = false;
     var defaults = cli.CliOverrides{};
 
     var i: usize = 0;
@@ -1736,6 +1889,17 @@ pub fn cmdMcpServe(
         } else if (std.mem.eql(u8, arg, "--host") and i + 1 < args.len) {
             i += 1;
             host_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--token")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: --token requires a secret value\n");
+                return 2;
+            }
+            i += 1;
+            token_opt = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--token=")) {
+            token_opt = arg["--token=".len..];
+        } else if (std.mem.eql(u8, arg, "--allow-unauthenticated")) {
+            allow_unauthenticated = true;
         } else if (std.mem.eql(u8, arg, "--model") and i + 1 < args.len) {
             i += 1;
             defaults.model = args[i];
@@ -1769,12 +1933,6 @@ pub fn cmdMcpServe(
         }
     }
 
-    const home = try store.homeDir(allocator, environ_map);
-    defer allocator.free(home);
-
-    var mcp = try McpServer.init(allocator, io, home, environ_map, defaults);
-    defer mcp.deinit();
-
     // Streamable HTTP transport if `--http` or `--port` specified.
     if (http_spec != null or port_opt != null) {
         const bind_addr: Io.net.IpAddress = if (http_spec) |spec|
@@ -1797,20 +1955,71 @@ pub fn cmdMcpServe(
             };
         };
 
-        var http_srv = try HttpMcpServer.init(allocator, io, &mcp, bind_addr);
+        const bind_host = resolveBindHost(http_spec, host_opt);
+        if (requiresTokenForHttpBind(bind_host, token_opt, allow_unauthenticated)) {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "hz mcp-serve: refusing to bind non-loopback host '{s}' without --token (pass --token SECRET or --allow-unauthenticated)\n",
+                .{bind_host},
+            );
+            defer allocator.free(msg);
+            writeStderr(io, msg);
+            return 2;
+        }
+
+        const home = try store.homeDir(allocator, environ_map);
+        defer allocator.free(home);
+
+        var mcp = try McpServer.init(allocator, io, home, environ_map, defaults);
+        defer mcp.deinit();
+
+        var http_srv = try HttpMcpServer.initWithToken(allocator, io, &mcp, bind_addr, token_opt);
         defer http_srv.deinit();
 
-        const notice = try std.fmt.allocPrint(
-            allocator,
-            "hz mcp-serve listening on http://127.0.0.1:{d}/mcp (protocol {s})\n",
-            .{ http_srv.port(), PROTOCOL_VERSION },
-        );
+        // Watch for SIGINT/SIGTERM via zero-wakeup self-pipe so the accept loop exits cleanly,
+        // cancels running `hz_start` sessions, and shuts down active client sockets.
+        // Registered after `defer http_srv.deinit()` so `sig_guard.deinit()` joins the watcher
+        // thread before `http_srv` or `mcp` is torn down.
+        const StopBridge = struct {
+            fn onSignal(ctx: *anyopaque, _: u8) void {
+                const s: *HttpMcpServer = @ptrCast(@alignCast(ctx));
+                s.shutdown();
+            }
+        };
+        var sig_guard = signal_guard.SignalGuard.init(.{
+            .stop_flag = &http_srv.stop,
+            .on_signal = .{
+                .ctx = @ptrCast(&http_srv),
+                .func = StopBridge.onSignal,
+            },
+        });
+        sig_guard.install();
+        defer sig_guard.deinit();
+
+        const notice = switch (http_srv.net_server.socket.address) {
+            .ip6 => try std.fmt.allocPrint(
+                allocator,
+                "hz mcp-serve listening on http://[{s}]:{d}/mcp (protocol {s})\n",
+                .{ bind_host, http_srv.port(), PROTOCOL_VERSION },
+            ),
+            .ip4 => try std.fmt.allocPrint(
+                allocator,
+                "hz mcp-serve listening on http://{s}:{d}/mcp (protocol {s})\n",
+                .{ bind_host, http_srv.port(), PROTOCOL_VERSION },
+            ),
+        };
         defer allocator.free(notice);
         writeStderr(io, notice);
 
         http_srv.serve();
         return 0;
     }
+
+    const home = try store.homeDir(allocator, environ_map);
+    defer allocator.free(home);
+
+    var mcp = try McpServer.init(allocator, io, home, environ_map, defaults);
+    defer mcp.deinit();
 
     // Default: stdio NDJSON JSON-RPC 2.0 transport.
     return try runStdioLoop(allocator, io, &mcp);
@@ -1821,8 +2030,14 @@ pub fn cmdMcpServe(
 // -------------------------------------------------------------------------
 
 fn testDrainHttpRequest(allocator: Allocator, io: Io, conn: Io.net.Stream) void {
-    var parsed = http_server.readRequestFromStream(allocator, io, conn, .{}) catch return;
-    parsed.deinit(allocator);
+    var rbuf: [16 * 1024]u8 = undefined;
+    var wbuf: [1024]u8 = undefined;
+    var sr = conn.reader(io, &rbuf);
+    var sw = conn.writer(io, &wbuf);
+    var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
+    var req = http_srv.receiveHead() catch return;
+    const body = http_server.readServerRequestBody(allocator, &req, MAX_HTTP_BODY_BYTES) catch return;
+    allocator.free(body);
 }
 
 test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 tools + schemas), and errors" {
@@ -1859,7 +2074,7 @@ test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 t
         try std.testing.expect(caps.object.get("tools").? == .object);
         const info = res.object.get("serverInfo").?;
         try std.testing.expectEqualStrings("handz", json_util.getString(info, "name").?);
-        try std.testing.expectEqualStrings("0.1.0", json_util.getString(info, "version").?);
+        try std.testing.expectEqualStrings(core.version, json_util.getString(info, "version").?);
     }
 
     // 2. notifications/initialized -> no response
@@ -2268,11 +2483,23 @@ fn testHttpRequest(
     body_opt: ?[]const u8,
     session_id: ?[]const u8,
 ) !TestHttpReply {
+    return testHttpRequestWithAuth(allocator, io, method, url, body_opt, session_id, null);
+}
+
+fn testHttpRequestWithAuth(
+    allocator: Allocator,
+    io: Io,
+    method: std.http.Method,
+    url: []const u8,
+    body_opt: ?[]const u8,
+    session_id: ?[]const u8,
+    auth_header: ?[]const u8,
+) !TestHttpReply {
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
 
     const uri = try std.Uri.parse(url);
-    var extra_hdrs: [2]std.http.Header = undefined;
+    var extra_hdrs: [3]std.http.Header = undefined;
     var extra_len: usize = 0;
     if (body_opt != null) {
         extra_hdrs[extra_len] = .{ .name = "Content-Type", .value = "application/json" };
@@ -2280,6 +2507,10 @@ fn testHttpRequest(
     }
     if (session_id) |sid| {
         extra_hdrs[extra_len] = .{ .name = "Mcp-Session-Id", .value = sid };
+        extra_len += 1;
+    }
+    if (auth_header) |ah| {
+        extra_hdrs[extra_len] = .{ .name = "Authorization", .value = ah };
         extra_len += 1;
     }
 
@@ -2299,7 +2530,7 @@ fn testHttpRequest(
     }
 
     var resp = try req.receiveHead(&.{});
-    const status: u16 = @intFromEnum(resp.head.status);
+    const status: u16 = @backingInt(resp.head.status);
 
     var ct: ?[]u8 = null;
     errdefer if (ct) |c| allocator.free(c);
@@ -2442,4 +2673,373 @@ test "mcp_serve Streamable HTTP GET /health, POST /mcp, POST / round-trip over e
         try std.testing.expectEqual(@as(u16, 200), rep.status);
         try std.testing.expect(std.mem.indexOf(u8, rep.body, "\"result\":{}") != null);
     }
+}
+
+test "mcp_serve event detail truncation preserves valid UTF-8 across multi-byte boundaries" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var job = AsyncJob{
+        .allocator = gpa,
+        .io = io,
+        .job_id = try gpa.dupe(u8, "job-utf8"),
+        .session_id = try gpa.dupe(u8, "sess-utf8"),
+        .session_dir = try gpa.dupe(u8, "/tmp/sess-utf8"),
+        .home_dir = try gpa.dupe(u8, "/tmp/home-utf8"),
+        .environ_map = null,
+        .message = null,
+        .interactive = false,
+        .model_override = null,
+        .effort_override = null,
+        .steerable = false,
+        .control = runner.RunControl.init(gpa, io),
+        .status = try gpa.dupe(u8, "running"),
+        .summary = try gpa.dupe(u8, ""),
+    };
+    defer job.deinit();
+
+    // 1. Direct appendEventLocked clipping at 256 bytes where a 4-byte emoji (🚀) straddles index 256.
+    var s256: std.ArrayList(u8) = .empty;
+    defer s256.deinit(gpa);
+    try s256.appendNTimes(gpa, 'a', 254);
+    try s256.appendSlice(gpa, "🚀日本語");
+    job.appendEventLocked("log", 1, s256.items);
+    try std.testing.expectEqual(@as(usize, 1), job.recent_events.items.len);
+    const clipped_log = job.recent_events.items[0].detail;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clipped_log));
+    try std.testing.expectEqual(@as(usize, 254), clipped_log.len);
+
+    // 2. Coalesced stream_text_delta clipping at 512 bytes where a 3-byte char (日) straddles index 512.
+    var s255: std.ArrayList(u8) = .empty;
+    defer s255.deinit(gpa);
+    try s255.appendNTimes(gpa, 'b', 255);
+    job.appendEventLocked("stream_text_delta", 1, s255.items);
+    job.appendEventLocked("stream_text_delta", 1, s255.items); // 510 bytes
+    job.appendEventLocked("stream_text_delta", 1, "日本語🚀"); // 2 bytes left -> must not split '日'
+    const coalesced = job.recent_events.items[job.recent_events.items.len - 1].detail;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(coalesced));
+    try std.testing.expectEqual(@as(usize, 510), coalesced.len);
+
+    // Partial ASCII fit before straddling 4-byte emoji at 512-byte boundary (509 + "xy🚀" -> 511 ending with "xy").
+    job.appendEventLocked("stream_reasoning_delta", 2, s255.items);
+    job.appendEventLocked("stream_reasoning_delta", 2, s255.items[0..254]); // 509 bytes
+    job.appendEventLocked("stream_reasoning_delta", 2, "xy🚀");
+    const coalesced2 = job.recent_events.items[job.recent_events.items.len - 1].detail;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(coalesced2));
+    try std.testing.expectEqual(@as(usize, 511), coalesced2.len);
+    try std.testing.expect(std.mem.endsWith(u8, coalesced2, "xy"));
+
+    // 3. JobSinkBridge.onEvent slicing for tool_start (200), tool_end (200), retry (160), transcript_edit (160).
+    var bridge = JobSinkBridge{ .job = &job };
+    var bash_name = "bash".*;
+    var s200: std.ArrayList(u8) = .empty;
+    defer s200.deinit(gpa);
+    try s200.appendNTimes(gpa, 'c', 198);
+    try s200.appendSlice(gpa, "🚀tail");
+
+    var s160: std.ArrayList(u8) = .empty;
+    defer s160.deinit(gpa);
+    try s160.appendNTimes(gpa, 'd', 158);
+    try s160.appendSlice(gpa, "🚀tail");
+
+    const ev_tool_start = harness.HarnessEvent{
+        .kind = .tool_start,
+        .turn = 2,
+        .tool_name = &bash_name,
+        .tool_args_json = s200.items,
+    };
+    const ev_tool_end = harness.HarnessEvent{
+        .kind = .tool_end,
+        .turn = 2,
+        .tool_name = &bash_name,
+        .text = s200.items,
+    };
+    const ev_retry = harness.HarnessEvent{
+        .kind = .retry,
+        .turn = 2,
+        .text = s160.items,
+        .attempt = 1,
+        .wait_ms = 500,
+    };
+    const ev_edit = harness.HarnessEvent{
+        .kind = .transcript_edit,
+        .turn = 2,
+        .text = s160.items,
+        .items_before = 10,
+        .items_after = 6,
+    };
+    JobSinkBridge.onEvent(@ptrCast(&bridge), &ev_tool_start);
+    JobSinkBridge.onEvent(@ptrCast(&bridge), &ev_tool_end);
+    JobSinkBridge.onEvent(@ptrCast(&bridge), &ev_retry);
+    JobSinkBridge.onEvent(@ptrCast(&bridge), &ev_edit);
+
+    // Every recorded event detail must be valid UTF-8 and survive JSON stringify + parse cleanly.
+    for (job.recent_events.items) |ev| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(ev.detail));
+        var aa = std.heap.ArenaAllocator.init(gpa);
+        defer aa.deinit();
+        var o: json_util.ObjectMap = .empty;
+        try json_util.putString(aa.allocator(), &o, "detail", ev.detail);
+        const encoded = try json_util.stringify(aa.allocator(), json_util.Value{ .object = o });
+        var reparsed = try json_util.parse(gpa, encoded);
+        defer reparsed.deinit();
+        try std.testing.expectEqualStrings(ev.detail, json_util.getString(reparsed.value, "detail").?);
+    }
+}
+
+test "mcp_serve serveStdioReader emits -32700 on oversized line and keeps framing intact" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-stdio-oversized-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{});
+    defer mcp.deinit();
+
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(gpa);
+    try input.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+    try input.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"pad\":\"");
+    try input.appendNTimes(gpa, 'Z', 200);
+    try input.appendSlice(gpa, "\"}\n");
+    try input.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n");
+
+    var reader = Io.Reader.fixed(input.items);
+    var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(gpa);
+    var writer = stdio_rpc.LockedLineWriter{ .io = io, .mem_buf = &out_buf, .mem_alloc = gpa };
+
+    try serveStdioReader(gpa, &mcp, &reader, &writer, 64);
+
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out_buf.items, "\n"), '\n');
+
+    var p0 = try json_util.parse(gpa, it.next().?);
+    defer p0.deinit();
+    try std.testing.expectEqual(@as(i64, 1), json_util.getInt(p0.value, "id").?);
+    try std.testing.expect(p0.value.object.get("result") != null);
+
+    var p1 = try json_util.parse(gpa, it.next().?);
+    defer p1.deinit();
+    try std.testing.expect(p1.value.object.get("id").? == .null);
+    try std.testing.expectEqual(ERR_PARSE, json_util.getInt(p1.value.object.get("error").?, "code").?);
+
+    var p2 = try json_util.parse(gpa, it.next().?);
+    defer p2.deinit();
+    try std.testing.expectEqual(@as(i64, 3), json_util.getInt(p2.value, "id").?);
+    try std.testing.expect(p2.value.object.get("result") != null);
+    try std.testing.expect(it.next() == null);
+}
+
+test "mcp_serve resolveBindHost handles IPv4, localhost, IPv6 brackets, and port-only specs" {
+    try std.testing.expectEqualStrings("0.0.0.0", resolveBindHost("0.0.0.0:8765", "127.0.0.1"));
+    try std.testing.expectEqualStrings("::1", resolveBindHost("[::1]:8765", "127.0.0.1"));
+    try std.testing.expectEqualStrings("127.0.0.1", resolveBindHost("localhost:8765", "0.0.0.0"));
+    try std.testing.expectEqualStrings("127.0.0.1", resolveBindHost(":8765", "0.0.0.0"));
+    try std.testing.expectEqualStrings("127.0.0.1", resolveBindHost("8765", "0.0.0.0"));
+    try std.testing.expectEqualStrings("0.0.0.0", resolveBindHost(null, "0.0.0.0"));
+    try std.testing.expectEqualStrings("::1", resolveBindHost(null, "::1"));
+    try std.testing.expectEqualStrings("127.0.0.1", resolveBindHost(null, "localhost"));
+}
+
+test "mcp_serve isInitializeJsonRpcRequest parses JSON cleanly and avoids substring false positives" {
+    const gpa = std.testing.allocator;
+
+    // Real initialize request
+    try std.testing.expect(isInitializeJsonRpcRequest(
+        gpa,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+    ));
+    // Batch array containing an initialize object
+    try std.testing.expect(isInitializeJsonRpcRequest(
+        gpa,
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}]",
+    ));
+    // False-positive: literal "initialize" inside tool argument string
+    try std.testing.expect(!isInitializeJsonRpcRequest(
+        gpa,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_run\",\"arguments\":{\"task\":\"explain \\\"initialize\\\" handshake\"}}}",
+    ));
+    // False-positive: nested "method":"initialize" inside params (not top-level)
+    try std.testing.expect(!isInitializeJsonRpcRequest(
+        gpa,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"method\":\"initialize\"}}",
+    ));
+    // Batch without any initialize method
+    try std.testing.expect(!isInitializeJsonRpcRequest(
+        gpa,
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"note\":\"initialize\"}}]",
+    ));
+    // Bare JSON string, empty input, and malformed JSON
+    try std.testing.expect(!isInitializeJsonRpcRequest(gpa, "\"initialize\""));
+    try std.testing.expect(!isInitializeJsonRpcRequest(gpa, "[\"initialize\"]"));
+    try std.testing.expect(!isInitializeJsonRpcRequest(gpa, ""));
+    try std.testing.expect(!isInitializeJsonRpcRequest(gpa, "{not json \"initialize\""));
+}
+
+test "mcp_serve Streamable HTTP --token bearer auth enforces 401/200 and allows GET /health" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-auth-test-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{});
+    defer mcp.deinit();
+
+    const bind_addr = try parseBindAddress("127.0.0.1:0");
+    var http_srv = try HttpMcpServer.initWithToken(gpa, io, &mcp, bind_addr, "mcp-top-secret");
+    defer http_srv.deinit();
+
+    const port_num = http_srv.port();
+    var srv_thread = try std.Thread.spawn(.{}, HttpMcpServer.serve, .{&http_srv});
+    defer {
+        http_srv.shutdown();
+        srv_thread.join();
+    }
+
+    const health_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/health", .{port_num});
+    defer gpa.free(health_url);
+    const mcp_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/mcp", .{port_num});
+    defer gpa.free(mcp_url);
+
+    // 1. GET /health succeeds without token
+    {
+        var rep = try testHttpRequestWithAuth(gpa, io, .GET, health_url, null, null, null);
+        defer rep.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), rep.status);
+    }
+
+    // 2. POST /mcp without token -> 401
+    {
+        var rep = try testHttpRequestWithAuth(
+            gpa,
+            io,
+            .POST,
+            mcp_url,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+            null,
+            null,
+        );
+        defer rep.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 401), rep.status);
+    }
+
+    // 3. POST /mcp with wrong token -> 401
+    {
+        var rep = try testHttpRequestWithAuth(
+            gpa,
+            io,
+            .POST,
+            mcp_url,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+            null,
+            "Bearer wrong-secret",
+        );
+        defer rep.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 401), rep.status);
+    }
+
+    // 4. POST /mcp with valid Bearer token -> 200
+    {
+        var rep = try testHttpRequestWithAuth(
+            gpa,
+            io,
+            .POST,
+            mcp_url,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+            null,
+            "Bearer mcp-top-secret",
+        );
+        defer rep.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), rep.status);
+        try std.testing.expect(std.mem.indexOf(u8, rep.body, "\"result\":{}") != null);
+    }
+}
+
+test "mcp_serve non-loopback HTTP bind fails closed without --token or --allow-unauthenticated and caps concurrent conns" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Loopback allowed without token
+    try std.testing.expect(!requiresTokenForHttpBind("127.0.0.1", null, false));
+    try std.testing.expect(!requiresTokenForHttpBind("localhost", null, false));
+    try std.testing.expect(!requiresTokenForHttpBind("::1", null, false));
+
+    // Non-loopback rejected without token or --allow-unauthenticated (including empty --token "")
+    try std.testing.expect(requiresTokenForHttpBind("0.0.0.0", null, false));
+    try std.testing.expect(requiresTokenForHttpBind("0.0.0.0", "", false));
+    try std.testing.expect(requiresTokenForHttpBind("::", null, false));
+    try std.testing.expect(requiresTokenForHttpBind("10.0.0.5", null, false));
+
+    // Allowed when --token or --allow-unauthenticated is set
+    try std.testing.expect(!requiresTokenForHttpBind("0.0.0.0", "secret", false));
+    try std.testing.expect(!requiresTokenForHttpBind("0.0.0.0", null, true));
+
+    // cmdMcpServe returns exit 2 on non-loopback without auth and on missing --token value
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--http", "0.0.0.0:0" }));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--host", "0.0.0.0", "--port", "0" }));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--http", "0.0.0.0:0", "--token", "" }));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--token"}));
+
+    // Connection cap: when active_conns >= max_concurrent_conns, respond 503 Service Unavailable
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-cap-test-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{});
+    defer mcp.deinit();
+
+    const bind_addr = try parseBindAddress("127.0.0.1:0");
+    var http_srv = try HttpMcpServer.init(gpa, io, &mcp, bind_addr);
+    defer http_srv.deinit();
+    http_srv.max_concurrent_conns = 1;
+
+    const port_num = http_srv.port();
+    var srv_thread = try std.Thread.spawn(.{}, HttpMcpServer.serve, .{&http_srv});
+    defer {
+        http_srv.shutdown();
+        srv_thread.join();
+    }
+
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(port_num) };
+    const held = try addr.connect(io, .{ .mode = .stream });
+    defer held.close(io);
+    var waited: usize = 0;
+    while (http_srv.active_conns.load(.seq_cst) < 1 and waited < 500) : (waited += 1) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 1), http_srv.active_conns.load(.seq_cst));
+
+    const extra = try addr.connect(io, .{ .mode = .stream });
+    defer extra.close(io);
+    var dl = native.net_util.DeadlineIo.init(io, 5_000);
+    var resp_buf: std.ArrayList(u8) = .empty;
+    defer resp_buf.deinit(gpa);
+    var tmp: [256]u8 = undefined;
+    while (true) {
+        var slices = [_][]u8{&tmp};
+        const n = extra.read(dl.io(), &slices) catch break;
+        if (n == 0) break;
+        try resp_buf.appendSlice(gpa, tmp[0..n]);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, resp_buf.items, "HTTP/1.1 503 Service Unavailable\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf.items, "{\"error\":\"server_busy\"}\n") != null);
 }

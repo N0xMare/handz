@@ -6,7 +6,10 @@ const meter = @import("../meter.zig");
 const prompt = @import("../prompt.zig");
 const transcript = @import("../transcript.zig");
 
+const root = @import("../root.zig");
+
 pub const Value = json_util.Value;
+pub const default_user_agent = "handz/" ++ root.version;
 
 pub const enabled_provider_count: u8 =
     @as(u8, @intFromBool(build_options.enable_responses)) +
@@ -61,14 +64,6 @@ pub const ProviderKind = enum {
             .openai_responses => "OPENAI_API_KEY",
             .anthropic => "ANTHROPIC_API_KEY",
             .openai_chat => "OPENAI_API_KEY",
-        };
-    }
-
-    pub fn imagePartLabel(self: ProviderKind) []const u8 {
-        return switch (self) {
-            .openai_responses => "an input_image part",
-            .anthropic => "an image block",
-            .openai_chat => "an image_url part",
         };
     }
 
@@ -219,10 +214,10 @@ pub const RequestContext = struct {
     accounts: []const meter.AccountMapping = &.{},
     request_ends: []const usize = &.{},
     token: ?[]const u8 = null,
-    user_agent: []const u8 = "handz/0.1.0",
+    user_agent: []const u8 = default_user_agent,
     extra_headers: []const Header = &.{},
-    /// Optional hook for resolving local Anthropic image paths (`{"type":"image","path":"..."}`) on the wire.
-    /// Returns base64-encoded image bytes + media_type, or null/error string if unavailable.
+    /// Optional hook for resolving local image paths (`{"type":"image","path":"..."}`, etc.) on the wire.
+    /// Returns base64-encoded image bytes + media_type, or unavailable reason string if unreadable.
     image_loader_ctx: ?*anyopaque = null,
     image_loader_fn: ?*const fn (ctx: *anyopaque, allocator: Allocator, path: []const u8) ImageLoadResult = null,
     /// Optional append-only per-item wire JSON cache owned by `Transcript`.
@@ -234,6 +229,7 @@ pub const ImageLoadResult = union(enum) {
     ok: struct {
         media_type: []const u8,
         base64_data: []const u8,
+        is_immutable_blob: bool = false,
     },
     unavailable: []const u8,
 };
@@ -250,6 +246,10 @@ pub const BuiltRequest = struct {
     trace_frame: Value = .null,
     wire_items_json: []const []const u8 = &.{},
     wire_item_hashes: []const [64]u8 = &.{},
+    /// Pre-serialized provider-native `tools` JSON array and final wire system prompt
+    /// (owned by `arena`), allowing zero-reparse extraction by local `EnginePlugin` hosts.
+    tools_json: ?[]const u8 = null,
+    system_prompt: []const u8 = "",
     trace_key: []const u8,
     cache_points: []const usize,
     wire_message_count: usize,
@@ -274,6 +274,37 @@ pub fn parseDataUrl(url: []const u8) ?DataUrl {
     };
 }
 
+pub const EVICTED_PREFIX = "[output evicted from context;";
+
+/// Provider-agnostic callback used during Stage-1 tool output masking to resolve a tool `call_id`
+/// to its full on-disk output file path (if persisted).
+pub const OutputPathLookup = struct {
+    ctx: *const anyopaque = &empty_ctx,
+    get: *const fn (ctx: *const anyopaque, call_id: []const u8) ?[]const u8 = emptyGet,
+
+    const empty_ctx: u8 = 0;
+
+    fn emptyGet(_: *const anyopaque, _: []const u8) ?[]const u8 {
+        return null;
+    }
+
+    pub const none: OutputPathLookup = .{};
+
+    pub fn lookup(self: OutputPathLookup, call_id: []const u8) ?[]const u8 {
+        return self.get(self.ctx, call_id);
+    }
+};
+
+/// Formats the Stage-1 evicted-output stub referencing the full persisted output file when available.
+pub fn formatEvictedOutput(allocator: Allocator, orig_chars: usize, output_path: ?[]const u8) Allocator.Error![]u8 {
+    if (output_path) |p| {
+        if (p.len > 0) {
+            return std.fmt.allocPrint(allocator, "[output evicted from context; {d} chars — full output: {s}]", .{ orig_chars, p });
+        }
+    }
+    return std.fmt.allocPrint(allocator, "[output evicted from context; {d} chars]", .{orig_chars});
+}
+
 /// Extract `retry_after_ms` from a JSON error body if present.
 pub fn extractRetryAfterMs(allocator: Allocator, body: []const u8) ?f64 {
     var parsed = json_util.parse(allocator, body) catch return null;
@@ -294,4 +325,18 @@ test "provider kind conversions and data url parsing" {
     try std.testing.expectEqualStrings("image/png", du.media_type);
     try std.testing.expectEqualStrings("QUJD", du.base64_data);
     try std.testing.expect(parseDataUrl("https://example.com/a.png") == null);
+
+    const gpa = std.testing.allocator;
+    const with_path = try formatEvictedOutput(gpa, 4200, "/tmp/outputs/c1.txt");
+    defer gpa.free(with_path);
+    try std.testing.expectEqualStrings(
+        "[output evicted from context; 4200 chars — full output: /tmp/outputs/c1.txt]",
+        with_path,
+    );
+    try std.testing.expect(std.mem.startsWith(u8, with_path, EVICTED_PREFIX));
+
+    const no_path = try formatEvictedOutput(gpa, 4200, null);
+    defer gpa.free(no_path);
+    try std.testing.expectEqualStrings("[output evicted from context; 4200 chars]", no_path);
+    try std.testing.expect(OutputPathLookup.none.lookup("c1") == null);
 }

@@ -3,7 +3,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const strip = b.option(bool, "strip", "Strip debug symbols (defaults to true for non-Debug builds)") orelse (optimize != .debug);
+    const strip_opt = b.option(bool, "strip", "Strip debug symbols (defaults to true for non-Debug native and WASM/WASI builds)");
+    const strip = strip_opt orelse (optimize != .debug);
     const cli_only = b.option(bool, "cli-only", "Shorthand for -Dsurfaces=cli (build CLI-only hz without serve/acp/mcp/rpc surfaces)") orelse false;
     const surfaces_opt = b.option([]const u8, "surfaces", "Enabled host surfaces: 'all' (default), 'cli', or comma-separated subset of cli,serve,acp,mcp-serve,mcp,rpc");
     const providers_opt = b.option([]const u8, "providers", "Enabled model providers: 'all' (default), 'none', or comma-separated subset of responses,anthropic,chat") orelse "all";
@@ -109,13 +110,24 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     // C ABI libraries (shared + static)
     // -------------------------------------------------------------------------
+    const abi_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .pic = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
     const abi_mod = b.createModule(.{
         .root_source_file = b.path("src/core/abi.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .pic = true,
         .imports = &.{
-            .{ .name = "core", .module = core_mod },
+            .{ .name = "core", .module = abi_core_mod },
             .{ .name = "build_options", .module = build_options_mod },
         },
     });
@@ -139,10 +151,14 @@ pub fn build(b: *std.Build) void {
     clib_step.dependOn(&install_static.step);
     clib_step.dependOn(&install_header.step);
 
+    const lib_step = b.step("lib", "Build C ABI shared & static libraries + header (alias for clib)");
+    lib_step.dependOn(clib_step);
+
     // -------------------------------------------------------------------------
     // WASM32 Freestanding (ReleaseSmall by default if debug not explicitly requested)
     // -------------------------------------------------------------------------
     const wasm_optimize: std.lang.Optimize = if (optimize == .debug) .small else optimize;
+    const wasm_strip = strip_opt orelse (wasm_optimize != .debug);
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
@@ -151,7 +167,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/root.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
-        .strip = true,
+        .strip = wasm_strip,
         .single_threaded = true,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
@@ -161,7 +177,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/abi.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
-        .strip = true,
+        .strip = wasm_strip,
         .single_threaded = true,
         .imports = &.{
             .{ .name = "core", .module = wasm_core_mod },
@@ -191,7 +207,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/root.zig"),
         .target = wasi_target,
         .optimize = wasm_optimize,
-        .strip = true,
+        .strip = wasm_strip,
         .single_threaded = true,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
@@ -201,7 +217,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/abi.zig"),
         .target = wasi_target,
         .optimize = wasm_optimize,
-        .strip = true,
+        .strip = wasm_strip,
         .single_threaded = true,
         .imports = &.{
             .{ .name = "core", .module = wasi_core_mod },
@@ -221,7 +237,9 @@ pub fn build(b: *std.Build) void {
     wasi_step.dependOn(&install_wasi.step);
 
     // -------------------------------------------------------------------------
-    // Cross-compiled Linux targets: static x86_64-linux-none & dynamic x86_64-linux-gnu
+    // Cross-compiled Linux targets:
+    //   static  x86_64-linux-none  / aarch64-linux-none
+    //   dynamic x86_64-linux-gnu   / aarch64-linux-gnu (EnginePlugin dlopen-capable)
     // -------------------------------------------------------------------------
     const linux_none_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
@@ -232,7 +250,7 @@ pub fn build(b: *std.Build) void {
     const install_linux_none = b.addInstallArtifact(linux_none_exe, .{
         .dest_dir = .{ .override = .{ .custom = "linux-x86_64" } },
     });
-    const linux_step = b.step("linux", "Cross-compile static x86_64-linux-none hz binary");
+    const linux_step = b.step("linux", "Cross-compile static x86_64-linux-none hz binary (zig-out/linux-x86_64/hz)");
     linux_step.dependOn(&install_linux_none.step);
 
     const linux_gnu_target = b.resolveTargetQuery(.{
@@ -244,8 +262,96 @@ pub fn build(b: *std.Build) void {
     const install_linux_gnu = b.addInstallArtifact(linux_gnu_exe, .{
         .dest_dir = .{ .override = .{ .custom = "linux-x86_64-gnu" } },
     });
-    const linux_gnu_step = b.step("linux-gnu", "Cross-compile dynamic x86_64-linux-gnu hz binary (for libc/CUDA dlopen plugins)");
+    const linux_gnu_step = b.step("linux-gnu", "Cross-compile dynamic x86_64-linux-gnu hz binary (EnginePlugin dlopen; zig-out/linux-x86_64-gnu/hz)");
     linux_gnu_step.dependOn(&install_linux_gnu.step);
+
+    const linux_arm64_none_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .linux,
+        .abi = .none,
+    });
+    const linux_arm64_none_exe = addHzExecutable(b, linux_arm64_none_target, optimize, strip, false, build_options_mod);
+    const install_linux_arm64_none = b.addInstallArtifact(linux_arm64_none_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "linux-aarch64-none" } },
+    });
+    const linux_arm64_step = b.step("linux-arm64", "Cross-compile static aarch64-linux-none hz binary (zig-out/linux-aarch64-none/hz)");
+    linux_arm64_step.dependOn(&install_linux_arm64_none.step);
+
+    const linux_arm64_gnu_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .linux,
+        .abi = .gnu,
+    });
+    const linux_arm64_gnu_exe = addHzExecutable(b, linux_arm64_gnu_target, optimize, strip, true, build_options_mod);
+    const install_linux_arm64_gnu = b.addInstallArtifact(linux_arm64_gnu_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "linux-aarch64-gnu" } },
+    });
+    const linux_arm64_gnu_step = b.step("linux-arm64-gnu", "Cross-compile dynamic aarch64-linux-gnu hz binary (EnginePlugin dlopen; zig-out/linux-aarch64-gnu/hz)");
+    linux_arm64_gnu_step.dependOn(&install_linux_arm64_gnu.step);
+
+    // -------------------------------------------------------------------------
+    // Cross-compiled macOS Intel target (`x86_64-macos`)
+    // -------------------------------------------------------------------------
+    const macos_x86_64_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .macos,
+    });
+    const macos_x86_64_exe = addHzExecutable(b, macos_x86_64_target, optimize, strip, false, build_options_mod);
+    const install_macos_x86_64 = b.addInstallArtifact(macos_x86_64_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "macos-x86_64" } },
+    });
+    const macos_x86_64_step = b.step("macos-x86_64", "Cross-compile x86_64-macos hz binary (zig-out/macos-x86_64/hz)");
+    macos_x86_64_step.dependOn(&install_macos_x86_64.step);
+
+    // -------------------------------------------------------------------------
+    // Cross-compiled Linux ARM64 C ABI libraries (`aarch64-linux-gnu`)
+    // -------------------------------------------------------------------------
+    const linux_arm64_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = linux_arm64_gnu_target,
+        .optimize = optimize,
+        .strip = strip,
+        .pic = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const linux_arm64_abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/abi.zig"),
+        .target = linux_arm64_gnu_target,
+        .optimize = optimize,
+        .strip = strip,
+        .pic = true,
+        .imports = &.{
+            .{ .name = "core", .module = linux_arm64_core_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const linux_arm64_dylib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "handz",
+        .root_module = linux_arm64_abi_mod,
+    });
+    const linux_arm64_static = b.addLibrary(.{
+        .linkage = .static,
+        .name = "handz",
+        .root_module = linux_arm64_abi_mod,
+    });
+    const install_linux_arm64_dylib = b.addInstallArtifact(linux_arm64_dylib, .{
+        .dest_dir = .{ .override = .{ .custom = "lib-linux-aarch64" } },
+    });
+    const install_linux_arm64_static = b.addInstallArtifact(linux_arm64_static, .{
+        .dest_dir = .{ .override = .{ .custom = "lib-linux-aarch64" } },
+    });
+    const install_linux_arm64_header = b.addInstallFileWithDir(
+        b.path("include/handz.h"),
+        .{ .custom = "lib-linux-aarch64/include" },
+        "handz.h",
+    );
+    const lib_linux_arm64_step = b.step("lib-linux-arm64", "Cross-compile aarch64-linux-gnu C ABI shared & static libraries + header (zig-out/lib-linux-aarch64/)");
+    lib_linux_arm64_step.dependOn(&install_linux_arm64_dylib.step);
+    lib_linux_arm64_step.dependOn(&install_linux_arm64_static.step);
+    lib_linux_arm64_step.dependOn(&install_linux_arm64_header.step);
 
     // Build-all convenience step
     const all_step = b.step("all", "Build native hz, C ABI libs, wasm32-freestanding, wasm32-wasi, and x86_64-linux-none");

@@ -125,11 +125,17 @@ pub fn sockCall(
     const ua = try Io.net.UnixAddress.init(sock_path);
     const stream = try ua.connect(io);
     defer stream.close(io);
-    config.setSocketTimeout(stream.socket.handle, timeout_s);
+
+    const timeout_ms = native.net_util.timeoutSecondsToMs(timeout_s);
+    var deadline_io: native.net_util.DeadlineIo = undefined;
+    const conn_io: Io = if (timeout_ms > 0) blk: {
+        deadline_io = native.net_util.DeadlineIo.init(io, timeout_ms);
+        break :blk deadline_io.io();
+    } else io;
 
     {
         var wbuf: [4096]u8 = undefined;
-        var sw = stream.writer(io, &wbuf);
+        var sw = stream.writer(conn_io, &wbuf);
         try sw.interface.writeAll(payload_json);
         try sw.interface.writeByte('\n');
         try sw.interface.flush();
@@ -138,7 +144,7 @@ pub fn sockCall(
     }
 
     var rbuf: [8192]u8 = undefined;
-    var sr = stream.reader(io, &rbuf);
+    var sr = stream.reader(conn_io, &rbuf);
     const r = &sr.interface;
 
     var resp_buf: std.ArrayList(u8) = .empty;
@@ -326,7 +332,6 @@ pub fn serveDaemon(
 
         const conn = server.accept(io) catch continue;
         last_active = Io.Clock.awake.now(io);
-        config.setSocketTimeout(conn.socket.handle, config.DEFAULT_TIMEOUT_S);
 
         // Find a free worker slot (guaranteed to exist since active_workers < MAX_CONCURRENT_CLIENTS).
         var free_slot: ?usize = null;
@@ -359,8 +364,9 @@ pub fn serveDaemon(
 }
 
 fn handleDaemonConnection(allocator: Allocator, io: Io, conn: Io.net.Stream, mux: *DaemonMux) bool {
+    var read_dl = native.net_util.DeadlineIo.init(io, native.net_util.timeoutSecondsToMs(config.DEFAULT_TIMEOUT_S));
     var rbuf: [8192]u8 = undefined;
-    var sr = conn.reader(io, &rbuf);
+    var sr = conn.reader(read_dl.io(), &rbuf);
     const r = &sr.interface;
 
     var req_buf: std.ArrayList(u8) = .empty;
@@ -481,8 +487,9 @@ fn handleDaemonConnection(allocator: Allocator, io: Io, conn: Io.net.Stream, mux
 }
 
 fn writeSocketLine(io: Io, conn: Io.net.Stream, line: []const u8) void {
+    var write_dl = native.net_util.DeadlineIo.init(io, native.net_util.timeoutSecondsToMs(config.DEFAULT_TIMEOUT_S));
     var wbuf: [4096]u8 = undefined;
-    var sw = conn.writer(io, &wbuf);
+    var sw = conn.writer(write_dl.io(), &wbuf);
     sw.interface.writeAll(line) catch return;
     http_server.writeBestEffort(&sw.interface, "\n");
 }
@@ -807,4 +814,38 @@ test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 s
 
     const rc = try future.await(io);
     try std.testing.expectEqual(@as(u8, 0), rc);
+}
+
+test "sockCall times out cleanly via DeadlineIo without panicking on stalled AF_UNIX server" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const sock_path = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-timeout-{s}.sock", .{&hex});
+    defer gpa.free(sock_path);
+    store.deleteFileAuto(io, sock_path);
+    defer store.deleteFileAuto(io, sock_path);
+
+    var srv = try http_server.bindUnixSocket0600(io, sock_path, 4);
+    defer srv.deinit(io);
+
+    const SilentServer = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        fn run(ctx: *@This()) void {
+            const c = ctx.srv.accept(ctx.io) catch return;
+            defer c.close(ctx.io);
+            ctx.io.sleep(.fromMilliseconds(250), .awake) catch {};
+        }
+    };
+    var ss = SilentServer{ .srv = &srv, .io = io };
+    var fut = try io.concurrent(SilentServer.run, .{&ss});
+    defer fut.await(io);
+
+    const res = sockCall(gpa, io, sock_path, "{\"op\":\"ping\"}", 0.06, null);
+    try std.testing.expectError(error.ConnectionTimedOut, res);
 }

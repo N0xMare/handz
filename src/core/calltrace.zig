@@ -38,9 +38,10 @@ fn containsIdx(points: []const usize, idx: usize) bool {
     return false;
 }
 
-/// Sans-IO content-addressed calltrace encoder (`blobs.jsonl` + `requests.jsonl`), matching `calltrace.py`.
+/// Sans-IO content-addressed calltrace encoder (`blobs.jsonl` + `requests.jsonl`).
 pub const TraceEncoder = struct {
     gpa: Allocator,
+    enabled: bool = true,
     seen: std.StringHashMap(void),
     n: u64 = 0,
     last: std.ArrayList([64]u8) = .empty,
@@ -109,12 +110,10 @@ pub const TraceEncoder = struct {
         }
     }
 
-    pub fn put(self: *TraceEncoder, val: Value) ![64]u8 {
-        const text = try json_util.stringify(self.gpa, val);
-        defer self.gpa.free(text);
-        const h = json_util.sha256Hex(text);
+    pub fn putRaw(self: *TraceEncoder, raw_json: []const u8, h: [64]u8) !void {
+        if (!self.enabled) return;
         if (!self.seen.contains(&h)) {
-            const line = try std.fmt.allocPrint(self.gpa, "{{\"h\":\"{s}\",\"v\":{s}}}\n", .{ &h, text });
+            const line = try std.fmt.allocPrint(self.gpa, "{{\"h\":\"{s}\",\"v\":{s}}}\n", .{ &h, raw_json });
             errdefer self.gpa.free(line);
             try self.pending_blobs.append(self.gpa, line);
             errdefer _ = self.pending_blobs.pop();
@@ -122,6 +121,13 @@ pub const TraceEncoder = struct {
             errdefer self.gpa.free(key);
             try self.seen.put(key, {});
         }
+    }
+
+    pub fn put(self: *TraceEncoder, val: Value) ![64]u8 {
+        const text = try json_util.stringify(self.gpa, val);
+        defer self.gpa.free(text);
+        const h = json_util.sha256Hex(text);
+        try self.putRaw(text, h);
         return h;
     }
 
@@ -134,6 +140,10 @@ pub const TraceEncoder = struct {
         cache_points: []const usize,
         wire_bytes: []const u8,
     ) !u64 {
+        if (!self.enabled) {
+            self.n += 1;
+            return self.n;
+        }
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -143,10 +153,6 @@ pub const TraceEncoder = struct {
         for (items_slice, 0..) |it, idx| {
             hs[idx] = try self.put(it);
         }
-
-        var keep: usize = 0;
-        const max_keep = @min(hs.len, self.last.items.len);
-        while (keep < max_keep and std.mem.eql(u8, &hs[keep], &self.last.items[keep])) : (keep += 1) {}
 
         // Build frame with key replaced by "<items>"
         var frame_obj: json_util.ObjectMap = .empty;
@@ -161,11 +167,58 @@ pub const TraceEncoder = struct {
             }
         }
         const frame_hash = try self.put(.{ .object = frame_obj });
-        const wire_sha = json_util.sha256Hex(wire_bytes);
+        return self.emitRequestRecord(aa, frame_hash, key, turn, ts_s, hs, cache_points, wire_bytes);
+    }
 
+    /// Records a request using pre-serialized wire item JSON slices and cached SHA-256 hashes
+    /// (bit-for-bit identical to `recordRequest`, avoiding O(N) re-stringification and re-hashing).
+    pub fn recordRequestFast(
+        self: *TraceEncoder,
+        trace_frame: Value,
+        key: []const u8,
+        wire_items_json: []const []const u8,
+        wire_item_hashes: []const [64]u8,
+        turn: u64,
+        ts_s: f64,
+        cache_points: []const usize,
+        wire_bytes: []const u8,
+    ) !u64 {
+        if (!self.enabled) {
+            self.n += 1;
+            return self.n;
+        }
+        std.debug.assert(wire_items_json.len == wire_item_hashes.len);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        for (wire_items_json, wire_item_hashes) |raw_item, h| {
+            try self.putRaw(raw_item, h);
+        }
+        const frame_hash = try self.put(trace_frame);
+        return self.emitRequestRecord(aa, frame_hash, key, turn, ts_s, wire_item_hashes, cache_points, wire_bytes);
+    }
+
+    fn emitRequestRecord(
+        self: *TraceEncoder,
+        aa: Allocator,
+        frame_hash: [64]u8,
+        key: []const u8,
+        turn: u64,
+        ts_s: f64,
+        hs: []const [64]u8,
+        cache_points: []const usize,
+        wire_bytes: []const u8,
+    ) !u64 {
+        var keep: usize = 0;
+        const max_keep = @min(hs.len, self.last.items.len);
+        while (keep < max_keep and std.mem.eql(u8, &hs[keep], &self.last.items[keep])) : (keep += 1) {}
+
+        const wire_sha = json_util.sha256Hex(wire_bytes);
         self.n += 1;
 
         var add_arr = json_util.Array.init(aa);
+        try add_arr.ensureTotalCapacity(hs.len - keep);
         for (hs[keep..]) |h| {
             try add_arr.append(.{ .string = try aa.dupe(u8, &h) });
         }
@@ -184,6 +237,7 @@ pub const TraceEncoder = struct {
         try json_util.putInt(aa, &rec, "bytes", @intCast(wire_bytes.len));
         if (cache_points.len > 0) {
             var cp = json_util.Array.init(aa);
+            try cp.ensureTotalCapacity(cache_points.len);
             for (cache_points) |p| try cp.append(.{ .integer = @intCast(p) });
             try json_util.putValue(aa, &rec, "cache_points", .{ .array = cp });
         }
@@ -207,6 +261,7 @@ pub const TraceEncoder = struct {
         refusal: ?Value,
         incomplete_details: ?Value,
     ) !void {
+        if (!self.enabled) return;
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -250,6 +305,7 @@ pub const TraceEncoder = struct {
         code: ?[]const u8,
         error_text: []const u8,
     ) !void {
+        if (!self.enabled) return;
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -268,6 +324,7 @@ pub const TraceEncoder = struct {
     }
 
     pub fn recordNote(self: *TraceEncoder, n: ?u64, kind: []const u8, ts_s: f64, text: []const u8) !void {
+        if (!self.enabled) return;
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -292,6 +349,7 @@ pub const TraceEncoder = struct {
         old_items: []const Value,
         new_items: []const Value,
     ) !void {
+        if (!self.enabled) return;
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -529,6 +587,16 @@ test "calltrace encodes prefix deltas, transient cache_points, and verifies exac
     try std.testing.expect(try reader.verify(gpa, 1));
     try std.testing.expect(try reader.verify(gpa, 2));
     try std.testing.expectEqual(@as(usize, 1), reader.requests.get(2).?.new_count);
+
+    // recordRequestFast matches recordRequest bit-for-bit
+    var enc_fast = TraceEncoder.init(gpa);
+    defer enc_fast.deinit();
+    const frame1 = try json_util.parseLeaky(aa, "{\"model\":\"claude-opus-5-5\",\"messages\":\"<items>\"}");
+    const item0 = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}";
+    const h0 = json_util.sha256Hex(item0);
+    const fn1 = try enc_fast.recordRequestFast(frame1, "messages", &.{item0}, &.{h0}, 1, 100.0, &.{}, wire1);
+    try std.testing.expectEqual(@as(u64, 1), fn1);
+    try std.testing.expectEqualStrings(enc.pending_requests.items[0], enc_fast.pending_requests.items[0]);
 }
 
 test "calltrace TraceEncoder OOM safety leaves zero leaked keys or lines" {

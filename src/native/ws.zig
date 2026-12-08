@@ -2,24 +2,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const core = @import("core");
+const net_util = @import("net_util.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// Disables Nagle's algorithm (`TCP_NODELAY = 1`) on connected TCP sockets so small
-/// WebSocket frames and TLS/upgrade handshakes flush without Linux's 40 ms Nagle delay.
-/// Gracefully ignores errors on non-TCP sockets.
-pub fn setTcpNoDelay(fd: std.posix.fd_t) void {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
-    const one: c_int = 1;
-    const opt = std.mem.asBytes(&one);
-    _ = std.posix.system.setsockopt(
-        fd,
-        std.posix.IPPROTO.TCP,
-        std.posix.TCP.NODELAY,
-        opt.ptr,
-        @intCast(opt.len),
-    );
-}
+pub const setTcpNoDelay = net_util.setTcpNoDelay;
 
 pub const Header = core.providers.mod.Header;
 
@@ -61,6 +48,9 @@ pub const ConnectOptions = struct {
     /// so a caller (e.g. a SocketGuard) can track or abort the connection while in flight.
     on_socket_ctx: ?*anyopaque = null,
     on_socket_fn: ?*const fn (ctx: ?*anyopaque, fd: std.posix.fd_t) void = null,
+    /// Optional cleanup callback invoked BEFORE the socket fd is closed on any connect error,
+    /// ensuring an external `SocketGuard` never retains a closed/recycled fd.
+    on_socket_clear_fn: ?*const fn (ctx: ?*anyopaque) void = null,
 };
 
 pub const WsError = error{
@@ -78,7 +68,7 @@ pub const WsError = error{
 };
 
 /// RFC 6455 WebSocket client over TCP, pure-Zig TLS 1.2/1.3 (`std.crypto.tls.Client`),
-/// and HTTP/HTTPS `CONNECT` proxy, matching FreeHand's `wsclient.py`.
+/// and HTTP/HTTPS `CONNECT` proxy.
 ///
 /// `sendText` and `close` are thread-safe so another thread can send live `response.steer`
 /// frames or abort the connection while a reader thread blocks inside `recvText`.
@@ -94,10 +84,6 @@ pub const WsClient = struct {
         stream_read_buf: []u8,
         stream_write_buf: []u8,
 
-        ca_bundle_lock: if (build_options.enable_tls) Io.RwLock else void = if (build_options.enable_tls) .init else {},
-        ca_bundle: if (build_options.enable_tls) std.crypto.Certificate.Bundle else void = if (build_options.enable_tls) .empty else {},
-        has_ca_bundle: bool = false,
-
         proxy_tls: if (build_options.enable_tls) ?std.crypto.tls.Client else void = if (build_options.enable_tls) null else {},
         proxy_tls_read_buf: []u8 = &.{},
         proxy_tls_write_buf: []u8 = &.{},
@@ -108,9 +94,11 @@ pub const WsClient = struct {
 
         send_mutex: Io.Mutex = .init,
         /// Bit 31 (`closed_bit`) is set once `close()` runs.
-        /// Low 31 bits count active fd users (initial 1 = open handle, +1 per in-flight `recvText`).
-        /// The socket fd is closed exactly once when the refcount drops to 0, preventing `EBADF`
-        /// panics if `close()` is called from another thread while `recvText()` is blocked.
+        /// Low 31 bits count active fd users (initial 1 = open handle, +1 per in-flight
+        /// `recvText` or `sendFrame`). The socket fd is closed exactly once when the refcount
+        /// drops to 0, allowing `close()` to call `shutdown(.both)` lock-free without ever
+        /// blocking on `send_mutex` and without risking `EBADF` while a reader or writer is
+        /// still inside a syscall.
         fd_state: std.atomic.Value(u32) = .init(1),
 
         fn activeReader(self: *State) *Io.Reader {
@@ -170,32 +158,23 @@ pub const WsClient = struct {
         }
 
         fn close(self: *State) void {
-            self.send_mutex.lockUncancelable(self.io);
-            defer self.send_mutex.unlock(self.io);
-
             const prev = self.fd_state.fetchOr(closed_bit, .acq_rel);
             if ((prev & closed_bit) != 0) return;
 
             // Refcount is still >= 1 (this open handle's ref), so `self.stream` is guaranteed open.
+            // Shut down lock-free (WITHOUT acquiring `send_mutex`) so a blocked `sendFrame()` or
+            // `recvText()` syscall unblocks immediately with no deadlock.
             self.stream.shutdown(self.io, .both) catch {};
 
-            // Drop the open handle's ref. If no reader is active, close now; otherwise the
-            // unblocked reader closes `self.stream` as soon as its syscall returns.
-            const after = self.fd_state.fetchSub(1, .acq_rel);
-            const remaining = (after - 1) & ~closed_bit;
-            if (remaining == 0) {
-                self.stream.close(self.io);
-            }
+            // Drop the open handle's ref. If no reader or writer is active, close now; otherwise
+            // the last unblocked reader/writer closes `self.stream` as soon as its syscall returns.
+            self.releaseFd();
         }
 
         fn destroy(self: *State) void {
             self.close();
             const alloc = self.allocator;
             if (comptime build_options.enable_tls) {
-                if (self.has_ca_bundle) {
-                    self.ca_bundle.deinit(alloc);
-                    self.has_ca_bundle = false;
-                }
                 if (self.target_tls_write_buf.len > 0) alloc.free(self.target_tls_write_buf);
                 if (self.target_tls_read_buf.len > 0) alloc.free(self.target_tls_read_buf);
                 if (self.proxy_tls_write_buf.len > 0) alloc.free(self.proxy_tls_write_buf);
@@ -204,22 +183,6 @@ pub const WsClient = struct {
             if (self.stream_write_buf.len > 0) alloc.free(self.stream_write_buf);
             if (self.stream_read_buf.len > 0) alloc.free(self.stream_read_buf);
             alloc.destroy(self);
-        }
-
-        fn ensureCaBundle(self: *State) !Io.Timestamp {
-            if (comptime !build_options.enable_tls) return error.TlsDisabled;
-            const now = Io.Clock.real.now(self.io);
-            if (!self.has_ca_bundle) {
-                var bundle: std.crypto.Certificate.Bundle = .empty;
-                errdefer bundle.deinit(self.allocator);
-                bundle.rescan(self.allocator, self.io, now) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
-                    else => return error.CertificateBundleLoadFailure,
-                };
-                self.ca_bundle = bundle;
-                self.has_ca_bundle = true;
-            }
-            return now;
         }
     };
 
@@ -262,6 +225,9 @@ pub const WsClient = struct {
             if (options.on_socket_fn) |cb| {
                 cb(options.on_socket_ctx, stream.socket.handle);
             }
+            errdefer if (options.on_socket_clear_fn) |clear_cb| {
+                clear_cb(options.on_socket_ctx);
+            };
 
             // Allocate heap state with stable addresses for Io.net.Stream.Reader/Writer and tls.Client(s).
             const s_read_len: usize = if (proxy_secure or target_secure) tls_min_buf_len else plain_read_buf_len;
@@ -290,6 +256,9 @@ pub const WsClient = struct {
             break :state_blk st;
         };
         errdefer state.destroy();
+        errdefer if (options.on_socket_clear_fn) |clear_cb| {
+            clear_cb(options.on_socket_ctx);
+        };
 
         return finishConnect(state, &parsed, if (parsed_proxy) |*p| p else null, options);
     }
@@ -309,7 +278,9 @@ pub const WsClient = struct {
         if (proxy) |p| {
             if (p.secure) {
                 if (comptime build_options.enable_tls) {
-                    const now = try state.ensureCaBundle();
+                    const ca_cache = net_util.sharedCaBundleCache();
+                    const ca_alloc = net_util.sharedCaAllocator();
+                    const now = try ca_cache.ensureLoaded(ca_alloc, io);
                     const read_len: usize = if (target.secure) tls_nested_read_buf_len else tls_read_buf_len;
                     const write_len: usize = if (target.secure) tls_min_buf_len else tls_write_buf_len;
 
@@ -325,10 +296,10 @@ pub const WsClient = struct {
                         .{
                             .host = .{ .explicit = p.host() },
                             .ca = .{ .bundle = .{
-                                .gpa = allocator,
+                                .gpa = ca_alloc,
                                 .io = io,
-                                .lock = &state.ca_bundle_lock,
-                                .bundle = &state.ca_bundle,
+                                .lock = &ca_cache.rwlock,
+                                .bundle = &ca_cache.bundle,
                             } },
                             .read_buffer = state.proxy_tls_read_buf,
                             .write_buffer = state.proxy_tls_write_buf,
@@ -351,7 +322,9 @@ pub const WsClient = struct {
         // 2. Target TLS handshake if `wss://` or `https://`.
         if (target.secure) {
             if (comptime build_options.enable_tls) {
-                const now = try state.ensureCaBundle();
+                const ca_cache = net_util.sharedCaBundleCache();
+                const ca_alloc = net_util.sharedCaAllocator();
+                const now = try ca_cache.ensureLoaded(ca_alloc, io);
                 state.target_tls_read_buf = try allocator.alloc(u8, tls_read_buf_len);
                 state.target_tls_write_buf = try allocator.alloc(u8, tls_write_buf_len);
 
@@ -373,10 +346,10 @@ pub const WsClient = struct {
                     .{
                         .host = .{ .explicit = target_host },
                         .ca = .{ .bundle = .{
-                            .gpa = allocator,
+                            .gpa = ca_alloc,
                             .io = io,
-                            .lock = &state.ca_bundle_lock,
-                            .bundle = &state.ca_bundle,
+                            .lock = &ca_cache.rwlock,
+                            .bundle = &ca_cache.bundle,
                         } },
                         .read_buffer = state.target_tls_read_buf,
                         .write_buffer = state.target_tls_write_buf,
@@ -449,6 +422,9 @@ pub const WsClient = struct {
         io.random(&mask);
         @memcpy(hdr[hdr_len..][0..4], &mask);
         hdr_len += 4;
+
+        if (!state.acquireFd()) return error.Closed;
+        defer state.releaseFd();
 
         try state.send_mutex.lock(io);
         defer state.send_mutex.unlock(io);
@@ -742,71 +718,14 @@ pub fn formatAuthority(buf: []u8, host: []const u8, port: u16) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}:{d}", .{ host, port });
 }
 
-fn isLoopbackHost(host: []const u8) bool {
-    const clean = std.mem.trimEnd(u8, host, ".");
-    return std.mem.eql(u8, clean, "127.0.0.1") or
-        std.mem.eql(u8, clean, "::1") or
-        std.ascii.eqlIgnoreCase(clean, "localhost");
-}
-
 /// Return true if `host` (and optional `port`) should bypass proxies due to loopback or `NO_PROXY`/`no_proxy`.
 pub fn isProxyBypassed(environ_map: ?*const std.process.Environ.Map, host: []const u8, port: u16) bool {
-    if (host.len == 0 or isLoopbackHost(host)) return true;
-    const em = environ_map orelse return false;
-    const no_proxy = getNonEmptyEnv(em, &.{ "no_proxy", "NO_PROXY" }) orelse return false;
-
-    const clean_host = std.mem.trimEnd(u8, host, ".");
-    var it = std.mem.splitScalar(u8, no_proxy, ',');
-    while (it.next()) |raw_entry| {
-        const entry = std.mem.trim(u8, raw_entry, " \t");
-        if (entry.len == 0) continue;
-        if (std.mem.eql(u8, entry, "*")) return true;
-
-        var entry_host = entry;
-        var entry_port: ?u16 = null;
-
-        if (entry[0] == '[') {
-            if (std.mem.indexOfScalar(u8, entry, ']')) |close_idx| {
-                entry_host = entry[1..close_idx];
-                if (close_idx + 1 < entry.len and entry[close_idx + 1] == ':') {
-                    entry_port = std.fmt.parseInt(u16, entry[close_idx + 2 ..], 10) catch null;
-                }
-            }
-        } else if (std.mem.indexOfScalar(u8, entry, ':')) |first_colon| {
-            // Only treat `:port` as a port if there is a single colon (not an unbracketed IPv6 literal).
-            if (std.mem.lastIndexOfScalar(u8, entry, ':') == first_colon) {
-                if (std.fmt.parseInt(u16, entry[first_colon + 1 ..], 10)) |p| {
-                    entry_host = entry[0..first_colon];
-                    entry_port = p;
-                } else |_| {}
-            }
-        }
-
-        if (entry_port) |ep| {
-            if (ep != port) continue;
-        }
-
-        if (std.mem.startsWith(u8, entry_host, "*.")) {
-            entry_host = entry_host[2..];
-        } else if (std.mem.startsWith(u8, entry_host, ".")) {
-            entry_host = entry_host[1..];
-        }
-        entry_host = std.mem.trimEnd(u8, entry_host, ".");
-        if (entry_host.len == 0) continue;
-
-        if (std.ascii.eqlIgnoreCase(clean_host, entry_host)) return true;
-        if (clean_host.len > entry_host.len and
-            std.ascii.endsWithIgnoreCase(clean_host, entry_host) and
-            clean_host[clean_host.len - entry_host.len - 1] == '.')
-        {
-            return true;
-        }
-    }
-    return false;
+    if (host.len == 0) return true;
+    return net_util.shouldBypassProxyFromEnv(host, port, environ_map);
 }
 
 /// Resolve the HTTP(S) proxy URL for `(scheme, host, port)` from `environ_map`,
-/// matching FreeHand's `wsclient._proxy_for`.
+/// respecting loopback and `NO_PROXY`/`no_proxy` bypass rules.
 pub fn resolveProxyUrl(
     environ_map: ?*const std.process.Environ.Map,
     scheme: []const u8,
@@ -1257,10 +1176,13 @@ test "RFC 6455 Sec-WebSocket-Accept vector and authority/proxy helpers" {
     try env.put("HTTPS_PROXY", "https://secproxy.corp:8443");
     try env.put("NO_PROXY", ".internal.corp, bypass.example:9000, *.local");
 
-    // Loopback is always bypassed.
+    // Loopback is always bypassed (including full 127.0.0.0/8).
     try std.testing.expect(resolveProxyUrl(&env, "wss", "127.0.0.1", 443) == null);
+    try std.testing.expect(resolveProxyUrl(&env, "wss", "127.0.0.2", 443) == null);
+    try std.testing.expect(resolveProxyUrl(&env, "wss", "127.255.255.254", 443) == null);
     try std.testing.expect(resolveProxyUrl(&env, "wss", "localhost", 443) == null);
     try std.testing.expect(resolveProxyUrl(&env, "wss", "::1", 443) == null);
+    try std.testing.expect(resolveProxyUrl(&env, "wss", "[::1]", 443) == null);
 
     // NO_PROXY matches.
     try std.testing.expect(resolveProxyUrl(&env, "wss", "svc.internal.corp", 443) == null);
@@ -1899,3 +1821,125 @@ test "Pipelined 101 handshake + immediate WebSocket frame and proxy CONNECT 407 
     }
 }
 
+test "close() does not deadlock when a writer is blocked inside sendFrame holding send_mutex" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    var server_done: std.atomic.Value(bool) = .init(false);
+
+    const ServerCtx = struct {
+        server: *Io.net.Server,
+        io: Io,
+        allocator: Allocator,
+        done: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) !void {
+            const conn = try ctx.server.accept(ctx.io);
+            defer conn.close(ctx.io);
+
+            // Shrink receive buffer so client writes saturate TCP window quickly.
+            if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
+                const small: c_int = 4096;
+                const opt = std.mem.asBytes(&small);
+                _ = std.posix.system.setsockopt(conn.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, opt.ptr, @intCast(opt.len));
+            }
+
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+
+            const req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
+            ctx.allocator.free(req);
+
+            // Intentionally stop reading from `conn` so the client's `sendText()` fills kernel
+            // socket buffers and blocks inside `sendFrame()` while holding `send_mutex`.
+            while (!ctx.done.load(.acquire)) {
+                ctx.io.sleep(.fromMilliseconds(5), .awake) catch break;
+            }
+        }
+    };
+
+    var srv_future = try io.concurrent(ServerCtx.run, .{ServerCtx{
+        .server = &server,
+        .io = io,
+        .allocator = allocator,
+        .done = &server_done,
+    }});
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/backpressure", .{port});
+
+    var ws = try WsClient.connect(allocator, io, url, .{});
+    defer ws.deinit();
+
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
+        const small: c_int = 4096;
+        const opt = std.mem.asBytes(&small);
+        _ = std.posix.system.setsockopt(ws.socketHandle(), std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, opt.ptr, @intCast(opt.len));
+    }
+
+    const payload = try allocator.alloc(u8, 512 * 1024);
+    defer allocator.free(payload);
+    @memset(payload, 'x');
+
+    var writer_started: std.atomic.Value(bool) = .init(false);
+    var writer_err: ?anyerror = null;
+
+    const WriterCtx = struct {
+        ws: *WsClient,
+        payload: []const u8,
+        started: *std.atomic.Value(bool),
+        err_out: *?anyerror,
+
+        fn run(ctx: @This()) void {
+            ctx.started.store(true, .release);
+            while (true) {
+                ctx.ws.sendText(ctx.payload) catch |err| {
+                    ctx.err_out.* = err;
+                    return;
+                };
+            }
+        }
+    };
+
+    var writer_future = try io.concurrent(WriterCtx.run, .{WriterCtx{
+        .ws = &ws,
+        .payload = payload,
+        .started = &writer_started,
+        .err_out = &writer_err,
+    }});
+
+    while (!writer_started.load(.acquire)) {
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+
+    // Wait until the writer is holding `send_mutex` (blocked in kernel sendmsg due to full TCP window).
+    var spins: usize = 0;
+    while (spins < 250) : (spins += 1) {
+        if (!ws.state.send_mutex.tryLock()) {
+            // Writer holds `send_mutex`; sleep briefly so it is stalled in the kernel write.
+            io.sleep(.fromMilliseconds(15), .awake) catch {};
+            break;
+        }
+        ws.state.send_mutex.unlock(io);
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    // Lock-free close() must NOT deadlock waiting on `send_mutex`; shutdown(.both) must
+    // immediately unblock the stalled writer with `error.Closed`.
+    ws.close();
+
+    writer_future.await(io);
+    try std.testing.expectEqual(@as(?anyerror, error.Closed), writer_err);
+    try std.testing.expect(ws.state.isClosed());
+    try std.testing.expectEqual(@as(u32, 0), ws.state.fd_state.load(.acquire) & ~closed_bit);
+
+    server_done.store(true, .release);
+    try srv_future.await(io);
+}

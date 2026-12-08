@@ -1,12 +1,20 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+pub const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SSE_DATA_BYTES: usize = 32 * 1024 * 1024;
+
+pub const ParseError = error{
+    LineTooLong,
+    DataTooLong,
+};
+
 pub const Event = struct {
     event: ?[]const u8,
     data: []const u8,
 };
 
-/// Chunk-safe incremental Server-Sent Events (SSE) parser matching FreeHand's `iter_sse`.
+/// Chunk-safe incremental Server-Sent Events (SSE) parser.
 /// Handles arbitrary chunk boundaries, `\r\n` and `\n` line endings, `:comments`,
 /// `event:` fields, multi-line `data:` concatenation, and EOF flush.
 pub const Parser = struct {
@@ -17,6 +25,8 @@ pub const Parser = struct {
     data_buf: std.ArrayList(u8) = .empty,
     has_data: bool = false,
     pending_cr: bool = false,
+    max_line_bytes: usize = MAX_SSE_LINE_BYTES,
+    max_data_bytes: usize = MAX_SSE_DATA_BYTES,
 
     pub fn init(allocator: Allocator) Parser {
         return .{ .allocator = allocator };
@@ -50,19 +60,44 @@ pub const Parser = struct {
                 i = 1;
             }
         }
-        while (i < chunk.len) : (i += 1) {
-            const c = chunk[i];
-            if (c == '\r') {
-                try self.processLine(ctx, callback);
-                if (i + 1 < chunk.len) {
-                    if (chunk[i + 1] == '\n') i += 1;
+        while (i < chunk.len) {
+            if (std.mem.indexOfAnyPos(u8, chunk, i, "\r\n")) |nl_pos| {
+                const seg = chunk[i..nl_pos];
+                const delim = chunk[nl_pos];
+                if (self.line_buf.items.len == 0) {
+                    if (seg.len > self.max_line_bytes) {
+                        self.reset();
+                        return error.LineTooLong;
+                    }
+                    try self.processLineSlice(seg, ctx, callback);
                 } else {
-                    self.pending_cr = true;
+                    if (seg.len > self.max_line_bytes - self.line_buf.items.len) {
+                        self.reset();
+                        return error.LineTooLong;
+                    }
+                    if (seg.len > 0) {
+                        try self.line_buf.appendSlice(self.allocator, seg);
+                    }
+                    try self.processLine(ctx, callback);
                 }
-            } else if (c == '\n') {
-                try self.processLine(ctx, callback);
+                if (delim == '\r') {
+                    if (nl_pos + 1 < chunk.len) {
+                        i = if (chunk[nl_pos + 1] == '\n') nl_pos + 2 else nl_pos + 1;
+                    } else {
+                        self.pending_cr = true;
+                        i = chunk.len;
+                    }
+                } else {
+                    i = nl_pos + 1;
+                }
             } else {
-                try self.line_buf.append(self.allocator, c);
+                const tail = chunk[i..];
+                if (tail.len > self.max_line_bytes - self.line_buf.items.len) {
+                    self.reset();
+                    return error.LineTooLong;
+                }
+                try self.line_buf.appendSlice(self.allocator, tail);
+                break;
             }
         }
     }
@@ -83,9 +118,16 @@ pub const Parser = struct {
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), Event) anyerror!void,
     ) !void {
-        const line = self.line_buf.items;
         defer self.line_buf.clearRetainingCapacity();
+        try self.processLineSlice(self.line_buf.items, ctx, callback);
+    }
 
+    fn processLineSlice(
+        self: *Parser,
+        line: []const u8,
+        ctx: anytype,
+        comptime callback: fn (@TypeOf(ctx), Event) anyerror!void,
+    ) !void {
         if (line.len == 0) {
             try self.flushEvent(ctx, callback);
             return;
@@ -107,6 +149,12 @@ pub const Parser = struct {
             try self.event_name.appendSlice(self.allocator, value);
             self.has_event_name = true;
         } else if (std.mem.eql(u8, field, "data")) {
+            const extra_nl: usize = if (self.has_data) 1 else 0;
+            const avail = self.max_data_bytes - self.data_buf.items.len;
+            if (extra_nl > avail or value.len > avail - extra_nl) {
+                self.reset();
+                return error.DataTooLong;
+            }
             if (self.has_data) {
                 try self.data_buf.append(self.allocator, '\n');
             }
@@ -185,4 +233,48 @@ test "sse parser handles split chunks, crlf, comments, multiline data, and eof f
     try std.testing.expect(col.items.items[1].event == null);
     try std.testing.expectEqualStrings("line1\nline2", col.items.items[1].data);
     try std.testing.expectEqualStrings("[DONE]", col.items.items[2].data);
+
+    // Whole-chunk feed produces identical output via indexOfAnyPos fast path.
+    var col2 = Collector{ .alloc = gpa };
+    defer {
+        for (col2.items.items) |it| {
+            if (it.event) |e| gpa.free(e);
+            gpa.free(it.data);
+        }
+        col2.items.deinit(gpa);
+    }
+    p.reset();
+    try p.feed(stream, &col2, Collector.onEvent);
+    try p.finish(&col2, Collector.onEvent);
+    try std.testing.expectEqual(@as(usize, 3), col2.items.items.len);
+    try std.testing.expectEqualStrings("{\"delta\":\"he\"}", col2.items.items[0].data);
+    try std.testing.expectEqualStrings("line1\nline2", col2.items.items[1].data);
+    try std.testing.expectEqualStrings("[DONE]", col2.items.items[2].data);
+}
+
+test "sse parser enforces max_line_bytes and max_data_bytes bounds cleanly" {
+    const gpa = std.testing.allocator;
+    const Sink = struct {
+        count: usize = 0,
+        fn onEvent(self: *@This(), _: Event) !void {
+            self.count += 1;
+        }
+    };
+    var sink = Sink{};
+
+    // Line length cap (both complete-line fast path and buffered partial-line path)
+    var p = Parser.init(gpa);
+    defer p.deinit();
+    p.max_line_bytes = 16;
+    p.max_data_bytes = 24;
+
+    try std.testing.expectError(error.LineTooLong, p.feed("data: 0123456789abcdef\n", &sink, Sink.onEvent));
+    try p.feed("data: 12345", &sink, Sink.onEvent);
+    try std.testing.expectError(error.LineTooLong, p.feed("67890abcdef", &sink, Sink.onEvent));
+
+    // Data length cap across multiple `data:` lines
+    try p.feed("data: 0123456789\n", &sink, Sink.onEvent);
+    try p.feed("data: 0123456789\n", &sink, Sink.onEvent);
+    try std.testing.expectError(error.DataTooLong, p.feed("data: 0123456789\n", &sink, Sink.onEvent));
+    try std.testing.expectEqual(@as(usize, 0), sink.count);
 }

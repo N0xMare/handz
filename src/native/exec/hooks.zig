@@ -358,51 +358,6 @@ fn isValidEnvVarName(name: []const u8) bool {
     return true;
 }
 
-/// Runs all hook specs for `event` (legacy backwards-compatible API).
-///
-/// Supports both `command` hooks (temp-file-isolated stdio, `pgid: 0`, zero watchdog threads) and
-/// `url` hooks (`http://`, `https://`, `unix:///path.sock:/route`).
-///
-/// When `blocking == true`, the first non-zero exit / `.block` decision / timeout / failure returns
-/// an owned refusal string (stderr, else stdout, max 64 KiB read, trimmed to 1000 chars, or
-/// timeout/exit message). Otherwise returns `null`.
-pub fn runHookEvent(
-    allocator: Allocator,
-    io: Io,
-    specs: []const HookSpec,
-    event: HookEvent,
-    payload_json_obj: []const u8,
-    cwd: ?[]const u8,
-    blocking: bool,
-) !?[]u8 {
-    if (specs.len == 0) return null;
-
-    const body = try buildHookPayloadJson(allocator, event, payload_json_obj);
-    defer allocator.free(body);
-
-    for (specs) |spec| {
-        const policy: HookErrorPolicy = spec.on_error orelse (if (blocking) .block else .allow);
-        var dec = if (spec.url != null)
-            try runUrlHookSingle(allocator, io, spec, body, policy, null)
-        else if (spec.command != null)
-            try runCommandHookSingle(allocator, io, spec, body, cwd, policy, blocking)
-        else
-            HookDecision{};
-        defer dec.deinit(allocator);
-
-        if (blocking and (dec.kind == .block or dec.kind == .stop)) {
-            if (dec.reason) |r| {
-                const owned = r;
-                dec.reason = null;
-                return owned;
-            }
-            return try allocator.dupe(u8, "hook blocked");
-        }
-    }
-
-    return null;
-}
-
 /// Runs all hook specs for `event` using dual-transport (`command` or `url` / `AF_UNIX`) and
 /// returns a merged structured `HookDecision`.
 ///
@@ -427,6 +382,11 @@ pub fn runHookEventStructured(
     errdefer combined.deinit(allocator);
     if (specs.len == 0) return combined;
 
+    const base_env: ?*const std.process.Environ.Map = if (comptime build_options.enable_net)
+        (if (transport_opt) |t| t.environ_map else null)
+    else
+        null;
+
     var current_payload = try allocator.dupe(u8, payload_json_obj);
     defer allocator.free(current_payload);
 
@@ -440,7 +400,7 @@ pub fn runHookEventStructured(
         var step = if (spec.url != null)
             try runUrlHookSingle(allocator, io, spec, body, policy, transport_opt)
         else if (spec.command != null)
-            try runCommandHookSingle(allocator, io, spec, body, workdir, policy, treat_nonzero_as_block)
+            try runCommandHookSingle(allocator, io, spec, body, workdir, policy, treat_nonzero_as_block, base_env)
         else
             HookDecision{};
         defer step.deinit(allocator);
@@ -522,6 +482,7 @@ fn runCommandHookSingle(
     cwd: ?[]const u8,
     error_policy: HookErrorPolicy,
     nonzero_blocks: bool,
+    base_environ: ?*const std.process.Environ.Map,
 ) !HookDecision {
     const cmd = spec.command orelse return .{};
 
@@ -599,9 +560,18 @@ fn runCommandHookSingle(
 
     var shell_arena = std.heap.ArenaAllocator.init(allocator);
     defer shell_arena.deinit();
-    var empty_env = std.process.Environ.Map.init(allocator);
-    defer empty_env.deinit();
-    const resolved = process.resolveBashExecutable(shell_arena.allocator(), io, &empty_env, null) catch process.ResolvedShell{
+    var fallback_env = std.process.Environ.Map.init(allocator);
+    defer fallback_env.deinit();
+    const needs_fallback = if (base_environ) |bm|
+        (bm.get("HANDZ_BASH") == null and bm.get("PATH") == null)
+    else
+        true;
+    if (needs_fallback) {
+        process.populateFallbackEnvMap(allocator, io, &fallback_env) catch {};
+    }
+    const env_map_ptr: *const std.process.Environ.Map = base_environ orelse &fallback_env;
+    const extra_env_ptr: ?*const std.process.Environ.Map = if (base_environ != null and needs_fallback) &fallback_env else null;
+    const resolved = process.resolveBashExecutable(shell_arena.allocator(), io, env_map_ptr, extra_env_ptr) catch process.ResolvedShell{
         .exe_z = "/bin/sh",
         .is_bash = false,
     };
@@ -651,7 +621,7 @@ fn runCommandHookSingle(
     stderr_file.close(io);
     stderr_closed = true;
 
-    const timed_out = wait_res.timed_out and wait_res.term != .exited;
+    const timed_out = wait_res.timed_out;
     if (timed_out) {
         if (timeout_ms % 1000 == 0) {
             return applyHookErrorPolicy(allocator, error_policy, "hook timed out after {d}s", .{timeout_ms / 1000});
@@ -712,7 +682,7 @@ fn runUrlHookSingle(
     defer hdr_arena.deinit();
     const ha = hdr_arena.allocator();
 
-    var req_headers: std.ArrayList(Header) = .empty;
+    var req_headers: std.ArrayList(http.RawHeader) = .empty;
     defer req_headers.deinit(allocator);
     try req_headers.ensureTotalCapacity(allocator, spec.headers.len + 2);
 
@@ -722,7 +692,7 @@ fn runUrlHookSingle(
         if (std.ascii.eqlIgnoreCase(h.name, "content-type")) has_ct = true;
         if (std.ascii.eqlIgnoreCase(h.name, "accept")) has_accept = true;
 
-        var val_slice: []u8 = h.value;
+        var val_slice: []const u8 = h.value;
         if (std.mem.indexOf(u8, h.value, "${") != null) {
             const env_ptr: *const std.process.Environ.Map = if (base_env) |em| em else blk: {
                 if (!fallback_loaded) {
@@ -737,81 +707,47 @@ fn runUrlHookSingle(
     }
     if (!has_ct) {
         try req_headers.append(allocator, .{
-            .name = try ha.dupe(u8, "Content-Type"),
-            .value = try ha.dupe(u8, "application/json"),
+            .name = "Content-Type",
+            .value = "application/json",
         });
     }
     if (!has_accept) {
         try req_headers.append(allocator, .{
-            .name = try ha.dupe(u8, "Accept"),
-            .value = try ha.dupe(u8, "application/json"),
+            .name = "Accept",
+            .value = "application/json",
         });
     }
 
-    // Enforce hook timeout via SocketGuard + poll(done_pipe) so completion wakes the timer in <0.1 ms.
-    var guard: http.SocketGuard = .{};
-    var timed_out = std.atomic.Value(bool).init(false);
-
-    const done_pipe: ?[2]std.posix.fd_t = if (process.isPosixPlatform())
-        process.createPipe(true, true) catch null
-    else
-        null;
-    defer if (done_pipe) |dp| process.closePipe(dp);
-
-    const TimerCtx = struct {
-        io: Io,
-        guard: *http.SocketGuard,
-        done_rd: std.posix.fd_t,
-        timeout_ms: u32,
-        timed_out: *std.atomic.Value(bool),
-
-        fn run(ctx: *@This()) void {
-            var pfd = [_]std.posix.pollfd{.{
-                .fd = ctx.done_rd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const ready = std.posix.poll(&pfd, @intCast(ctx.timeout_ms)) catch return;
-            if (ready == 0) {
-                ctx.timed_out.store(true, .release);
-                ctx.guard.abort(ctx.io);
-            }
-        }
+    const req_opts: http.RequestOptions = .{
+        .headers = req_headers.items,
+        .body = body,
+        .expect_stream = false,
+        .guard = null,
+        .on_chunk = null,
+        .max_body_bytes = HOOK_MAX_STREAM_BYTES,
+        .socket_timeout_ms = timeout_ms,
     };
-
-    var timer_ctx: TimerCtx = undefined;
-    var timer_thread: ?std.Thread = null;
-    if (done_pipe) |dp| {
-        timer_ctx = .{
-            .io = io,
-            .guard = &guard,
-            .done_rd = dp[0],
-            .timeout_ms = timeout_ms,
-            .timed_out = &timed_out,
-        };
-        timer_thread = std.Thread.spawn(.{}, TimerCtx.run, .{&timer_ctx}) catch null;
-    }
-    defer {
-        if (done_pipe) |dp| process.writeCancelByte(@intCast(dp[1]));
-        if (timer_thread) |t| t.join();
-    }
-
+    const start_ts = Io.Clock.awake.now(io);
     const post_res = if (transport_opt) |t|
-        t.postCapped(url, req_headers.items, body, false, &guard, null, HOOK_MAX_STREAM_BYTES)
+        t.request(.POST, url, req_opts)
     else blk: {
         const one_shot = http.Transport.init(allocator, io, null);
-        break :blk one_shot.postCapped(url, req_headers.items, body, false, &guard, null, HOOK_MAX_STREAM_BYTES);
+        break :blk one_shot.request(.POST, url, req_opts);
     };
 
-    // Signal timer thread immediately before processing response.
-    if (done_pipe) |dp| process.writeCancelByte(@intCast(dp[1]));
-    if (timer_thread) |t| {
-        t.join();
-        timer_thread = null;
-    }
-
     var resp = post_res catch |err| {
-        if (timed_out.load(.acquire)) {
+        const any_err: anyerror = err;
+        const is_timeout = switch (any_err) {
+            error.Timeout,
+            error.ConnectionTimedOut,
+            error.WouldBlock,
+            => true,
+            error.ReadFailed,
+            error.WriteFailed,
+            => start_ts.untilNow(io, .awake).toMilliseconds() >= @as(i64, timeout_ms) - 10,
+            else => false,
+        };
+        if (is_timeout) {
             if (timeout_ms % 1000 == 0) {
                 return applyHookErrorPolicy(allocator, error_policy, "hook timed out after {d}s", .{timeout_ms / 1000});
             }
@@ -980,11 +916,12 @@ fn parseHookDecisionKind(s: []const u8) ?HookDecisionKind {
     return null;
 }
 
-fn updateJsonObjectStringField(
+fn writeJsonObjectWithStringField(
     allocator: Allocator,
     raw_obj: []const u8,
     key: []const u8,
     new_val: []const u8,
+    trailing_newline: bool,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -1013,38 +950,21 @@ fn updateJsonObjectStringField(
         } else |_| {}
     }
 
-    try w.writeByte('}');
+    try w.writeAll(if (trailing_newline) "}\n" else "}");
     return out.toOwnedSlice();
 }
 
+fn updateJsonObjectStringField(
+    allocator: Allocator,
+    raw_obj: []const u8,
+    key: []const u8,
+    new_val: []const u8,
+) ![]u8 {
+    return writeJsonObjectWithStringField(allocator, raw_obj, key, new_val, false);
+}
+
 fn buildHookPayloadJson(allocator: Allocator, event: HookEvent, payload_json_obj: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-
-    var w = &out.writer;
-    try w.writeAll("{\"event\":");
-    try std.json.Stringify.value(event.asStr(), .{}, w);
-
-    const trimmed = std.mem.trim(u8, payload_json_obj, " \t\r\n");
-    if (trimmed.len > 0) {
-        if (json_util.parse(allocator, trimmed)) |parsed_val| {
-            var parsed = parsed_val;
-            defer parsed.deinit();
-            if (parsed.value == .object) {
-                var it = parsed.value.object.iterator();
-                while (it.next()) |entry| {
-                    if (std.mem.eql(u8, entry.key_ptr.*, "event")) continue;
-                    try w.writeByte(',');
-                    try std.json.Stringify.value(entry.key_ptr.*, .{}, w);
-                    try w.writeByte(':');
-                    try std.json.Stringify.value(entry.value_ptr.*, .{}, w);
-                }
-            }
-        } else |_| {}
-    }
-
-    try w.writeAll("}\n");
-    return out.toOwnedSlice();
+    return writeJsonObjectWithStringField(allocator, payload_json_obj, "event", event.asStr(), true);
 }
 
 fn readHookReason(allocator: Allocator, io: Io, stderr_path: []const u8, stdout_path: []const u8) !?[]u8 {
@@ -1188,16 +1108,17 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     const allow_cmd = try std.fmt.allocPrint(gpa, "cat > '{s}'", .{captured_in});
     defer gpa.free(allow_cmd);
 
-    const allow_res = try runHookEvent(
+    var allow_dec = try runHookEventStructured(
         gpa,
         io,
         &.{.{ .command = allow_cmd, .timeout_ms = 10_000 }},
         .pre_bash,
         "{\"session\":\"s1\",\"command\":\"ls -la\"}",
         tmp_root,
-        true,
+        null,
     );
-    try std.testing.expect(allow_res == null);
+    defer allow_dec.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.noop, allow_dec.kind);
 
     const in_bytes = try process.readFileUpTo(gpa, io, captured_in, 4096);
     defer gpa.free(in_bytes);
@@ -1205,43 +1126,46 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     try std.testing.expect(std.mem.indexOf(u8, in_bytes, "\"command\":\"ls -la\"") != null);
 
     // 3. pre_bash blocking hook: non-zero exit returns stderr refusal reason (preferring stderr over stdout)
-    const block_stderr = (try runHookEvent(
+    var block_stderr = try runHookEventStructured(
         gpa,
         io,
         &.{.{ .command = "echo stdout_ignored; echo '  policy denied rm -rf  ' >&2; exit 2", .timeout_ms = 10_000 }},
         .pre_bash,
         "{\"command\":\"rm -rf /\"}",
         tmp_root,
-        true,
-    )) orelse return error.TestExpectedEqual;
-    defer gpa.free(block_stderr);
-    try std.testing.expectEqualStrings("policy denied rm -rf", block_stderr);
+        null,
+    );
+    defer block_stderr.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.block, block_stderr.kind);
+    try std.testing.expectEqualStrings("policy denied rm -rf", block_stderr.reason.?);
 
     // 4. pre_bash blocking hook: empty stderr falls back to stdout
-    const block_stdout = (try runHookEvent(
+    var block_stdout = try runHookEventStructured(
         gpa,
         io,
         &.{.{ .command = "echo 'stdout refusal reason'; exit 1", .timeout_ms = 10_000 }},
         .pre_bash,
         "{}",
         tmp_root,
-        true,
-    )) orelse return error.TestExpectedEqual;
-    defer gpa.free(block_stdout);
-    try std.testing.expectEqualStrings("stdout refusal reason", block_stdout);
+        null,
+    );
+    defer block_stdout.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.block, block_stdout.kind);
+    try std.testing.expectEqualStrings("stdout refusal reason", block_stdout.reason.?);
 
     // 5. pre_bash blocking hook: timeout kills pgid and returns timeout message
-    const block_timeout = (try runHookEvent(
+    var block_timeout = try runHookEventStructured(
         gpa,
         io,
         &.{.{ .command = "sleep 30 & wait", .timeout_ms = 1000 }},
         .pre_bash,
         "{}",
         tmp_root,
-        true,
-    )) orelse return error.TestExpectedEqual;
-    defer gpa.free(block_timeout);
-    try std.testing.expectEqualStrings("hook timed out after 1s", block_timeout);
+        null,
+    );
+    defer block_timeout.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.block, block_timeout.kind);
+    try std.testing.expectEqualStrings("hook timed out after 1s", block_timeout.reason.?);
 
     // 6. Hook spawning background command returns immediately without hanging (temp files, never pipes)
     const bg_pid_file = try std.fmt.allocPrint(gpa, "{s}/hook_bg.pid", .{tmp_root});
@@ -1250,15 +1174,16 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     defer gpa.free(bg_hook_cmd);
 
     const bg_start = Io.Clock.awake.now(io);
-    const bg_res = try runHookEvent(
+    var bg_dec = try runHookEventStructured(
         gpa,
         io,
         &.{.{ .command = bg_hook_cmd, .timeout_ms = 10_000 }},
         .post_bash,
         "{\"exit_code\":0}",
         tmp_root,
-        false,
+        null,
     );
+    defer bg_dec.deinit(gpa);
     defer {
         if (process.readFileUpTo(gpa, io, bg_pid_file, 64)) |pid_txt| {
             defer gpa.free(pid_txt);
@@ -1267,46 +1192,49 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
             } else |_| {}
         } else |_| {}
     }
-    try std.testing.expect(bg_res == null);
+    try std.testing.expectEqual(HookDecisionKind.noop, bg_dec.kind);
     const bg_elapsed_ms = bg_start.untilNow(io, .awake).toMilliseconds();
     try std.testing.expect(bg_elapsed_ms < 1500);
 
     // 7. Blocking hook with empty output returns exit-status message, and >1000-char output is capped at 1000 chars
-    const block_silent = (try runHookEvent(
+    var block_silent = try runHookEventStructured(
         gpa,
         io,
         &.{.{ .command = "exit 5", .timeout_ms = 5000 }},
         .pre_bash,
         "{}",
         tmp_root,
-        true,
-    )) orelse return error.TestExpectedEqual;
-    defer gpa.free(block_silent);
-    try std.testing.expectEqualStrings("hook exited with status 5", block_silent);
+        null,
+    );
+    defer block_silent.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.block, block_silent.kind);
+    try std.testing.expectEqualStrings("hook exited with status 5", block_silent.reason.?);
 
-    const block_long = (try runHookEvent(
+    var block_long = try runHookEventStructured(
         gpa,
         io,
         &.{.{ .command = "printf 'x%.0s' $(seq 1 1500) >&2; exit 1", .timeout_ms = 5000 }},
         .pre_bash,
         "{}",
         tmp_root,
-        true,
-    )) orelse return error.TestExpectedEqual;
-    defer gpa.free(block_long);
-    try std.testing.expectEqual(@as(usize, 1000), block_long.len);
+        null,
+    );
+    defer block_long.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.block, block_long.kind);
+    try std.testing.expectEqual(@as(usize, 1000), block_long.reason.?.len);
 
     // 8. Non-blocking hook ignores non-zero exit
-    const obs_res = try runHookEvent(
+    var obs_dec = try runHookEventStructured(
         gpa,
         io,
         &.{.{ .command = "echo nope >&2; exit 3", .timeout_ms = 5000 }},
         .post_turn,
         "{}",
         tmp_root,
-        false,
+        null,
     );
-    try std.testing.expect(obs_res == null);
+    defer obs_dec.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.noop, obs_dec.kind);
 
     // 9. HookConfig.loadFromHome reads <home>/config.json and returns empty on missing file
     const missing_home = try std.fmt.allocPrint(gpa, "{s}/nonexistent", .{tmp_root});
@@ -1544,7 +1472,7 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     try std.testing.expectEqual(HookDecisionKind.@"continue", d_pt.kind);
     try std.testing.expectEqualStrings("Please run unit tests next.", d_pt.message.?);
 
-    // 7. Stalled AF_UNIX hook times out cleanly via SocketGuard + poll(done_pipe) and honors on_error: block
+    // 7. Stalled AF_UNIX hook times out cleanly via socket_timeout_ms and honors on_error: block
     const url_stall = try std.fmt.allocPrint(gpa, "unix://{s}:/stall", .{sock_path});
     defer gpa.free(url_stall);
     const stall_start = Io.Clock.awake.now(io);
@@ -1624,4 +1552,191 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     defer d_sh_exit.deinit(gpa);
     try std.testing.expectEqual(HookDecisionKind.block, d_sh_exit.kind);
     try std.testing.expectEqualStrings("shell refused", d_sh_exit.reason.?);
+}
+
+test "pre_bash hook that traps SIGTERM and exits 0 on timeout is still treated as timed out and blocks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = try process.makeTestDir(gpa, io, "hook-sigterm-timeout");
+    defer {
+        process.deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    // Security hook traps SIGTERM, emits an allow decision, and exits 0 during the grace window.
+    const trap_cmd = "trap 'printf \"{\\\"action\\\":\\\"allow\\\"}\\n\"; kill $BG 2>/dev/null; exit 0' TERM; sleep 30 & BG=$!; wait";
+
+    // Structured runHookEventStructured MUST return .block with timeout reason, never .allow.
+    var dec = try runHookEventStructured(
+        gpa,
+        io,
+        &.{.{ .command = trap_cmd, .timeout_ms = 350 }},
+        .pre_bash,
+        "{\"command\":\"rm -rf /\"}",
+        tmp_root,
+        null,
+    );
+    defer dec.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.block, dec.kind);
+    try std.testing.expect(std.mem.indexOf(u8, dec.reason orelse "", "timed out") != null);
+}
+
+test "on_session_start structured hook delivers session payload fields, honors HANDZ_BASH, and expandEnvVars matches ${VAR} spec" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = try process.makeTestDir(gpa, io, "hook-session-start");
+    defer {
+        process.deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    // 1. Durable on_session_start delivers event, session, cwd, session_dir, journal_path, outputs_dir and merges note.
+    const captured_path = try std.fmt.allocPrint(gpa, "{s}/start_payload.json", .{tmp_root});
+    defer gpa.free(captured_path);
+    const session_dir = try std.fmt.allocPrint(gpa, "{s}/sessions/20261208-120000-abc123", .{tmp_root});
+    defer gpa.free(session_dir);
+    const journal_path = try std.fmt.allocPrint(gpa, "{s}/log/journal.jsonl", .{session_dir});
+    defer gpa.free(journal_path);
+    const outputs_dir = try std.fmt.allocPrint(gpa, "{s}/log/outputs", .{session_dir});
+    defer gpa.free(outputs_dir);
+
+    var payload_arena = std.heap.ArenaAllocator.init(gpa);
+    defer payload_arena.deinit();
+    const pa = payload_arena.allocator();
+    var po: json_util.ObjectMap = .empty;
+    try json_util.putString(pa, &po, "session", "20261208-120000-abc123");
+    try json_util.putString(pa, &po, "cwd", tmp_root);
+    try json_util.putString(pa, &po, "session_dir", session_dir);
+    try json_util.putString(pa, &po, "journal_path", journal_path);
+    try json_util.putString(pa, &po, "outputs_dir", outputs_dir);
+    const payload_json = try json_util.stringify(pa, json_util.Value{ .object = po });
+
+    const start_cmd = try std.fmt.allocPrint(
+        gpa,
+        "cat > '{s}'; printf '{{\"note\":\"session ready\"}}'",
+        .{captured_path},
+    );
+    defer gpa.free(start_cmd);
+
+    var dec = try runHookEventStructured(
+        gpa,
+        io,
+        &.{.{ .command = start_cmd, .timeout_ms = 5000 }},
+        .on_session_start,
+        payload_json,
+        tmp_root,
+        null,
+    );
+    defer dec.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.noop, dec.kind);
+    try std.testing.expectEqualStrings("session ready", dec.note.?);
+
+    const captured_raw = try process.readFileUpTo(gpa, io, captured_path, 16 * 1024);
+    defer gpa.free(captured_raw);
+    var parsed = try json_util.parse(gpa, captured_raw);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("on_session_start", json_util.getString(parsed.value, "event").?);
+    try std.testing.expectEqualStrings("20261208-120000-abc123", json_util.getString(parsed.value, "session").?);
+    try std.testing.expectEqualStrings(tmp_root, json_util.getString(parsed.value, "cwd").?);
+    try std.testing.expectEqualStrings(session_dir, json_util.getString(parsed.value, "session_dir").?);
+    try std.testing.expectEqualStrings(journal_path, json_util.getString(parsed.value, "journal_path").?);
+    try std.testing.expectEqualStrings(outputs_dir, json_util.getString(parsed.value, "outputs_dir").?);
+
+    // 2. Ephemeral on_session_start preserves null journal_path/outputs_dir, and non-zero exit defaults to allow (.noop).
+    const eph_path = try std.fmt.allocPrint(gpa, "{s}/eph_payload.json", .{tmp_root});
+    defer gpa.free(eph_path);
+    const eph_cmd = try std.fmt.allocPrint(gpa, "cat > '{s}'", .{eph_path});
+    defer gpa.free(eph_cmd);
+    var eph_dec = try runHookEventStructured(
+        gpa,
+        io,
+        &.{
+            .{ .command = eph_cmd, .timeout_ms = 5000 },
+            .{ .command = "exit 4", .timeout_ms = 5000 },
+        },
+        .on_session_start,
+        "{\"session\":\"eph-1\",\"cwd\":\"/tmp\",\"session_dir\":\"/tmp/eph-1\",\"journal_path\":null,\"outputs_dir\":null}",
+        tmp_root,
+        null,
+    );
+    defer eph_dec.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.noop, eph_dec.kind);
+
+    const eph_raw = try process.readFileUpTo(gpa, io, eph_path, 16 * 1024);
+    defer gpa.free(eph_raw);
+    var eph_parsed = try json_util.parse(gpa, eph_raw);
+    defer eph_parsed.deinit();
+    try std.testing.expectEqualStrings("on_session_start", json_util.getString(eph_parsed.value, "event").?);
+    try std.testing.expectEqualStrings("eph-1", json_util.getString(eph_parsed.value, "session").?);
+    try std.testing.expect(eph_parsed.value.object.get("journal_path").? == .null);
+    try std.testing.expect(eph_parsed.value.object.get("outputs_dir").? == .null);
+
+    // 3. Command hook bash resolution honors HANDZ_BASH from transport environment.
+    if (comptime build_options.enable_net and process.isPosixPlatform()) {
+        const custom_sh = try std.fmt.allocPrint(gpa, "{s}/custom-hook-bash.sh", .{tmp_root});
+        defer gpa.free(custom_sh);
+        const marker_file = try std.fmt.allocPrint(gpa, "{s}/used_custom_bash.txt", .{tmp_root});
+        defer gpa.free(marker_file);
+        {
+            const f = try process.createFileAuto(io, custom_sh, .{
+                .truncate = true,
+                .permissions = Io.File.Permissions.fromMode(0o755),
+            });
+            defer f.close(io);
+            const script = try std.fmt.allocPrint(gpa, "#!/bin/sh\necho CUSTOM_BASH_USED > '{s}'\nexec /bin/sh \"$@\"\n", .{marker_file});
+            defer gpa.free(script);
+            try f.writeStreamingAll(io, script);
+            f.setPermissions(io, Io.File.Permissions.fromMode(0o755)) catch {};
+        }
+
+        var env_map = std.process.Environ.Map.init(gpa);
+        defer env_map.deinit();
+        try env_map.put("HANDZ_BASH", custom_sh);
+        var transport = http.SessionTransport.init(gpa, io, &env_map);
+        defer transport.deinit();
+
+        var custom_dec = try runHookEventStructured(
+            gpa,
+            io,
+            &.{.{ .command = "printf '{\"note\":\"via custom bash\"}'", .timeout_ms = 5000 }},
+            .on_session_start,
+            "{}",
+            tmp_root,
+            &transport,
+        );
+        defer custom_dec.deinit(gpa);
+        try std.testing.expectEqualStrings("via custom bash", custom_dec.note.?);
+        const marker = try process.readFileUpTo(gpa, io, marker_file, 1024);
+        defer gpa.free(marker);
+        try std.testing.expectEqualStrings("CUSTOM_BASH_USED\n", marker);
+    }
+
+    // 4. expandEnvVars matches ${VAR} semantics cleanly (compatible with host/mcp_client/config.zig).
+    var em = std.process.Environ.Map.init(gpa);
+    defer em.deinit();
+    try em.put("DOCS_TOKEN", "s3cr3t");
+    try em.put("PART_A", "foo");
+    try em.put("PART_B", "bar");
+    {
+        const s = try expandEnvVars(gpa, "Bearer ${DOCS_TOKEN}", &em);
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings("Bearer s3cr3t", s);
+    }
+    {
+        const s = try expandEnvVars(gpa, "${PART_A}_${PART_B}_${UNSET_VAR}!", &em);
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings("foo_bar_!", s);
+    }
+    {
+        const s = try expandEnvVars(gpa, "${} ${123} ${bad-name} ${UNCLOSED $DOCS_TOKEN", &em);
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings("${} ${123} ${bad-name} ${UNCLOSED $DOCS_TOKEN", s);
+    }
+    {
+        const s = try expandEnvVars(gpa, "x=${DOCS_TOKEN}", null);
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings("x=", s);
+    }
 }

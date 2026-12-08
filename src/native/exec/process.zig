@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("core");
-const ansi = @import("ansi.zig");
 const nofork = @import("nofork.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -55,8 +54,9 @@ pub const ActiveProcess = struct {
         self.cancel_fd.store(-1, .seq_cst);
     }
 
-    /// Marks the handle cancelled, immediately sends SIGKILL to the active process group (`-pid`),
-    /// and writes 1 byte to `cancel_fd` if registered to wake blocked `poll()`/`kqueue()` immediately.
+    /// Marks the handle cancelled, immediately sends SIGTERM to the active process group (`-pid`),
+    /// and writes 1 byte to `cancel_fd` if registered to wake blocked `poll()`/`kqueue()` immediately
+    /// so the waiter loop can complete the graceful SIGTERM -> SIGKILL escalation and reap cleanly.
     /// Holds `fd_lock` across reading `pid`/`cancel_fd` and issuing `kill`/`write` so a concurrent
     /// reap (`clearPid`) or pipe teardown (`clearCancelFd`) can never race into a recycled PID or fd.
     pub fn cancel(self: *ActiveProcess) void {
@@ -65,7 +65,7 @@ pub const ActiveProcess = struct {
         defer self.unlockFd();
         const p = self.pid.load(.seq_cst);
         if (p > 0) {
-            killProcessGroup(p);
+            sendTermProcessGroup(p);
         }
         const fd = self.cancel_fd.load(.seq_cst);
         if (fd >= 0) {
@@ -97,7 +97,7 @@ pub const BashOptions = struct {
     env_policy: ?core.prompt.EnvPolicy = null,
     base_environ: ?*const std.process.Environ.Map = null,
     active_proc: ?*ActiveProcess = null,
-    strip_ansi: bool = false,
+    handz_depth: ?u32 = null,
 };
 
 pub const BashResult = struct {
@@ -106,22 +106,27 @@ pub const BashResult = struct {
     timed_out: bool,
     cancelled: bool,
     duration_s: f64,
+    cwd: ?[]u8 = null,
 
     pub fn deinit(self: *BashResult, allocator: Allocator) void {
         allocator.free(self.output);
         self.output = &.{};
+        if (self.cwd) |c| {
+            allocator.free(c);
+            self.cwd = null;
+        }
     }
 };
 
 /// Executes a bash command using the 3-tier router:
 /// - **Tier 1 (NOFORK, `.fast` only):** Pure read-only Zig builtins (`~15–60 us`, zero fork/exec).
 /// - **Tier 2 (Direct `posix_spawn` / `std.process.spawn`, `.fast` only):** Simple external commands
-///   resolved via thread-safe cached `PATH` lookup with `pgid: 0` + combined stdout/stderr, skipping
+///   resolved via direct `PATH` scan with `pgid: 0` + combined stdout/stderr, skipping
 ///   shell process startup entirely.
 /// - **Tier 3 (Full Bash):** GNU Bash 5.x discovery priority (`HANDZ_BASH` -> `/opt/homebrew/bin/bash`
 ///   -> `/usr/local/bin/bash` -> `/usr/bin/bash` -> `/bin/bash`), `pgid: 0`, filtered environment
-///   (`shell_environment_policy` + `HANDZ_SESSION`), event-driven `kqueue` / `pidfd_open`+`poll`
-///   watchdog, and 4 MB head+tail output cap.
+///   (`shell_environment_policy` + `HANDZ_SESSION` + optional `HANDZ_DEPTH`), event-driven
+///   `kqueue` / `pidfd_open`+`poll` watchdog with graceful SIGTERM->300ms->SIGKILL, and 4 MB cap.
 pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
     if (opts.active_proc) |ap| {
         if (ap.cancelled.load(.seq_cst)) {
@@ -154,7 +159,6 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
             .output_file_path = if (opts.output_file_path.len > 0) opts.output_file_path else null,
             .max_output_bytes = MAX_OUTPUT_READ_BYTES,
             .half_output_bytes = HALF_OUTPUT_READ_BYTES,
-            .strip_ansi = opts.strip_ansi,
         })) |nf| {
             return .{
                 .output = nf.output,
@@ -166,7 +170,7 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
         }
     }
 
-    var env_map = try buildFilteredEnvMap(allocator, io, opts.base_environ, opts.env_policy, opts.session_dir);
+    var env_map = try buildFilteredEnvMap(allocator, io, opts.base_environ, opts.env_policy, opts.session_dir, opts.handz_depth);
     defer env_map.deinit();
 
     const prefix = try std.fmt.allocPrint(allocator, "$ {s}\n", .{opts.command});
@@ -252,7 +256,7 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
             ap.registerCancelFd(cp[1]);
         }
         if (ap.cancelled.load(.seq_cst)) {
-            killProcessGroup(child_pid);
+            sendTermProcessGroup(child_pid);
         }
     }
     defer if (opts.active_proc) |ap| {
@@ -296,10 +300,10 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
 
     const was_cancelled = wait_res.cancelled or
         (if (opts.active_proc) |ap| ap.cancelled.load(.seq_cst) else false);
-    const timed_out = !was_cancelled and wait_res.timed_out and wait_res.term != .exited;
+    const timed_out = !was_cancelled and wait_res.timed_out;
     const exit_code = termToExitCode(wait_res.term);
 
-    const raw_output = try readOutputCapped(
+    const output = try readOutputCapped(
         allocator,
         io,
         opts.output_file_path,
@@ -307,11 +311,6 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
         MAX_OUTPUT_READ_BYTES,
         HALF_OUTPUT_READ_BYTES,
     );
-
-    const output = if (opts.strip_ansi) blk: {
-        defer allocator.free(raw_output);
-        break :blk try ansi.stripAnsi(allocator, raw_output);
-    } else raw_output;
 
     return .{
         .output = output,
@@ -323,7 +322,7 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
 }
 
 // ---------------------------------------------------------------------------
-// Tier 2: Direct `posix_spawn` / `std.process.spawn` Bypass + Cached PATH Lookup
+// Tier 2: Direct `posix_spawn` / `std.process.spawn` Bypass + Direct PATH Lookup
 // ---------------------------------------------------------------------------
 
 pub const DirectCommand = struct {
@@ -501,124 +500,17 @@ pub fn isBashBuiltinOrKeyword(name: []const u8) bool {
     return builtins.has(name);
 }
 
-const PATH_CACHE_SLOTS: usize = 64;
-
-const PathCacheEntry = struct {
-    valid: bool = false,
-    path_hash: u64 = 0,
-    name_len: u8 = 0,
-    name_buf: [64]u8 = undefined,
-    resolved_len: u16 = 0,
-    resolved_buf: [512]u8 = undefined,
-};
-
-const PathCache = struct {
-    lock: std.atomic.Value(bool) = .init(false),
-    entries: [PATH_CACHE_SLOTS]PathCacheEntry = @splat(.{}),
-
-    fn acquire(self: *PathCache) void {
-        while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
-    }
-
-    fn release(self: *PathCache) void {
-        self.lock.store(false, .release);
-    }
-
-    fn slotIndex(path_hash: u64, name: []const u8) usize {
-        var h = std.hash.Wyhash.init(path_hash);
-        h.update(name);
-        return @intCast(h.final() % PATH_CACHE_SLOTS);
-    }
-
-    fn get(self: *PathCache, path_hash: u64, name: []const u8, out_buf: *[std.posix.PATH_MAX]u8) ?[]const u8 {
-        if (name.len == 0 or name.len > 64) return null;
-        const base = slotIndex(path_hash, name);
-        self.acquire();
-        defer self.release();
-
-        inline for (0..2) |probe| {
-            const e = &self.entries[(base + probe) % PATH_CACHE_SLOTS];
-            if (e.valid and e.path_hash == path_hash and e.name_len == name.len and
-                std.mem.eql(u8, e.name_buf[0..e.name_len], name))
-            {
-                const rlen: usize = e.resolved_len;
-                @memcpy(out_buf[0..rlen], e.resolved_buf[0..rlen]);
-                return out_buf[0..rlen];
-            }
-        }
-        return null;
-    }
-
-    fn put(self: *PathCache, path_hash: u64, name: []const u8, resolved: []const u8) void {
-        if (name.len == 0 or name.len > 64 or resolved.len == 0 or resolved.len > 512) return;
-        const base = slotIndex(path_hash, name);
-        self.acquire();
-        defer self.release();
-
-        var dst_idx = base;
-        inline for (0..2) |probe| {
-            const idx = (base + probe) % PATH_CACHE_SLOTS;
-            const e = &self.entries[idx];
-            if (!e.valid or (e.path_hash == path_hash and e.name_len == name.len and
-                std.mem.eql(u8, e.name_buf[0..e.name_len], name)))
-            {
-                dst_idx = idx;
-                break;
-            }
-        }
-        var e = &self.entries[dst_idx];
-        e.valid = true;
-        e.path_hash = path_hash;
-        e.name_len = @intCast(name.len);
-        @memcpy(e.name_buf[0..name.len], name);
-        e.resolved_len = @intCast(resolved.len);
-        @memcpy(e.resolved_buf[0..resolved.len], resolved);
-    }
-
-    fn invalidate(self: *PathCache, path_hash: u64, name: []const u8) void {
-        if (name.len == 0 or name.len > 64) return;
-        const base = slotIndex(path_hash, name);
-        self.acquire();
-        defer self.release();
-
-        inline for (0..2) |probe| {
-            const e = &self.entries[(base + probe) % PATH_CACHE_SLOTS];
-            if (e.valid and e.path_hash == path_hash and e.name_len == name.len and
-                std.mem.eql(u8, e.name_buf[0..e.name_len], name))
-            {
-                e.valid = false;
-            }
-        }
-    }
-
-    fn clear(self: *PathCache) void {
-        self.acquire();
-        defer self.release();
-        for (&self.entries) |*e| e.valid = false;
-    }
-};
-
-var global_path_cache: PathCache = .{};
-
-pub fn clearPathCache() void {
-    global_path_cache.clear();
-}
-
-/// Resolves a bare executable `name` against `path_env` using a zero-heap, thread-safe static cache.
-pub fn resolveInPathCached(
+/// Resolves a bare executable `name` against `path_env` via a direct zero-heap `$PATH` scan.
+/// Never caches across calls so newly installed binaries in earlier `$PATH` directories are
+/// picked up immediately without shadowing. Fails open (`null`) if any empty or relative
+/// `$PATH` component precedes a match.
+pub fn resolveCommandInPath(
     io: Io,
     path_env: []const u8,
     name: []const u8,
     out_buf: *[std.posix.PATH_MAX]u8,
 ) ?[]const u8 {
     if (path_env.len == 0 or name.len == 0) return null;
-    const path_hash = std.hash.Wyhash.hash(path_env.len, path_env);
-
-    if (global_path_cache.get(path_hash, name, out_buf)) |hit| {
-        return hit;
-    }
 
     var it = std.mem.splitScalar(u8, path_env, ':');
     while (it.next()) |dir| {
@@ -631,7 +523,6 @@ pub fn resolveInPathCached(
         @memcpy(out_buf[trimmed.len + 1 .. need], name);
         const candidate = out_buf[0..need];
         if (isExecutableFile(io, candidate)) {
-            global_path_cache.put(path_hash, name, candidate);
             return candidate;
         }
     }
@@ -653,7 +544,6 @@ fn trySpawnDirect(
     const prog = argv[0];
 
     var exe_buf: [std.posix.PATH_MAX]u8 = undefined;
-    var cached_path_hash: ?u64 = null;
 
     const exe_path: []const u8 = if (std.mem.indexOfScalar(u8, prog, '/') != null) blk: {
         if (std.fs.path.isAbsolute(prog)) {
@@ -674,9 +564,7 @@ fn trySpawnDirect(
         return null;
     } else blk: {
         const path_env = env_map.get("PATH") orelse return null;
-        const found = resolveInPathCached(io, path_env, prog, &exe_buf) orelse return null;
-        cached_path_hash = std.hash.Wyhash.hash(path_env.len, path_env);
-        break :blk found;
+        break :blk resolveCommandInPath(io, path_env, prog, &exe_buf) orelse return null;
     };
 
     // On macOS/Darwin, `std.process.spawn` with `.exe = .{ .explicit = ... }` directly invokes
@@ -691,12 +579,7 @@ fn trySpawnDirect(
         .stdout = .{ .file = out_file },
         .stderr = .{ .file = out_file },
         .pgid = 0,
-    }) catch {
-        if (cached_path_hash) |ph| {
-            global_path_cache.invalidate(ph, prog);
-        }
-        return null;
-    };
+    }) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -802,14 +685,9 @@ pub fn waitChildWithTimeout(
     cancel_rd_fd: ?std.posix.fd_t,
     active_proc: ?*ActiveProcess,
 ) !ChildWaitOutcome {
-    const child_pid = child.id.?;
-    const pid_i32: i32 = @intCast(child_pid);
-
     if (active_proc) |ap| {
         if (ap.cancelled.load(.seq_cst)) {
-            killProcessGroup(pid_i32);
-            ap.clearPid();
-            const term = try child.wait(io);
+            const term = try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS);
             return .{ .term = term, .timed_out = false, .cancelled = true };
         }
     }
@@ -837,7 +715,6 @@ fn waitChildKqueue(
     active_proc: ?*ActiveProcess,
 ) !ChildWaitOutcome {
     const child_pid = child.id.?;
-    const pid_i32: i32 = @intCast(child_pid);
 
     const kq = std.c.kqueue();
     if (kq < 0) {
@@ -891,7 +768,7 @@ fn waitChildKqueue(
                 }
             } else if (ev.filter == std.c.EVFILT.PROC) {
                 if ((ev.flags & std.c.EV.ERROR) != 0) {
-                    if (ev.data == @intFromEnum(std.posix.E.SRCH)) {
+                    if (ev.data == @backingInt(std.posix.E.SRCH)) {
                         exited = true;
                     } else {
                         return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
@@ -960,14 +837,14 @@ fn waitChildKqueue(
         }
     }
 
-    if (was_cancelled or timed_out) {
-        killProcessGroup(pid_i32);
-    }
-    if (active_proc) |ap| {
-        ap.clearPid();
-    }
-
-    const term = try child.wait(io);
+    const term = if (was_cancelled or timed_out)
+        try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS)
+    else blk: {
+        if (active_proc) |ap| {
+            ap.clearPid();
+        }
+        break :blk try child.wait(io);
+    };
     return .{
         .term = term,
         .timed_out = timed_out,
@@ -984,7 +861,6 @@ fn waitChildLinux(
     active_proc: ?*ActiveProcess,
 ) !ChildWaitOutcome {
     const child_pid = child.id.?;
-    const pid_i32: i32 = @intCast(child_pid);
 
     const pidfd_rc = std.os.linux.pidfd_open(child_pid, 0);
     switch (std.os.linux.errno(pidfd_rc)) {
@@ -1047,13 +923,14 @@ fn waitChildLinux(
                 }
             }
 
-            if (was_cancelled or timed_out) {
-                killProcessGroup(pid_i32);
-            }
-            if (active_proc) |ap| {
-                ap.clearPid();
-            }
-            const term = try child.wait(io);
+            const term = if (was_cancelled or timed_out)
+                try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS)
+            else blk: {
+                if (active_proc) |ap| {
+                    ap.clearPid();
+                }
+                break :blk try child.wait(io);
+            };
             return .{
                 .term = term,
                 .timed_out = timed_out,
@@ -1083,7 +960,6 @@ fn waitChildPollFallback(
     active_proc: ?*ActiveProcess,
 ) !ChildWaitOutcome {
     const child_pid = child.id.?;
-    const pid_i32: i32 = @intCast(child_pid);
 
     while (true) {
         const reaped_term: ?std.process.Child.Term = if (active_proc) |ap| blk: {
@@ -1105,9 +981,7 @@ fn waitChildPollFallback(
         }
 
         if (active_proc != null and active_proc.?.cancelled.load(.seq_cst)) {
-            killProcessGroup(pid_i32);
-            active_proc.?.clearPid();
-            const term = try child.wait(io);
+            const term = try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS);
             return .{ .term = term, .timed_out = false, .cancelled = true };
         }
 
@@ -1115,9 +989,7 @@ fn waitChildPollFallback(
         if (timeout_ns) |limit| {
             const elapsed = start_ts.untilNow(io, .awake).nanoseconds;
             if (elapsed >= limit) {
-                killProcessGroup(pid_i32);
-                if (active_proc) |ap| ap.clearPid();
-                const term = try child.wait(io);
+                const term = try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS);
                 return .{ .term = term, .timed_out = true, .cancelled = false };
             }
             const rem_ms = @divFloor((limit - elapsed) + std.time.ns_per_ms - 1, std.time.ns_per_ms);
@@ -1274,7 +1146,9 @@ pub fn forkExit(code: u8) noreturn {
     }
 }
 
-pub fn waitpidNoHang(pid: std.posix.pid_t) ?std.process.Child.Term {
+/// Non-blocking `waitpid(pid, &status, WNOHANG)` returning the raw POSIX wait status when reaped,
+/// or `null` if the child is still running, already reaped, or on non-POSIX platforms.
+pub fn tryWaitChildPosix(pid: std.posix.pid_t) ?u32 {
     if (!isPosixPlatform()) return null;
     var status: if (builtin.link_libc) c_int else i32 = 0;
     const flags: if (builtin.link_libc) c_int else u32 = std.posix.system.W.NOHANG;
@@ -1284,12 +1158,17 @@ pub fn waitpidNoHang(pid: std.posix.pid_t) ?std.process.Child.Term {
             .SUCCESS => {
                 const got: std.posix.pid_t = @intCast(rc);
                 if (got == 0) return null;
-                return statusToTerm(@bitCast(@as(i32, @intCast(status))));
+                return @bitCast(@as(i32, @intCast(status)));
             },
             .INTR => continue,
             else => return null,
         }
     }
+}
+
+pub fn waitpidNoHang(pid: std.posix.pid_t) ?std.process.Child.Term {
+    const raw = tryWaitChildPosix(pid) orelse return null;
+    return statusToTerm(raw);
 }
 
 pub fn waitpidBlocking(pid: std.posix.pid_t) ?std.process.Child.Term {
@@ -1323,13 +1202,164 @@ pub fn statusToTerm(status: u32) std.process.Child.Term {
     }
 }
 
+pub const DEFAULT_GRACEFUL_TERM_MS: u32 = 300;
+
+const WaitNoHangState = union(enum) {
+    running,
+    no_child,
+    exited: std.process.Child.Term,
+};
+
+fn waitpidNoHangState(pid: std.posix.pid_t) WaitNoHangState {
+    if (!isPosixPlatform()) return .no_child;
+    var status: if (builtin.link_libc) c_int else i32 = 0;
+    const flags: if (builtin.link_libc) c_int else u32 = std.posix.system.W.NOHANG;
+    while (true) {
+        const rc = std.posix.system.waitpid(pid, &status, flags);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const got: std.posix.pid_t = @intCast(rc);
+                if (got == 0) return .running;
+                return .{ .exited = statusToTerm(@bitCast(@as(i32, @intCast(status)))) };
+            },
+            .INTR => continue,
+            else => return .no_child,
+        }
+    }
+}
+
+/// Sends `sig` to process group `-pid`, falling back to direct `pid` if the process is not a group leader.
+pub fn signalProcessGroup(pid: std.posix.pid_t, sig: std.posix.SIG) void {
+    if (pid <= 0 or !isPosixPlatform()) return;
+    std.posix.kill(-pid, sig) catch {
+        std.posix.kill(pid, sig) catch {};
+    };
+}
+
+pub fn sendTermProcessGroup(pid: i32) void {
+    if (pid <= 0) return;
+    signalProcessGroup(@intCast(pid), .TERM);
+}
+
 pub fn killProcessGroup(pid: i32) void {
     if (pid <= 0) return;
-    if (!isPosixPlatform()) return;
-    const p: std.posix.pid_t = @intCast(pid);
-    std.posix.kill(-p, .KILL) catch {
-        std.posix.kill(p, .KILL) catch {};
+    signalProcessGroup(@intCast(pid), .KILL);
+}
+
+/// Checks whether any process remains in process group `-pid` WITHOUT ever falling back to
+/// positive `kill(pid, 0)`. Safe to call after the group leader has been reaped.
+pub fn isProcessGroupAliveOnly(pid: std.posix.pid_t) bool {
+    if (pid <= 0 or !isPosixPlatform()) return false;
+    const probe_sig: std.posix.SIG = @fromBackingInt(0);
+    if (std.posix.kill(-pid, probe_sig)) |_| {
+        return true;
+    } else |err| switch (err) {
+        error.ProcessNotFound => return false,
+        else => return true,
+    }
+}
+
+/// Signals strictly process group `-pid` WITHOUT ever falling back to positive `kill(pid, sig)`.
+/// Safe to call after the group leader has been reaped and its PID potentially recycled.
+pub fn killProcessGroupOnly(pid: std.posix.pid_t, sig: std.posix.SIG) void {
+    if (pid <= 0 or !isPosixPlatform()) return;
+    std.posix.kill(-pid, sig) catch {};
+}
+
+fn sleepPollMs(ms: u32) void {
+    if (ms == 0) return;
+    var no_fds: [1]std.posix.pollfd = undefined;
+    _ = std.posix.poll(no_fds[0..0], @intCast(@min(ms, @as(u32, std.math.maxInt(i32))))) catch {};
+}
+
+/// Sends SIGTERM to process group `-pid`, waits up to `grace_ms` (polling every 10 ms and
+/// returning immediately once the entire process group exits), and escalates to SIGKILL if
+/// any member remains alive. Once the group leader is reaped (`leader_gone == true`), only
+/// `-pid` is ever probed or signaled so a recycled positive PID is never touched.
+/// Returns the leader's reaped `Term` when reaped during grace.
+pub fn terminateProcessGroupGracefulReap(pid: std.posix.pid_t, grace_ms: u32) ?std.process.Child.Term {
+    if (pid <= 0 or !isPosixPlatform()) return null;
+
+    std.posix.kill(-pid, .TERM) catch {
+        std.posix.kill(pid, .TERM) catch {};
     };
+
+    var reaped_term: ?std.process.Child.Term = null;
+    var leader_gone = false;
+    var elapsed_ms: u32 = 0;
+
+    while (true) {
+        if (!leader_gone) {
+            switch (waitpidNoHangState(pid)) {
+                .exited => |t| {
+                    reaped_term = t;
+                    leader_gone = true;
+                },
+                .no_child => {
+                    leader_gone = true;
+                },
+                .running => {},
+            }
+        }
+
+        if (leader_gone and !isProcessGroupAliveOnly(pid)) {
+            return reaped_term;
+        }
+
+        if (elapsed_ms >= grace_ms) break;
+        const step: u32 = @min(@as(u32, 10), grace_ms - elapsed_ms);
+        sleepPollMs(step);
+        elapsed_ms += step;
+    }
+
+    if (leader_gone) {
+        killProcessGroupOnly(pid, .KILL);
+    } else {
+        std.posix.kill(-pid, .KILL) catch {
+            std.posix.kill(pid, .KILL) catch {};
+        };
+    }
+    return reaped_term;
+}
+
+/// Sends SIGTERM strictly to process group `-pid` (never falling back to positive `pid`, so it is
+/// safe when the caller may have already reaped the leader), waits up to `grace_ms` until `-pid`
+/// has no remaining members, and escalates strictly to `kill(-pid, .KILL)`.
+pub fn terminateProcessGroupGraceful(pid: std.posix.pid_t, grace_ms: u32) void {
+    if (pid <= 0 or !isPosixPlatform()) return;
+
+    std.posix.kill(-pid, .TERM) catch |err| switch (err) {
+        error.ProcessNotFound => return,
+        else => {},
+    };
+
+    var elapsed_ms: u32 = 0;
+    while (true) {
+        if (!isProcessGroupAliveOnly(pid)) return;
+        if (elapsed_ms >= grace_ms) break;
+        const step: u32 = @min(@as(u32, 10), grace_ms - elapsed_ms);
+        sleepPollMs(step);
+        elapsed_ms += step;
+    }
+
+    killProcessGroupOnly(pid, .KILL);
+}
+
+fn terminateAndReapChild(
+    io: Io,
+    child: *std.process.Child,
+    active_proc: ?*ActiveProcess,
+    grace_ms: u32,
+) !std.process.Child.Term {
+    const child_pid = child.id.?;
+    if (active_proc) |ap| {
+        ap.clearPid();
+    }
+    if (terminateProcessGroupGracefulReap(child_pid, grace_ms)) |reaped| {
+        child.id = null;
+        return reaped;
+    }
+    return try child.wait(io);
 }
 
 pub fn termToExitCode(term: std.process.Child.Term) i32 {
@@ -1368,6 +1398,7 @@ pub fn buildFilteredEnvMap(
     base_environ: ?*const std.process.Environ.Map,
     env_policy: ?core.prompt.EnvPolicy,
     session_dir: []const u8,
+    handz_depth: ?u32,
 ) !std.process.Environ.Map {
     var fallback_map = std.process.Environ.Map.init(allocator);
     defer fallback_map.deinit();
@@ -1399,6 +1430,11 @@ pub fn buildFilteredEnvMap(
     }
 
     try env_map.put("HANDZ_SESSION", session_dir);
+    if (handz_depth) |depth| {
+        var depth_buf: [16]u8 = undefined;
+        const depth_str = std.fmt.bufPrint(&depth_buf, "{d}", .{depth}) catch unreachable;
+        try env_map.put("HANDZ_DEPTH", depth_str);
+    }
     return env_map;
 }
 
@@ -1521,6 +1557,36 @@ pub fn readOutputCappedFromFile(
     else
         combined;
     return sanitizeUtf8Lossy(allocator, stripped);
+}
+
+/// Applies a head+tail byte cap (`max_output_bytes`, `half_output_bytes` each) with the standard
+/// omission marker and lossy UTF-8 sanitization to an in-memory command output buffer.
+pub fn capAndSanitize(
+    allocator: Allocator,
+    raw: []const u8,
+    output_file_path: ?[]const u8,
+    max_output_bytes: usize,
+    half_output_bytes: usize,
+) ![]u8 {
+    if (raw.len <= max_output_bytes) {
+        return sanitizeUtf8Lossy(allocator, raw);
+    }
+    const half = @min(half_output_bytes, max_output_bytes / 2);
+    const omitted: u64 = raw.len - @as(u64, max_output_bytes);
+    const label = output_file_path orelse "(in-memory)";
+    const marker = try std.fmt.allocPrint(
+        allocator,
+        "\n\xe2\x80\xa6[{d} bytes omitted here; full output: {s}]\xe2\x80\xa6\n",
+        .{ omitted, label },
+    );
+    defer allocator.free(marker);
+
+    const combined = try allocator.alloc(u8, half + marker.len + half);
+    defer allocator.free(combined);
+    @memcpy(combined[0..half], raw[0..half]);
+    @memcpy(combined[half .. half + marker.len], marker);
+    @memcpy(combined[half + marker.len ..], raw[raw.len - half ..]);
+    return sanitizeUtf8Lossy(allocator, combined);
 }
 
 pub fn sanitizeUtf8Lossy(allocator: Allocator, bytes: []const u8) ![]u8 {
@@ -1725,8 +1791,7 @@ test "Tier-2 DirectCommand parser, builtin filter, PATH cache, and runBash direc
         try std.testing.expect(!tryParseDirectCommand(cmd, &d));
     }
 
-    // Exercise PATH cache hit + live Tier-2 direct spawn via runBash(.fast)
-    clearPathCache();
+    // Exercise direct PATH resolution + live Tier-2 direct spawn via runBash(.fast)
     const tmp_root = try makeTestDir(gpa, io, "tier2");
     defer {
         deleteTreeAuto(io, tmp_root);
@@ -1738,7 +1803,6 @@ test "Tier-2 DirectCommand parser, builtin filter, PATH cache, and runBash direc
     const out_path = try std.fmt.allocPrint(gpa, "{s}/uname.txt", .{tmp_root});
     defer gpa.free(out_path);
 
-    // Run twice to exercise cache miss then cache hit
     for (0..2) |_| {
         var r = try runBash(gpa, io, .{
             .command = "uname -s",
@@ -1768,20 +1832,19 @@ test "Tier-2 DirectCommand parser, builtin filter, PATH cache, and runBash direc
     try std.testing.expectEqual(@as(i32, 127), r_missing.exit_code);
 }
 
-test "resolveInPathCached fails open on empty or relative PATH components prior to a match" {
+test "resolveCommandInPath fails open on empty or relative PATH components prior to a match" {
     const io = std.testing.io;
-    clearPathCache();
 
     var buf: [std.posix.PATH_MAX]u8 = undefined;
 
     // Leading empty PATH component (`:`), middle empty (`::`), or relative (`.`, `rel/bin`) prior to match must fail open.
-    try std.testing.expect(resolveInPathCached(io, ":/usr/bin:/bin", "sh", &buf) == null);
-    try std.testing.expect(resolveInPathCached(io, "/nonexistent_hz_dir::/usr/bin:/bin", "sh", &buf) == null);
-    try std.testing.expect(resolveInPathCached(io, ".:/usr/bin:/bin", "sh", &buf) == null);
-    try std.testing.expect(resolveInPathCached(io, "relative/bin:/usr/bin:/bin", "sh", &buf) == null);
+    try std.testing.expect(resolveCommandInPath(io, ":/usr/bin:/bin", "sh", &buf) == null);
+    try std.testing.expect(resolveCommandInPath(io, "/nonexistent_hz_dir::/usr/bin:/bin", "sh", &buf) == null);
+    try std.testing.expect(resolveCommandInPath(io, ".:/usr/bin:/bin", "sh", &buf) == null);
+    try std.testing.expect(resolveCommandInPath(io, "relative/bin:/usr/bin:/bin", "sh", &buf) == null);
 
     // Trailing relative component AFTER an absolute match still resolves safely.
-    const found = resolveInPathCached(io, "/bin:/usr/bin:.", "sh", &buf) orelse return error.TestExpectedEqual;
+    const found = resolveCommandInPath(io, "/bin:/usr/bin:.", "sh", &buf) orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.endsWith(u8, found, "/sh"));
 }
 
@@ -1846,7 +1909,7 @@ test "runBash fast mode skips Tier-1 NOFORK when env_policy is set (honoring ove
     try std.testing.expectEqualStrings("CUSTOM_CAT_OVERRIDE\n", res.output);
 }
 
-test "runBash login and fast modes, combined stdout+stderr, env_policy, HANDZ_SESSION, and strip_ansi" {
+test "runBash login and fast modes, combined stdout+stderr, env_policy, HANDZ_SESSION, and HANDZ_DEPTH" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1943,21 +2006,23 @@ test "runBash login and fast modes, combined stdout+stderr, env_policy, HANDZ_SE
     defer gpa.free(expected_null_sess);
     try std.testing.expect(std.mem.indexOf(u8, res_null_env.output, expected_null_sess) != null);
 
-    // 4. Optional strip_ansi strips SGR codes cleanly
-    const out_ansi = try std.fmt.allocPrint(gpa, "{s}/log/outputs/t001_c4.txt", .{tmp_root});
-    defer gpa.free(out_ansi);
-    var res_ansi = try runBash(gpa, io, .{
-        .command = "printf '\\033[31mRED\\033[0m\\n'",
+    // 4. HANDZ_DEPTH propagation + raw ANSI pass-through
+    const out_depth = try std.fmt.allocPrint(gpa, "{s}/log/outputs/t001_c4.txt", .{tmp_root});
+    defer gpa.free(out_depth);
+    var res_depth = try runBash(gpa, io, .{
+        .command = "printf 'DEPTH=%s\\033[31mRED\\033[0m\\n' \"$HANDZ_DEPTH\"",
         .workdir = tmp_root,
-        .output_file_path = out_ansi,
+        .output_file_path = out_depth,
         .session_dir = session_dir,
         .timeout_s = 15,
         .shell_mode = .fast,
         .base_environ = &base_env,
-        .strip_ansi = true,
+        .handz_depth = 2,
     });
-    defer res_ansi.deinit(gpa);
-    try std.testing.expectEqualStrings("RED\n", res_ansi.output);
+    defer res_depth.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), res_depth.exit_code);
+    try std.testing.expectEqualStrings("DEPTH=2\x1b[31mRED\x1b[0m\n", res_depth.output);
+    try std.testing.expect(res_depth.cwd == null);
 }
 
 test "runBash timeout kills entire process group including background child" {
@@ -2155,4 +2220,218 @@ test "readOutputCapped enforces 4MB head+tail cap with exact omission marker" {
     try std.testing.expect(std.mem.indexOf(u8, capped, expected_marker) != null);
     try std.testing.expect(std.mem.indexOf(u8, capped, "MMMM") == null);
     try std.testing.expectEqual(MAX_OUTPUT_READ_BYTES - prefix.len + expected_marker.len, capped.len);
+}
+
+test "terminateProcessGroupGraceful gives SIGTERM grace then falls back to SIGKILL for stubborn children" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = try makeTestDir(gpa, io, "graceful");
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    var base_env = try std.testing.environ.createMap(gpa);
+    defer base_env.deinit();
+
+    const ReadyCanceller = struct {
+        fn run(c_io: Io, ap: *ActiveProcess, ready_path: []const u8) void {
+            var waited_ms: u32 = 0;
+            while (waited_ms < 5000) : (waited_ms += 5) {
+                if (openFileAuto(c_io, ready_path, .{ .mode = .read_only })) |f| {
+                    f.close(c_io);
+                    break;
+                } else |_| {}
+                c_io.sleep(Io.Duration.fromMilliseconds(5), .awake) catch return;
+            }
+            var pwait: u32 = 0;
+            while (ap.pid.load(.seq_cst) == 0 and pwait < 2000) : (pwait += 2) {
+                c_io.sleep(Io.Duration.fromMilliseconds(2), .awake) catch return;
+            }
+            ap.cancel();
+        }
+    };
+
+    // 1. Child that catches SIGTERM runs its trap handler and exits cleanly during the 300ms grace period.
+    {
+        const ready1 = try std.fmt.allocPrint(gpa, "{s}/ready1", .{tmp_root});
+        defer gpa.free(ready1);
+        const out1 = try std.fmt.allocPrint(gpa, "{s}/grace1.txt", .{tmp_root});
+        defer gpa.free(out1);
+        const cmd1 = try std.fmt.allocPrint(
+            gpa,
+            "trap 'echo CAUGHT_SIGTERM; exit 0' TERM; : > '{s}'; sleep 30 & wait",
+            .{ready1},
+        );
+        defer gpa.free(cmd1);
+
+        var active1 = ActiveProcess{};
+        const th1 = try std.Thread.spawn(.{}, ReadyCanceller.run, .{ io, &active1, ready1 });
+        defer th1.join();
+
+        var res1 = try runBash(gpa, io, .{
+            .command = cmd1,
+            .workdir = tmp_root,
+            .output_file_path = out1,
+            .session_dir = tmp_root,
+            .timeout_s = 15,
+            .shell_mode = .fast,
+            .base_environ = &base_env,
+            .active_proc = &active1,
+        });
+        defer res1.deinit(gpa);
+
+        try std.testing.expect(res1.cancelled);
+        try std.testing.expect(!res1.timed_out);
+        try std.testing.expectEqual(@as(i32, 0), res1.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res1.output, "CAUGHT_SIGTERM") != null);
+    }
+
+    // 2. Stubborn child that ignores SIGTERM (`trap '' TERM`) is escalated to SIGKILL after ~300ms grace.
+    {
+        const ready2 = try std.fmt.allocPrint(gpa, "{s}/ready2", .{tmp_root});
+        defer gpa.free(ready2);
+        const out2 = try std.fmt.allocPrint(gpa, "{s}/grace2.txt", .{tmp_root});
+        defer gpa.free(out2);
+        const cmd2 = try std.fmt.allocPrint(
+            gpa,
+            "trap '' TERM; : > '{s}'; while true; do sleep 1; done",
+            .{ready2},
+        );
+        defer gpa.free(cmd2);
+
+        var active2 = ActiveProcess{};
+        const th2 = try std.Thread.spawn(.{}, ReadyCanceller.run, .{ io, &active2, ready2 });
+        defer th2.join();
+
+        var res2 = try runBash(gpa, io, .{
+            .command = cmd2,
+            .workdir = tmp_root,
+            .output_file_path = out2,
+            .session_dir = tmp_root,
+            .timeout_s = 15,
+            .shell_mode = .fast,
+            .base_environ = &base_env,
+            .active_proc = &active2,
+        });
+        defer res2.deinit(gpa);
+
+        try std.testing.expect(res2.cancelled);
+        try std.testing.expect(!res2.timed_out);
+        try std.testing.expectEqual(@as(i32, -9), res2.exit_code);
+    }
+}
+
+test "resolveCommandInPath picks up newly installed binary earlier in PATH without stale cache" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = try makeTestDir(gpa, io, "pathfresh");
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    const bin_early = try std.fmt.allocPrint(gpa, "{s}/bin_early", .{tmp_root});
+    defer gpa.free(bin_early);
+    const bin_late = try std.fmt.allocPrint(gpa, "{s}/bin_late", .{tmp_root});
+    defer gpa.free(bin_late);
+    try ensureDir(io, bin_early);
+    try ensureDir(io, bin_late);
+
+    const late_tool = try std.fmt.allocPrint(gpa, "{s}/hz_probe_tool", .{bin_late});
+    defer gpa.free(late_tool);
+    {
+        const f = try createFileAuto(io, late_tool, .{ .truncate = true, .permissions = Io.File.Permissions.fromMode(0o755) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "#!/bin/sh\necho LATE_VERSION\n");
+        f.setPermissions(io, Io.File.Permissions.fromMode(0o755)) catch {};
+    }
+
+    const custom_path = try std.fmt.allocPrint(gpa, "{s}:{s}:/usr/bin:/bin", .{ bin_early, bin_late });
+    defer gpa.free(custom_path);
+
+    var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const first_hit = resolveCommandInPath(io, custom_path, "hz_probe_tool", &path_buf) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(late_tool, first_hit);
+
+    var base_env = try std.testing.environ.createMap(gpa);
+    defer base_env.deinit();
+    const out_path = try std.fmt.allocPrint(gpa, "{s}/probe.txt", .{tmp_root});
+    defer gpa.free(out_path);
+    const policy = core.prompt.EnvPolicy{
+        .inherit = .all,
+        .set = &.{.{ .key = "PATH", .val = custom_path }},
+    };
+
+    {
+        var r1 = try runBash(gpa, io, .{
+            .command = "hz_probe_tool",
+            .workdir = tmp_root,
+            .output_file_path = out_path,
+            .session_dir = tmp_root,
+            .timeout_s = 10,
+            .shell_mode = .fast,
+            .env_policy = policy,
+            .base_environ = &base_env,
+        });
+        defer r1.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r1.exit_code);
+        try std.testing.expectEqualStrings("LATE_VERSION\n", r1.output);
+    }
+
+    // Install a newer binary in the earlier PATH directory without calling any cache invalidation.
+    const early_tool = try std.fmt.allocPrint(gpa, "{s}/hz_probe_tool", .{bin_early});
+    defer gpa.free(early_tool);
+    {
+        const f = try createFileAuto(io, early_tool, .{ .truncate = true, .permissions = Io.File.Permissions.fromMode(0o755) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "#!/bin/sh\necho EARLY_VERSION\n");
+        f.setPermissions(io, Io.File.Permissions.fromMode(0o755)) catch {};
+    }
+
+    const second_hit = resolveCommandInPath(io, custom_path, "hz_probe_tool", &path_buf) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(early_tool, second_hit);
+
+    {
+        var r2 = try runBash(gpa, io, .{
+            .command = "hz_probe_tool",
+            .workdir = tmp_root,
+            .output_file_path = out_path,
+            .session_dir = tmp_root,
+            .timeout_s = 10,
+            .shell_mode = .fast,
+            .env_policy = policy,
+            .base_environ = &base_env,
+        });
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r2.exit_code);
+        try std.testing.expectEqualStrings("EARLY_VERSION\n", r2.output);
+    }
+}
+
+test "pgid-only helpers never fall back to signaling positive pid (prevents PID-reuse kill)" {
+    if (comptime !isPosixPlatform()) return;
+    const io = std.testing.io;
+
+    // Spawn a child inheriting the parent's pgid (NOT a process group leader), so `-child_pid`
+    // does not exist as a process group while positive `child_pid` is a live process.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 10" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+
+    const pid = child.id.?;
+    try std.testing.expect(!isProcessGroupAliveOnly(pid));
+
+    terminateProcessGroupGraceful(pid, 50);
+    killProcessGroupOnly(pid, .KILL);
+
+    // The unrelated live process at positive `pid` must still be alive and untouched.
+    const probe_sig: std.posix.SIG = @fromBackingInt(0);
+    try std.posix.kill(pid, probe_sig);
 }

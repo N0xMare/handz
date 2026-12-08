@@ -1,14 +1,28 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json_util = @import("json_util.zig");
+const output_mod = @import("output.zig");
 
-/// Exact 7-line FreeHand system prompt.
+pub const utf8FloorBoundary = output_mod.utf8FloorBoundary;
+pub const utf8CeilBoundary = output_mod.utf8CeilBoundary;
+
+/// Durable system prompt (references editable `{transcript_path}`).
 pub const PROMPT_MD =
     "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n" ++
     "\n" ++
     "Tool: bash.\n" ++
     "\n" ++
-    "Your editable context is stored in {transcript_path}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work. To view an image, add it as {image_part} to {transcript_path}; you will see it on the next turn.\n" ++
+    "Your editable context is stored in {transcript_path}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Unchanged prefixes are cached across turns; editing an earlier item invalidates the cache from that point forward. To view an image, run `hz attach <path>` via bash; you will see it on the next turn.\n" ++
+    "\n" ++
+    "After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.\n";
+
+/// Ephemeral system prompt (omits `{transcript_path}` editing instructions when no transcript file is persisted).
+pub const PROMPT_MD_EPHEMERAL =
+    "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n" ++
+    "\n" ++
+    "Tool: bash.\n" ++
+    "\n" ++
+    "To view an image, run `hz attach <path>` via bash; you will see it on the next turn.\n" ++
     "\n" ++
     "After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.\n";
 
@@ -80,29 +94,49 @@ pub const ShellMode = enum {
     }
 
     pub fn fromString(s: []const u8) ShellMode {
-        if (std.ascii.eqlIgnoreCase(s, "fast")) return .fast;
+        if (std.ascii.eqlIgnoreCase(s, "login")) return .login;
         if (std.ascii.eqlIgnoreCase(s, "persistent")) return .persistent;
-        return .login;
+        if (std.ascii.eqlIgnoreCase(s, "fast")) return .fast;
+        return .fast;
     }
 };
+
+pub const RenderPromptOpts = struct {
+    template: []const u8 = PROMPT_MD,
+    transcript_path: []const u8 = "transcript.json",
+    interactive: bool = false,
+    progress_updates: bool = false,
+    ephemeral: bool = false,
+};
+
+pub fn renderPromptOpts(allocator: Allocator, opts: RenderPromptOpts) ![]u8 {
+    const tpl = if (opts.ephemeral and std.mem.eql(u8, opts.template, PROMPT_MD))
+        PROMPT_MD_EPHEMERAL
+    else
+        opts.template;
+    return renderPrompt(
+        allocator,
+        tpl,
+        opts.transcript_path,
+        opts.interactive,
+        opts.progress_updates,
+    );
+}
 
 pub fn renderPrompt(
     allocator: Allocator,
     template: []const u8,
     transcript_path: []const u8,
-    image_part_label: []const u8,
     interactive: bool,
     progress_updates: bool,
 ) ![]u8 {
     const step1 = try replaceAll(allocator, template, "{transcript_path}", transcript_path);
     defer allocator.free(step1);
-    const step2 = try replaceAll(allocator, step1, "{image_part}", image_part_label);
-    defer allocator.free(step2);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, step2);
-    if (interactive and std.mem.indexOf(u8, step2, "interactive session with a person") == null) {
+    try out.appendSlice(allocator, step1);
+    if (interactive and std.mem.indexOf(u8, step1, "interactive session with a person") == null) {
         try out.appendSlice(allocator, INTERACTIVE_NOTE);
     }
     if (progress_updates) {
@@ -125,28 +159,23 @@ fn replaceAll(allocator: Allocator, haystack: []const u8, needle: []const u8, re
     return out.toOwnedSlice(allocator);
 }
 
-pub const BASH_DESCRIPTION_FIELD_DOC =
-    "Required: a clear, concise description of what this command does, in active voice and in the " ++
-    "person's language. Never use words like 'complex' or 'risk'; just describe what it does. " ++
-    "Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: " ++
-    "the person often reads this description without seeing the command. " ++
-    "For simple commands (git, npm, standard CLI tools), keep it brief (about 5–10 English words, " ++
-    "or similarly concise in the person's language): " ++
-    "ls → 'List files in current directory'; git status → 'Show working tree status'; " ++
-    "npm install → 'Install package dependencies'. " ++
-    "For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to " ++
-    "clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; " ++
-    "git reset --hard origin/main → 'Discard all local changes and match remote main'; " ++
-    "curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'.";
-
-/// Exact FreeHand single-tool `bash` specification (Responses shape, adapted by Anthropic/Chat providers).
+/// Minimal single-tool `bash` specification (Responses shape, adapted by Anthropic/Chat providers).
 pub fn bashToolSpecs(allocator: Allocator, user: []const u8, shell_mode: ShellMode) !json_util.Value {
+    return bashToolSpecsWithTimeout(allocator, user, shell_mode, 120);
+}
+
+pub fn bashToolSpecsWithTimeout(
+    allocator: Allocator,
+    user: []const u8,
+    shell_mode: ShellMode,
+    default_timeout_s: u32,
+) !json_util.Value {
     const desc = try std.fmt.allocPrint(
         allocator,
-        "Run a bash command ({s}) as {s} in the workdir from config.json. Returns combined stdout+stderr and the " ++
-            "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that " ++
+        "Run a bash command ({s}) as {s} in the working directory. Returns combined stdout+stderr and the " ++
+            "exit code; the process group is killed after timeout_s seconds (default {d}s). For a job that " ++
             "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
-        .{ shell_mode.label(), user },
+        .{ shell_mode.label(), user, default_timeout_s },
     );
     defer allocator.free(desc);
 
@@ -157,18 +186,12 @@ pub fn bashToolSpecs(allocator: Allocator, user: []const u8, shell_mode: ShellMo
     try json_util.putString(allocator, &timeout_prop, "type", "integer");
     try json_util.putString(allocator, &timeout_prop, "description", "seconds before the command is killed");
 
-    var desc_prop: json_util.ObjectMap = .empty;
-    try json_util.putString(allocator, &desc_prop, "type", "string");
-    try json_util.putString(allocator, &desc_prop, "description", BASH_DESCRIPTION_FIELD_DOC);
-
     var props: json_util.ObjectMap = .empty;
     try json_util.putValue(allocator, &props, "command", .{ .object = cmd_prop });
     try json_util.putValue(allocator, &props, "timeout_s", .{ .object = timeout_prop });
-    try json_util.putValue(allocator, &props, "description", .{ .object = desc_prop });
 
     var req = json_util.Array.init(allocator);
     try req.append(.{ .string = try allocator.dupe(u8, "command") });
-    try req.append(.{ .string = try allocator.dupe(u8, "description") });
 
     var params: json_util.ObjectMap = .empty;
     try json_util.putString(allocator, &params, "type", "object");
@@ -293,7 +316,7 @@ pub const ContextInput = struct {
     max_file_chars: usize = 40_000,
 };
 
-/// Builds the `<context>...</context>\n\n` prefix matching FreeHand's `session.context_block`.
+/// Builds the `<context>...</context>\n\n` prefix with environment metadata, instructions, skills, and MCP servers.
 pub fn buildContextBlock(allocator: Allocator, input: ContextInput) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -365,48 +388,12 @@ fn appendInstructionTag(
     try out.print(allocator, "\n</{s}>", .{tag});
 }
 
-/// Exact FreeHand middle truncation (`\n…[{removed} chars truncated{where}]…\n`), UTF-8 safe.
+/// Tail-biased line-aligned truncation (`\n…[{removed} chars truncated{where}]…\n`), UTF-8 safe.
 pub fn truncateMiddle(allocator: Allocator, text: []const u8, limit: usize, full_path: ?[]const u8) ![]u8 {
-    if (limit == 0 or text.len <= limit) {
-        return allocator.dupe(u8, text);
-    }
-    const head_target = limit / 2;
-    const tail_target = limit - head_target;
-    const head_end = utf8FloorBoundary(text, head_target);
-    const tail_start = utf8CeilBoundary(text, text.len - tail_target);
-    if (head_end >= tail_start) return allocator.dupe(u8, text);
-
-    const removed = tail_start - head_end;
-    if (full_path) |p| {
-        return std.fmt.allocPrint(allocator, "{s}\n…[{d} chars truncated; full output: {s}]…\n{s}", .{
-            text[0..head_end],
-            removed,
-            p,
-            text[tail_start..],
-        });
-    }
-    return std.fmt.allocPrint(allocator, "{s}\n…[{d} chars truncated]…\n{s}", .{
-        text[0..head_end],
-        removed,
-        text[tail_start..],
-    });
+    return output_mod.truncateTailBiased(allocator, text, limit, full_path);
 }
 
-fn utf8FloorBoundary(s: []const u8, idx: usize) usize {
-    if (idx >= s.len) return s.len;
-    var p = idx;
-    while (p > 0 and (s[p] & 0xC0) == 0x80) : (p -= 1) {}
-    return p;
-}
-
-fn utf8CeilBoundary(s: []const u8, idx: usize) usize {
-    if (idx >= s.len) return s.len;
-    var p = idx;
-    while (p < s.len and (s[p] & 0xC0) == 0x80) : (p += 1) {}
-    return p;
-}
-
-// ---- shell_environment_policy (matching FreeHand's shellenv.py) ----
+// ---- shell_environment_policy ----
 
 pub const CORE_ENV = [_][]const u8{
     "HOME",
@@ -422,8 +409,7 @@ pub const CORE_ENV = [_][]const u8{
     "TZ",
     "HANDZ_HOME",
     "HANDZ_SESSION",
-    "FREEHAND_HOME",
-    "FREEHAND_SESSION",
+    "HANDZ_MAX_DEPTH",
 };
 
 pub const DEFAULT_ENV_EXCLUDES = [_][]const u8{ "*KEY*", "*SECRET*", "*TOKEN*" };
@@ -547,26 +533,45 @@ pub fn globMatchIgnoreCase(text: []const u8, pattern: []const u8) bool {
 test "prompt rendering, bash schema, frontmatter, truncateMiddle, and filterEnv" {
     const gpa = std.testing.allocator;
 
-    const rendered = try renderPrompt(gpa, PROMPT_MD, "/tmp/sess/transcript.json", "an input_image part", true, true);
+    const rendered = try renderPrompt(gpa, PROMPT_MD, "/tmp/sess/transcript.json", true, true);
     defer gpa.free(rendered);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "/tmp/sess/transcript.json") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "an input_image part") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Unchanged prefixes are cached across turns") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "hz attach <path>") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "interactive session with a person") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "## Progress updates") != null);
+
+    const eph = try renderPromptOpts(gpa, .{ .ephemeral = true, .transcript_path = "/tmp/unused.json" });
+    defer gpa.free(eph);
+    try std.testing.expect(std.mem.indexOf(u8, eph, "transcript") == null);
+    try std.testing.expect(std.mem.indexOf(u8, eph, "hz attach <path>") != null);
+
+    const custom = try renderPrompt(gpa, "Use {transcript_path}", "/t.json", false, false);
+    defer gpa.free(custom);
+    try std.testing.expectEqualStrings("Use /t.json", custom);
 
     try std.testing.expectEqual(ShellMode.login, ShellMode.fromString("login"));
     try std.testing.expectEqual(ShellMode.fast, ShellMode.fromString("fast"));
     try std.testing.expectEqual(ShellMode.persistent, ShellMode.fromString("persistent"));
     try std.testing.expectEqual(ShellMode.persistent, ShellMode.fromString("PERSISTENT"));
-    try std.testing.expectEqual(ShellMode.login, ShellMode.fromString("other"));
+    try std.testing.expectEqual(ShellMode.fast, ShellMode.fromString("other"));
+    try std.testing.expectEqual(ShellMode.fast, ShellMode.fromString(""));
     try std.testing.expectEqualStrings("bash --norc --noprofile (persistent)", ShellMode.persistent.label());
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const tools = try bashToolSpecs(arena.allocator(), "alice", .fast);
+    const tools = try bashToolSpecsWithTimeout(arena.allocator(), "alice", .fast, 300);
     const tools_json = try json_util.stringify(arena.allocator(), tools);
     try std.testing.expect(std.mem.indexOf(u8, tools_json, "bash --norc --noprofile -c") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tools_json, "\"required\":[\"command\",\"description\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_json, "(default 300s)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_json, "config.json") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_json, "\"required\":[\"command\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_json, "\"properties\":{\"command\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_json, "\"description\":{\"type\":\"string\"") == null);
+
+    const def_tools = try bashToolSpecs(arena.allocator(), "bob", .login);
+    const def_tools_json = try json_util.stringify(arena.allocator(), def_tools);
+    try std.testing.expect(std.mem.indexOf(u8, def_tools_json, "(default 120s)") != null);
 
     var fm = try parseFrontMatter(gpa, "---\nname: zig-dev\ndescription: >\n  Build and test\n  Zig repos.\n---\nbody");
     defer fm.deinit(gpa);
@@ -575,7 +580,7 @@ test "prompt rendering, bash schema, frontmatter, truncateMiddle, and filterEnv"
 
     const trunc = try truncateMiddle(gpa, "abcdefghij", 4, "/tmp/out.txt");
     defer gpa.free(trunc);
-    try std.testing.expectEqualStrings("ab\n…[6 chars truncated; full output: /tmp/out.txt]…\nij", trunc);
+    try std.testing.expectEqualStrings("a\n…[6 chars truncated; full output: /tmp/out.txt]…\nhij", trunc);
 
     const env = [_]EnvPair{
         .{ .key = "PATH", .val = "/usr/bin" },
@@ -592,6 +597,17 @@ test "prompt rendering, bash schema, frontmatter, truncateMiddle, and filterEnv"
     try std.testing.expectEqualStrings("PATH", filtered[0].key);
     try std.testing.expectEqualStrings("FOO", filtered[1].key);
     try std.testing.expectEqualStrings("ADDED", filtered[2].key);
+
+    const core_env = [_]EnvPair{
+        .{ .key = "PATH", .val = "/usr/bin" },
+        .{ .key = "HANDZ_MAX_DEPTH", .val = "2" },
+        .{ .key = "UNRELATED", .val = "drop" },
+    };
+    const core_filtered = try filterEnv(gpa, &core_env, .{ .inherit = .core });
+    defer gpa.free(core_filtered);
+    try std.testing.expectEqual(@as(usize, 2), core_filtered.len);
+    try std.testing.expectEqualStrings("PATH", core_filtered[0].key);
+    try std.testing.expectEqualStrings("HANDZ_MAX_DEPTH", core_filtered[1].key);
 
     var rem = ProgressReminder.init(0);
     for (0..4) |_| rem.observe("", 10_000);

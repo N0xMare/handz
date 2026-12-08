@@ -173,9 +173,9 @@ export fn hz_engine_generate(
         }
 
         const resp_json = if (is_responses)
-            "{\"id\":\"resp-mock-1\",\"status\":\"completed\",\"model\":\"mock-engine\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_mock_1\",\"call_id\":\"call_mock_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo PLUGIN_OK\\\",\\\"description\\\":\\\"Run echo PLUGIN_OK\\\"}\"}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":10},\"output_tokens\":20}}"
+            "{\"id\":\"resp-mock-1\",\"status\":\"completed\",\"model\":\"mock-engine\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_mock_1\",\"call_id\":\"call_mock_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo PLUGIN_OK\\\"}\"}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":10},\"output_tokens\":20}}"
         else
-            "{\"id\":\"chatcmpl-mock-1\",\"object\":\"chat.completion\",\"model\":\"mock-engine\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"Checking with bash...\",\"tool_calls\":[{\"id\":\"call_mock_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo PLUGIN_OK\\\",\\\"description\\\":\\\"Run echo PLUGIN_OK\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":10}}}";
+            "{\"id\":\"chatcmpl-mock-1\",\"object\":\"chat.completion\",\"model\":\"mock-engine\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"Checking with bash...\",\"tool_calls\":[{\"id\":\"call_mock_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo PLUGIN_OK\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":10}}}";
 
         const buf = allocator.dupe(u8, resp_json) catch {
             out.status = -1;

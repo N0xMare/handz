@@ -1,0 +1,2609 @@
+const std = @import("std");
+const build_options = @import("build_options");
+const Allocator = std.mem.Allocator;
+const harness = @import("harness.zig");
+const json_util = @import("json_util.zig");
+const calltrace_mod = @import("calltrace.zig");
+const pmod = @import("providers/mod.zig");
+const responses = @import("providers/responses.zig");
+const chat = @import("providers/chat.zig");
+
+const Session = harness.Session;
+const SessionStatus = harness.SessionStatus;
+const WsMode = harness.WsMode;
+const EventKind = harness.EventKind;
+const RetryLayer = harness.RetryLayer;
+const MAX_BACKOFF_SHIFT = harness.MAX_BACKOFF_SHIFT;
+const MAX_CONN_RETRY_CAP_MS = harness.MAX_CONN_RETRY_CAP_MS;
+const MAX_RETRY_AFTER_MS = harness.MAX_RETRY_AFTER_MS;
+
+// ---- Exhaustive Sans-IO Harness Tests --------------------------------------
+
+test "harness full ReAct loop with bash tool, status line, and final reply" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    var sess = try Session.init(gpa, .{
+        .provider = .openai_responses,
+        .model = "gpt-6-astra",
+        .stream = true,
+        .ws_mode = .off,
+        .retry_delay_base_ms = 1,
+    }, 1000);
+    defer sess.deinit();
+
+    try sess.submit("Say hello via bash", null, 1000);
+    var disk: ?[]u8 = null;
+    defer if (disk) |d| gpa.free(d);
+
+    var req_idx: usize = 0;
+    var steps: usize = 0;
+    while (steps < 40) : (steps += 1) {
+        const act = try sess.step(1000 + @as(i64, @intCast(steps)) * 100);
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptDisk(disk, 1000),
+            .persist => |p| {
+                if (p.save_transcript) {
+                    const raw = try sess.transcript.serialize(gpa);
+                    if (disk) |old| gpa.free(old);
+                    disk = raw;
+                    try sess.transcript.markSaved(raw, p.save_last_good);
+                }
+            },
+            .http_request => {
+                req_idx += 1;
+                if (req_idx == 1) {
+                    const sse1 =
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"r1\",\"encrypted_content\":\"enc1\"}}\n\n" ++
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\",\\\"description\\\":\\\"Print hi\\\"}\"}}\n\n" ++
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":20}}}\n\n";
+                    try sess.feedSseChunk(sse1, 1200);
+                    try sess.feedSseEof(null, 1300);
+                } else {
+                    const sse2 =
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done: hi\"}\n\n" ++
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done: hi\"}]}}\n\n" ++
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":650,\"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens\":10}}}\n\n";
+                    try sess.feedSseChunk(sse2, 1500);
+                    try sess.feedSseEof(null, 1600);
+                }
+            },
+            .tool_exec => |t| {
+                try std.testing.expectEqualStrings("echo hi", t.command);
+                try sess.feedToolResult(t.call_id, "hi\n", 0, false, 0.1, "/tmp/t001_c1.txt", 1400);
+            },
+            .done => |d| {
+                try std.testing.expectEqual(SessionStatus.done, d.status);
+                try std.testing.expectEqualStrings("Done: hi", d.summary);
+                try std.testing.expectEqual(@as(u64, 2), sess.meta.model_calls);
+                try std.testing.expectEqual(@as(u64, 1), sess.meta.bash_calls);
+                break;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(steps < 40);
+}
+
+test "harness recovery ladder: edited transcript rollback, 3x empty reply guard, refusal hard stop, and 5xx retry" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    // 1. Edited transcript rejected with 400 -> rolls back to last_good and retries
+    {
+        var sess = try Session.init(gpa, .{ .stream = false, .retry_delay_base_ms = 1 }, 0);
+        defer sess.deinit();
+        try sess.submit("hello", null, 0);
+
+        var disk: ?[]u8 = null;
+        defer if (disk) |d| gpa.free(d);
+        var injected_bad_edit = false;
+        var calls: usize = 0;
+
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => |when| {
+                    if (when == .before_call and !injected_bad_edit) {
+                        injected_bad_edit = true;
+                        try sess.feedTranscriptDisk("{\"items\":[{\"type\":\"broken_item\"}]}\n", 100);
+                    } else {
+                        try sess.feedTranscriptDisk(disk, 100);
+                    }
+                },
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        if (disk) |old| gpa.free(old);
+                        disk = raw;
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => {
+                    calls += 1;
+                    if (calls == 1) {
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad item\"}}", 200);
+                    } else {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered!\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 300);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("recovered!", d.summary);
+                    try std.testing.expectEqual(@as(usize, 2), calls);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+    }
+
+    // 2. 3 consecutive empty replies fail with error
+    {
+        var sess = try Session.init(gpa, .{ .stream = false, .retry_delay_base_ms = 1 }, 0);
+        defer sess.deinit();
+        try sess.submit("hello", null, 0);
+        var calls: usize = 0;
+        for (0..40) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
+                .persist => {},
+                .sleep => sess.feedSleepDone(),
+                .http_request => {
+                    calls += 1;
+                    try sess.feedHttpResponse(200, null, "{\"id\":\"r\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}", 200);
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.@"error", d.status);
+                    try std.testing.expectEqual(@as(usize, 3), calls);
+                    try std.testing.expect(std.mem.indexOf(u8, d.summary, "3 consecutive responses") != null);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+    }
+
+    // 3. Refusal stops turn immediately without executing tool calls
+    if (comptime build_options.enable_anthropic) {
+        var sess = try Session.init(gpa, .{ .provider = .anthropic, .model = "claude-opus-5-5", .stream = false }, 0);
+        defer sess.deinit();
+        try sess.submit("do bad thing", null, 0);
+        for (0..20) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
+                .persist => {},
+                .http_request => {
+                    try sess.feedHttpResponse(200, null, "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"bash\",\"input\":{\"command\":\"rm -rf /\"}}],\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 200);
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.stopped_refusal, d.status);
+                    try std.testing.expect(std.mem.indexOf(u8, d.summary, "cyber") != null);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+    }
+
+    // 4. Effort error fast-fails without stripping reasoning
+    if (comptime build_options.enable_anthropic) {
+        var sess = try Session.init(gpa, .{ .provider = .anthropic, .model = "claude-opus-5-5", .stream = false, .reasoning_effort = "xhigh" }, 0);
+        defer sess.deinit();
+        try sess.submit("hi", null, 0);
+        var calls: usize = 0;
+        for (0..20) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
+                .persist => {},
+                .http_request => {
+                    calls += 1;
+                    try sess.feedHttpResponse(400, null, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"output_config.effort: unsupported value xhigh\"}}", 200);
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.@"error", d.status);
+                    try std.testing.expectEqual(@as(usize, 1), calls);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+    }
+
+    // 5. HTTP 529 -> request retry -> succeeds
+    if (comptime build_options.enable_anthropic) {
+        var sess = try Session.init(gpa, .{ .provider = .anthropic, .model = "claude-opus-5-5", .stream = false, .retry_delay_base_ms = 1 }, 0);
+        defer sess.deinit();
+        try sess.submit("hi", null, 0);
+        var calls: usize = 0;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
+                .persist => {},
+                .sleep => sess.feedSleepDone(),
+                .http_request => {
+                    calls += 1;
+                    if (calls == 1) {
+                        try sess.feedHttpResponse(529, null, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", 200);
+                    } else {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 300);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqual(@as(usize, 2), calls);
+                    try std.testing.expectEqual(@as(u64, 1), sess.meta.throttle_waits);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+    }
+}
+
+test "harness WS mid-turn steering, Anthropic rolling cache points, compaction, repair/strip, and switchApi" {
+    if (comptime !(build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat)) return;
+    const gpa = std.testing.allocator;
+
+    // 1. Responses WebSocket mid-turn steering splices user message and removes it from inbox
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .api_base = "https://api.openai.com/v1",
+            .steerable = true,
+            .stream = true,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("start", null, 0);
+
+        var done_ok = false;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
+                .persist => {},
+                .http_request => |req| {
+                    try std.testing.expect(req.use_ws);
+                    try std.testing.expect(req.ws_create_frame != null);
+                    // Response 1 created
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"resp1\",\"status\":\"in_progress\"}}", 120);
+                    // User queues steer mid-turn -> returns response.steer frame
+                    const steer_frame = (try sess.queueSteer("change direction", null)).?;
+                    defer gpa.free(steer_frame);
+                    try std.testing.expect(std.mem.indexOf(u8, steer_frame, "response.steer") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, steer_frame, "resp1") != null);
+                    // Server accepts steer, finishes resp1, continues in resp2
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.steer.accepted\"}", 130);
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"part1 \"}]}}", 140);
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":5}}}", 150);
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"resp2\",\"status\":\"in_progress\"}}", 160);
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m2\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"part2\"}]}}", 170);
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":120,\"output_tokens\":6}}}", 180);
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("part1 part2", d.summary);
+                    try std.testing.expectEqual(@as(usize, 0), sess.inbox.items.len);
+                    try std.testing.expectEqual(@as(u64, 2), sess.meta.model_calls);
+                    done_ok = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(done_ok);
+    }
+
+    // 2. Anthropic rolling cache breakpoints tracked across turns
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-5",
+            .stream = false,
+            .token = "sk-ant-test",
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("turn1", null, 0);
+
+        var req_count: usize = 0;
+        var saw_cache_point = false;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
+                .persist => {},
+                .http_request => |req| {
+                    req_count += 1;
+                    if (req_count == 1) {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"bash\",\"input\":{\"command\":\"echo ok\",\"description\":\"ok\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":50,\"output_tokens\":10}}", 200);
+                    } else {
+                        if (std.mem.indexOf(u8, req.body_json, "\"cache_control\":{\"type\":\"ephemeral\"}") != null) {
+                            saw_cache_point = true;
+                        }
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"all good\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":850,\"cache_creation_input_tokens\":50,\"output_tokens\":10}}", 300);
+                    }
+                },
+                .tool_exec => |t| {
+                    try sess.feedToolResult(t.call_id, "ok\n", 0, false, 0.1, null, 250);
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expect(saw_cache_point);
+                    try std.testing.expectEqual(@as(usize, 2), sess.request_ends_len);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+    }
+
+    // 3. Recovery ladder: unpaired tool call repair + image strip + reasoning strip
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .retry_delay_base_ms = 1,
+        }, 0);
+        defer sess.deinit();
+
+        // Seed transcript with an unpaired call, an image, and a reasoning item
+        const seed = try json_util.parse(gpa,
+            \\[
+            \\ {"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
+            \\ {"type":"reasoning","id":"r1","encrypted_content":"bad_enc"},
+            \\ {"type":"function_call","call_id":"orphan_1","name":"bash","arguments":"{\"command\":\"true\"}"}
+            \\]
+        );
+        defer seed.deinit();
+        for (seed.value.array.items) |it| try sess.transcript.appendClone(it);
+        try sess.submit("continue", null, 0);
+
+        var step_n: usize = 0;
+        var calls: usize = 0;
+        while (step_n < 40) : (step_n += 1) {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
+                .persist => {},
+                .http_request => {
+                    calls += 1;
+                    if (calls == 1) {
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"No tool output found for function call orphan_1\"}}", 200);
+                    } else if (calls == 2) {
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"Invalid image data in request\"}}", 300);
+                    } else if (calls == 3) {
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"Invalid encrypted reasoning payload\"}}", 400);
+                    } else {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"r_ok\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered all 3\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 500);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("recovered all 3", d.summary);
+                    try std.testing.expectEqual(@as(usize, 4), calls);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(step_n < 40);
+    }
+
+    // 4. Overflow compaction triggers isolated summary call and shrinks transcript
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .compaction = .{ .enabled = true, .threshold_tokens = 100_000, .keep_recent_tokens = 5 },
+        }, 0);
+        defer sess.deinit();
+
+        const big = try gpa.alloc(u8, 800);
+        defer gpa.free(big);
+        @memset(big, 'x');
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var p1: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &p1, "type", "input_text");
+        try json_util.putString(aa, &p1, "text", big);
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
+        const a1 = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}");
+        try sess.transcript.appendClone(a1);
+        try sess.submit("next", null, 0);
+
+        var disk: ?[]u8 = null;
+        defer if (disk) |d| gpa.free(d);
+        var saw_compaction_req = false;
+        var reached_done = false;
+        var calls: usize = 0;
+        for (0..40) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(disk, 100),
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        if (disk) |old| gpa.free(old);
+                        disk = raw;
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    calls += 1;
+                    if (calls == 1) {
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Prompt is too long\"}}", 200);
+                    } else if (req.is_compaction) {
+                        saw_compaction_req = true;
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"cs\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Goal\\nShort summary\"}]}],\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}", 300);
+                    } else {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"after compact\"}]}],\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}", 400);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expect(saw_compaction_req);
+                    try std.testing.expectEqualStrings("after compact", d.summary);
+                    reached_done = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(reached_done);
+    }
+
+    // 5. Cross-provider switchApi updates format & prompt
+    {
+        var sess = try Session.init(gpa, .{ .provider = .openai_responses, .model = "gpt-6-astra" }, 0);
+        defer sess.deinit();
+        const u = try json_util.parse(gpa, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}");
+        defer u.deinit();
+        try sess.transcript.appendClone(u.value);
+        try sess.switchApi("claude-opus-5-5", .anthropic, 200);
+        try std.testing.expectEqual(pmod.ProviderKind.anthropic, sess.cfg.provider);
+        try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "hz attach <path>") != null);
+        const anth_content = json_util.getArray(sess.transcript.items.items[0], "content").?;
+        try std.testing.expectEqualStrings("text", json_util.getString(anth_content[0], "type").?);
+
+        var custom = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .prompt_template = "Edit transcript at {transcript_path}",
+            .transcript_path = "/tmp/custom_tr.json",
+        }, 0);
+        defer custom.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, custom.rendered_prompt, "/tmp/custom_tr.json") != null);
+        try custom.switchApi("claude-opus-5-5", .anthropic, 200);
+        try std.testing.expect(std.mem.indexOf(u8, custom.rendered_prompt, "/tmp/custom_tr.json") != null);
+    }
+
+    // 6. Mid-request cancel() transitions cleanly through persist -> done(.interrupted) without looping
+    {
+        var sess = try Session.init(gpa, .{ .provider = .openai_responses, .model = "gpt-6-astra", .interactive = true }, 0);
+        defer sess.deinit();
+        try sess.submit("long task", null, 10);
+        var saw_http = false;
+        var saw_persist_after_cancel = false;
+        var finished = false;
+        for (0..20) |_| {
+            if (saw_http) sess.cancel(); // repeatedly asserted, matching native runner loop
+            const act = try sess.step(20);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 20),
+                .persist => {
+                    if (saw_http) saw_persist_after_cancel = true;
+                },
+                .http_request => {
+                    saw_http = true;
+                    sess.cancel();
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.interrupted, d.status);
+                    finished = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_http);
+        try std.testing.expect(saw_persist_after_cancel);
+        try std.testing.expect(finished);
+    }
+}
+
+test "harness TigerStyle invariants: max_cost formatting, journal integer ts, exit duration, and concurrent edit during compaction" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    // 1. max_cost_usd stop formatting & integer journal timestamps (including negative now_ms)
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .max_cost_usd = 0.5,
+        }, 0);
+        defer sess.deinit();
+        sess.meta.cost_usd = 0.75;
+        try sess.submit("go", null, -500);
+
+        var done_msg: ?[]u8 = null;
+        defer if (done_msg) |m| gpa.free(m);
+        for (0..15) |_| {
+            const act = try sess.step(1005);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 1005),
+                .persist => {},
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.stopped_max_cost, d.status);
+                    done_msg = try gpa.dupe(u8, d.summary);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(done_msg != null);
+        try std.testing.expectEqualStrings("max_cost_usd=0.5 reached", done_msg.?);
+
+        // Verify journal timestamps use exact 3-decimal integer formatting
+        try std.testing.expect(sess.pending_journal.items.len >= 2);
+        try std.testing.expect(std.mem.startsWith(u8, sess.pending_journal.items[0], "{\"ts\":1.005,"));
+        try sess.appendJournal(-500, "test_neg", "{}");
+        const last_j = sess.pending_journal.items[sess.pending_journal.items.len - 1];
+        try std.testing.expect(std.mem.startsWith(u8, last_j, "{\"ts\":-0.500,"));
+    }
+
+    // 2. [exit N, X.Ys] fixed-point formatting in tool results (with body and empty body)
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("run tool", null, 0);
+
+        var req_n: usize = 0;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(null, 100),
+                .persist => {},
+                .http_request => {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"c1","name":"bash","arguments":"{\"command\":\"echo a\"}"},
+                            \\ {"type":"function_call","id":"fc2","call_id":"c2","name":"bash","arguments":"{\"command\":\"true\"}"}
+                            \\],"usage":{"input_tokens":10,"output_tokens":5}}
+                        , 150);
+                    } else {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}
+                            \\],"usage":{"input_tokens":20,"output_tokens":5}}
+                        , 300);
+                    }
+                },
+                .tool_exec => |t| {
+                    if (std.mem.eql(u8, t.call_id, "c1")) {
+                        try sess.feedToolResult(t.call_id, "hello\n", 0, false, 1.25, null, 200);
+                    } else {
+                        try sess.feedToolResult(t.call_id, "", 7, false, -0.0, null, 250);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        const tr_json = try sess.transcript.serialize(gpa);
+        defer gpa.free(tr_json);
+        try std.testing.expect(std.mem.indexOf(u8, tr_json, "hello\\n[exit 0, 1.3s]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tr_json, "[exit 7, 0.0s]") != null);
+    }
+
+    // 3. Compaction explicitly yields check_transcript_edit before replacing items and aborts on concurrent edit
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .compaction = .{ .enabled = true, .threshold_tokens = 100_000, .keep_recent_tokens = 5 },
+        }, 0);
+        defer sess.deinit();
+
+        const big = try gpa.alloc(u8, 800);
+        defer gpa.free(big);
+        @memset(big, 'y');
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var p1: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &p1, "type", "input_text");
+        try json_util.putString(aa, &p1, "text", big);
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
+        const a1 = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}");
+        try sess.transcript.appendClone(a1);
+        try sess.submit("next", null, 0);
+
+        var disk: ?[]u8 = null;
+        defer if (disk) |d| gpa.free(d);
+        var saw_compaction_req = false;
+        var saw_concurrent_check = false;
+        var calls: usize = 0;
+
+        for (0..40) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => {
+                    if (saw_compaction_req and !saw_concurrent_check) {
+                        saw_concurrent_check = true;
+                        // Simulate user editing transcript.json while summary was running
+                        try sess.feedTranscriptDisk("{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"user edited\"}]}]}\n", 310);
+                    } else {
+                        try sess.feedTranscriptDisk(disk, 100);
+                    }
+                },
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        if (disk) |old| gpa.free(old);
+                        disk = raw;
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    calls += 1;
+                    if (calls == 1) {
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Prompt is too long\"}}", 200);
+                    } else if (req.is_compaction) {
+                        saw_compaction_req = true;
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"cs\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Goal\\nSummary\"}]}],\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}", 300);
+                    } else {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"kept edit\"}]}],\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}", 400);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("kept edit", d.summary);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_compaction_req);
+        try std.testing.expect(saw_concurrent_check);
+        // Verify compaction_failed event was emitted because of the concurrent edit
+        var saw_abort = false;
+        for (sess.pending_events.items) |ev| {
+            if (ev.kind == .compaction_failed) saw_abort = true;
+        }
+        try std.testing.expect(saw_abort);
+    }
+}
+
+test "harness WsMode, turn overrides, transcript unchanged, notes, stream delta, proactive compaction, and parallel bash batch" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    // 1. WsMode.fromString & shouldUseWebsocket decision table
+    try std.testing.expectEqual(WsMode.on, WsMode.fromString("on"));
+    try std.testing.expectEqual(WsMode.on, WsMode.fromString("TRUE"));
+    try std.testing.expectEqual(WsMode.off, WsMode.fromString("off"));
+    try std.testing.expectEqual(WsMode.off, WsMode.fromString("False"));
+    try std.testing.expectEqual(WsMode.auto, WsMode.fromString("auto"));
+    try std.testing.expectEqual(WsMode.auto, WsMode.fromString("anything"));
+
+    {
+        // auto + api.openai.com + GPT-6+ -> WS even when steerable == false
+        var s_auto_oai = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .api_base = "https://api.openai.com/v1",
+            .stream = true,
+            .steerable = false,
+            .ws_mode = .auto,
+        }, 0);
+        defer s_auto_oai.deinit();
+        try s_auto_oai.submit("hi", null, 0);
+        var saw_ws = false;
+        for (0..10) |_| {
+            const act = try s_auto_oai.step(10);
+            switch (act) {
+                .check_transcript_edit => try s_auto_oai.feedTranscriptUnchanged(10),
+                .persist => {},
+                .http_request => |req| {
+                    saw_ws = req.use_ws;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_ws);
+
+        // auto + 127.0.0.1 + steerable == false -> stays HTTP SSE
+        var s_auto_local = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .api_base = "http://127.0.0.1:9999/v1",
+            .stream = true,
+            .steerable = false,
+            .ws_mode = .auto,
+        }, 0);
+        defer s_auto_local.deinit();
+        try s_auto_local.submit("hi", null, 0);
+        var local_ws = true;
+        for (0..10) |_| {
+            const act = try s_auto_local.step(10);
+            switch (act) {
+                .check_transcript_edit => try s_auto_local.feedTranscriptUnchanged(10),
+                .persist => {},
+                .http_request => |req| {
+                    local_ws = req.use_ws;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(!local_ws);
+
+        // ws_mode == .on + 127.0.0.1 -> forces WS on
+        var s_on_local = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-5",
+            .api_base = "http://127.0.0.1:9999/v1",
+            .stream = true,
+            .steerable = false,
+            .ws_mode = .on,
+        }, 0);
+        defer s_on_local.deinit();
+        try s_on_local.submit("hi", null, 0);
+        var forced_ws = false;
+        for (0..10) |_| {
+            const act = try s_on_local.step(10);
+            switch (act) {
+                .check_transcript_edit => try s_on_local.feedTranscriptUnchanged(10),
+                .persist => {},
+                .http_request => |req| {
+                    forced_ws = req.use_ws;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(forced_ws);
+
+        // ws_mode == .off overrides even steerable + mid_turn_steering == .on
+        var s_off = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .api_base = "https://api.openai.com/v1",
+            .stream = true,
+            .steerable = true,
+            .mid_turn_steering = .on,
+            .ws_mode = .off,
+        }, 0);
+        defer s_off.deinit();
+        try s_off.submit("hi", null, 0);
+        var off_ws = true;
+        for (0..10) |_| {
+            const act = try s_off.step(10);
+            switch (act) {
+                .check_transcript_edit => try s_off.feedTranscriptUnchanged(10),
+                .persist => {},
+                .http_request => |req| {
+                    off_ws = req.use_ws;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(!off_ws);
+    }
+
+    // 2. applyTurnOverrides (overwrite + clear + deinit leak-free), injectHarnessNote, emitStreamDelta
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+
+        try sess.applyTurnOverrides("gpt-6.1-sol", "low", "fast", "priority");
+        try std.testing.expectEqualStrings("gpt-6.1-sol", sess.cfg.model);
+        try std.testing.expectEqualStrings("low", sess.cfg.reasoning_effort.?);
+        try std.testing.expectEqualStrings("fast", sess.cfg.speed.?);
+        try std.testing.expectEqualStrings("priority", sess.cfg.service_tier.?);
+
+        // Overwrite with new values and clear service_tier (must not leak earlier buffers)
+        try sess.applyTurnOverrides("gpt-6-astra", "high", "standard", "");
+        try std.testing.expectEqualStrings("gpt-6-astra", sess.cfg.model);
+        try std.testing.expectEqualStrings("high", sess.cfg.reasoning_effort.?);
+        try std.testing.expectEqualStrings("standard", sess.cfg.speed.?);
+        try std.testing.expect(sess.cfg.service_tier == null);
+
+        // injectHarnessNote ignores empty strings and appends non-empty owned note
+        try sess.injectHarnessNote("");
+        try std.testing.expectEqual(@as(usize, 0), sess.notes.items.len);
+        try sess.injectHarnessNote("[hook] keep answers brief");
+        try std.testing.expectEqual(@as(usize, 1), sess.notes.items.len);
+        try std.testing.expectEqualStrings("[hook] keep answers brief", sess.notes.items[0]);
+
+        // emitStreamDelta emits text and reasoning deltas and ignores empty slices
+        try sess.emitStreamDelta("", false);
+        try sess.emitStreamDelta("hello ", false);
+        try sess.emitStreamDelta("thinking...", true);
+        try std.testing.expectEqual(@as(usize, 2), sess.pending_events.items.len);
+        try std.testing.expectEqual(EventKind.stream_text_delta, sess.pending_events.items[0].kind);
+        try std.testing.expectEqualStrings("hello ", sess.pending_events.items[0].text);
+        try std.testing.expectEqual(EventKind.stream_reasoning_delta, sess.pending_events.items[1].kind);
+        try std.testing.expectEqualStrings("thinking...", sess.pending_events.items[1].text);
+    }
+
+    // 3. triggerProactiveCompaction forces compaction even below threshold and when enabled == false
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .compaction = .{ .enabled = false, .threshold_tokens = 1_000_000, .keep_recent_tokens = 5 },
+        }, 0);
+        defer sess.deinit();
+
+        const big = try gpa.alloc(u8, 600);
+        defer gpa.free(big);
+        @memset(big, 'z');
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var p1: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &p1, "type", "input_text");
+        try json_util.putString(aa, &p1, "text", big);
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
+        const a1 = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"long assistant turn output\"}]}");
+        try sess.transcript.appendClone(a1);
+        try sess.submit("next", null, 0);
+
+        // Step to initial http_request (normal turn), then trigger proactive compaction
+        var saw_normal = false;
+        var saw_proactive_compaction = false;
+        var finished = false;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        defer gpa.free(raw);
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    if (!saw_normal and !req.is_compaction) {
+                        saw_normal = true;
+                        try std.testing.expect(try sess.triggerProactiveCompaction(150));
+                        // Second trigger while active is a no-op
+                        try std.testing.expect(!(try sess.triggerProactiveCompaction(151)));
+                    } else if (req.is_compaction) {
+                        saw_proactive_compaction = true;
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"cs\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Goal\\nCompacted\"}]}],\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}", 200);
+                    } else {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"proactive ok\"}]}],\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}", 300);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("proactive ok", d.summary);
+                    finished = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_proactive_compaction);
+        try std.testing.expect(finished);
+    }
+
+    // 4. peekExecutableBashCount + beginParallelBashBatch (both pre-step and inside .tool_exec without duplicates)
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("run three bash commands", null, 0);
+
+        var req_n: usize = 0;
+        var batch_ran = false;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"c1","name":"bash","arguments":"{\"command\":\"echo 1\",\"description\":\"One\"}"},
+                            \\ {"type":"function_call","id":"fc2","call_id":"c2","name":"bash","arguments":"{\"command\":\"echo 2\",\"description\":\"Two\"}"},
+                            \\ {"type":"function_call","id":"fc3","call_id":"c3","name":"bash","arguments":"{\"command\":\"echo 3\",\"description\":\"Three\"}"},
+                            \\ {"type":"function_call","id":"fc4","call_id":"c4","name":"other","arguments":"{}"}
+                            \\],"usage":{"input_tokens":10,"output_tokens":5}}
+                        , 150);
+                        // Pre-step peek sees 3 valid bash calls (stops before "other")
+                        try std.testing.expectEqual(@as(usize, 3), sess.peekExecutableBashCount(8));
+                        try std.testing.expectEqual(@as(usize, 2), sess.peekExecutableBashCount(2));
+                    } else {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"batch done"}]}
+                            \\],"usage":{"input_tokens":20,"output_tokens":5}}
+                        , 300);
+                    }
+                },
+                .tool_exec => {
+                    // Inside .tool_exec (call 0 already started by step()), beginParallelBashBatch must NOT double-count call 0!
+                    const avail = sess.peekExecutableBashCount(4);
+                    try std.testing.expectEqual(@as(usize, 3), avail);
+                    const batch = try sess.beginParallelBashBatch(avail, 200);
+                    try std.testing.expectEqual(@as(usize, 3), batch.len);
+                    try std.testing.expectEqualStrings("c1", batch[0].call_id);
+                    try std.testing.expectEqualStrings("echo 1", batch[0].command);
+                    try std.testing.expectEqualStrings("c2", batch[1].call_id);
+                    try std.testing.expectEqualStrings("c3", batch[2].call_id);
+
+                    try sess.feedToolResult(batch[0].call_id, "1\n", 0, false, 0.1, null, 210);
+                    try sess.feedToolRawResult(batch[1].call_id, "bash: blocked by hook: nope");
+                    try sess.feedToolResult(batch[2].call_id, "3\n", 0, false, 0.2, null, 220);
+                    batch_ran = true;
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("batch done", d.summary);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(batch_ran);
+        // 3 bash calls + 1 unknown ("other") call = 4 total tool calls (no duplicate count on c1!)
+        try std.testing.expectEqual(@as(u64, 4), sess.meta.tool_calls);
+        try std.testing.expectEqual(@as(u64, 2), sess.meta.bash_calls);
+
+        var tool_starts: usize = 0;
+        var tool_ends: usize = 0;
+        for (sess.pending_events.items) |ev| {
+            if (ev.kind == .tool_start) tool_starts += 1;
+            if (ev.kind == .tool_end) tool_ends += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 4), tool_starts);
+        try std.testing.expectEqual(@as(usize, 4), tool_ends);
+    }
+
+    // 5. Audit fixes: unknown-model applyTurnOverrides clears context_window, stopWith records terminal
+    //    meta/journal, and pre_turn proactive compaction flushes notes + preserves model_call visibility
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .compaction = .{ .enabled = false, .threshold_tokens = 1_000_000, .keep_recent_tokens = 5 },
+        }, 100);
+        defer sess.deinit();
+
+        try std.testing.expect(sess.cfg.context_window != null);
+        try sess.applyTurnOverrides("custom-unknown-local-model", null, null, null);
+        try std.testing.expectEqualStrings("custom-unknown-local-model", sess.cfg.model);
+        try std.testing.expect(sess.cfg.context_window == null);
+
+        try sess.applyTurnOverrides("gpt-6-astra", null, null, null);
+        try std.testing.expect(sess.cfg.context_window != null);
+
+        // Pre-turn proactive compaction with pending note preserves note and emits model_call
+        const big = try gpa.alloc(u8, 600);
+        defer gpa.free(big);
+        @memset(big, 'q');
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var p1: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &p1, "type", "input_text");
+        try json_util.putString(aa, &p1, "text", big);
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
+        const a1 = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"prior turn\"}]}");
+        try sess.transcript.appendClone(a1);
+        try sess.submit("after compact", null, 200);
+
+        var triggered = false;
+        var saw_comp = false;
+        var saw_model_call_after_comp = false;
+        var saw_note_in_final_req = false;
+        for (0..30) |_| {
+            if (!triggered and sess.phase == .before_call_check_edit and !sess.persist_save_transcript and !sess.persist_save_meta) {
+                triggered = true;
+                try sess.injectHarnessNote("[pre_turn] keep concise");
+                try std.testing.expect(try sess.triggerProactiveCompaction(250));
+                try std.testing.expectEqual(@as(usize, 0), sess.notes.items.len);
+            }
+            const act = try sess.step(300);
+            for (sess.pending_events.items) |ev| {
+                if (ev.kind == .model_call and saw_comp) saw_model_call_after_comp = true;
+            }
+            sess.clearEvents();
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(300),
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        defer gpa.free(raw);
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    if (req.is_compaction) {
+                        saw_comp = true;
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"c1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Summary\\nShort\"}]}],\"usage\":{\"input_tokens\":40,\"output_tokens\":8}}", 350);
+                    } else {
+                        if (std.mem.indexOf(u8, req.body_json, "[pre_turn] keep concise") != null) {
+                            saw_note_in_final_req = true;
+                        }
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}", 400);
+                    }
+                },
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_comp);
+        try std.testing.expect(saw_model_call_after_comp);
+        try std.testing.expect(saw_note_in_final_req);
+
+        // stopWith records status, finish_summary, and finish journal event
+        try sess.stopWith(.done, "stopped by policy", 500);
+        try std.testing.expectEqual(SessionStatus.done, sess.status);
+        try std.testing.expectEqualStrings("stopped by policy", sess.finish_summary);
+        const meta_json = try sess.serializeMetaJson(gpa, 500);
+        defer gpa.free(meta_json);
+        try std.testing.expect(std.mem.indexOf(u8, meta_json, "\"stopped by policy\"") != null);
+        var saw_finish_journal = false;
+        for (sess.pending_journal.items) |line| {
+            if (std.mem.indexOf(u8, line, "\"kind\":\"finish\"") != null and
+                std.mem.indexOf(u8, line, "stopped by policy") != null)
+            {
+                saw_finish_journal = true;
+            }
+        }
+        try std.testing.expect(saw_finish_journal);
+    }
+}
+
+test "harness fast wire cache calltrace SHA verification across all 3 providers and recovery invalidations" {
+    if (comptime !(build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat)) return;
+    const gpa = std.testing.allocator;
+
+    const verifyTrace = struct {
+        fn check(alloc: Allocator, enc: *const calltrace_mod.TraceEncoder, expected_reqs: u64) !void {
+            var blobs_buf: std.ArrayList(u8) = .empty;
+            defer blobs_buf.deinit(alloc);
+            for (enc.pending_blobs.items) |l| try blobs_buf.appendSlice(alloc, l);
+            var reqs_buf: std.ArrayList(u8) = .empty;
+            defer reqs_buf.deinit(alloc);
+            for (enc.pending_requests.items) |l| try reqs_buf.appendSlice(alloc, l);
+            var reader = try calltrace_mod.TraceReader.parse(alloc, blobs_buf.items, reqs_buf.items);
+            defer reader.deinit();
+            try std.testing.expectEqual(expected_reqs, enc.n);
+            var n: u64 = 1;
+            while (n <= expected_reqs) : (n += 1) {
+                try std.testing.expect(try reader.verify(alloc, n));
+            }
+        }
+    }.check;
+
+    // 1. Anthropic multi-turn with rolling cache breakpoints + trailing system status notes -> every request SHA verifies!
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-5",
+            .stream = false,
+            .token = "sk-ant-test",
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("turn1", null, 0);
+
+        var req_n: usize = 0;
+        for (0..50) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"t1\",\"signature\":\"sig1\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"bash\",\"input\":{\"command\":\"echo 1\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}", 200);
+                    } else if (req_n == 2) {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"m2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"bash\",\"input\":{\"command\":\"echo 2\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":200,\"output_tokens\":10}}", 300);
+                    } else {
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"m3\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"done3\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":300,\"output_tokens\":10}}", 400);
+                    }
+                },
+                .tool_exec => |t| try sess.feedToolResult(t.call_id, "ok\n", 0, false, 0.1, null, 250),
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+        try verifyTrace(gpa, &sess.trace, 3);
+    }
+
+    // 2. Chat multi-turn with OpenRouter Anthropic cache -> every request SHA verifies!
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_chat,
+            .model = "anthropic/claude-opus-5-5",
+            .api_base = "https://openrouter.ai/api/v1",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("chat turn1", null, 0);
+
+        var req_n: usize = 0;
+        for (0..40) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null, "{\"model\":\"anthropic/claude-opus-5-5\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}", 200);
+                    } else {
+                        try sess.feedHttpResponse(200, null, "{\"model\":\"anthropic/claude-opus-5-5\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"all set\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":10}}", 300);
+                    }
+                },
+                .tool_exec => |t| try sess.feedToolResult(t.call_id, "hi\n", 0, false, 0.1, null, 250),
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+        try verifyTrace(gpa, &sess.trace, 2);
+    }
+
+    // 3. Responses multi-turn with image_strip + reasoning_strip invalidating cache -> every request SHA verifies and no stale bytes sent!
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .retry_delay_base_ms = 1,
+        }, 0);
+        defer sess.deinit();
+
+        const seed = try json_util.parse(gpa,
+            \\[
+            \\ {"type":"message","role":"user","content":[{"type":"input_text","text":"see"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
+            \\ {"type":"reasoning","id":"r1","encrypted_content":"bad_enc"}
+            \\]
+        );
+        defer seed.deinit();
+        for (seed.value.array.items) |it| try sess.transcript.appendClone(it);
+        try sess.submit("go", null, 0);
+
+        var calls: usize = 0;
+        for (0..40) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => |req| {
+                    calls += 1;
+                    if (calls == 1) {
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "data:image/png;base64,AAAA") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "bad_enc") != null);
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"Invalid image data in request\"}}", 200);
+                    } else if (calls == 2) {
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "data:image/png;base64,AAAA") == null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "bad_enc") != null);
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"Invalid encrypted reasoning payload\"}}", 300);
+                    } else {
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "data:image/png;base64,AAAA") == null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "bad_enc") == null);
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"r_ok\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"clean\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", 400);
+                    }
+                },
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+        try verifyTrace(gpa, &sess.trace, 3);
+    }
+}
+
+test "harness provider build profile gates disabled providers and runs enabled chat provider" {
+    const gpa = std.testing.allocator;
+
+    if (comptime !build_options.enable_responses) {
+        try std.testing.expectError(error.ProviderDisabled, Session.init(gpa, .{ .provider = .openai_responses }, 0));
+    }
+    if (comptime !build_options.enable_anthropic) {
+        try std.testing.expectError(error.ProviderDisabled, Session.init(gpa, .{ .provider = .anthropic }, 0));
+    }
+    if (comptime !build_options.enable_chat) {
+        try std.testing.expectError(error.ProviderDisabled, Session.init(gpa, .{ .provider = .openai_chat }, 0));
+    }
+
+    if (comptime build_options.enable_chat) {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_chat,
+            .model = "local-model",
+            .api_base = "http://127.0.0.1:8004/v1",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("hello chat", null, 0);
+
+        var finished = false;
+        for (0..12) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => {
+                    const resp =
+                        \\{"id":"c1","object":"chat.completion","model":"local-model","choices":[{"index":0,"message":{"role":"assistant","content":"chat ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}
+                    ;
+                    try sess.feedHttpResponse(200, null, resp, 200);
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("chat ok", d.summary);
+                    finished = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(finished);
+    }
+}
+
+test "harness saturating backoff arithmetic never overflows for max u64 retry bases" {
+    if (comptime pmod.enabled_provider_count == 0) return;
+    const gpa = std.testing.allocator;
+
+    var sess = try Session.init(gpa, .{
+        .provider = pmod.defaultEnabledProvider(),
+        .model = "gpt-6-astra",
+        .stream = false,
+        .request_max_retries = 0,
+        .unbounded_connection_retries = true,
+        .retry_delay_base_ms = std.math.maxInt(u64),
+        .connection_retry_base_ms = std.math.maxInt(u64),
+    }, 42);
+    defer sess.deinit();
+
+    // Direct backoffDelayMs with max u64 and max shift saturates cleanly without overflow/UB
+    const d0 = sess.backoffDelayMs(0);
+    const d_max = sess.backoffDelayMs(MAX_BACKOFF_SHIFT + 10);
+    try std.testing.expect(d0 > 0);
+    try std.testing.expect(d_max > 0);
+
+    // Unbounded connection retry saturating shift caps at MAX_CONN_RETRY_CAP_MS
+    try sess.submit("hi", null, 0);
+    var saw_conn_sleep = false;
+    for (0..15) |_| {
+        const act = try sess.step(100);
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+            .persist => {},
+            .http_request => {
+                try sess.feedNetworkError(.connection_refused, "refused", 150);
+            },
+            .sleep => |sl| {
+                try std.testing.expectEqual(RetryLayer.connection, sl.layer);
+                try std.testing.expectEqual(MAX_CONN_RETRY_CAP_MS, sl.wait_ms);
+                saw_conn_sleep = true;
+                break;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(saw_conn_sleep);
+}
+
+test "harness Stage-1 zero-LLM observation masking (Responses, Chat harness note preservation, and ephemeral)" {
+    if (comptime !(build_options.enable_responses and build_options.enable_chat)) return;
+    const gpa = std.testing.allocator;
+
+    const big_out = try gpa.alloc(u8, 2400);
+    defer gpa.free(big_out);
+    @memset(big_out, 'x');
+    const hot_out = try gpa.alloc(u8, 480);
+    defer gpa.free(hot_out);
+    @memset(hot_out, 'h');
+
+    // 1. Responses (.mode = .auto): Stage 1 masks old tool output below 3/4 trigger with zero LLM compaction call
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .compaction = .{
+                .mode = .auto,
+                .threshold_tokens = 1200,
+                .keep_recent_tokens = 100,
+                .mask_min_chars = 500,
+            },
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("start", null, 0);
+
+        var req_n: usize = 0;
+        var saw_mask_event = false;
+        var saw_mask_journal = false;
+        var saw_compaction_req = false;
+        var saw_evicted_with_path = false;
+        var saw_hot_intact = false;
+        var finished = false;
+
+        for (0..50) |_| {
+            const act = try sess.step(100);
+            for (sess.pending_events.items) |ev| {
+                if (ev.kind == .compaction and std.mem.eql(u8, ev.text, "mask")) saw_mask_event = true;
+            }
+            for (sess.pending_journal.items) |line| {
+                if (std.mem.indexOf(u8, line, "\"kind\":\"observation_mask\"") != null) saw_mask_journal = true;
+            }
+            sess.clearEvents();
+            sess.clearJournal();
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        defer gpa.free(raw);
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    if (req.is_compaction) saw_compaction_req = true;
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"call_old","name":"bash","arguments":"{\"command\":\"cat big.log\"}"}
+                            \\],"usage":{"input_tokens":300,"output_tokens":10}}
+                        , 200);
+                    } else if (req_n == 2) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"function_call","id":"fc2","call_id":"call_hot","name":"bash","arguments":"{\"command\":\"echo recent\"}"}
+                            \\],"usage":{"input_tokens":1050,"output_tokens":10}}
+                        , 300);
+                    } else {
+                        if (std.mem.indexOf(u8, req.body_json, "[output evicted from context;") != null and
+                            std.mem.indexOf(u8, req.body_json, "/tmp/sess/outputs/call_old.txt") != null)
+                        {
+                            saw_evicted_with_path = true;
+                        }
+                        if (std.mem.indexOf(u8, req.body_json, hot_out) != null) {
+                            saw_hot_intact = true;
+                        }
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r3","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"masked ok"}]}
+                            \\],"usage":{"input_tokens":500,"output_tokens":10}}
+                        , 400);
+                    }
+                },
+                .tool_exec => |t| {
+                    if (std.mem.eql(u8, t.call_id, "call_old")) {
+                        try sess.feedToolResult(t.call_id, big_out, 0, false, 0.2, "/tmp/sess/outputs/call_old.txt", 250);
+                    } else {
+                        try sess.feedToolResult(t.call_id, hot_out, 0, false, 0.1, "/tmp/sess/outputs/call_hot.txt", 350);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    finished = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(finished);
+        try std.testing.expect(saw_mask_event);
+        try std.testing.expect(saw_mask_journal);
+        try std.testing.expect(!saw_compaction_req);
+        try std.testing.expect(saw_evicted_with_path);
+        try std.testing.expect(saw_hot_intact);
+    }
+
+    // 2. Chat (.mode = .mask_only): Stage 1 preserves trailing `[harness]` status note folded onto `role: "tool"`
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_chat,
+            .model = "local-model",
+            .api_base = "http://127.0.0.1:8004/v1",
+            .stream = false,
+            .status_line = true,
+            .compaction = .{
+                .mode = .mask_only,
+                .threshold_tokens = 1200,
+                .keep_recent_tokens = 100,
+                .mask_min_chars = 500,
+            },
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("start chat", null, 0);
+
+        var req_n: usize = 0;
+        var saw_compaction_req = false;
+        var saw_preserved_harness_note = false;
+        var finished = false;
+
+        for (0..50) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        defer gpa.free(raw);
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    if (req.is_compaction) saw_compaction_req = true;
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"c1","model":"local-model","choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c_chat_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"cat big\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":300,"completion_tokens":10}}
+                        , 200);
+                    } else if (req_n == 2) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"c2","model":"local-model","choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c_chat_2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo hot\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1120,"completion_tokens":10}}
+                        , 300);
+                    } else {
+                        if (std.mem.indexOf(u8, req.body_json, "[output evicted from context;") != null and
+                            std.mem.indexOf(u8, req.body_json, "/tmp/chat/c1.txt]\\n[harness] turn 1") != null)
+                        {
+                            saw_preserved_harness_note = true;
+                        }
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"c3","model":"local-model","choices":[{"message":{"role":"assistant","content":"chat masked ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"completion_tokens":10}}
+                        , 400);
+                    }
+                },
+                .tool_exec => |t| {
+                    if (std.mem.eql(u8, t.call_id, "c_chat_1")) {
+                        try sess.feedToolResult(t.call_id, big_out, 0, false, 0.2, "/tmp/chat/c1.txt", 250);
+                    } else {
+                        try sess.feedToolResult(t.call_id, hot_out, 0, false, 0.1, "/tmp/chat/c2.txt", 350);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    finished = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(finished);
+        try std.testing.expect(!saw_compaction_req);
+        try std.testing.expect(saw_preserved_harness_note);
+    }
+
+    // 3. Ephemeral session: Stage 1 masking never emits dangling output file paths
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .ephemeral = true,
+            .compaction = .{
+                .mode = .mask_only,
+                .threshold_tokens = 1200,
+                .keep_recent_tokens = 100,
+                .mask_min_chars = 500,
+            },
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("start eph", null, 0);
+
+        var req_n: usize = 0;
+        var saw_evicted_without_path = false;
+        var finished = false;
+
+        for (0..50) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        defer gpa.free(raw);
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"eph_old","name":"bash","arguments":"{\"command\":\"cat big\"}"}
+                            \\],"usage":{"input_tokens":300,"output_tokens":10}}
+                        , 200);
+                    } else if (req_n == 2) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"function_call","id":"fc2","call_id":"eph_hot","name":"bash","arguments":"{\"command\":\"echo hot\"}"}
+                            \\],"usage":{"input_tokens":1050,"output_tokens":10}}
+                        , 300);
+                    } else {
+                        try std.testing.expectEqual(@as(usize, 0), sess.tool_output_paths.count());
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "[output evicted from context;") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "/tmp/dangling.txt") == null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "full output:") == null);
+                        saw_evicted_without_path = true;
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r3","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"eph ok"}]}
+                            \\],"usage":{"input_tokens":450,"output_tokens":10}}
+                        , 400);
+                    }
+                },
+                .tool_exec => |t| {
+                    if (std.mem.eql(u8, t.call_id, "eph_old")) {
+                        try sess.feedToolResult(t.call_id, big_out, 0, false, 0.2, "/tmp/dangling.txt", 250);
+                    } else {
+                        try sess.feedToolResult(t.call_id, hot_out, 0, false, 0.1, "/tmp/dangling2.txt", 350);
+                    }
+                },
+                .done => {
+                    finished = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(finished);
+        try std.testing.expect(saw_evicted_without_path);
+    }
+}
+
+test "harness Stage-1 to Stage-2 pointer-backed compaction fallback and ephemeral pointer omission" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    const prose = try gpa.alloc(u8, 2000);
+    defer gpa.free(prose);
+    @memset(prose, 'p');
+    const old_tool = try gpa.alloc(u8, 1600);
+    defer gpa.free(old_tool);
+    @memset(old_tool, 't');
+    const asst_prose = try gpa.alloc(u8, 800);
+    defer gpa.free(asst_prose);
+    @memset(asst_prose, 'a');
+
+    // 1. Stage 1 masks old tool output but prose keeps context > 3/4 trigger -> Stage 2 adds pointer footer
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .log_dir = "/tmp/run/log",
+            .ephemeral = false,
+            .compaction = .{
+                .mode = .auto,
+                .threshold_tokens = 900,
+                .keep_recent_tokens = 10,
+                .mask_min_chars = 500,
+            },
+        }, 0);
+        defer sess.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var u_part: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &u_part, "type", "input_text");
+        try json_util.putString(aa, &u_part, "text", prose);
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = u_part }}));
+
+        const fc = try json_util.parseLeaky(aa, "{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"c_s2_old\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cat f\\\"}\"}");
+        try sess.transcript.appendClone(fc);
+        try sess.transcript.appendClone(try responses.toolResult(aa, "c_s2_old", old_tool));
+        try sess.registerToolOutputPath("c_s2_old", "/tmp/run/log/outputs/c_s2_old.txt");
+
+        var a_part: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &a_part, "type", "output_text");
+        try json_util.putString(aa, &a_part, "text", asst_prose);
+        var a_content = json_util.Array.init(aa);
+        try a_content.append(.{ .object = a_part });
+        var a_msg: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &a_msg, "type", "message");
+        try json_util.putString(aa, &a_msg, "role", "assistant");
+        try json_util.putValue(aa, &a_msg, "content", .{ .array = a_content });
+        try sess.transcript.appendClone(.{ .object = a_msg });
+
+        try sess.submit("next step", null, 0);
+
+        var disk: ?[]u8 = null;
+        defer if (disk) |d| gpa.free(d);
+        var saw_stage1_mask = false;
+        var saw_stage2_compact = false;
+        var saw_compaction_failed = false;
+        var saw_pointer_in_summary = false;
+        var finished = false;
+
+        for (0..40) |_| {
+            const act = try sess.step(100);
+            for (sess.pending_events.items) |ev| {
+                if (ev.kind == .compaction and std.mem.eql(u8, ev.text, "mask")) saw_stage1_mask = true;
+                if (ev.kind == .compaction and std.mem.eql(u8, ev.text, "threshold")) saw_stage2_compact = true;
+                if (ev.kind == .compaction_failed) saw_compaction_failed = true;
+            }
+            sess.clearEvents();
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptDisk(disk, 100),
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        if (disk) |old| gpa.free(old);
+                        disk = raw;
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    if (req.is_compaction) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"cs","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\nShort checkpoint"}]}
+                            \\],"usage":{"input_tokens":100,"output_tokens":15}}
+                        , 200);
+                    } else {
+                        if (std.mem.indexOf(u8, req.body_json, "<summary>") != null and
+                            std.mem.indexOf(u8, req.body_json, "/tmp/run/log/journal.jsonl") != null and
+                            std.mem.indexOf(u8, req.body_json, "/tmp/run/log/outputs/") != null)
+                        {
+                            saw_pointer_in_summary = true;
+                        }
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"pointer ok"}]}
+                            \\],"usage":{"input_tokens":200,"output_tokens":10}}
+                        , 300);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("pointer ok", d.summary);
+                    finished = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(finished);
+        try std.testing.expect(saw_stage1_mask);
+        try std.testing.expect(saw_stage2_compact);
+        try std.testing.expect(!saw_compaction_failed);
+        try std.testing.expect(saw_pointer_in_summary);
+    }
+
+    // 2. Ephemeral session omits journal/outputs pointer footer inside <summary>
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .log_dir = "/tmp/run/log",
+            .ephemeral = true,
+            .compaction = .{
+                .mode = .summarize,
+                .threshold_tokens = 600,
+                .keep_recent_tokens = 10,
+            },
+        }, 0);
+        defer sess.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var u_part: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &u_part, "type", "input_text");
+        try json_util.putString(aa, &u_part, "text", prose);
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = u_part }}));
+        const a1 = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"prior assistant reply with enough characters to exceed ten tokens\"}]}");
+        try sess.transcript.appendClone(a1);
+        try sess.submit("next", null, 0);
+
+        var saw_clean_summary = false;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        defer gpa.free(raw);
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    if (req.is_compaction) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"cs","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\nEphemeral summary"}]}
+                            \\],"usage":{"input_tokens":80,"output_tokens":10}}
+                        , 200);
+                    } else {
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "Ephemeral summary") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "[Immutable raw log:") == null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "/tmp/run/log") == null);
+                        saw_clean_summary = true;
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}
+                            \\],"usage":{"input_tokens":100,"output_tokens":5}}
+                        , 300);
+                    }
+                },
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_clean_summary);
+    }
+}
+
+test "harness queueAttachedImage with multiple parallel tool calls preserves adjacency and escapes paths" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    const Loader = struct {
+        fn load(_: *anyopaque, _: Allocator, path: []const u8) pmod.ImageLoadResult {
+            if (std.mem.eql(u8, path, "/tmp/blobs/a\"b\\c.png")) {
+                return .{ .ok = .{
+                    .media_type = "image/png",
+                    .base64_data = "QUJDRA==",
+                } };
+            }
+            return .{ .unavailable = "unexpected path" };
+        }
+    };
+    var dummy: u8 = 0;
+
+    var sess = try Session.init(gpa, .{
+        .provider = .openai_responses,
+        .model = "gpt-6-astra",
+        .stream = false,
+        .image_loader_ctx = @ptrCast(&dummy),
+        .image_loader_fn = Loader.load,
+    }, 0);
+    defer sess.deinit();
+    try sess.submit("inspect screenshot", null, 0);
+
+    var req_n: usize = 0;
+    var saw_materialized_image = false;
+    var finished = false;
+    for (0..40) |_| {
+        const act = try sess.step(100);
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+            .persist => {},
+            .http_request => |req| {
+                req_n += 1;
+                if (req_n == 1) {
+                    try sess.feedHttpResponse(200, null,
+                        \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                        \\ {"type":"function_call","id":"fc1","call_id":"c_par_1","name":"bash","arguments":"{\"command\":\"hz attach shot.png\"}"},
+                        \\ {"type":"function_call","id":"fc2","call_id":"c_par_2","name":"bash","arguments":"{\"command\":\"echo side\"}"}
+                        \\],"usage":{"input_tokens":50,"output_tokens":15}}
+                    , 200);
+                } else {
+                    try std.testing.expect(std.mem.indexOf(u8, req.body_json, "data:image/png;base64,QUJDRA==") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, req.body_json, "[attached image: dir/shot \\\"1\\\".png]") != null);
+                    saw_materialized_image = true;
+                    try sess.feedHttpResponse(200, null,
+                        \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                        \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"saw image"}]}
+                        \\],"usage":{"input_tokens":200,"output_tokens":10}}
+                    , 300);
+                }
+            },
+            .tool_exec => |t| {
+                if (std.mem.eql(u8, t.call_id, "c_par_1")) {
+                    try sess.queueAttachedImage("/tmp/blobs/a\"b\\c.png", "dir/shot \"1\".png");
+                    try sess.feedToolResult(t.call_id, "attached\n", 0, false, 0.1, null, 220);
+                } else {
+                    try sess.feedToolResult(t.call_id, "side\n", 0, false, 0.1, null, 240);
+                }
+            },
+            .done => |d| {
+                try std.testing.expectEqual(SessionStatus.done, d.status);
+                try std.testing.expectEqualStrings("saw image", d.summary);
+                finished = true;
+                break;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(finished);
+    try std.testing.expect(saw_materialized_image);
+
+    // Verify tool_call/tool_result adjacency: both function_call_output items precede the attached image user item
+    const open = try responses.openCalls(gpa, sess.transcript.items.items);
+    defer {
+        for (open) |c| gpa.free(c);
+        gpa.free(open);
+    }
+    try std.testing.expectEqual(@as(usize, 0), open.len);
+
+    var idx_fco1: ?usize = null;
+    var idx_fco2: ?usize = null;
+    var idx_img_user: ?usize = null;
+    for (sess.transcript.items.items, 0..) |it, i| {
+        const t = json_util.getString(it, "type") orelse "";
+        if (std.mem.eql(u8, t, "function_call_output")) {
+            const cid = json_util.getString(it, "call_id") orelse "";
+            if (std.mem.eql(u8, cid, "c_par_1")) idx_fco1 = i;
+            if (std.mem.eql(u8, cid, "c_par_2")) idx_fco2 = i;
+        } else if (std.mem.eql(u8, json_util.getString(it, "role") orelse "", "user")) {
+            if (json_util.getArray(it, "content")) |parts| {
+                for (parts) |p| {
+                    if (std.mem.eql(u8, json_util.getString(p, "type") orelse "", "image") and
+                        json_util.getBool(p, "immutable") == true)
+                    {
+                        idx_img_user = i;
+                    }
+                }
+            }
+        }
+    }
+    try std.testing.expect(idx_fco1 != null and idx_fco2 != null and idx_img_user != null);
+    try std.testing.expect(idx_fco1.? < idx_img_user.? and idx_fco2.? < idx_img_user.?);
+}
+
+test "harness feedToolResultWithCwd hygiene: binary guard, ANSI/CR cleaning, raw_output, cwd footer, and call_id journal" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    // 1. Default hygiene mode (raw_output = false)
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .bash_timeout_s = 30,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("run checks", null, 0);
+
+        var req_n: usize = 0;
+        for (0..40) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"c_bin","name":"bash","arguments":"{\"command\":\"cat img.png\"}"},
+                            \\ {"type":"function_call","id":"fc2","call_id":"c_ansi","name":"bash","arguments":"{\"command\":\"cd sub && build\"}"},
+                            \\ {"type":"function_call","id":"fc3","call_id":"c_to","name":"bash","arguments":"{\"command\":\"sleep 99\"}"}
+                            \\],"usage":{"input_tokens":50,"output_tokens":15}}
+                        , 150);
+                    } else {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}
+                            \\],"usage":{"input_tokens":100,"output_tokens":5}}
+                        , 300);
+                    }
+                },
+                .tool_exec => |t| {
+                    if (std.mem.eql(u8, t.call_id, "c_bin")) {
+                        const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+                        try sess.feedToolResultWithCwd(t.call_id, png, 0, false, 0.2, "/tmp/out/bin.dat", null, 200);
+                    } else if (std.mem.eql(u8, t.call_id, "c_ansi")) {
+                        const ansi = "\x1b[2K\r\x1b[33m50%\x1b[0m\x1b[2K\r\x1b[32m100% ok\x1b[0m\r\n";
+                        try sess.feedToolResultWithCwd(t.call_id, ansi, 0, false, 0.5, null, "/workspace/sub", 220);
+                    } else {
+                        try sess.feedToolResultWithCwd(t.call_id, "", 124, true, 30.0, null, "/workspace/sub", 240);
+                    }
+                },
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+
+        const tr_json = try sess.transcript.serialize(gpa);
+        defer gpa.free(tr_json);
+        try std.testing.expect(std.mem.indexOf(u8, tr_json, "[binary output: 16 bytes; full output: /tmp/out/bin.dat]\\n[exit 0, 0.2s]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tr_json, "100% ok\\n[exit 0, 0.5s, cwd=/workspace/sub]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tr_json, "[killed after 30s timeout, cwd=/workspace/sub]") != null);
+
+        var saw_call_ids: usize = 0;
+        for (sess.pending_journal.items) |line| {
+            if (std.mem.indexOf(u8, line, "\"kind\":\"tool_result\"") != null) {
+                if (std.mem.indexOf(u8, line, "\"call_id\":\"c_bin\"") != null or
+                    std.mem.indexOf(u8, line, "\"call_id\":\"c_ansi\"") != null or
+                    std.mem.indexOf(u8, line, "\"call_id\":\"c_to\"") != null)
+                {
+                    saw_call_ids += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 3), saw_call_ids);
+    }
+
+    // 2. raw_output = true preserves ANSI codes
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .raw_output = true,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("raw check", null, 0);
+
+        var req_n: usize = 0;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"c_raw","name":"bash","arguments":"{\"command\":\"color\"}"}
+                            \\],"usage":{"input_tokens":50,"output_tokens":10}}
+                        , 150);
+                    } else {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"raw ok"}]}
+                            \\],"usage":{"input_tokens":80,"output_tokens":5}}
+                        , 300);
+                    }
+                },
+                .tool_exec => |t| {
+                    try sess.feedToolResult(t.call_id, "\x1b[31mred\x1b[0m\n", 0, false, 0.1, null, 200);
+                },
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+        var found_raw = false;
+        for (sess.transcript.items.items) |it| {
+            if (std.mem.eql(u8, json_util.getString(it, "type") orelse "", "function_call_output") and
+                std.mem.eql(u8, json_util.getString(it, "call_id") orelse "", "c_raw"))
+            {
+                const out = json_util.getString(it, "output").?;
+                try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[31mred\x1b[0m") != null);
+                found_raw = true;
+            }
+        }
+        try std.testing.expect(found_raw);
+    }
+}
+
+test "harness status line opts, ephemeral prompt, Turn 0 context stripping, and UTF-8 safe truncation" {
+    if (comptime !(build_options.enable_responses and build_options.enable_anthropic)) return;
+    const gpa = std.testing.allocator;
+
+    // 1. Budget-aware status line with explicit max_turns, max_cost_usd, and per-turn (% cached)
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .max_turns = 1000,
+            .max_turns_explicit = true,
+            .max_cost_usd = 2.50,
+            .bash_timeout_s = 300,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("check budget", null, 0);
+
+        var req_n: usize = 0;
+        var saw_budget_status = false;
+        var saw_timeout_spec = false;
+        for (0..30) |_| {
+            const act = try sess.step(60_000);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(60_000),
+                .persist => {},
+                .http_request => |req| {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        if (std.mem.indexOf(u8, req.body_json, "(default 300s)") != null) {
+                            saw_timeout_spec = true;
+                        }
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"c1","name":"bash","arguments":"{\"command\":\"true\"}"}
+                            \\],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":800},"output_tokens":50}}
+                        , 60_000);
+                    } else {
+                        if (std.mem.indexOf(u8, req.body_json, "[harness] turn 1/1000 | context 1,000 / 272,000 (80% cached)") != null and
+                            std.mem.indexOf(u8, req.body_json, "/$2.50") != null)
+                        {
+                            saw_budget_status = true;
+                        }
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}
+                            \\],"usage":{"input_tokens":1100,"output_tokens":10}}
+                        , 90_000);
+                    }
+                },
+                .tool_exec => |t| try sess.feedToolResult(t.call_id, "", 0, false, 0.1, null, 60_000),
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_timeout_spec);
+        try std.testing.expect(saw_budget_status);
+    }
+
+    // 2. Null cached_tokens telemetry & unknown model omit (% cached) and cost
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "local-unknown-model",
+            .stream = false,
+            .max_cost_usd = 5.0,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("hi", null, 0);
+
+        var req_n: usize = 0;
+        var checked = false;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => |req| {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r1","status":"completed","model":"local-unknown-model","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"c1","name":"bash","arguments":"{\"command\":\"true\"}"}
+                            \\],"usage":{"input_tokens":500,"output_tokens":10}}
+                        , 150);
+                    } else {
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "[harness] turn 1 | context 500 | total in 500 out 10 | 0.0 min") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "cached)") == null);
+                        checked = true;
+                        try sess.feedHttpResponse(200, null,
+                            \\{"id":"r2","status":"completed","model":"local-unknown-model","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}
+                            \\],"usage":{"input_tokens":600,"output_tokens":5}}
+                        , 200);
+                    }
+                },
+                .tool_exec => |t| try sess.feedToolResult(t.call_id, "", 0, false, 0.1, null, 160),
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(checked);
+    }
+
+    // 3. Ephemeral prompt omits transcript.json editing paragraph (on init and after switchApi)
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .ephemeral = true,
+            .transcript_path = "/tmp/unused/transcript.json",
+        }, 0);
+        defer sess.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "transcript") == null);
+        try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "hz attach <path>") != null);
+
+        try sess.switchApi("claude-opus-5-5", .anthropic, 100);
+        try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "transcript") == null);
+        try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "hz attach <path>") != null);
+    }
+
+    // 4. Turn 0 <context> stripped from journal.jsonl `user` entry while preserved verbatim in transcript.json
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+
+        const turn0 =
+            "<context>\n<environment>\ncwd: /repo\n</environment>\n" ++
+            "<project_instructions path=\"AGENTS.md\">\nExample:\n</context>\nnested\n</project_instructions>\n" ++
+            "</context>\n\nfix the build";
+        try sess.submit(turn0, null, 0);
+        const act = try sess.step(10);
+        try std.testing.expect(act == .check_transcript_edit);
+        try sess.feedTranscriptUnchanged(10);
+
+        // Journal user entry has only the user prompt, not <context>
+        var saw_clean_user_journal = false;
+        for (sess.pending_journal.items) |line| {
+            if (std.mem.indexOf(u8, line, "\"kind\":\"user\"") != null) {
+                try std.testing.expect(std.mem.indexOf(u8, line, "\"text\":\"fix the build\"") != null);
+                try std.testing.expect(std.mem.indexOf(u8, line, "<context>") == null);
+                saw_clean_user_journal = true;
+            }
+        }
+        try std.testing.expect(saw_clean_user_journal);
+
+        // Transcript preserves the full <context> block verbatim
+        const tr_json = try sess.transcript.serialize(gpa);
+        defer gpa.free(tr_json);
+        try std.testing.expect(std.mem.indexOf(u8, tr_json, "<context>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tr_json, "fix the build") != null);
+
+        // 5. UTF-8 safe truncation on finishWith and fallbackHttp (4-byte emoji straddling 2000-byte cap)
+        var utf8_msg: std.ArrayList(u8) = .empty;
+        defer utf8_msg.deinit(gpa);
+        try utf8_msg.appendNTimes(gpa, 'a', 1999);
+        try utf8_msg.appendSlice(gpa, "🔥");
+        try utf8_msg.appendSlice(gpa, "tail");
+
+        try sess.fallbackHttp(utf8_msg.items);
+        try std.testing.expect(sess.pending_events.items.len > 0);
+        const fb_ev = sess.pending_events.items[sess.pending_events.items.len - 1];
+        try std.testing.expectEqual(@as(usize, 1999), fb_ev.text.len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(fb_ev.text));
+
+        try sess.stopWith(.done, utf8_msg.items, 20);
+        const fin_line = sess.pending_journal.items[sess.pending_journal.items.len - 1];
+        try std.testing.expect(std.unicode.utf8ValidateSlice(fin_line));
+        var parsed = try json_util.parse(gpa, std.mem.trim(u8, fin_line, " \t\r\n"));
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 1999), json_util.getString(parsed.value, "summary").?.len);
+    }
+}
+
+test "harness audit fixes: providerAddNote PrefixStamp, Stage-1 edited_pending & overflow chars_saved, stripLeadingContextBlock user prompt, meta last_cached_tokens" {
+    if (comptime !(build_options.enable_responses and build_options.enable_chat)) return;
+    const gpa = std.testing.allocator;
+
+    // 1. Finding #7: providerAddNote preserves append_only_count & PrefixStamp on append, invalidates last item on fold
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var p1: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &p1, "type", "input_text");
+        try json_util.putString(aa, &p1, "text", "hello");
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
+        const stamp1 = sess.transcript.stampPrefix();
+        const gen_before = sess.transcript.generation;
+
+        try sess.providerAddNote("[harness] turn 1");
+        try std.testing.expectEqual(@as(usize, 2), sess.transcript.items.items.len);
+        try std.testing.expectEqual(@as(usize, 2), sess.transcript.append_only_count);
+        try std.testing.expect(sess.transcript.generation != gen_before);
+        try std.testing.expect(sess.transcript.isPrefixUnchanged(stamp1));
+
+        // Subsequent append + stampPrefix keeps the exact same prefix_generation!
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
+        const stamp2 = sess.transcript.stampPrefix();
+        try std.testing.expectEqual(stamp1.prefix_generation, stamp2.prefix_generation);
+        try std.testing.expect(sess.transcript.isPrefixUnchanged(stamp1));
+        try std.testing.expect(sess.transcript.isPrefixUnchanged(stamp2));
+    }
+    {
+        // Chat fold onto trailing `role: "tool"` calls invalidateItem(prev_len - 1)
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_chat,
+            .model = "local-model",
+            .api_base = "http://127.0.0.1:8004/v1",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var p1: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &p1, "type", "input_text");
+        try json_util.putString(aa, &p1, "text", "hello");
+        try sess.transcript.appendClone(try chat.user(aa, &.{.{ .object = p1 }}));
+        const prefix_before_tool = sess.transcript.stampPrefix();
+
+        try sess.transcript.appendClone(try chat.toolResult(aa, "c1", "ok"));
+        const stamp_with_tool = sess.transcript.stampPrefix();
+        // Populate raw/char/wire caches for both items
+        const raw0 = try sess.transcript.serialize(gpa);
+        gpa.free(raw0);
+        _ = try sess.transcript.estimateItemsCached(0);
+        try sess.transcript.wire_cache.prepare(.chat_no_reasoning, 2);
+        _ = sess.transcript.wire_cache.put(0, try gpa.dupe(u8, "{}"));
+        _ = sess.transcript.wire_cache.put(1, try gpa.dupe(u8, "{}"));
+
+        try sess.providerAddNote("[harness] turn 1");
+        try std.testing.expectEqual(@as(usize, 2), sess.transcript.items.items.len);
+        // Item 0 stays cached and prefix_before_tool stays valid; item 1 was invalidated
+        try std.testing.expect(sess.transcript.isPrefixUnchanged(prefix_before_tool));
+        try std.testing.expect(!sess.transcript.isPrefixUnchanged(stamp_with_tool));
+        try std.testing.expect(sess.transcript.wire_cache.entries.items[0] != null);
+        try std.testing.expect(sess.transcript.wire_cache.entries.items[1] == null);
+    }
+
+    // 2. Findings #8 & #9: Stage-1 masking does NOT set edited_pending, and overflow retries once whenever chars_saved > 0
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .compaction = .{
+                .mode = .auto,
+                .threshold_tokens = 100_000,
+                .keep_recent_tokens = 10,
+                .mask_min_chars = 500,
+            },
+        }, 0);
+        defer sess.deinit();
+
+        const big = try gpa.alloc(u8, 2000);
+        defer gpa.free(big);
+        @memset(big, 'x');
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var p1: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &p1, "type", "input_text");
+        try json_util.putString(aa, &p1, "text", "initial");
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = p1 }}));
+        const fc = try json_util.parseLeaky(aa, "{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"c_ov\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cat big\\\"}\"}");
+        try sess.transcript.appendClone(fc);
+        try sess.transcript.appendClone(try responses.toolResult(aa, "c_ov", big));
+        try sess.registerToolOutputPath("c_ov", "/tmp/ov/c_ov.txt");
+        const asst_mid = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"analyzed prior command output and preparing the next diagnostic step now\"}]}");
+        try sess.transcript.appendClone(asst_mid);
+        try sess.submit("continue", null, 0);
+
+        var req_n: usize = 0;
+        var saw_compaction_req = false;
+        var saw_masked_retry = false;
+        var finished = false;
+        for (0..30) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => |p| {
+                    if (p.save_transcript) {
+                        const raw = try sess.transcript.serialize(gpa);
+                        defer gpa.free(raw);
+                        try sess.transcript.markSaved(raw, p.save_last_good);
+                    }
+                },
+                .http_request => |req| {
+                    if (req.is_compaction) saw_compaction_req = true;
+                    req_n += 1;
+                    if (req_n == 1) {
+                        // Anchor checkpoint to a low token count (50) so `tokens_after_est > before`!
+                        var cp = try sess.buildUsageCheckpoint();
+                        cp.tokens = 50;
+                        sess.compaction_checkpoint = cp;
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Prompt is too long\"}}", 200);
+                        // Finding #8: Stage-1 masking MUST NOT set edited_pending!
+                        try std.testing.expect(!sess.transcript.edited_pending);
+                    } else {
+                        try std.testing.expect(!req.is_compaction);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "[output evicted from context;") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "/tmp/ov/c_ov.txt") != null);
+                        saw_masked_retry = true;
+                        try sess.feedHttpResponse(200, null, "{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"stage1 overflow ok\"}]}],\"usage\":{\"input_tokens\":200,\"output_tokens\":8}}", 300);
+                    }
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("stage1 overflow ok", d.summary);
+                    finished = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(finished);
+        try std.testing.expect(!saw_compaction_req);
+        try std.testing.expect(saw_masked_retry);
+    }
+
+    // 3. Finding #16: stripLeadingContextBlock preserves user prompts containing `\n</context>\n\nmore text`
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+
+        const user_prompt = "fix parser for\n</context>\n\nmore text";
+        const turn0 =
+            "<context>\n<environment>\ncwd: /repo\n</environment>\n" ++
+            "<project_instructions path=\"AGENTS.md\">\nExample:\n</context>\nnested\n</project_instructions>\n" ++
+            "</context>\n\n" ++ user_prompt;
+        try sess.submit(turn0, null, 0);
+        const act = try sess.step(10);
+        try std.testing.expect(act == .check_transcript_edit);
+        try sess.feedTranscriptUnchanged(10);
+
+        var matched = false;
+        for (sess.pending_journal.items) |line| {
+            var parsed = try json_util.parse(gpa, std.mem.trim(u8, line, " \t\r\n"));
+            defer parsed.deinit();
+            if (std.mem.eql(u8, json_util.getString(parsed.value, "kind") orelse "", "user")) {
+                try std.testing.expectEqualStrings(user_prompt, json_util.getString(parsed.value, "text").?);
+                matched = true;
+            }
+        }
+        try std.testing.expect(matched);
+    }
+
+    // 4. Finding #18: serializeMetaJson writes last_cached_tokens when non-null (including 0) and omits when null
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+        }, 0);
+        defer sess.deinit();
+
+        // null -> omitted
+        sess.meta.last_cached_tokens = null;
+        const m_null = try sess.serializeMetaJson(gpa, 100);
+        defer gpa.free(m_null);
+        try std.testing.expect(std.mem.indexOf(u8, m_null, "last_cached_tokens") == null);
+
+        // 0 -> written as 0
+        sess.meta.last_cached_tokens = 0;
+        const m_zero = try sess.serializeMetaJson(gpa, 100);
+        defer gpa.free(m_zero);
+        var p_zero = try json_util.parse(gpa, m_zero);
+        defer p_zero.deinit();
+        try std.testing.expectEqual(@as(?i64, 0), json_util.getInt(p_zero.value, "last_cached_tokens"));
+
+        // 420 -> written as 420
+        sess.meta.last_cached_tokens = 420;
+        const m_hit = try sess.serializeMetaJson(gpa, 100);
+        defer gpa.free(m_hit);
+        var p_hit = try json_util.parse(gpa, m_hit);
+        defer p_hit.deinit();
+        try std.testing.expectEqual(@as(?i64, 420), json_util.getInt(p_hit.value, "last_cached_tokens"));
+    }
+}
+
+test "harness Retry-After 1e30 clamps safely without float-to-int panic on Tier 1 (500) and Tier 2 (429)" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    // 1. Tier 1 (HTTP 500) with Retry-After: 1e30 clamps to MAX_RETRY_AFTER_MS
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .retry_delay_base_ms = 1,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("hi", null, 0);
+
+        var saw_sleep = false;
+        for (0..15) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => {
+                    try sess.feedHttpResponse(500, "1e30", "{\"error\":{\"message\":\"overloaded\"}}", 150);
+                },
+                .sleep => |sl| {
+                    try std.testing.expectEqual(RetryLayer.request, sl.layer);
+                    try std.testing.expectEqual(MAX_RETRY_AFTER_MS, sl.wait_ms);
+                    saw_sleep = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_sleep);
+    }
+
+    // 2. Tier 2 (HTTP 429) with Retry-After: 1e30 clamps to MAX_RETRY_AFTER_MS
+    {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .retry_delay_base_ms = 1,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("hi", null, 0);
+
+        var saw_sleep = false;
+        for (0..15) |_| {
+            const act = try sess.step(100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+                .persist => {},
+                .http_request => {
+                    try sess.feedHttpResponse(429, "1e30", "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}", 150);
+                },
+                .sleep => |sl| {
+                    try std.testing.expectEqual(RetryLayer.stream, sl.layer);
+                    try std.testing.expectEqual(MAX_RETRY_AFTER_MS, sl.wait_ms);
+                    saw_sleep = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_sleep);
+    }
+}
+
+test "harness feedWsTextFrame routes malformed JSON through handleStreamParseError retry instead of fatal error" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    var sess = try Session.init(gpa, .{
+        .provider = .openai_responses,
+        .model = "gpt-6-astra",
+        .api_base = "http://127.0.0.1:9999/v1",
+        .stream = true,
+        .ws_mode = .on,
+        .retry_delay_base_ms = 1,
+    }, 0);
+    defer sess.deinit();
+    try sess.submit("ws bad json test", null, 0);
+
+    var req_n: usize = 0;
+    var saw_retry_sleep = false;
+    var finished = false;
+    for (0..30) |_| {
+        const act = try sess.step(100);
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptUnchanged(100),
+            .persist => {},
+            .sleep => |sl| {
+                try std.testing.expectEqual(RetryLayer.stream, sl.layer);
+                try std.testing.expectEqualStrings("the response could not be read", sl.reason);
+                saw_retry_sleep = true;
+                sess.feedSleepDone();
+            },
+            .http_request => |req| {
+                try std.testing.expect(req.use_ws);
+                req_n += 1;
+                if (req_n == 1) {
+                    const out_frames = try sess.feedWsTextFrame("{bad", 150);
+                    try std.testing.expect(out_frames == null);
+                } else {
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\",\"status\":\"in_progress\"}}", 200);
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ws recovered\"}]}}", 210);
+                    _ = try sess.feedWsTextFrame("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}}", 220);
+                }
+            },
+            .done => |d| {
+                try std.testing.expectEqual(SessionStatus.done, d.status);
+                try std.testing.expectEqualStrings("ws recovered", d.summary);
+                finished = true;
+                break;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(saw_retry_sleep);
+    try std.testing.expectEqual(@as(usize, 2), req_n);
+    try std.testing.expect(finished);
+}
+
+test "harness caches tools_spec, request_sha, and prompt_tools_tokens per turn and invalidates on key changes" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    var sess = try Session.init(gpa, .{
+        .provider = .openai_responses,
+        .model = "gpt-6.2-sol",
+        .stream = false,
+        .bash_timeout_s = 120,
+        .compaction = .{ .mode = .auto, .threshold_tokens = 200_000 },
+    }, 0);
+    defer sess.deinit();
+
+    // First checkpoint populates cache once; repeat call hits without rebuilding.
+    const cp1 = try sess.buildUsageCheckpoint();
+    try std.testing.expectEqual(@as(u64, 1), sess.tools_stats_rebuilds);
+    const cp1_again = try sess.buildUsageCheckpoint();
+    try std.testing.expectEqual(@as(u64, 1), sess.tools_stats_rebuilds);
+    try std.testing.expectEqualStrings(&cp1.request_sha, &cp1_again.request_sha);
+
+    // Stepping into http_request runs maybeCompactOrMask, buildUsageCheckpoint, and buildAndStartModelRequest
+    // — all must hit the existing cache without rebuilding!
+    try sess.submit("hello cache", null, 100);
+    var saw_http = false;
+    for (0..12) |_| {
+        const act = try sess.step(200);
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptUnchanged(200),
+            .persist => {},
+            .http_request => |req| {
+                saw_http = true;
+                try std.testing.expect(std.mem.indexOf(u8, req.body_json, "\"name\":\"bash\"") != null);
+                try std.testing.expectEqual(@as(u64, 1), sess.tools_stats_rebuilds);
+                break;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(saw_http);
+
+    // Changing model invalidates cache and changes request_sha.
+    try sess.applyTurnOverrides("gpt-5.4", null, null, null);
+    const cp_model = try sess.buildUsageCheckpoint();
+    try std.testing.expectEqual(@as(u64, 2), sess.tools_stats_rebuilds);
+    try std.testing.expect(!std.mem.eql(u8, &cp1.request_sha, &cp_model.request_sha));
+    _ = try sess.buildUsageCheckpoint();
+    try std.testing.expectEqual(@as(u64, 2), sess.tools_stats_rebuilds);
+
+    // Changing bash_timeout_s invalidates cache and changes request_sha.
+    sess.cfg.bash_timeout_s = 300;
+    const cp_timeout = try sess.buildUsageCheckpoint();
+    try std.testing.expectEqual(@as(u64, 3), sess.tools_stats_rebuilds);
+    try std.testing.expect(!std.mem.eql(u8, &cp_model.request_sha, &cp_timeout.request_sha));
+
+    // Changing provider invalidates cache and changes request_sha.
+    if (comptime build_options.enable_chat) {
+        sess.cfg.provider = .openai_chat;
+        const cp_prov = try sess.buildUsageCheckpoint();
+        try std.testing.expectEqual(@as(u64, 4), sess.tools_stats_rebuilds);
+        try std.testing.expect(!std.mem.eql(u8, &cp_timeout.request_sha, &cp_prov.request_sha));
+    } else if (comptime build_options.enable_anthropic) {
+        sess.cfg.provider = .anthropic;
+        const cp_prov = try sess.buildUsageCheckpoint();
+        try std.testing.expectEqual(@as(u64, 4), sess.tools_stats_rebuilds);
+        try std.testing.expect(!std.mem.eql(u8, &cp_timeout.request_sha, &cp_prov.request_sha));
+    }
+
+    // Calling rerenderPrompt() invalidates cache automatically even if prompt content stays identical.
+    const rebuilds_before_rerender = sess.tools_stats_rebuilds;
+    try sess.rerenderPrompt();
+    try std.testing.expect(sess.tools_stats_cache == null);
+    _ = try sess.buildUsageCheckpoint();
+    try std.testing.expectEqual(rebuilds_before_rerender + 1, sess.tools_stats_rebuilds);
+}

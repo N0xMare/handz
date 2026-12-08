@@ -1,9 +1,9 @@
 const std = @import("std");
+const core = @import("core");
 
 pub const process = @import("exec/process.zig");
 pub const persistent = @import("exec/persistent.zig");
 pub const nofork = @import("exec/nofork.zig");
-pub const ansi = @import("exec/ansi.zig");
 pub const hooks = @import("exec/hooks.zig");
 
 // Process execution & 3-tier router re-exports
@@ -15,7 +15,8 @@ pub const BashResult = process.BashResult;
 pub const runBash = process.runBash;
 pub const readOutputCapped = process.readOutputCapped;
 pub const resolveBashExecutable = process.resolveBashExecutable;
-pub const clearPathCache = process.clearPathCache;
+pub const resolveCommandInPath = process.resolveCommandInPath;
+pub const terminateProcessGroupGraceful = process.terminateProcessGroupGraceful;
 
 // Persistent warm Bash co-process re-exports
 pub const PersistentShell = persistent.PersistentShell;
@@ -25,9 +26,9 @@ pub const NoForkOptions = nofork.NoForkOptions;
 pub const NoForkResult = nofork.NoForkResult;
 pub const tryRunNoFork = nofork.tryRunNoFork;
 
-// ANSI escape stripper re-exports
-pub const stripAnsi = ansi.stripAnsi;
-pub const hasAnsi = ansi.hasAnsi;
+// ANSI escape stripper re-exports (single source of truth in core.output)
+pub const stripAnsi = core.output.stripAnsi;
+pub const hasAnsi = core.output.hasAnsi;
 
 // Dual-transport lifecycle hooks re-exports
 pub const HOOK_MAX_STREAM_BYTES = hooks.HOOK_MAX_STREAM_BYTES;
@@ -47,7 +48,6 @@ pub const HookDecision = hooks.HookDecision;
 pub const HookConfig = hooks.HookConfig;
 pub const HookTransport = hooks.HookTransport;
 pub const expandEnvVars = hooks.expandEnvVars;
-pub const runHookEvent = hooks.runHookEvent;
 pub const runHookEventStructured = hooks.runHookEventStructured;
 
 test "3-tier microbenchmark: Tier-1 NOFORK vs Tier-3 PersistentShell vs cold bash" {
@@ -95,7 +95,7 @@ test "3-tier microbenchmark: Tier-1 NOFORK vs Tier-3 PersistentShell vs cold bas
     // 2. Tier-2 Direct `posix_spawn` bypass (`uname -s` in `.fast` mode)
     const t2_out = try std.fmt.allocPrint(gpa, "{s}/t2.txt", .{tmp_root});
     defer gpa.free(t2_out);
-    // Prime PATH cache once
+    // Warm up once
     {
         var warm2 = try runBash(gpa, io, .{
             .command = "uname -s",
@@ -174,6 +174,5 @@ test {
     _ = process;
     _ = persistent;
     _ = nofork;
-    _ = ansi;
     _ = hooks;
 }

@@ -37,10 +37,9 @@ PROMPT_REF = (
     "Tool: bash.\n"
     "\n"
     "Your editable context is stored in {transcript_path}. The framework writes it after every turn. You can edit "
-    "it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good "
-    "context management should reduce overhead and remove irrelevant information from the context so you can stay "
-    "more focused and do better work. To view an image, add it as {image_part} to {transcript_path}; you will see "
-    "it on the next turn.\n"
+    "it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. "
+    "Unchanged prefixes are cached across turns; editing an earlier item invalidates the cache from that point "
+    "forward. To view an image, run `hz attach <path>` via bash; you will see it on the next turn.\n"
     "\n"
     "After each turn the framework appends one line with the turn number, the current context size, tokens and cost "
     "so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say "
@@ -145,11 +144,9 @@ def call(name: str, k: int, **args: Any) -> dict[str, Any]:
     }
 
 
-def bash(k: int, command: str, description: str | None = None, **extra: Any) -> dict[str, Any]:
+def bash(k: int, command: str, **extra: Any) -> dict[str, Any]:
     """Build an OpenAI Responses `bash` function_call output item."""
     args: dict[str, Any] = {"command": command}
-    if description is not None:
-        args["description"] = description
     args.update(extra)
     return call("bash", k, **args)
 
@@ -181,6 +178,61 @@ def tool_use(name: str, n: int, **inp: Any) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Wire-request image extraction helpers
+# ---------------------------------------------------------------------------
+
+
+def extract_responses_images(req: dict[str, Any]) -> list[str]:
+    """Collect all `input_image` URLs sent in a Responses API request `input` list."""
+    urls: list[str] = []
+    for item in req.get("input", []):
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "input_image":
+                    url = part.get("image_url")
+                    if isinstance(url, str):
+                        urls.append(url)
+    return urls
+
+
+def extract_anthropic_images(req: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect all `image` content block `source` dicts sent in an Anthropic Messages request."""
+    sources: list[dict[str, Any]] = []
+    for msg in req.get("messages", []):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "image":
+                    src = block.get("source")
+                    if isinstance(src, dict):
+                        sources.append(src)
+    return sources
+
+
+def extract_chat_images(req: dict[str, Any]) -> list[str]:
+    """Collect all `image_url` URLs sent in an OpenAI Chat Completions request `messages` list."""
+    urls: list[str] = []
+    for msg in req.get("messages", []):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    iu = part.get("image_url")
+                    if isinstance(iu, dict) and isinstance(iu.get("url"), str):
+                        urls.append(iu["url"])
+                    elif isinstance(iu, str):
+                        urls.append(iu)
+    return urls
+
+
+# ---------------------------------------------------------------------------
 # OpenAI Responses HTTP SSE / JSON mock server
 # ---------------------------------------------------------------------------
 
@@ -188,12 +240,18 @@ def tool_use(name: str, n: int, **inp: Any) -> dict[str, Any]:
 class FakeResponses:
     """Scripted OpenAI Responses API server.
 
-    Each script entry is a list of output items (or a callable `(body) -> items`).
+    Each script entry is one of:
+      - list of output items
+      - dict `{"output": [...], "usage": {...}, "include_reasoning": bool}`
+      - `("error", status, payload[, headers])`
+      - `("sse_events", events)` (raw Responses SSE event dicts streamed directly)
+      - callable `(body) -> entry`
     Streams SSE when `body.get("stream")` is truthy, otherwise returns JSON.
     """
 
-    def __init__(self, script: list[Any]) -> None:
+    def __init__(self, script: list[Any], usage: dict[str, Any] | None = None) -> None:
         self.script = list(script)
+        self.default_usage = usage
         self.requests: list[dict[str, Any]] = []
         self.paths: list[str] = []
         self.headers: list[dict[str, str]] = []
@@ -213,34 +271,64 @@ class FakeResponses:
                     srv.paths.append(self.path)
                     srv.headers.append(dict(self.headers))
                 if k >= len(srv.script):
-                    output = [say("script exhausted")]
+                    entry: Any = [say("script exhausted")]
                 else:
                     entry = srv.script[k]
-                    output = entry(body) if callable(entry) else entry
-                full_output = [
-                    {
-                        "type": "reasoning",
-                        "id": f"rs{k}",
-                        "summary": [],
-                        "encrypted_content": f"enc{k}",
+                    if callable(entry):
+                        entry = entry(body)
+                try:
+                    if isinstance(entry, tuple) and entry and entry[0] == "error":
+                        hdrs = entry[3] if len(entry) > 3 else None
+                        send_json(self, entry[1], entry[2], headers=hdrs)
+                        return
+                    if isinstance(entry, tuple) and entry and entry[0] == "sse_events":
+                        send_sse(self, entry[1])
+                        return
+                    include_reasoning = True
+                    usage_override: dict[str, Any] | None = None
+                    if isinstance(entry, dict):
+                        output = list(entry.get("output", []))
+                        usage_override = entry.get("usage")
+                        include_reasoning = bool(entry.get("include_reasoning", True))
+                    else:
+                        output = list(entry)
+                    prefix = (
+                        [
+                            {
+                                "type": "reasoning",
+                                "id": f"rs{k}",
+                                "summary": [],
+                                "encrypted_content": f"enc{k}",
+                            }
+                        ]
+                        if include_reasoning
+                        else []
+                    )
+                    full_output = prefix + output
+                    if usage_override is not None:
+                        u = dict(usage_override)
+                    elif srv.default_usage is not None:
+                        u = dict(srv.default_usage)
+                    else:
+                        u = {
+                            "input_tokens": 1000 + k,
+                            "input_tokens_details": {"cached_tokens": 900},
+                            "output_tokens": 50,
+                            "output_tokens_details": {"reasoning_tokens": 20},
+                        }
+                    resp = {
+                        "id": f"resp{k}",
+                        "status": "completed",
+                        "model": "fake",
+                        "output": full_output,
+                        "usage": u,
                     }
-                ] + list(output)
-                resp = {
-                    "id": f"resp{k}",
-                    "status": "completed",
-                    "model": "fake",
-                    "output": full_output,
-                    "usage": {
-                        "input_tokens": 1000 + k,
-                        "input_tokens_details": {"cached_tokens": 900},
-                        "output_tokens": 50,
-                        "output_tokens_details": {"reasoning_tokens": 20},
-                    },
-                }
-                if body.get("stream"):
-                    send_sse(self, stream_events(resp))
-                else:
-                    send_json(self, 200, resp)
+                    if body.get("stream"):
+                        send_sse(self, stream_events(resp))
+                    else:
+                        send_json(self, 200, resp)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         self.httpd = _QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -307,8 +395,9 @@ class FakeAnthropic(_PostMockServer):
 
     Each script entry is one of:
       - list of content blocks
+      - dict `{"blocks": [...], "stop_reason": ..., "stop_details": ..., "usage": {...}, "output_tokens": int}`
       - `(blocks, stop_reason[, stop_details])`
-      - `("error", status, payload)`
+      - `("error", status, payload[, headers])`
       - `("cut", blocks)` (clean early stream cutoff with no signatures or message_stop)
       - callable `(body) -> entry`
     """
@@ -326,7 +415,8 @@ class FakeAnthropic(_PostMockServer):
             if callable(entry):
                 entry = entry(body)
             if isinstance(entry, tuple) and entry and entry[0] == "error":
-                send_json(handler, entry[1], entry[2])
+                hdrs = entry[3] if len(entry) > 3 else None
+                send_json(handler, entry[1], entry[2], headers=hdrs)
                 return
             if isinstance(entry, tuple) and entry and entry[0] == "cut":
                 partial = [
@@ -337,12 +427,30 @@ class FakeAnthropic(_PostMockServer):
                 ]
                 _send_named_sse(handler, partial)
                 return
-            if isinstance(entry, tuple):
+            entry_usage: dict[str, int] | None = None
+            output_tokens = 40
+            if isinstance(entry, dict):
+                blocks = list(entry.get("blocks", []))
+                stop = entry.get("stop_reason")
+                details = entry.get("stop_details")
+                entry_usage = entry.get("usage")
+                output_tokens = int(entry.get("output_tokens", 40))
+            elif isinstance(entry, tuple):
                 blocks, stop, details = (tuple(entry) + (None,))[:3]
             else:
                 blocks, stop, details = entry, None, None
             stop = stop or ("tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn")
-            _send_named_sse(handler, self.events(blocks, stop, body.get("model"), details))
+            _send_named_sse(
+                handler,
+                self.events(
+                    blocks,
+                    stop,
+                    body.get("model"),
+                    details,
+                    usage_override=entry_usage,
+                    output_tokens=output_tokens,
+                ),
+            )
 
         super().__init__(respond)
 
@@ -352,7 +460,10 @@ class FakeAnthropic(_PostMockServer):
         stop: str,
         model: str | None,
         details: dict[str, Any] | None = None,
+        usage_override: dict[str, int] | None = None,
+        output_tokens: int = 40,
     ):
+        u = dict(usage_override) if usage_override is not None else dict(self.usage)
         yield (
             "message_start",
             {
@@ -365,7 +476,7 @@ class FakeAnthropic(_PostMockServer):
                     "content": [],
                     "stop_reason": None,
                     "stop_sequence": None,
-                    "usage": {**self.usage, "output_tokens": 1},
+                    "usage": {**u, "output_tokens": 1},
                 },
             },
         )
@@ -444,7 +555,7 @@ class FakeAnthropic(_PostMockServer):
             delta["stop_details"] = details
         yield (
             "message_delta",
-            {"type": "message_delta", "delta": delta, "usage": {"output_tokens": 40}},
+            {"type": "message_delta", "delta": delta, "usage": {"output_tokens": output_tokens}},
         )
         yield ("message_stop", {"type": "message_stop"})
 
@@ -473,17 +584,24 @@ class FakeChat(_PostMockServer):
             if callable(entry):
                 entry = entry(body)
             if isinstance(entry, tuple) and entry and entry[0] == "error":
-                send_json(handler, entry[1], entry[2])
+                hdrs = entry[3] if len(entry) > 3 else None
+                send_json(handler, entry[1], entry[2], headers=hdrs)
                 return
+            entry_dict = entry[1] if (isinstance(entry, tuple) and entry and entry[0] == "json") else entry
+            entry_usage = entry_dict.get("usage") if isinstance(entry_dict, dict) else None
             u = (
-                dict(usage)
-                if usage is not None
-                else {
-                    "prompt_tokens": 1000 + k,
-                    "completion_tokens": 30,
-                    "prompt_tokens_details": {"cached_tokens": 800},
-                    "completion_tokens_details": {"reasoning_tokens": 5},
-                }
+                dict(entry_usage)
+                if entry_usage is not None
+                else (
+                    dict(usage)
+                    if usage is not None
+                    else {
+                        "prompt_tokens": 1000 + k,
+                        "completion_tokens": 30,
+                        "prompt_tokens_details": {"cached_tokens": 800},
+                        "completion_tokens_details": {"reasoning_tokens": 5},
+                    }
+                )
             )
             if isinstance(entry, tuple) and entry[0] == "json":
                 e = entry[1]
@@ -751,57 +869,62 @@ class FakeResponsesWS:
                 threading.Thread(target=reader, daemon=True).start()
 
                 k = 0
-                while True:
-                    msg = inbox.get()
-                    if msg is None or msg.get("type") != "response.create":
-                        return
-                    with srv._lock:
-                        srv.creates.append(msg)
-                    entry = self._next_entry()
-                    spec = entry if isinstance(entry, dict) else {"output": entry}
-                    k += 1
-                    resp = {
-                        "id": f"resp{k}",
-                        "status": "completed",
-                        "model": "fake",
-                        "output": spec["output"],
-                        "usage": {"input_tokens": 100, "output_tokens": 5},
-                    }
-                    events = list(stream_events(resp))
-                    for ev in events[:-1]:
-                        send_event(ev)
-                    if not spec.get("hold"):
-                        send_event(events[-1])
-                        continue
-                    srv.holding.set()
-                    try:
-                        steer = inbox.get(timeout=10)
-                    except queue.Empty:
-                        steer = None
-                    if steer and steer.get("type") == "response.steer":
+                try:
+                    while True:
+                        msg = inbox.get()
+                        if msg is None or msg.get("type") != "response.create":
+                            return
                         with srv._lock:
-                            srv.steers.append(steer)
-                        send_event(
-                            {
-                                "type": "response.steer.accepted",
-                                "steer": {
-                                    "id": "steer1",
-                                    "previous_response_id": steer.get("previous_response_id"),
-                                },
-                            }
-                        )
-                    send_event(events[-1])
-                    if steer and spec.get("continue") is not None:
+                            srv.creates.append(msg)
+                        entry = self._next_entry()
+                        spec = entry if isinstance(entry, dict) else {"output": entry}
                         k += 1
-                        nxt = {
+                        resp = {
                             "id": f"resp{k}",
                             "status": "completed",
                             "model": "fake",
-                            "output": spec["continue"],
-                            "usage": {"input_tokens": 120, "output_tokens": 3},
+                            "output": spec["output"],
+                            "usage": {"input_tokens": 100, "output_tokens": 5},
                         }
-                        for ev in stream_events(nxt):
+                        events = list(stream_events(resp))
+                        for ev in events[:-1]:
                             send_event(ev)
+                        if not spec.get("hold"):
+                            send_event(events[-1])
+                            continue
+                        srv.holding.set()
+                        try:
+                            steer = inbox.get(timeout=10)
+                        except queue.Empty:
+                            steer = None
+                        finally:
+                            srv.holding.clear()
+                        if steer and steer.get("type") == "response.steer":
+                            with srv._lock:
+                                srv.steers.append(steer)
+                            send_event(
+                                {
+                                    "type": "response.steer.accepted",
+                                    "steer": {
+                                        "id": "steer1",
+                                        "previous_response_id": steer.get("previous_response_id"),
+                                    },
+                                }
+                            )
+                        send_event(events[-1])
+                        if steer and spec.get("continue") is not None:
+                            k += 1
+                            nxt = {
+                                "id": f"resp{k}",
+                                "status": "completed",
+                                "model": "fake",
+                                "output": spec["continue"],
+                                "usage": {"input_tokens": 120, "output_tokens": 3},
+                            }
+                            for ev in stream_events(nxt):
+                                send_event(ev)
+                except (OSError, EOFError):
+                    pass
 
         self.httpd = _QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"

@@ -126,6 +126,22 @@ class HandzWasm {
     this.exports.hz_feed_sleep_done(sess);
   }
 
+  drainEvents(sess) {
+    const probe = this.exports.hz_drain_events(sess, 0, 0);
+    if (probe === 0) return [];
+    if (probe >= -3) throw new Error(`hz_drain_events failed with code ${probe}`);
+    const need = -probe;
+    const ptr = this.exports.hz_alloc(need);
+    if (ptr === 0) throw new Error("hz_alloc failed");
+    try {
+      const n = this.exports.hz_drain_events(sess, ptr, need);
+      if (n !== need) throw new Error(`hz_drain_events returned ${n}, expected ${need}`);
+      return JSON.parse(decoder.decode(this.memoryU8().subarray(ptr, ptr + n)));
+    } finally {
+      this.exports.hz_free(ptr, need);
+    }
+  }
+
   getMeta(sess) {
     return JSON.parse(this.readOutString((ptr, cap) => this.exports.hz_get_meta(sess, ptr, cap)));
   }
@@ -133,6 +149,18 @@ class HandzWasm {
 
 function makeSseStream(events) {
   return events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join("");
+}
+
+function flushEvents(hz, sess) {
+  for (const ev of hz.drainEvents(sess)) {
+    if (ev.kind === "stream_text_delta") {
+      console.log(`  [event] stream_text_delta: ${JSON.stringify(ev.text)}`);
+    } else if (ev.kind === "tool_start" || ev.kind === "tool_end") {
+      console.log(`  [event] ${ev.kind} (${ev.tool_name ?? "tool"} ${ev.call_id ?? ""})`);
+    } else {
+      console.log(`  [event] ${ev.kind} (turn=${ev.turn})`);
+    }
+  }
 }
 
 async function main() {
@@ -158,6 +186,7 @@ async function main() {
     for (let i = 0; i < 32; i++) {
       const act = hz.step(sess);
       console.log(`[step ${i}] action=${act.action}`);
+      flushEvents(hz, sess);
 
       if (act.action === "check_transcript_edit") {
         hz.feedTranscriptDisk(sess, null);
@@ -169,7 +198,7 @@ async function main() {
         hz.setNowMs(sess, nowMs);
 
         // In production, call fetch(act.url, { method: "POST", headers: act.headers, body: act.body })
-        // and stream each SSE chunk into hz.feedSseChunk().
+        // and stream each SSE chunk into hz.feedSseChunk(), draining live events via hz.drainEvents().
         const events =
           turn === 1
             ? [
@@ -182,7 +211,7 @@ async function main() {
                     id: "fc_w1",
                     call_id: "call_wasm_1",
                     name: "bash",
-                    arguments: JSON.stringify({ command: "uname -s", description: "Print OS kernel name" }),
+                    arguments: JSON.stringify({ command: "uname -s" }),
                   },
                 },
                 {
@@ -223,13 +252,18 @@ async function main() {
                 },
               ];
 
-        hz.feedSseChunk(sess, makeSseStream(events));
+        for (const ev of events) {
+          hz.feedSseChunk(sess, makeSseStream([ev]));
+          flushEvents(hz, sess);
+        }
         hz.feedSseEof(sess);
+        flushEvents(hz, sess);
       } else if (act.action === "tool_exec") {
         console.log(`  -> tool_exec (${act.call_id}): ${act.command}`);
         nowMs += 50;
         hz.setNowMs(sess, nowMs);
         hz.feedToolResult(sess, act.call_id, `${process.platform}\n`, 0, false);
+        flushEvents(hz, sess);
       } else if (act.action === "sleep") {
         nowMs += act.wait_ms ?? 100;
         hz.setNowMs(sess, nowMs);

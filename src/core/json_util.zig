@@ -673,9 +673,11 @@ pub fn getString(val: Value, key: []const u8) ?[]const u8 {
 pub fn getInt(val: Value, key: []const u8) ?i64 {
     if (val != .object) return null;
     const v = val.object.get(key) orelse return null;
+    const min_i64: f64 = -9223372036854775808.0; // -2^63 (exact in f64)
+    const max_i64_excl: f64 = 9223372036854775808.0; // +2^63 (exact in f64)
     return switch (v) {
         .integer => |i| i,
-        .float => |f| if (std.math.isFinite(f)) @intFromFloat(f) else null,
+        .float => |f| if (std.math.isFinite(f) and f >= min_i64 and f < max_i64_excl) @intFromFloat(f) else null,
         else => null,
     };
 }
@@ -706,6 +708,35 @@ pub fn getArray(val: Value, key: []const u8) ?[]const Value {
     if (val != .object) return null;
     const v = val.object.get(key) orelse return null;
     return if (v == .array) v.array.items else null;
+}
+
+/// ASCII case-insensitive prefix check.
+pub fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (prefix.len > haystack.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+/// ASCII case-insensitive suffix check.
+pub fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (suffix.len > haystack.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+/// ASCII case-insensitive substring search (returns `0` when `needle.len == 0`).
+pub fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    const first_lo = std.ascii.toLower(needle[0]);
+    const first_hi = std.ascii.toUpper(needle[0]);
+    const limit = haystack.len - needle.len;
+    var i: usize = 0;
+    while (i <= limit) : (i += 1) {
+        const c = haystack[i];
+        if ((c == first_lo or c == first_hi) and std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
+            return i;
+        }
+    }
+    return null;
 }
 
 pub fn sha256Hex(data: []const u8) [64]u8 {
@@ -958,4 +989,40 @@ test "stringifyObjectExcludingKey, stringifyObjectWithRawArray, and zero-alloc s
     var s2 = std.json.Scanner.initCompleteInput(fba2.allocator(), "\"a\\nb\\nc\\nd\"");
     var tiny_buf: [3]u8 = undefined;
     try std.testing.expect(scanStringInto(&s2, &tiny_buf) == null);
+}
+
+test "getInt bounds non-finite and out-of-range floats and case-insensitive helpers work" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var obj: ObjectMap = .empty;
+    try putFloat(aa, &obj, "huge_pos", 1e30);
+    try putFloat(aa, &obj, "huge_neg", -1e30);
+    try putFloat(aa, &obj, "nan", std.math.nan(f64));
+    try putFloat(aa, &obj, "inf", std.math.inf(f64));
+    try putFloat(aa, &obj, "neg_inf", -std.math.inf(f64));
+    try putFloat(aa, &obj, "at_max_excl", 9223372036854775808.0);
+    try putFloat(aa, &obj, "at_min", -9223372036854775808.0);
+    try putFloat(aa, &obj, "ok_float", 42.9);
+    try putInt(aa, &obj, "ok_int", -7);
+
+    const v = Value{ .object = obj };
+    try std.testing.expectEqual(@as(?i64, null), getInt(v, "huge_pos"));
+    try std.testing.expectEqual(@as(?i64, null), getInt(v, "huge_neg"));
+    try std.testing.expectEqual(@as(?i64, null), getInt(v, "nan"));
+    try std.testing.expectEqual(@as(?i64, null), getInt(v, "inf"));
+    try std.testing.expectEqual(@as(?i64, null), getInt(v, "neg_inf"));
+    try std.testing.expectEqual(@as(?i64, null), getInt(v, "at_max_excl"));
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), getInt(v, "at_min"));
+    try std.testing.expectEqual(@as(?i64, 42), getInt(v, "ok_float"));
+    try std.testing.expectEqual(@as(?i64, -7), getInt(v, "ok_int"));
+
+    try std.testing.expect(startsWithIgnoreCase("Claude-Opus", "claude-"));
+    try std.testing.expect(!startsWithIgnoreCase("gpt", "claude-"));
+    try std.testing.expect(endsWithIgnoreCase("API.CEREBRAS.AI", "cerebras.ai"));
+    try std.testing.expectEqual(@as(?usize, 3), indexOfIgnoreCase("gw-Claude-5", "claude-"));
+    try std.testing.expectEqual(@as(?usize, 0), indexOfIgnoreCase("abc", ""));
+    try std.testing.expectEqual(@as(?usize, null), indexOfIgnoreCase("abc", "abcd"));
 }

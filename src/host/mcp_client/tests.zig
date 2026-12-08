@@ -16,6 +16,33 @@ const KV = config.KV;
 const ServerSpec = config.ServerSpec;
 const McpClient = transport.McpClient;
 
+const TestHttpReq = struct {
+    head: http_server.RequestHeadSnapshot,
+    body: []u8,
+
+    fn read(allocator: Allocator, io: Io, conn: Io.net.Stream) !TestHttpReq {
+        var rbuf: [16 * 1024]u8 = undefined;
+        var wbuf: [1024]u8 = undefined;
+        var sr = conn.reader(io, &rbuf);
+        var sw = conn.writer(io, &wbuf);
+        var srv = std.http.Server.init(&sr.interface, &sw.interface);
+        var req = try srv.receiveHead();
+        var head = try http_server.RequestHeadSnapshot.snapshot(allocator, &req);
+        errdefer head.deinit(allocator);
+        const body = try http_server.readServerRequestBody(allocator, &req, 1024 * 1024);
+        return .{ .head = head, .body = body };
+    }
+
+    fn deinit(self: *TestHttpReq, allocator: Allocator) void {
+        self.head.deinit(allocator);
+        allocator.free(self.body);
+    }
+
+    fn header(self: *const TestHttpReq, name: []const u8) ?[]const u8 {
+        return self.head.header(name);
+    }
+};
+
 test "Stdio McpClient initialize, server ping/-32601, paginated tools/list, tools/call & isError" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -162,7 +189,7 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
-                var req = try http_server.readRequestFromStream(self.alloc, self.io, conn, .{});
+                var req = try TestHttpReq.read(self.alloc, self.io, conn);
                 defer req.deinit(self.alloc);
                 self.saw_init_auth = if (req.header("authorization")) |v| std.ascii.eqlIgnoreCase(v, "bearer tok-999") else false;
                 self.saw_init_accept = if (req.header("accept")) |v| std.ascii.eqlIgnoreCase(v, "application/json, text/event-stream") else false;
@@ -185,7 +212,7 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
-                var req = try http_server.readRequestFromStream(self.alloc, self.io, conn, .{});
+                var req = try TestHttpReq.read(self.alloc, self.io, conn);
                 defer req.deinit(self.alloc);
                 self.saw_session_on_notif = if (req.header("mcp-session-id")) |v| std.mem.eql(u8, v, "sess-xyz-42") else false;
                 try http_server.writeAllStream(self.io, conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -195,7 +222,7 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
-                var req = try http_server.readRequestFromStream(self.alloc, self.io, conn, .{});
+                var req = try TestHttpReq.read(self.alloc, self.io, conn);
                 defer req.deinit(self.alloc);
                 const proto_ok = if (req.header("mcp-protocol-version")) |v| std.mem.eql(u8, v, "2025-06-18") else false;
                 const sid_ok = if (req.header("mcp-session-id")) |v| std.mem.eql(u8, v, "sess-xyz-42") else false;
@@ -220,7 +247,7 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
-                var req = try http_server.readRequestFromStream(self.alloc, self.io, conn, .{});
+                var req = try TestHttpReq.read(self.alloc, self.io, conn);
                 defer req.deinit(self.alloc);
                 self.saw_session_on_call = if (req.header("mcp-session-id")) |v| std.mem.eql(u8, v, "sess-xyz-42") else false;
 
@@ -571,7 +598,7 @@ test "Multiplexed Streamable HTTP daemon executes concurrent batch calls in para
             const conn = slot.conn;
             defer conn.close(self.io);
 
-            var req = http_server.readRequestFromStream(self.alloc, self.io, conn, .{}) catch return;
+            var req = TestHttpReq.read(self.alloc, self.io, conn) catch return;
             defer req.deinit(self.alloc);
 
             var parsed = json_util.parse(self.alloc, req.body) catch return;

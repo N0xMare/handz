@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
 const cli = @import("cli.zig");
+const stdio_rpc = @import("stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -186,6 +187,10 @@ pub const AcpServer = struct {
     sessions_mutex: Io.Mutex = .init,
     sessions: std.StringHashMap(*AcpSession),
     default_overrides: cli.CliOverrides,
+    shared_engine: ?*native.engine_plugin.SharedEngine = null,
+    owns_shared_engine: bool = false,
+    shared_engine_path: ?[]u8 = null,
+    shared_engine_config: ?[]u8 = null,
 
     pub fn init(
         allocator: Allocator,
@@ -206,19 +211,65 @@ pub const AcpServer = struct {
         };
     }
 
+    /// Loads one shared C-ABI engine plugin instance owned by this `AcpServer` so all
+    /// session turns reuse the same loaded engine handle without re-`dlopen`ing per session.
+    pub fn loadSharedEngine(self: *AcpServer, plugin_path: []const u8, config_json: ?[]const u8) !void {
+        const path_dup = try self.allocator.dupe(u8, plugin_path);
+        errdefer self.allocator.free(path_dup);
+
+        const cfg_dup: ?[]u8 = if (config_json) |c| try self.allocator.dupe(u8, c) else null;
+        errdefer if (cfg_dup) |c| self.allocator.free(c);
+
+        const eng_ptr = try self.allocator.create(native.engine_plugin.SharedEngine);
+        errdefer self.allocator.destroy(eng_ptr);
+        eng_ptr.* = try native.engine_plugin.SharedEngine.init(plugin_path, config_json orelse "{}");
+
+        self.unloadOwnedSharedEngine();
+        self.shared_engine = eng_ptr;
+        self.owns_shared_engine = true;
+        self.shared_engine_path = path_dup;
+        self.shared_engine_config = cfg_dup;
+    }
+
+    fn unloadOwnedSharedEngine(self: *AcpServer) void {
+        if (self.owns_shared_engine) {
+            if (self.shared_engine) |eng| {
+                self.shared_engine = null;
+                eng.deinit();
+                self.allocator.destroy(eng);
+            }
+            self.owns_shared_engine = false;
+        }
+        if (self.shared_engine_path) |p| {
+            self.allocator.free(p);
+            self.shared_engine_path = null;
+        }
+        if (self.shared_engine_config) |c| {
+            self.allocator.free(c);
+            self.shared_engine_config = null;
+        }
+    }
+
     /// Cancels and joins all active session worker threads. Safe to call multiple times.
     pub fn shutdown(self: *AcpServer) void {
         var list: std.ArrayList(*AcpSession) = .empty;
         defer list.deinit(self.allocator);
 
-        self.sessions_mutex.lock(self.io) catch {};
-        var it = self.sessions.valueIterator();
-        while (it.next()) |sp| {
-            sp.*.cancel_requested.store(true, .seq_cst);
-            sp.*.control.cancel();
-            list.append(self.allocator, sp.*) catch {};
+        {
+            self.sessions_mutex.lockUncancelable(self.io);
+            defer self.sessions_mutex.unlock(self.io);
+            var it = self.sessions.valueIterator();
+            while (it.next()) |sp| {
+                sp.*.cancel_requested.store(true, .seq_cst);
+                sp.*.control.cancel();
+                list.append(self.allocator, sp.*) catch {};
+            }
         }
-        self.sessions_mutex.unlock(self.io);
+
+        // Cancel any shared engine after sessions are marked cancelled so in-flight generations unwind immediately.
+        if (self.shared_engine) |eng| {
+            eng.cancel();
+        }
 
         for (list.items) |s| s.joinWorker();
     }
@@ -228,12 +279,14 @@ pub const AcpServer = struct {
         var list: std.ArrayList(*AcpSession) = .empty;
         defer list.deinit(self.allocator);
 
-        self.sessions_mutex.lock(self.io) catch {};
-        var it = self.sessions.valueIterator();
-        while (it.next()) |sp| {
-            list.append(self.allocator, sp.*) catch {};
+        {
+            self.sessions_mutex.lockUncancelable(self.io);
+            defer self.sessions_mutex.unlock(self.io);
+            var it = self.sessions.valueIterator();
+            while (it.next()) |sp| {
+                list.append(self.allocator, sp.*) catch {};
+            }
         }
-        self.sessions_mutex.unlock(self.io);
 
         for (list.items) |s| s.joinWorker();
     }
@@ -247,6 +300,7 @@ pub const AcpServer = struct {
             self.allocator.free(e.key_ptr.*);
         }
         self.sessions.deinit();
+        self.unloadOwnedSharedEngine();
         self.allocator.free(self.home);
     }
 
@@ -257,49 +311,13 @@ pub const AcpServer = struct {
 
         var line_buf: std.ArrayList(u8) = .empty;
         defer line_buf.deinit(self.allocator);
-        var discarding_oversized = false;
 
         while (true) {
-            const avail = reader.peekGreedy(1) catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.ReadFailed => return err,
-            };
-            if (std.mem.indexOfScalar(u8, avail, '\n')) |nl| {
-                const seg = avail[0..nl];
-                if (!discarding_oversized) {
-                    if (line_buf.items.len + seg.len > MAX_LINE_BYTES) {
-                        discarding_oversized = true;
-                        line_buf.clearRetainingCapacity();
-                    } else {
-                        try line_buf.appendSlice(self.allocator, seg);
-                    }
-                }
-                reader.toss(nl + 1);
-
-                if (discarding_oversized) {
-                    discarding_oversized = false;
-                    try self.emitError(.null, ERR_INVALID_REQUEST, "JSON-RPC line exceeds maximum size");
-                } else {
-                    try self.handleLine(line_buf.items);
-                }
-                line_buf.clearRetainingCapacity();
-            } else {
-                if (!discarding_oversized) {
-                    if (line_buf.items.len + avail.len > MAX_LINE_BYTES) {
-                        discarding_oversized = true;
-                        line_buf.clearRetainingCapacity();
-                    } else {
-                        try line_buf.appendSlice(self.allocator, avail);
-                    }
-                }
-                reader.toss(avail.len);
+            switch (try stdio_rpc.readLineBounded(self.allocator, reader, &line_buf, MAX_LINE_BYTES)) {
+                .line => |line| try self.handleLine(line),
+                .too_long => try self.emitError(.null, ERR_INVALID_REQUEST, "JSON-RPC line exceeds maximum size"),
+                .eof => break,
             }
-        }
-
-        if (discarding_oversized) {
-            try self.emitError(.null, ERR_INVALID_REQUEST, "JSON-RPC line exceeds maximum size");
-        } else if (line_buf.items.len > 0) {
-            try self.handleLine(line_buf.items);
         }
     }
 
@@ -400,36 +418,23 @@ pub const AcpServer = struct {
         };
 
         var overrides = self.default_overrides;
-        if (params) |p| {
-            if (json_util.getString(p, "model")) |v| if (v.len > 0) {
-                overrides.model = v;
-            };
-            if (json_util.getString(p, "provider")) |v| if (v.len > 0) {
-                overrides.provider = v;
-            };
-            if (json_util.getString(p, "api_base")) |v| if (v.len > 0) {
-                overrides.api_base = v;
-            };
-            if (json_util.getString(p, "effort")) |v| if (v.len > 0) {
-                overrides.effort = v;
-            };
-            if (json_util.getString(p, "shell_mode")) |v| if (v.len > 0) {
-                overrides.shell_mode = v;
-            };
-            if (json_util.getString(p, "api_key_env")) |v| if (v.len > 0) {
-                overrides.api_key_env = v;
-            };
-            if (json_util.getString(p, "auth")) |v| if (v.len > 0) {
-                overrides.auth_mode = v;
-            };
-            if (json_util.getBool(p, "stream")) |b| {
-                overrides.no_stream = !b;
+        if (params) |p| overrides.applyJson(p);
+
+        if (self.shared_engine != null) {
+            if (overrides.provider == null) {
+                overrides.provider = if (comptime build_options.enable_chat)
+                    "openai-chat"
+                else
+                    core.providers.mod.defaultEnabledProvider().toString();
             }
-            if (json_util.getBool(p, "steerable")) |b| {
-                overrides.steerable = b;
+            if (overrides.auth_mode == null) {
+                overrides.auth_mode = "none";
             }
-            if (json_util.getBool(p, "no_project_instructions")) |b| {
-                overrides.no_project_instructions = b;
+            if (overrides.engine_plugin == null) {
+                overrides.engine_plugin = self.shared_engine_path;
+            }
+            if (overrides.engine_config == null) {
+                overrides.engine_config = self.shared_engine_config;
             }
         }
 
@@ -448,14 +453,7 @@ pub const AcpServer = struct {
         defer self.allocator.free(cfg_json);
 
         // Determine effective shell_mode from generated config.json for `<context>` metadata.
-        var effective_shell_mode: core.prompt.ShellMode = .login;
-        if (json_util.parse(self.allocator, cfg_json)) |cp_val| {
-            var cp = cp_val;
-            defer cp.deinit();
-            if (json_util.getString(cp.value, "shell_mode")) |sm| {
-                effective_shell_mode = core.prompt.ShellMode.fromString(sm);
-            }
-        } else |_| {}
+        const effective_shell_mode = store.parseShellModeFromConfigJson(self.allocator, cfg_json);
 
         const sdir = store.createSessionDir(self.allocator, self.io, self.home, cwd, true, cfg_json) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -689,6 +687,7 @@ pub const AcpServer = struct {
             .steerable = sess.steerable,
             .sink = sink,
             .control = &sess.control,
+            .shared_engine = srv.shared_engine,
         });
 
         if (res) |out_val| {
@@ -767,15 +766,13 @@ pub const AcpServer = struct {
         // Prepend `<context>` block (`AGENTS.md` + skills + MCP servers) on the very first prompt of a new session.
         var final_text: []u8 = undefined;
         if (sess.needs_context) {
-            const ctx_block = buildContextBlockForSession(
-                self.allocator,
-                self.io,
-                self.home,
-                sess.cwd,
-                sess.shell_mode,
-                sess.include_project,
-                self.environ_map,
-            ) catch |err| blk: {
+            const ctx_block = store.buildContextBlockForSession(self.allocator, self.io, .{
+                .home = self.home,
+                .cwd = sess.cwd,
+                .shell_mode = sess.shell_mode,
+                .include_project = sess.include_project,
+                .environ_map = self.environ_map,
+            }) catch |err| blk: {
                 if (err == error.OutOfMemory) return err;
                 break :blk try self.allocator.dupe(u8, "");
             };
@@ -966,53 +963,6 @@ fn extractToolTitleAndInput(a: Allocator, raw_args: []const u8) ToolTitleAndInpu
     }
 }
 
-fn buildContextBlockForSession(
-    allocator: Allocator,
-    io: Io,
-    home: []const u8,
-    cwd: []const u8,
-    shell_mode: core.prompt.ShellMode,
-    include_project: bool,
-    environ_map: ?*const std.process.Environ.Map,
-) ![]u8 {
-    var mcp_names: std.ArrayList([]u8) = .empty;
-    defer {
-        for (mcp_names.items) |n| allocator.free(n);
-        mcp_names.deinit(allocator);
-    }
-
-    if (try store.loadSettingsRaw(allocator, io, home)) |sraw| {
-        defer allocator.free(sraw);
-        if (json_util.parse(allocator, sraw)) |sp_val| {
-            var sp = sp_val;
-            defer sp.deinit();
-            if (json_util.getObject(sp.value, "mcp_servers")) |ms| {
-                var it = ms.iterator();
-                while (it.next()) |e| {
-                    if (e.value_ptr.* == .object) {
-                        try mcp_names.append(allocator, try allocator.dupe(u8, e.key_ptr.*));
-                    }
-                }
-            }
-        } else |_| {}
-    }
-
-    const mcp_slices = try allocator.alloc([]const u8, mcp_names.items.len);
-    defer allocator.free(mcp_slices);
-    for (mcp_names.items, 0..) |n, idx| mcp_slices[idx] = n;
-
-    return store.buildContextBlockForCwd(
-        allocator,
-        io,
-        home,
-        cwd,
-        shell_mode,
-        include_project,
-        environ_map,
-        mcp_slices,
-    );
-}
-
 fn resolveSessionDirOnDisk(allocator: Allocator, io: Io, home: []const u8, session_id: []const u8) !?[]u8 {
     if (session_id.len == 0) return null;
     // Reject path separators or traversal segments.
@@ -1045,7 +995,7 @@ const SessionDiskInfo = struct {
 
 fn readSessionDiskInfo(allocator: Allocator, io: Io, session_dir: []const u8, fallback_cwd: ?[]const u8) !SessionDiskInfo {
     var cwd_owned: ?[]u8 = null;
-    var shell_mode: core.prompt.ShellMode = .login;
+    var shell_mode: core.prompt.ShellMode = .fast;
 
     if (std.fmt.allocPrint(allocator, "{s}/session.json", .{session_dir})) |sj_path| {
         defer allocator.free(sj_path);
@@ -1098,7 +1048,12 @@ fn readSessionDiskInfo(allocator: Allocator, io: Io, session_dir: []const u8, fa
     };
 }
 
-fn parseAcpArgs(arena: Allocator, args: []const []const u8) !struct { overrides: cli.CliOverrides, show_help: bool } {
+pub const AcpCliOptions = struct {
+    overrides: cli.CliOverrides = .{},
+    show_help: bool = false,
+};
+
+pub fn parseAcpArgs(arena: Allocator, args: []const []const u8) !AcpCliOptions {
     var overrides = cli.CliOverrides{};
     var headers: std.ArrayList(cli.HeaderKV) = .empty;
     var show_help = false;
@@ -1129,6 +1084,18 @@ fn parseAcpArgs(arena: Allocator, args: []const []const u8) !struct { overrides:
         } else if (std.mem.eql(u8, a, "--shell-mode") and i + 1 < args.len) {
             i += 1;
             overrides.shell_mode = args[i];
+        } else if (std.mem.eql(u8, a, "--engine-plugin") and i + 1 < args.len) {
+            i += 1;
+            overrides.engine_plugin = args[i];
+        } else if (std.mem.startsWith(u8, a, "--engine-plugin=")) {
+            const v = a["--engine-plugin=".len..];
+            if (v.len > 0) overrides.engine_plugin = v;
+        } else if (std.mem.eql(u8, a, "--engine-config") and i + 1 < args.len) {
+            i += 1;
+            overrides.engine_config = args[i];
+        } else if (std.mem.startsWith(u8, a, "--engine-config=")) {
+            const v = a["--engine-config=".len..];
+            if (v.len > 0) overrides.engine_config = v;
         } else if (std.mem.eql(u8, a, "--no-stream")) {
             overrides.no_stream = true;
         } else if (std.mem.eql(u8, a, "--steerable")) {
@@ -1161,7 +1128,7 @@ pub fn cmdAcp(
 
     const parsed_args = try parseAcpArgs(arg_arena.allocator(), args);
     if (parsed_args.show_help) {
-        var hbuf: [1024]u8 = undefined;
+        var hbuf: [2048]u8 = undefined;
         var hw: Io.File.Writer = .initStreaming(.stdout(), io, &hbuf);
         try hw.interface.writeAll(
             \\Usage: hz acp [options]
@@ -1171,12 +1138,14 @@ pub fn cmdAcp(
             \\
             \\Options:
             \\  --model MODEL                   Default model slug
-            \\  --effort LEVEL                  Default reasoning effort
-            \\  --provider NAME                 openai-responses | anthropic | openai-chat
+            \\  --effort LEVEL                  Default reasoning effort (off|low|medium|high|xhigh|max)
+            \\  --provider NAME                 openai-responses | anthropic | openai-chat | openrouter | gemini | cerebras
             \\  --api-base URL                  Default API base URL
             \\  --api-key-env VAR               Default API key env var
             \\  --auth MODE                     auto | chatgpt | api_key | none
-            \\  --shell-mode MODE               login | fast
+            \\  --shell-mode MODE               fast | login | persistent
+            \\  --engine-plugin PATH            Load one shared C-ABI engine plugin (.dylib/.so)
+            \\  --engine-config JSON            JSON config passed to --engine-plugin
             \\  --header "Name: Value"          Add extra HTTP header (repeatable)
             \\  --no-stream                     Disable response streaming
             \\  --steerable                     Enable live WebSocket steering
@@ -1205,6 +1174,21 @@ pub fn cmdAcp(
         parsed_args.overrides,
     );
     defer server.deinit();
+
+    if (parsed_args.overrides.engine_plugin) |ep_path| {
+        server.loadSharedEngine(ep_path, parsed_args.overrides.engine_config) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            var ew: Io.File.Writer = .init(.stderr(), io, &ebuf);
+            const ename = @errorName(err);
+            if (std.mem.eql(u8, ename, "StaticBuildCannotDlopen")) {
+                ew.interface.writeAll("hz acp: --engine-plugin requires a dynamically linked libc build on Linux (build with `zig build -Dlink-libc=true` or `zig build linux-gnu`)\n") catch {};
+            } else {
+                ew.interface.print("hz acp: failed to load engine plugin '{s}' ({s})\n", .{ ep_path, ename }) catch {};
+            }
+            ew.interface.flush() catch {};
+            return 1;
+        };
+    }
 
     try server.serve(&stdin_r.interface);
     return 0;
@@ -1409,7 +1393,7 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
         const info = r0.object.get("agentInfo").?;
         try std.testing.expectEqualStrings("handz", json_util.getString(info, "name").?);
         try std.testing.expectEqualStrings("Handz (hz)", json_util.getString(info, "title").?);
-        try std.testing.expectEqualStrings("0.1.0", json_util.getString(info, "version").?);
+        try std.testing.expectEqualStrings(core.version, json_util.getString(info, "version").?);
         try std.testing.expectEqual(@as(usize, 0), json_util.getArray(r0, "authMethods").?.len);
 
         // Line 1: parse error (-32700)
@@ -1833,4 +1817,46 @@ test "acp session/cancel mid-turn returns stopReason cancelled immediately" {
     }
     try std.testing.expect(saw_cancelled);
     try std.testing.expectEqual(@as(usize, 1), response_count);
+}
+
+test "acp parseAcpArgs parses --engine-plugin, --engine-config, and defaults" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Defaults
+    const def = try parseAcpArgs(a, &.{});
+    try std.testing.expect(!def.show_help);
+    try std.testing.expect(def.overrides.engine_plugin == null);
+    try std.testing.expect(def.overrides.engine_config == null);
+
+    // Space-separated flags
+    const parsed = try parseAcpArgs(a, &.{
+        "--model",
+        "qwen3-local",
+        "--effort",
+        "off",
+        "--provider",
+        "openrouter",
+        "--engine-plugin",
+        "/tmp/libmock_engine_plugin.dylib",
+        "--engine-config",
+        "{\"delay_ms\":5,\"gpu\":0}",
+    });
+    try std.testing.expect(!parsed.show_help);
+    try std.testing.expectEqualStrings("qwen3-local", parsed.overrides.model.?);
+    try std.testing.expectEqualStrings("off", parsed.overrides.effort.?);
+    try std.testing.expectEqualStrings("openrouter", parsed.overrides.provider.?);
+    try std.testing.expectEqualStrings("/tmp/libmock_engine_plugin.dylib", parsed.overrides.engine_plugin.?);
+    try std.testing.expectEqualStrings("{\"delay_ms\":5,\"gpu\":0}", parsed.overrides.engine_config.?);
+
+    // `=`-separated flags and --help
+    const eq_parsed = try parseAcpArgs(a, &.{
+        "--engine-plugin=/opt/libqwengine.so",
+        "--engine-config={\"threads\":8}",
+        "--help",
+    });
+    try std.testing.expect(eq_parsed.show_help);
+    try std.testing.expectEqualStrings("/opt/libqwengine.so", eq_parsed.overrides.engine_plugin.?);
+    try std.testing.expectEqualStrings("{\"threads\":8}", eq_parsed.overrides.engine_config.?);
 }

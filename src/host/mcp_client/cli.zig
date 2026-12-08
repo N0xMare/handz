@@ -73,8 +73,7 @@ pub fn cmdMcp(
 }
 
 fn printMcpUsage(io: Io) void {
-    config.writeStdout(
-        io,
+    config.writeStdout(io,
         \\Usage:
         \\  hz mcp [list]                                   List configured MCP servers
         \\  hz mcp add NAME [options] [-- COMMAND [ARGS]]   Add or replace an MCP server

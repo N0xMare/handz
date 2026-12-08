@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """End-to-end integration test suite driving the compiled `hz` native binary
 across all Phase 3 host surfaces against the local mock provider servers (`tests/mock_providers.py`):
-  1. `hz serve` (TCP + AF_UNIX + parallel multi-session rollouts + live SSE + bearer token + cancel)
+  1. `hz serve` (TCP + AF_UNIX + parallel multi-session rollouts + live SSE + steer + history_truncated + bearer token + cancel)
   2. `hz acp` (real subprocess stdio JSON-RPC 2.0: initialize, session/new, session/prompt + bash, session/load, session/cancel)
-  3. `hz mcp-serve` (stdio AND Streamable HTTP `--http`: initialize, tools/list, hz_run, hz_start -> hz_status -> hz_cancel)
+  3. `hz mcp-serve` (stdio AND Streamable HTTP `--http`: initialize, tools/list, hz_run, hz_start -> hz_status -> hz_steer / hz_cancel)
   4. `hz mcp` (lean Zig MCP client driving real `hz mcp-serve` over stdio, persistent AF_UNIX daemon, and Streamable HTTP)
-  5. `hz rpc` (bidirectional stdio NDJSON: ping, create, submit + bash + events, status, shutdown)
+  5. `hz rpc` (bidirectional stdio NDJSON: ping, create, submit + bash + events, status, steer, cancel, shutdown)
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ HZ = Path(__file__).resolve().parents[1] / "zig-out" / "bin" / "hz"
 
 
 def base_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("FREEHAND")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HANDZ_")}
     env["HANDZ_HOME"] = str(home)
     if extra:
         env.update(extra)
@@ -47,13 +47,13 @@ def pick_free_port() -> int:
         return s.getsockname()[1]
 
 
-def http_json(
+def http_json_with_headers(
     method: str,
     url: str,
     body: dict | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 15.0,
-) -> tuple[int, dict | str]:
+) -> tuple[int, dict | str, dict[str, str]]:
     hdrs = dict(headers or {})
     data = None
     if body is not None:
@@ -63,16 +63,29 @@ def http_json(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
+            rhdrs = {k.lower(): v for k, v in resp.headers.items()}
             try:
-                return resp.status, json.loads(raw)
+                return resp.status, json.loads(raw), rhdrs
             except json.JSONDecodeError:
-                return resp.status, raw
+                return resp.status, raw, rhdrs
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
+        rhdrs = {k.lower(): v for k, v in e.headers.items()}
         try:
-            return e.code, json.loads(raw)
+            return e.code, json.loads(raw), rhdrs
         except json.JSONDecodeError:
-            return e.code, raw
+            return e.code, raw, rhdrs
+
+
+def http_json(
+    method: str,
+    url: str,
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, dict | str]:
+    st, payload, _ = http_json_with_headers(method, url, body=body, headers=headers, timeout=timeout)
+    return st, payload
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -158,17 +171,31 @@ def start_stalling_sse_server() -> tuple[socket.socket, int, threading.Event, th
 
 
 def test_serve_tcp_parallel_sse_auth_and_unix() -> None:
-    print("  [1/5] `hz serve` TCP (auth, B=4 parallel rollouts, SSE, cancel) + AF_UNIX (`0600`) ...")
+    print("  [1/5] `hz serve` TCP (auth, B=4 parallel rollouts, SSE, steer, history_truncated, cancel) + AF_UNIX (`0600`) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-serve-") as td:
         root = Path(td)
         home = root / "home"
         work = root / "work"
         work.mkdir()
 
+        # Non-loopback bind without --token / --allow-unauthenticated must fail closed with rc == 2
+        r_refuse = subprocess.run(
+            [str(HZ), "serve", "--host", "0.0.0.0", "--port", "0"],
+            cwd=str(work),
+            env=base_env(home),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert r_refuse.returncode == 2, (
+            f"expected rc=2 for unauthenticated 0.0.0.0 serve, got {r_refuse.returncode}: {r_refuse.stderr}"
+        )
+        assert "--token" in r_refuse.stderr, f"expected --token hint in stderr: {r_refuse.stderr!r}"
+
         # FakeResponses serving 4 parallel sessions (each does 1 bash call + 1 final say => 8 responses total)
         fake_turns = []
         for i in range(4):
-            fake_turns.append([mp.call("bash", i + 1, command=f"echo worker_{i} > w{i}.txt", description=f"Write w{i}.txt")])
+            fake_turns.append([mp.call("bash", i + 1, command=f"echo worker_{i} > w{i}.txt")])
             fake_turns.append([mp.say(f"done_{i}")])
         llm = mp.FakeResponses(fake_turns)
 
@@ -281,6 +308,140 @@ def test_serve_tcp_parallel_sse_auth_and_unix() -> None:
                 stop_ev.set()
                 stall_srv.close()
                 stall_t.join(timeout=3.0)
+
+            # Live WebSocket steering via POST /sessions/<id>/steer
+            ws_srv = mp.FakeResponsesWS([
+                {
+                    "output": [mp.say("Serve initial draft.")],
+                    "hold": True,
+                    "continue": [mp.say("Serve steered final.")],
+                }
+            ])
+            try:
+                st, ws_sess = http_json(
+                    "POST",
+                    f"{base}/sessions",
+                    body={
+                        "cwd": str(work),
+                        "provider": "openai-responses",
+                        "model": "gpt-6-astra",
+                        "api_base": ws_srv.url + "/v1",
+                        "auth": "none",
+                        "ws_mode": "on",
+                        "steerable": True,
+                        "shell_mode": "fast",
+                    },
+                    headers=auth_hdr,
+                )
+                assert st == 201 and isinstance(ws_sess, dict), f"create ws session failed: {st} {ws_sess}"
+                ws_sid = ws_sess["id"]
+
+                st, _ = http_json(
+                    "POST",
+                    f"{base}/sessions/{ws_sid}/turns",
+                    body={"text": "Start steerable serve turn", "steerable": True},
+                    headers=auth_hdr,
+                )
+                assert st == 202
+                assert ws_srv.holding.wait(timeout=10.0), "serve WS mock never entered hold state"
+
+                st_st, steer_resp = http_json(
+                    "POST",
+                    f"{base}/sessions/{ws_sid}/steer",
+                    body={"text": "pivot via serve"},
+                    headers=auth_hdr,
+                )
+                assert st_st == 200 and isinstance(steer_resp, dict) and steer_resp.get("ok") is True
+
+                st_ev, steer_sse = http_json(
+                    "GET",
+                    f"{base}/sessions/{ws_sid}/events",
+                    headers=auth_hdr,
+                    timeout=15.0,
+                )
+                assert st_ev == 200 and isinstance(steer_sse, str)
+                assert "event: delivered\n" in steer_sse, f"missing delivered SSE event: {steer_sse[:400]}"
+                assert '"steered":true' in steer_sse and "pivot via serve" in steer_sse
+                assert "Serve steered final." in steer_sse and "event: turn_end\n" in steer_sse
+                assert len(ws_srv.steers) == 1
+                assert ws_srv.steers[0]["previous_response_id"] == "resp1"
+                assert ws_srv.steers[0]["input"] == "pivot via serve"
+            finally:
+                ws_srv.close()
+
+            # Bounded SSE ring buffer eviction -> `event: history_truncated` on replay (`since=0&follow=0`)
+            trunc_events = (
+                [{"type": "response.created", "response": {"id": "resp_trunc", "status": "in_progress", "output": []}}]
+                + [{"type": "response.output_text.delta", "output_index": 0, "delta": "."} for _ in range(4120)]
+                + [
+                    {"type": "response.output_item.done", "output_index": 0, "item": mp.say("Ring overflow complete.")},
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_trunc",
+                            "status": "completed",
+                            "model": "fake",
+                            "output": [],
+                            "usage": {"input_tokens": 50, "output_tokens": 4120},
+                        },
+                    },
+                ]
+            )
+            trunc_srv = mp.FakeResponses([("sse_events", trunc_events)])
+            try:
+                st, ts = http_json(
+                    "POST",
+                    f"{base}/sessions",
+                    body={
+                        "cwd": str(work),
+                        "provider": "openai-responses",
+                        "model": "gpt-6-astra",
+                        "api_base": trunc_srv.url + "/v1",
+                        "auth": "none",
+                    },
+                    headers=auth_hdr,
+                )
+                assert st == 201 and isinstance(ts, dict)
+                tsid = ts["id"]
+
+                st, _ = http_json(
+                    "POST",
+                    f"{base}/sessions/{tsid}/turns",
+                    body={"text": "Generate >4096 streaming deltas"},
+                    headers=auth_hdr,
+                )
+                assert st == 202
+
+                deadline = time.time() + 15.0
+                while time.time() < deadline:
+                    st_g, sinfo = http_json("GET", f"{base}/sessions/{tsid}", headers=auth_hdr)
+                    assert st_g == 200 and isinstance(sinfo, dict)
+                    if not sinfo.get("running") and sinfo.get("status") != "idle":
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("history_truncated turn did not finish in time")
+
+                st_tr, sse_trunc = http_json(
+                    "GET",
+                    f"{base}/sessions/{tsid}/events?since=0&follow=0",
+                    headers=auth_hdr,
+                    timeout=15.0,
+                )
+                assert st_tr == 200 and isinstance(sse_trunc, str)
+                assert "event: history_truncated\n" in sse_trunc, f"missing history_truncated event: {sse_trunc[:300]}"
+                trunc_payload: dict | None = None
+                lines = sse_trunc.splitlines()
+                for idx, line in enumerate(lines):
+                    if line == "event: history_truncated" and idx + 1 < len(lines) and lines[idx + 1].startswith("data: "):
+                        trunc_payload = json.loads(lines[idx + 1][len("data: "):])
+                        break
+                assert trunc_payload is not None
+                assert trunc_payload["dropped_through"] > 0
+                assert trunc_payload["next_seq"] == trunc_payload["dropped_through"] + 1
+                assert "event: turn_end\n" in sse_trunc
+            finally:
+                trunc_srv.close()
         finally:
             llm.close()
             proc.send_signal(signal.SIGTERM)
@@ -336,7 +497,7 @@ def test_acp_stdio_lifecycle_and_cancel() -> None:
         work.mkdir()
 
         llm = mp.FakeResponses([
-            [mp.call("bash", 1, command="echo acp_ok > acp.txt", description="Write acp.txt")],
+            [mp.call("bash", 1, command="echo acp_ok > acp.txt")],
             [mp.say("ACP task finished.")],
         ])
         proc = subprocess.Popen(
@@ -459,15 +620,116 @@ def test_acp_stdio_lifecycle_and_cancel() -> None:
 
 
 def test_mcp_serve_stdio_and_streamable_http() -> None:
-    print("  [3/5] `hz mcp-serve` stdio + Streamable HTTP (`--http`) ...")
+    print("  [3/5] `hz mcp-serve` stdio + Streamable HTTP (`--http`, `hz_start`/`hz_status`/`hz_steer`/`hz_cancel`) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-mcpsrv-") as td:
         root = Path(td)
         home = root / "home"
         work = root / "work"
         work.mkdir()
 
+        # Non-loopback HTTP bind without --token / --allow-unauthenticated must fail closed with rc == 2
+        r_mcp_refuse = subprocess.run(
+            [str(HZ), "mcp-serve", "--http", "0.0.0.0:0"],
+            cwd=str(work),
+            env=base_env(home),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert r_mcp_refuse.returncode == 2, (
+            f"expected rc=2 for unauthenticated 0.0.0.0 mcp-serve, got {r_mcp_refuse.returncode}: {r_mcp_refuse.stderr}"
+        )
+        assert "--token" in r_mcp_refuse.stderr, f"expected --token hint in stderr: {r_mcp_refuse.stderr!r}"
+
+        # Authenticated Streamable HTTP (`--http 127.0.0.1:<port> --token SECRET`):
+        # enforces Bearer auth (401 missing/wrong, 200 valid) and resists false-positive `"initialize"` params
+        auth_port = pick_free_port()
+        mcp_token = "SECRET"
+        aproc = subprocess.Popen(
+            [str(HZ), "mcp-serve", "--http", f"127.0.0.1:{auth_port}", "--token", mcp_token],
+            cwd=str(work),
+            env=base_env(home),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        abase = f"http://127.0.0.1:{auth_port}"
+        mcp_auth_hdr = {"Authorization": f"Bearer {mcp_token}"}
+        try:
+            wait_for_health(f"{abase}/health")
+
+            init_req = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+            list_req = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            fp_ping_req = {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "ping",
+                "params": {"note": '"method":"initialize"', "hint": "initialize"},
+            }
+            fp_list_req = {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/list",
+                "params": {"note": '"method":"initialize"', "hint": "initialize"},
+            }
+
+            # Missing or wrong Bearer token -> 401 (including false-positive "initialize" payload)
+            st_no_auth, _, _ = http_json_with_headers("POST", f"{abase}/mcp", body=init_req)
+            assert st_no_auth == 401, f"expected 401 without Authorization header, got {st_no_auth}"
+            st_bad_auth, _, _ = http_json_with_headers(
+                "POST", f"{abase}/mcp", body=list_req, headers={"Authorization": "Bearer WRONG"}
+            )
+            assert st_bad_auth == 401, f"expected 401 with wrong bearer token, got {st_bad_auth}"
+            st_fp_unauth, _, _ = http_json_with_headers("POST", f"{abase}/mcp", body=fp_ping_req)
+            assert st_fp_unauth == 401, f"expected 401 for unauthenticated false-positive payload, got {st_fp_unauth}"
+
+            # Valid Bearer token -> 200 on initialize and tools/list
+            st_init, r_init_a, hdr_init = http_json_with_headers(
+                "POST", f"{abase}/mcp", body=init_req, headers=mcp_auth_hdr
+            )
+            assert st_init == 200 and isinstance(r_init_a, dict)
+            assert r_init_a["result"]["serverInfo"]["name"] == "handz"
+            sid_init = hdr_init.get("mcp-session-id", "")
+            assert sid_init, f"missing Mcp-Session-Id on initialize: {hdr_init}"
+
+            st_list, r_list_a, hdr_list = http_json_with_headers(
+                "POST", f"{abase}/mcp", body=list_req, headers=mcp_auth_hdr
+            )
+            assert st_list == 200 and isinstance(r_list_a, dict)
+            assert any(t["name"] == "hz_run" for t in r_list_a["result"]["tools"])
+            sid_default = hdr_list.get("mcp-session-id", "")
+            assert sid_default and sid_default != sid_init, (
+                f"expected initialize to mint fresh UUID distinct from default session id: {sid_init!r} vs {sid_default!r}"
+            )
+
+            # False-positive JSON-RPC bodies containing "initialize" inside string parameters must NOT
+            # mis-classify as initialize (keep default session id and return ping / tools/list responses)
+            st_fp_p, r_fp_p, hdr_fp_p = http_json_with_headers(
+                "POST", f"{abase}/mcp", body=fp_ping_req, headers=mcp_auth_hdr
+            )
+            assert st_fp_p == 200 and isinstance(r_fp_p, dict) and r_fp_p.get("result") == {}
+            assert hdr_fp_p.get("mcp-session-id") == sid_default, (
+                f"false-positive ping mis-classified as initialize: {hdr_fp_p.get('mcp-session-id')!r} != {sid_default!r}"
+            )
+
+            st_fp_l, r_fp_l, hdr_fp_l = http_json_with_headers(
+                "POST", f"{abase}/mcp", body=fp_list_req, headers=mcp_auth_hdr
+            )
+            assert st_fp_l == 200 and isinstance(r_fp_l, dict)
+            assert "tools" in r_fp_l.get("result", {}) and "serverInfo" not in r_fp_l.get("result", {})
+            assert hdr_fp_l.get("mcp-session-id") == sid_default, (
+                f"false-positive tools/list mis-classified as initialize: {hdr_fp_l.get('mcp-session-id')!r} != {sid_default!r}"
+            )
+        finally:
+            aproc.send_signal(signal.SIGTERM)
+            try:
+                aproc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                aproc.kill()
+                aproc.wait()
+
         llm = mp.FakeResponses([
-            [mp.call("bash", 1, command="echo mcp_srv_ok > ms.txt", description="Write ms.txt")],
+            [mp.call("bash", 1, command="echo mcp_srv_ok > ms.txt")],
             [mp.say("MCP server completed task.")],
         ])
         proc = subprocess.Popen(
@@ -592,6 +854,96 @@ def test_mcp_serve_stdio_and_streamable_http() -> None:
                 hproc.kill()
                 hproc.wait()
 
+        # Streamable HTTP (`--http`) live WebSocket steering via `hz_start` -> `hz_steer` -> `hz_status`
+        home_steer = root / "home_steer"
+        home_steer.mkdir()
+        (home_steer / "config.json").write_text(json.dumps({"ws_mode": "on"}), encoding="utf-8")
+        steer_port = pick_free_port()
+        ws_srv = mp.FakeResponsesWS([
+            {
+                "output": [mp.say("MCP initial draft.")],
+                "hold": True,
+                "continue": [mp.say("MCP steered final.")],
+            }
+        ])
+        sproc = subprocess.Popen(
+            [str(HZ), "mcp-serve", "--http", f"127.0.0.1:{steer_port}"],
+            cwd=str(work),
+            env=base_env(home_steer),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        sbase = f"http://127.0.0.1:{steer_port}"
+        try:
+            wait_for_health(f"{sbase}/health")
+            st, r_start = http_json(
+                "POST",
+                f"{sbase}/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hz_start",
+                        "arguments": {
+                            "task": "steerable mcp job",
+                            "cwd": str(work),
+                            "provider": "openai-responses",
+                            "model": "gpt-6-astra",
+                            "api_base": ws_srv.url + "/v1",
+                            "auth": "none",
+                            "steerable": True,
+                        },
+                    },
+                },
+            )
+            assert st == 200 and isinstance(r_start, dict) and r_start["result"].get("isError") is False
+            sjob_id = json.loads(r_start["result"]["content"][0]["text"])["job_id"]
+            assert ws_srv.holding.wait(timeout=10.0), "MCP steer WS server never entered hold state"
+
+            st, r_steer = http_json(
+                "POST",
+                f"{sbase}/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "hz_steer", "arguments": {"job_id": sjob_id, "text": "pivot via mcp"}},
+                },
+            )
+            assert st == 200 and isinstance(r_steer, dict) and r_steer["result"].get("isError") is False
+            steer_obj = json.loads(r_steer["result"]["content"][0]["text"])
+            assert steer_obj == {"job_id": sjob_id, "steered": True}
+
+            final_stat: dict = {}
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                st, r_stat = http_json(
+                    "POST",
+                    f"{sbase}/mcp",
+                    body={"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "hz_status", "arguments": {"job_id": sjob_id}}},
+                )
+                assert st == 200 and isinstance(r_stat, dict)
+                final_stat = json.loads(r_stat["result"]["content"][0]["text"])
+                if final_stat.get("done"):
+                    break
+                time.sleep(0.02)
+            assert final_stat.get("done") is True, f"MCP steered job did not finish: {final_stat}"
+            assert final_stat.get("status") == "done", f"unexpected MCP steered status: {final_stat}"
+            assert "MCP steered final." in final_stat.get("summary", "")
+            assert len(ws_srv.steers) == 1
+            assert ws_srv.steers[0]["previous_response_id"] == "resp1"
+            assert ws_srv.steers[0]["input"] == "pivot via mcp"
+        finally:
+            ws_srv.close()
+            sproc.send_signal(signal.SIGTERM)
+            try:
+                sproc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                sproc.kill()
+                sproc.wait()
+
 
 def test_mcp_client_driving_real_mcp_serve() -> None:
     print("  [4/5] `hz mcp` client -> real `hz mcp-serve` (stdio, persistent AF_UNIX daemon, Streamable HTTP) ...")
@@ -618,7 +970,7 @@ def test_mcp_client_driving_real_mcp_serve() -> None:
 
         # Invoke real hz_run via `hz mcp call`!
         llm = mp.FakeResponses([
-            [mp.call("bash", 1, command="echo via_mcp_client > cli_mcp.txt", description="Write cli_mcp.txt")],
+            [mp.call("bash", 1, command="echo via_mcp_client > cli_mcp.txt")],
             [mp.say("Delegated via hz mcp!")],
         ])
         try:
@@ -698,7 +1050,7 @@ def test_mcp_client_driving_real_mcp_serve() -> None:
 
 
 def test_rpc_stdio_ndjson() -> None:
-    print("  [5/5] `hz rpc` stdio NDJSON (ping, create, submit + bash + events, status, shutdown) ...")
+    print("  [5/5] `hz rpc` stdio NDJSON (ping, create, submit + bash + events, status, steer, cancel, shutdown) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-rpc-") as td:
         root = Path(td)
         home = root / "home"
@@ -706,7 +1058,7 @@ def test_rpc_stdio_ndjson() -> None:
         work.mkdir()
 
         llm = mp.FakeResponses([
-            [mp.call("bash", 1, command="echo rpc_ok > rpc.txt", description="Write rpc.txt")],
+            [mp.call("bash", 1, command="echo rpc_ok > rpc.txt")],
             [mp.say("RPC turn finished.")],
         ])
         proc = subprocess.Popen(
@@ -765,9 +1117,91 @@ def test_rpc_stdio_ndjson() -> None:
             r4, _ = recv_id(4)
             assert r4["ok"] is True and r4["running"] is False and r4["status"] == "replied"
 
-            send({"id": 5, "op": "shutdown"})
-            r5, _ = recv_id(5)
-            assert r5["ok"] is True and r5["shutting_down"] is True
+            # Live WebSocket steer over `hz rpc`
+            ws_srv = mp.FakeResponsesWS([
+                {
+                    "output": [mp.say("RPC initial draft.")],
+                    "hold": True,
+                    "continue": [mp.say("RPC steered final.")],
+                }
+            ])
+            try:
+                send({
+                    "id": 10,
+                    "op": "create",
+                    "cwd": str(work),
+                    "provider": "openai-responses",
+                    "model": "gpt-6-astra",
+                    "api_base": ws_srv.url + "/v1",
+                    "auth": "none",
+                    "ws_mode": "on",
+                    "shell_mode": "fast",
+                })
+                r10, _ = recv_id(10)
+                assert r10["ok"] is True
+                ws_sid = r10["session_id"]
+
+                send({"id": 11, "op": "submit", "session_id": ws_sid, "text": "Draft via rpc", "steerable": True})
+                assert ws_srv.holding.wait(timeout=10.0), "RPC WS mock never entered hold state"
+
+                send({"id": 12, "op": "steer", "session_id": ws_sid, "text": "pivot via rpc"})
+                steer_replies: dict[int, dict] = {}
+                steer_events: list[dict] = []
+                while 11 not in steer_replies or 12 not in steer_replies:
+                    line = proc.stdout.readline()
+                    assert line, f"rpc stdout closed during steer; stderr={proc.stderr.read()}"
+                    obj = json.loads(line)
+                    if obj.get("id") in (11, 12):
+                        steer_replies[obj["id"]] = obj
+                    else:
+                        steer_events.append(obj)
+                assert steer_replies[12]["ok"] is True and steer_replies[12].get("steered") is True
+                assert steer_replies[11]["ok"] is True and steer_replies[11]["status"] == "replied"
+                assert "RPC steered final." in steer_replies[11]["summary"]
+                assert any(e.get("event") == "delivered" and "pivot via rpc" in e.get("text", "") for e in steer_events)
+                assert len(ws_srv.steers) == 1
+                assert ws_srv.steers[0]["previous_response_id"] == "resp1"
+                assert ws_srv.steers[0]["input"] == "pivot via rpc"
+            finally:
+                ws_srv.close()
+
+            # Mid-turn cancel over `hz rpc`
+            stall_srv, stall_port, got_req, stop_ev, stall_t = start_stalling_sse_server()
+            try:
+                send({
+                    "id": 20,
+                    "op": "create",
+                    "cwd": str(work),
+                    "provider": "openai-responses",
+                    "model": "gpt-6-astra",
+                    "api_base": f"http://127.0.0.1:{stall_port}/v1",
+                    "auth": "none",
+                })
+                r20, _ = recv_id(20)
+                assert r20["ok"] is True
+                can_sid = r20["session_id"]
+
+                send({"id": 21, "op": "submit", "session_id": can_sid, "text": "Wait forever"})
+                assert got_req.wait(timeout=10.0), "RPC cancel stall server never got request"
+
+                send({"id": 22, "op": "cancel", "session_id": can_sid})
+                can_replies: dict[int, dict] = {}
+                while 21 not in can_replies or 22 not in can_replies:
+                    line = proc.stdout.readline()
+                    assert line, f"rpc stdout closed during cancel; stderr={proc.stderr.read()}"
+                    obj = json.loads(line)
+                    if obj.get("id") in (21, 22):
+                        can_replies[obj["id"]] = obj
+                assert can_replies[22]["ok"] is True and can_replies[22].get("cancelled") is True
+                assert can_replies[21]["ok"] is True and can_replies[21]["status"] == "interrupted"
+            finally:
+                stop_ev.set()
+                stall_srv.close()
+                stall_t.join(timeout=3.0)
+
+            send({"id": 30, "op": "shutdown"})
+            r30, _ = recv_id(30)
+            assert r30["ok"] is True and r30["shutting_down"] is True
         finally:
             llm.close()
             proc.stdin.close()

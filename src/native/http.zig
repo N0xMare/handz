@@ -2,26 +2,16 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const core = @import("core");
+const net_util = @import("net_util.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Header = core.providers.mod.Header;
 const NetworkErrorKind = core.harness.NetworkErrorKind;
 
-/// Disables Nagle's algorithm (`TCP_NODELAY = 1`) on connected TCP sockets to avoid
-/// Linux's 40 ms Nagle + Delayed-ACK stall on persistent HTTP/1.1 keep-alive writes.
-/// Gracefully ignores errors (e.g. `AF_UNIX` or non-TCP sockets).
-pub fn setTcpNoDelay(fd: std.posix.fd_t) void {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
-    const one: c_int = 1;
-    const opt = std.mem.asBytes(&one);
-    _ = std.posix.system.setsockopt(
-        fd,
-        std.posix.IPPROTO.TCP,
-        std.posix.TCP.NODELAY,
-        opt.ptr,
-        @intCast(opt.len),
-    );
-}
+pub const setTcpNoDelay = net_util.setTcpNoDelay;
+pub const isLoopbackHost = net_util.isLoopbackHost;
+
+const is_posix_sockets = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
 
 /// Thread-safe socket fd tracker enabling immediate cancellation of blocked
 /// connects, header waits, and streaming reads via `shutdown(.both)`.
@@ -90,16 +80,39 @@ pub const HttpResponse = struct {
     body: []u8,
     streamed: bool,
     response_started: bool,
+    /// All response headers captured from the HTTP response head (owned by `HttpResponse`,
+    /// freed in `deinit`). Header names and values are trimmed of leading/trailing ASCII whitespace.
+    response_headers: []RawHeader = &.{},
+
+    /// Case-insensitive lookup across `response_headers` (returns the last matching value,
+    /// or `null` if absent).
+    pub fn getHeader(self: *const HttpResponse, name: []const u8) ?[]const u8 {
+        var i: usize = self.response_headers.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.ascii.eqlIgnoreCase(self.response_headers[i].name, name)) {
+                return self.response_headers[i].value;
+            }
+        }
+        return null;
+    }
 
     pub fn deinit(self: *HttpResponse, allocator: Allocator) void {
         if (self.content_type.len > 0) allocator.free(self.content_type);
         if (self.retry_after) |ra| allocator.free(ra);
         if (self.body.len > 0) allocator.free(self.body);
+        freeRawHeaders(allocator, self.response_headers);
         self.content_type = &.{};
         self.retry_after = null;
         self.body = &.{};
+        self.response_headers = &.{};
     }
 };
+
+/// Sentinel error a `ChunkCallback` may return to stop reading a streaming response early
+/// while still receiving the populated `HttpResponse` (including `status`, `content_type`,
+/// and `response_headers`).
+pub const StreamControlError = error{StopStream};
 
 pub const ChunkCallback = struct {
     ctx: *anyopaque,
@@ -110,10 +123,29 @@ pub const ChunkCallback = struct {
     }
 };
 
-const RawHeader = struct {
+pub const RawHeader = struct {
     name: []const u8,
     value: []const u8,
 };
+
+pub const RequestOptions = struct {
+    headers: []const RawHeader = &.{},
+    body: ?[]const u8 = null,
+    expect_stream: bool = false,
+    guard: ?*SocketGuard = null,
+    on_chunk: ?ChunkCallback = null,
+    max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
+    /// Optional per-request socket I/O timeout in milliseconds (0 = none).
+    socket_timeout_ms: u32 = 0,
+};
+
+fn freeRawHeaders(allocator: Allocator, headers: []RawHeader) void {
+    for (headers) |h| {
+        if (h.name.len > 0) allocator.free(h.name);
+        if (h.value.len > 0) allocator.free(h.value);
+    }
+    if (headers.len > 0) allocator.free(headers);
+}
 
 pub const UnixTarget = struct {
     socket_path: []u8,
@@ -125,75 +157,12 @@ pub const UnixTarget = struct {
     }
 };
 
-/// Returns true when the response should be delivered incrementally via `on_chunk`.
-/// Matches FreeHand (`providers.py:625`):
+/// Returns true when the response should be delivered incrementally via `on_chunk`:
 /// `status == 200 and on_chunk != null and ("event-stream" in ctype or (expect_stream and "json" not in ctype))`.
 pub fn shouldStream(status: u16, content_type: []const u8, expect_stream: bool, has_callback: bool) bool {
     if (status != 200 or !has_callback) return false;
     if (core.errors.containsIgnoreCase(content_type, "event-stream")) return true;
     return expect_stream and !core.errors.containsIgnoreCase(content_type, "json");
-}
-
-pub fn isLoopbackHost(host: []const u8) bool {
-    var h = std.mem.trim(u8, host, " \t");
-    if (h.len >= 2 and h[0] == '[' and h[h.len - 1] == ']') {
-        h = h[1 .. h.len - 1];
-    }
-    h = std.mem.trimEnd(u8, h, ".");
-    if (std.ascii.eqlIgnoreCase(h, "localhost") or std.mem.eql(u8, h, "::1")) return true;
-    // RFC 1122 127.0.0.0/8 IPv4 loopback block
-    if (std.mem.startsWith(u8, h, "127.")) {
-        var octets: usize = 0;
-        var it = std.mem.splitScalar(u8, h, '.');
-        while (it.next()) |part| {
-            if (part.len == 0 or part.len > 3) return false;
-            _ = std.fmt.parseInt(u8, part, 10) catch return false;
-            octets += 1;
-        }
-        return octets == 4;
-    }
-    return false;
-}
-
-fn shouldBypassProxy(host: []const u8, environ_map: *const std.process.Environ.Map) bool {
-    if (isLoopbackHost(host)) return true;
-
-    const no_proxy_upper = environ_map.get("NO_PROXY") orelse "";
-    const no_proxy = if (no_proxy_upper.len > 0) no_proxy_upper else (environ_map.get("no_proxy") orelse "");
-    if (no_proxy.len == 0) return false;
-
-    var clean_host = std.mem.trim(u8, host, " \t");
-    if (clean_host.len >= 2 and clean_host[0] == '[' and clean_host[clean_host.len - 1] == ']') {
-        clean_host = clean_host[1 .. clean_host.len - 1];
-    }
-    clean_host = std.mem.trimEnd(u8, clean_host, ".");
-
-    var it = std.mem.splitScalar(u8, no_proxy, ',');
-    while (it.next()) |raw_entry| {
-        var entry = std.mem.trim(u8, raw_entry, " \t");
-        if (entry.len == 0) continue;
-        if (std.mem.eql(u8, entry, "*")) return true;
-        if (entry[0] == '[') {
-            if (std.mem.indexOfScalar(u8, entry, ']')) |close_b| {
-                entry = entry[1..close_b];
-            }
-        } else if (std.mem.indexOfScalar(u8, entry, ':')) |colon| {
-            // Strip optional :port unless it looks like an unbracketed IPv6 address.
-            if (std.mem.lastIndexOfScalar(u8, entry, ':') == colon) {
-                entry = entry[0..colon];
-            }
-        }
-        const trimmed = std.mem.trim(u8, entry, ".");
-        if (trimmed.len == 0) continue;
-        if (std.ascii.eqlIgnoreCase(clean_host, trimmed)) return true;
-        if (clean_host.len > trimmed.len and
-            std.ascii.endsWithIgnoreCase(clean_host, trimmed) and
-            clean_host[clean_host.len - trimmed.len - 1] == '.')
-        {
-            return true;
-        }
-    }
-    return false;
 }
 
 fn percentDecodeAlloc(allocator: Allocator, input: []const u8) ![]u8 {
@@ -218,14 +187,14 @@ fn percentDecodeAlloc(allocator: Allocator, input: []const u8) ![]u8 {
 fn isValidHeaderName(name: []const u8) bool {
     if (name.len == 0) return false;
     for (name) |c| {
-        if (c == ':' or c == '\r' or c == '\n') return false;
+        if (c == ':' or c == '\r' or c == '\n' or c == 0) return false;
     }
     return true;
 }
 
 fn isValidHeaderValue(value: []const u8) bool {
     for (value) |c| {
-        if (c == '\r' or c == '\n') return false;
+        if (c == '\r' or c == '\n' or c == 0) return false;
     }
     return true;
 }
@@ -341,7 +310,7 @@ pub fn parseUnixUrl(allocator: Allocator, io_opt: ?Io, raw_url: []const u8) !Uni
         }
 
         // 3. Fallback heuristic: known API route prefix.
-        const api_prefixes = [_][]const u8{ "/v1/", "/api/", "/responses", "/messages", "/chat/", "/health" };
+        const api_prefixes = [_][]const u8{ "/v1/", "/api/", "/responses", "/messages", "/chat/", "/health", "/mcp" };
         for (api_prefixes) |prefix| {
             if (std.mem.indexOf(u8, before_query, prefix)) |idx| {
                 if (idx > 0) {
@@ -450,6 +419,70 @@ pub fn classifyNetworkError(err: anyerror) NetworkErrorKind {
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+fn headersToRawHeaders(allocator: Allocator, headers: []const Header) ![]RawHeader {
+    if (headers.len == 0) return &.{};
+    const out = try allocator.alloc(RawHeader, headers.len);
+    for (headers, 0..) |h, i| {
+        out[i] = .{ .name = h.name, .value = h.value };
+    }
+    return out;
+}
+
+fn uriDefaultPort(uri: std.Uri) u16 {
+    return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else 80;
+}
+
+fn needsTls(uri: std.Uri, client: *const std.http.Client) bool {
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
+    if (client.http_proxy) |p| if (p.protocol == .tls) return true;
+    if (client.https_proxy) |p| if (p.protocol == .tls) return true;
+    return false;
+}
+
+fn dispatchRequest(
+    transport: anytype,
+    method: std.http.Method,
+    url: []const u8,
+    opts: RequestOptions,
+) !HttpResponse {
+    if (comptime !build_options.enable_net) return error.NetworkDisabled;
+    if (opts.guard) |g| {
+        if (g.isAborted()) return error.Cancelled;
+    }
+    if (isUnixScheme(url)) {
+        return requestUnix(
+            transport.allocator,
+            transport.io,
+            transport.unixPool(),
+            method,
+            url,
+            transport.keepAlive(),
+            opts,
+        );
+    }
+    if (startsWithIgnoreCase(url, "https://")) {
+        if (comptime !build_options.enable_tls) return error.TlsDisabled;
+        return transport.requestHttp(method, url, opts);
+    }
+    if (startsWithIgnoreCase(url, "http://")) {
+        if (comptime build_options.enable_tls) {
+            return transport.requestHttp(method, url, opts);
+        } else {
+            return requestPlainHttp(
+                transport.allocator,
+                transport.io,
+                transport.environ_map,
+                transport.plainPool(),
+                method,
+                url,
+                transport.keepAlive(),
+                opts,
+            );
+        }
+    }
+    return error.UnsupportedUriScheme;
+}
+
 pub const Transport = struct {
     allocator: Allocator,
     io: Io,
@@ -461,6 +494,18 @@ pub const Transport = struct {
             .io = io,
             .environ_map = environ_map,
         };
+    }
+
+    fn plainPool(_: Transport) ?*PlainConnPool {
+        return null;
+    }
+
+    fn unixPool(_: Transport) ?*UnixConnPool {
+        return null;
+    }
+
+    fn keepAlive(_: Transport) bool {
+        return false;
     }
 
     pub fn post(
@@ -485,13 +530,9 @@ pub const Transport = struct {
         on_chunk: ?ChunkCallback,
         max_body_bytes: usize,
     ) !HttpResponse {
-        var raw_headers: std.ArrayList(RawHeader) = .empty;
-        defer raw_headers.deinit(self.allocator);
-        try raw_headers.ensureTotalCapacity(self.allocator, headers.len);
-        for (headers) |h| {
-            try raw_headers.append(self.allocator, .{ .name = h.name, .value = h.value });
-        }
-        return self.requestRaw(.POST, url, raw_headers.items, body, expect_stream, guard, on_chunk, max_body_bytes);
+        const raw_headers = try headersToRawHeaders(self.allocator, headers);
+        defer if (raw_headers.len > 0) self.allocator.free(raw_headers);
+        return self.requestRaw(.POST, url, raw_headers, body, expect_stream, guard, on_chunk, max_body_bytes);
     }
 
     pub fn get(
@@ -500,13 +541,9 @@ pub const Transport = struct {
         headers: []const Header,
         guard: ?*SocketGuard,
     ) !HttpResponse {
-        var raw_headers: std.ArrayList(RawHeader) = .empty;
-        defer raw_headers.deinit(self.allocator);
-        try raw_headers.ensureTotalCapacity(self.allocator, headers.len);
-        for (headers) |h| {
-            try raw_headers.append(self.allocator, .{ .name = h.name, .value = h.value });
-        }
-        return self.requestRaw(.GET, url, raw_headers.items, null, false, guard, null, DEFAULT_MAX_BODY_BYTES);
+        const raw_headers = try headersToRawHeaders(self.allocator, headers);
+        defer if (raw_headers.len > 0) self.allocator.free(raw_headers);
+        return self.requestRaw(.GET, url, raw_headers, null, false, guard, null, DEFAULT_MAX_BODY_BYTES);
     }
 
     pub fn postForm(
@@ -542,7 +579,16 @@ pub const Transport = struct {
         return self.requestRaw(.POST, url, raw_headers.items, form_body, false, guard, null, DEFAULT_MAX_BODY_BYTES);
     }
 
-    fn requestRaw(
+    pub fn request(
+        self: Transport,
+        method: std.http.Method,
+        url: []const u8,
+        opts: RequestOptions,
+    ) !HttpResponse {
+        return dispatchRequest(self, method, url, opts);
+    }
+
+    pub fn requestRaw(
         self: Transport,
         method: std.http.Method,
         url: []const u8,
@@ -553,54 +599,33 @@ pub const Transport = struct {
         on_chunk: ?ChunkCallback,
         max_body_bytes: usize,
     ) !HttpResponse {
-        if (comptime !build_options.enable_net) return error.NetworkDisabled;
-        if (guard) |g| {
-            if (g.isAborted()) return error.Cancelled;
-        }
-        if (isUnixScheme(url)) {
-            return requestUnix(self.allocator, self.io, method, url, headers, body_opt, expect_stream, guard, on_chunk, max_body_bytes);
-        }
-        if (startsWithIgnoreCase(url, "https://")) {
-            if (comptime !build_options.enable_tls) return error.TlsDisabled;
-            return self.requestHttp(method, url, headers, body_opt, expect_stream, guard, on_chunk, max_body_bytes);
-        }
-        if (startsWithIgnoreCase(url, "http://")) {
-            if (comptime build_options.enable_tls) {
-                return self.requestHttp(method, url, headers, body_opt, expect_stream, guard, on_chunk, max_body_bytes);
-            } else {
-                return requestPlainHttp(
-                    self.allocator,
-                    self.io,
-                    self.environ_map,
-                    null,
-                    method,
-                    url,
-                    headers,
-                    body_opt,
-                    expect_stream,
-                    false,
-                    guard,
-                    on_chunk,
-                    max_body_bytes,
-                );
-            }
-        }
-        return error.UnsupportedUriScheme;
+        return self.request(method, url, .{
+            .headers = headers,
+            .body = body_opt,
+            .expect_stream = expect_stream,
+            .guard = guard,
+            .on_chunk = on_chunk,
+            .max_body_bytes = max_body_bytes,
+        });
     }
 
     fn requestHttp(
         self: Transport,
         method: std.http.Method,
         url: []const u8,
-        headers: []const RawHeader,
-        body_opt: ?[]const u8,
-        expect_stream: bool,
-        guard: ?*SocketGuard,
-        on_chunk: ?ChunkCallback,
-        max_body_bytes: usize,
+        opts: RequestOptions,
     ) !HttpResponse {
         if (comptime !build_options.enable_tls) return error.TlsDisabled;
-        const uri = try parseHttpUri(url);
+        return executeHttpWithRedirects(self, method, url, opts);
+    }
+
+    fn requestHttpSingleHop(
+        self: Transport,
+        method: std.http.Method,
+        uri: std.Uri,
+        opts: RequestOptions,
+    ) !HttpResponse {
+        if (comptime !build_options.enable_tls) return error.TlsDisabled;
 
         var client: std.http.Client = .{
             .allocator = self.allocator,
@@ -612,9 +637,9 @@ pub const Transport = struct {
         defer proxy_arena.deinit();
 
         if (self.environ_map) |em| {
-            var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+            var host_buf: [Io.net.HostName.max_len + 2]u8 = undefined;
             const host_slice: []const u8 = if (uri.host) |h| (h.toRaw(&host_buf) catch "") else "";
-            if (!shouldBypassProxy(host_slice, em)) {
+            if (!net_util.shouldBypassProxyFromEnv(host_slice, uriDefaultPort(uri), em)) {
                 client.initDefaultProxies(proxy_arena.allocator(), em) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {},
@@ -622,7 +647,11 @@ pub const Transport = struct {
             }
         }
 
-        var prep = try prepareHttpHeaders(self.allocator, headers, expect_stream);
+        if (needsTls(uri, &client)) {
+            try net_util.sharedCaBundleCache().populateHttpClient(net_util.sharedCaAllocator(), &client);
+        }
+
+        var prep = try prepareHttpHeaders(self.allocator, opts.headers, opts.expect_stream);
         defer prep.deinit(self.allocator);
 
         return executeHttpAttempt(
@@ -632,12 +661,8 @@ pub const Transport = struct {
             method,
             uri,
             &prep,
-            body_opt,
-            expect_stream,
             false,
-            guard,
-            on_chunk,
-            max_body_bytes,
+            opts,
             null,
         );
     }
@@ -680,8 +705,60 @@ const PlainConnPool = struct {
     }
 };
 
+const UnixConnPool = struct {
+    mutex: Io.Mutex = .init,
+    stream: ?Io.net.Stream = null,
+    path_buf: [Io.net.UnixAddress.max_len]u8 = undefined,
+    path_len: usize = 0,
+
+    fn close(self: *UnixConnPool, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        const old = self.stream;
+        self.stream = null;
+        self.path_len = 0;
+        self.mutex.unlock(io);
+        if (old) |s| {
+            s.close(io);
+        }
+    }
+
+    fn take(self: *UnixConnPool, io: Io, sock_path: []const u8) ?Io.net.Stream {
+        self.mutex.lockUncancelable(io);
+        const s = self.stream orelse {
+            self.mutex.unlock(io);
+            return null;
+        };
+        if (std.mem.eql(u8, self.path_buf[0..self.path_len], sock_path)) {
+            self.stream = null;
+            self.mutex.unlock(io);
+            return s;
+        }
+        self.stream = null;
+        self.path_len = 0;
+        self.mutex.unlock(io);
+        s.close(io);
+        return null;
+    }
+
+    fn put(self: *UnixConnPool, io: Io, sock_path: []const u8, s: Io.net.Stream) void {
+        if (sock_path.len > self.path_buf.len) {
+            s.close(io);
+            return;
+        }
+        self.mutex.lockUncancelable(io);
+        const old = self.stream;
+        @memcpy(self.path_buf[0..sock_path.len], sock_path);
+        self.path_len = sock_path.len;
+        self.stream = s;
+        self.mutex.unlock(io);
+        if (old) |prev| {
+            prev.close(io);
+        }
+    }
+};
+
 /// Session-scoped persistent HTTP/1.1 keep-alive transport (single-threaded per session).
-/// Reuses warm TCP/TLS sockets and cached CA bundles across turns, bypasses proxies
+/// Reuses warm TCP/TLS/`AF_UNIX` sockets and cached CA bundles across turns, bypasses proxies
 /// cleanly for loopback/`NO_PROXY` hosts, and transparently recovers once if the
 /// server closes an idle pooled socket before response headers arrive.
 /// Note: callers own one `SessionTransport` per runner thread; concurrent cancellation
@@ -696,6 +773,7 @@ pub const SessionTransport = struct {
     proxies_initialized: bool = false,
     has_proxies: bool = false,
     plain_pool: if (build_options.enable_tls) void else PlainConnPool = if (build_options.enable_tls) {} else .{},
+    unix_pool: UnixConnPool = .{},
 
     pub fn init(allocator: Allocator, io: Io, environ_map: ?*const std.process.Environ.Map) SessionTransport {
         if (comptime build_options.enable_tls) {
@@ -724,6 +802,7 @@ pub const SessionTransport = struct {
         } else {
             self.plain_pool.close(self.io);
         }
+        self.unix_pool.close(self.io);
     }
 
     pub fn resetConnections(self: *SessionTransport) void {
@@ -733,6 +812,19 @@ pub const SessionTransport = struct {
         } else {
             self.plain_pool.close(self.io);
         }
+        self.unix_pool.close(self.io);
+    }
+
+    fn plainPool(self: *SessionTransport) ?*PlainConnPool {
+        return if (comptime build_options.enable_tls) null else &self.plain_pool;
+    }
+
+    fn unixPool(self: *SessionTransport) ?*UnixConnPool {
+        return &self.unix_pool;
+    }
+
+    fn keepAlive(_: *SessionTransport) bool {
+        return true;
     }
 
     pub fn post(
@@ -757,16 +849,32 @@ pub const SessionTransport = struct {
         on_chunk: ?ChunkCallback,
         max_body_bytes: usize,
     ) !HttpResponse {
-        var raw_headers: std.ArrayList(RawHeader) = .empty;
-        defer raw_headers.deinit(self.allocator);
-        try raw_headers.ensureTotalCapacity(self.allocator, headers.len);
-        for (headers) |h| {
-            try raw_headers.append(self.allocator, .{ .name = h.name, .value = h.value });
-        }
-        return self.requestRaw(.POST, url, raw_headers.items, body, expect_stream, guard, on_chunk, max_body_bytes);
+        const raw_headers = try headersToRawHeaders(self.allocator, headers);
+        defer if (raw_headers.len > 0) self.allocator.free(raw_headers);
+        return self.requestRaw(.POST, url, raw_headers, body, expect_stream, guard, on_chunk, max_body_bytes);
     }
 
-    fn requestRaw(
+    pub fn get(
+        self: *SessionTransport,
+        url: []const u8,
+        headers: []const Header,
+        guard: ?*SocketGuard,
+    ) !HttpResponse {
+        const raw_headers = try headersToRawHeaders(self.allocator, headers);
+        defer if (raw_headers.len > 0) self.allocator.free(raw_headers);
+        return self.requestRaw(.GET, url, raw_headers, null, false, guard, null, DEFAULT_MAX_BODY_BYTES);
+    }
+
+    pub fn request(
+        self: *SessionTransport,
+        method: std.http.Method,
+        url: []const u8,
+        opts: RequestOptions,
+    ) !HttpResponse {
+        return dispatchRequest(self, method, url, opts);
+    }
+
+    pub fn requestRaw(
         self: *SessionTransport,
         method: std.http.Method,
         url: []const u8,
@@ -777,47 +885,22 @@ pub const SessionTransport = struct {
         on_chunk: ?ChunkCallback,
         max_body_bytes: usize,
     ) !HttpResponse {
-        if (comptime !build_options.enable_net) return error.NetworkDisabled;
-        if (guard) |g| {
-            if (g.isAborted()) return error.Cancelled;
-        }
-        if (isUnixScheme(url)) {
-            return requestUnix(self.allocator, self.io, method, url, headers, body_opt, expect_stream, guard, on_chunk, max_body_bytes);
-        }
-        if (startsWithIgnoreCase(url, "https://")) {
-            if (comptime !build_options.enable_tls) return error.TlsDisabled;
-            return self.requestHttp(method, url, headers, body_opt, expect_stream, guard, on_chunk, max_body_bytes);
-        }
-        if (startsWithIgnoreCase(url, "http://")) {
-            if (comptime build_options.enable_tls) {
-                return self.requestHttp(method, url, headers, body_opt, expect_stream, guard, on_chunk, max_body_bytes);
-            } else {
-                return requestPlainHttp(
-                    self.allocator,
-                    self.io,
-                    self.environ_map,
-                    &self.plain_pool,
-                    method,
-                    url,
-                    headers,
-                    body_opt,
-                    expect_stream,
-                    true,
-                    guard,
-                    on_chunk,
-                    max_body_bytes,
-                );
-            }
-        }
-        return error.UnsupportedUriScheme;
+        return self.request(method, url, .{
+            .headers = headers,
+            .body = body_opt,
+            .expect_stream = expect_stream,
+            .guard = guard,
+            .on_chunk = on_chunk,
+            .max_body_bytes = max_body_bytes,
+        });
     }
 
     fn selectClient(self: *SessionTransport, uri: std.Uri) !*std.http.Client {
         if (comptime !build_options.enable_tls) unreachable;
         const em = self.environ_map orelse return &self.direct_client;
-        var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+        var host_buf: [Io.net.HostName.max_len + 2]u8 = undefined;
         const host_slice: []const u8 = if (uri.host) |h| (h.toRaw(&host_buf) catch "") else "";
-        if (shouldBypassProxy(host_slice, em)) {
+        if (net_util.shouldBypassProxyFromEnv(host_slice, uriDefaultPort(uri), em)) {
             return &self.direct_client;
         }
         if (!self.proxies_initialized) {
@@ -835,18 +918,26 @@ pub const SessionTransport = struct {
         self: *SessionTransport,
         method: std.http.Method,
         url: []const u8,
-        headers: []const RawHeader,
-        body_opt: ?[]const u8,
-        expect_stream: bool,
-        guard: ?*SocketGuard,
-        on_chunk: ?ChunkCallback,
-        max_body_bytes: usize,
+        opts: RequestOptions,
     ) !HttpResponse {
         if (comptime !build_options.enable_tls) return error.TlsDisabled;
-        const uri = try parseHttpUri(url);
+        return executeHttpWithRedirects(self, method, url, opts);
+    }
+
+    fn requestHttpSingleHop(
+        self: *SessionTransport,
+        method: std.http.Method,
+        uri: std.Uri,
+        opts: RequestOptions,
+    ) !HttpResponse {
+        if (comptime !build_options.enable_tls) return error.TlsDisabled;
         const client = try self.selectClient(uri);
 
-        var prep = try prepareHttpHeaders(self.allocator, headers, expect_stream);
+        if (needsTls(uri, client)) {
+            try net_util.sharedCaBundleCache().populateHttpClient(net_util.sharedCaAllocator(), client);
+        }
+
+        var prep = try prepareHttpHeaders(self.allocator, opts.headers, opts.expect_stream);
         defer prep.deinit(self.allocator);
 
         var retry_stale = false;
@@ -857,15 +948,11 @@ pub const SessionTransport = struct {
             method,
             uri,
             &prep,
-            body_opt,
-            expect_stream,
             true,
-            guard,
-            on_chunk,
-            max_body_bytes,
+            opts,
             &retry_stale,
         ) catch |err| {
-            if (retry_stale and (guard == null or !guard.?.isAborted())) {
+            if (retry_stale and (opts.guard == null or !opts.guard.?.isAborted())) {
                 // Drop remaining idle sockets on this client so the single retry uses a fresh connection.
                 closeIdleConnections(client);
                 return executeHttpAttempt(
@@ -875,12 +962,8 @@ pub const SessionTransport = struct {
                     method,
                     uri,
                     &prep,
-                    body_opt,
-                    expect_stream,
                     true,
-                    guard,
-                    on_chunk,
-                    max_body_bytes,
+                    opts,
                     null,
                 );
             }
@@ -888,6 +971,102 @@ pub const SessionTransport = struct {
         };
     }
 };
+
+fn isRedirectStatus(status: u16) bool {
+    return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+}
+
+fn isSameOrigin(a: std.Uri, b: std.Uri) bool {
+    if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
+    if (uriDefaultPort(a) != uriDefaultPort(b)) return false;
+    var abuf: [Io.net.HostName.max_len + 2]u8 = undefined;
+    var bbuf: [Io.net.HostName.max_len + 2]u8 = undefined;
+    const ah = if (a.host) |h| (h.toRaw(&abuf) catch return false) else return false;
+    const bh = if (b.host) |h| (h.toRaw(&bbuf) catch return false) else return false;
+    return std.ascii.eqlIgnoreCase(ah, bh);
+}
+
+fn resolveRedirectUrl(allocator: Allocator, base_uri: std.Uri, location: []const u8) ![]u8 {
+    if (std.mem.startsWith(u8, location, "http://") or std.mem.startsWith(u8, location, "https://")) {
+        return allocator.dupe(u8, location);
+    }
+    var host_buf: [Io.net.HostName.max_len + 2]u8 = undefined;
+    const host = if (base_uri.host) |h| (h.toRaw(&host_buf) catch return error.InvalidUrl) else return error.InvalidUrl;
+    const is_ipv6 = std.mem.indexOfScalar(u8, host, ':') != null and !std.mem.startsWith(u8, host, "[");
+    const host_fmt = if (is_ipv6)
+        try std.fmt.allocPrint(allocator, "[{s}]", .{host})
+    else
+        try allocator.dupe(u8, host);
+    defer allocator.free(host_fmt);
+
+    if (std.mem.startsWith(u8, location, "//")) {
+        return std.fmt.allocPrint(allocator, "{s}:{s}", .{ base_uri.scheme, location });
+    }
+    const port_part = if (base_uri.port) |p|
+        try std.fmt.allocPrint(allocator, ":{d}", .{p})
+    else
+        try allocator.dupe(u8, "");
+    defer allocator.free(port_part);
+
+    if (std.mem.startsWith(u8, location, "/")) {
+        return std.fmt.allocPrint(allocator, "{s}://{s}{s}{s}", .{ base_uri.scheme, host_fmt, port_part, location });
+    }
+    var base_path_buf: [2048]u8 = undefined;
+    const base_path = base_uri.path.toRaw(&base_path_buf) catch "/";
+    const slash = std.mem.lastIndexOfScalar(u8, base_path, '/') orelse 0;
+    const prefix = if (slash == 0) "/" else base_path[0 .. slash + 1];
+    return std.fmt.allocPrint(allocator, "{s}://{s}{s}{s}{s}", .{ base_uri.scheme, host_fmt, port_part, prefix, location });
+}
+
+/// Runs HTTP requests with explicit hop-by-hop GET redirect handling (up to 3 hops) so
+/// `SocketGuard.clear(io)` always runs before the previous socket is closed by `req.deinit()`.
+fn executeHttpWithRedirects(
+    self: anytype,
+    method: std.http.Method,
+    url: []const u8,
+    opts: RequestOptions,
+) !HttpResponse {
+    const allow_redirects = (method == .GET and opts.body == null);
+    var cur_url = try self.allocator.dupe(u8, url);
+    defer self.allocator.free(cur_url);
+
+    var filtered_headers: std.ArrayList(RawHeader) = .empty;
+    defer filtered_headers.deinit(self.allocator);
+    var cur_opts = opts;
+
+    var hops: u8 = 0;
+    while (true) {
+        const uri = try parseHttpUri(cur_url);
+        var resp = try self.requestHttpSingleHop(method, uri, cur_opts);
+        if (!allow_redirects or hops >= 3 or !isRedirectStatus(resp.status)) {
+            return resp;
+        }
+        const loc = resp.getHeader("location") orelse return resp;
+        if (loc.len == 0) return resp;
+
+        const next_url = resolveRedirectUrl(self.allocator, uri, loc) catch return resp;
+        const next_uri = parseHttpUri(next_url) catch {
+            self.allocator.free(next_url);
+            return resp;
+        };
+        if (!isSameOrigin(uri, next_uri)) {
+            filtered_headers.clearRetainingCapacity();
+            for (cur_opts.headers) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "authorization") or
+                    std.ascii.eqlIgnoreCase(h.name, "cookie"))
+                {
+                    continue;
+                }
+                try filtered_headers.append(self.allocator, h);
+            }
+            cur_opts.headers = filtered_headers.items;
+        }
+        resp.deinit(self.allocator);
+        self.allocator.free(cur_url);
+        cur_url = next_url;
+        hops += 1;
+    }
+}
 
 fn parseHttpUri(url: []const u8) !std.Uri {
     var uri = try std.Uri.parse(url);
@@ -951,12 +1130,15 @@ const ResponseMeta = struct {
     content_encoding: std.http.ContentEncoding,
     content_type: []u8,
     retry_after: ?[]u8,
+    response_headers: []RawHeader,
 
     fn deinit(self: *ResponseMeta, allocator: Allocator) void {
         if (self.content_type.len > 0) allocator.free(self.content_type);
         if (self.retry_after) |ra| allocator.free(ra);
+        freeRawHeaders(allocator, self.response_headers);
         self.content_type = &.{};
         self.retry_after = null;
+        self.response_headers = &.{};
     }
 };
 
@@ -967,54 +1149,169 @@ fn isRateLimitResetHeader(name: []const u8) bool {
         std.ascii.eqlIgnoreCase(name, "x-ratelimit-reset-tokens");
 }
 
-/// Copy head strings BEFORE calling `readerDecompressing()`, which invalidates `response.head` strings.
-fn extractResponseMeta(allocator: Allocator, head: *const std.http.Client.Response.Head) !ResponseMeta {
-    var content_type: []u8 = &.{};
-    errdefer if (content_type.len > 0) allocator.free(content_type);
-    if (head.content_type) |ct| {
-        const trimmed = std.mem.trim(u8, ct, " \t");
-        if (trimmed.len > 0) content_type = try allocator.dupe(u8, trimmed);
+const HeaderAccumulator = struct {
+    content_type: []u8 = &.{},
+    retry_after: ?[]u8 = null,
+    rl_reset: ?[]u8 = null,
+    rl_reset_secs: f64 = -1.0,
+    headers: std.ArrayList(RawHeader) = .empty,
+    content_length: ?u64 = null,
+    is_chunked: bool = false,
+    connection_close: bool = false,
+
+    const Finished = struct {
+        content_type: []u8,
+        retry_after: ?[]u8,
+        response_headers: []RawHeader,
+        content_length: ?u64,
+        is_chunked: bool,
+        connection_close: bool,
+    };
+
+    fn deinit(self: *HeaderAccumulator, allocator: Allocator) void {
+        if (self.content_type.len > 0) allocator.free(self.content_type);
+        if (self.retry_after) |ra| allocator.free(ra);
+        if (self.rl_reset) |rr| allocator.free(rr);
+        for (self.headers.items) |h| {
+            allocator.free(h.name);
+            if (h.value.len > 0) allocator.free(h.value);
+        }
+        self.headers.deinit(allocator);
+        self.* = .{};
     }
 
-    var retry_after: ?[]u8 = null;
-    errdefer if (retry_after) |ra| allocator.free(ra);
-    var rl_reset: ?[]u8 = null;
-    errdefer if (rl_reset) |rr| allocator.free(rr);
-    var rl_reset_secs: f64 = -1.0;
+    fn feed(
+        self: *HeaderAccumulator,
+        allocator: Allocator,
+        raw_name: []const u8,
+        raw_value: []const u8,
+        parse_framing: bool,
+    ) !void {
+        const name = std.mem.trim(u8, raw_name, " \t");
+        if (name.len == 0) return;
+        const value = std.mem.trim(u8, raw_value, " \t");
 
-    var it = head.iterateHeaders();
-    while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) {
-            const trimmed = std.mem.trim(u8, h.value, " \t");
-            if (trimmed.len > 0) {
-                if (retry_after) |old| allocator.free(old);
-                retry_after = try allocator.dupe(u8, trimmed);
+        {
+            const name_dup = try allocator.dupe(u8, name);
+            errdefer allocator.free(name_dup);
+            const val_dup: []const u8 = if (value.len > 0) try allocator.dupe(u8, value) else "";
+            errdefer if (val_dup.len > 0) allocator.free(val_dup);
+            try self.headers.append(allocator, .{ .name = name_dup, .value = val_dup });
+        }
+
+        if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            const next_ct: []u8 = if (value.len > 0) try allocator.dupe(u8, value) else &.{};
+            if (self.content_type.len > 0) allocator.free(self.content_type);
+            self.content_type = next_ct;
+        } else if (std.ascii.eqlIgnoreCase(name, "retry-after")) {
+            if (value.len > 0) {
+                const next_ra = try allocator.dupe(u8, value);
+                if (self.retry_after) |old| allocator.free(old);
+                self.retry_after = next_ra;
             }
-        } else if (isRateLimitResetHeader(h.name)) {
-            const trimmed = std.mem.trim(u8, h.value, " \t");
-            if (std.fmt.parseFloat(f64, trimmed)) |secs| {
-                if (std.math.isFinite(secs) and secs >= 0.0 and secs > rl_reset_secs) {
-                    if (rl_reset) |old| allocator.free(old);
-                    rl_reset = try allocator.dupe(u8, trimmed);
-                    rl_reset_secs = secs;
+        } else if (isRateLimitResetHeader(name)) {
+            if (std.fmt.parseFloat(f64, value)) |secs| {
+                if (std.math.isFinite(secs) and secs >= 0.0 and secs > self.rl_reset_secs) {
+                    const next_rr = try allocator.dupe(u8, value);
+                    if (self.rl_reset) |old| allocator.free(old);
+                    self.rl_reset = next_rr;
+                    self.rl_reset_secs = secs;
                 }
             } else |_| {}
+        } else if (parse_framing) {
+            if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                if (core.errors.containsIgnoreCase(value, "chunked")) {
+                    self.is_chunked = true;
+                }
+            } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                const parsed_cl = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
+                self.content_length = parsed_cl;
+            } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+                if (core.errors.containsIgnoreCase(value, "close")) {
+                    self.connection_close = true;
+                }
+            }
         }
     }
 
-    if (retry_after == null and rl_reset != null) {
-        retry_after = rl_reset;
-        rl_reset = null;
-    } else if (rl_reset) |rr| {
-        allocator.free(rr);
+    fn finish(self: *HeaderAccumulator, allocator: Allocator) !Finished {
+        if (self.retry_after == null and self.rl_reset != null) {
+            self.retry_after = self.rl_reset;
+            self.rl_reset = null;
+        } else if (self.rl_reset) |rr| {
+            allocator.free(rr);
+            self.rl_reset = null;
+        }
+        const owned_headers = try self.headers.toOwnedSlice(allocator);
+        const out: Finished = .{
+            .content_type = self.content_type,
+            .retry_after = self.retry_after,
+            .response_headers = owned_headers,
+            .content_length = self.content_length,
+            .is_chunked = self.is_chunked,
+            .connection_close = self.connection_close,
+        };
+        self.content_type = &.{};
+        self.retry_after = null;
+        self.headers = .empty;
+        return out;
+    }
+};
+
+/// Copy head strings BEFORE calling `readerDecompressing()`, which invalidates `response.head` strings.
+fn extractResponseMeta(allocator: Allocator, head: *const std.http.Client.Response.Head) !ResponseMeta {
+    var acc: HeaderAccumulator = .{};
+    errdefer acc.deinit(allocator);
+
+    var it = head.iterateHeaders();
+    while (it.next()) |h| {
+        try acc.feed(allocator, h.name, h.value, false);
     }
 
+    if (acc.content_type.len == 0) {
+        if (head.content_type) |ct| {
+            const trimmed = std.mem.trim(u8, ct, " \t");
+            if (trimmed.len > 0) acc.content_type = try allocator.dupe(u8, trimmed);
+        }
+    }
+
+    const res = try acc.finish(allocator);
     return .{
         .status = @backingInt(head.status),
         .content_encoding = head.content_encoding,
-        .content_type = content_type,
-        .retry_after = retry_after,
+        .content_type = res.content_type,
+        .retry_after = res.retry_after,
+        .response_headers = res.response_headers,
     };
+}
+
+const ReadBodyResult = struct {
+    body: []u8,
+    stopped_early: bool,
+};
+
+/// Delivers a slice of response body bytes either to `on_chunk` or into `body_list`.
+/// Returns `true` when `on_chunk` signals `error.StopStream` to end streaming early.
+fn deliverBodySlice(
+    allocator: Allocator,
+    slice: []const u8,
+    do_stream: bool,
+    on_chunk: ?ChunkCallback,
+    body_list: *std.ArrayList(u8),
+    max_body_bytes: usize,
+) !bool {
+    if (do_stream) {
+        on_chunk.?.emit(slice) catch |err| {
+            if (err == error.StopStream) return true;
+            return err;
+        };
+        return false;
+    }
+    if (slice.len > max_body_bytes - body_list.items.len) {
+        return error.ResponseBodyTooLarge;
+    }
+    try body_list.appendSlice(allocator, slice);
+    return false;
 }
 
 fn readOrStreamResponseBody(
@@ -1026,7 +1323,7 @@ fn readOrStreamResponseBody(
     guard: ?*SocketGuard,
     on_chunk: ?ChunkCallback,
     max_body_bytes: usize,
-) ![]u8 {
+) !ReadBodyResult {
     if (!do_stream) {
         if (response.head.content_length) |cl| {
             if (cl > max_body_bytes) return error.ResponseBodyTooLarge;
@@ -1053,24 +1350,27 @@ fn readOrStreamResponseBody(
             error.EndOfStream => break,
             error.ReadFailed => return extractClientReadError(req, response, &decompress, guard),
         };
-        if (do_stream) {
-            try on_chunk.?.emit(avail);
-        } else {
-            if (avail.len > max_body_bytes - body_list.items.len) {
-                return error.ResponseBodyTooLarge;
-            }
-            try body_list.appendSlice(allocator, avail);
-        }
+        const stopped = try deliverBodySlice(allocator, avail, do_stream, on_chunk, &body_list, max_body_bytes);
         body_reader.toss(avail.len);
+        if (stopped) {
+            return .{ .body = &.{}, .stopped_early = true };
+        }
     }
 
-    return if (do_stream) &.{} else try body_list.toOwnedSlice(allocator);
+    return .{
+        .body = if (do_stream) &.{} else try body_list.toOwnedSlice(allocator),
+        .stopped_early = false,
+    };
 }
+
+const DeadlineIo = net_util.DeadlineIo;
 
 fn isStaleKeepAliveError(err: anyerror) bool {
     return switch (err) {
         error.ConnectionResetByPeer,
         error.BrokenPipe,
+        error.ConnectionAborted,
+        error.SocketUnconnected,
         error.EndOfStream,
         error.UnexpectedEndOfStream,
         error.HttpConnectionClosing,
@@ -1107,20 +1407,22 @@ fn executeHttpAttempt(
     method: std.http.Method,
     uri: std.Uri,
     prep: *const PreparedHeaders,
-    body_opt: ?[]const u8,
-    expect_stream: bool,
     keep_alive: bool,
-    guard: ?*SocketGuard,
-    on_chunk: ?ChunkCallback,
-    max_body_bytes: usize,
+    opts: RequestOptions,
     stale_retry_out: ?*bool,
 ) !HttpResponse {
+    const body_opt = opts.body;
+    const expect_stream = opts.expect_stream;
+    const guard = opts.guard;
+    const on_chunk = opts.on_chunk;
+    const max_body_bytes = opts.max_body_bytes;
+    const socket_timeout_ms = opts.socket_timeout_ms;
+
     if (stale_retry_out) |sr| sr.* = false;
 
-    const redirect_behavior: std.http.Client.Request.RedirectBehavior = if (body_opt == null and method == .GET)
-        .init(3)
-    else
-        .unhandled;
+    // Always keep redirect handling in our outer hop-by-hop loop so `guard.clear(io)` always
+    // runs BEFORE `req.deinit()` closes the old socket (preventing recycled-fd cancel hazards).
+    const redirect_behavior: std.http.Client.Request.RedirectBehavior = .unhandled;
 
     const free_before = if (keep_alive) poolFreeLen(client) else 0;
     var req = client.request(method, uri, .{
@@ -1138,20 +1440,44 @@ fn executeHttpAttempt(
     // Default to closing the socket on ANY error, abort, or unconsumed stream so
     // `req.deinit()` never blocks draining unread bytes and never poisons the pool.
     var keep_connection = false;
+    var deadline_io: DeadlineIo = undefined;
+    var deadline_conn: ?*std.http.Client.Connection = null;
+    var saved_reader_io: Io = undefined;
+    var saved_writer_io: Io = undefined;
     defer {
+        if (deadline_conn) |c| {
+            c.stream_reader.io = saved_reader_io;
+            c.stream_writer.io = saved_writer_io;
+        }
         if (!keep_connection) {
             if (req.connection) |conn| conn.closing = true;
+        } else if (socket_timeout_ms > 0) {
+            // Reset per-request socket timeout before returning connection to the idle pool.
+            if (req.connection) |conn| net_util.clearSocketTimeout(conn.stream_reader.stream.socket.handle);
         }
         req.deinit();
     }
     defer if (guard) |g| g.clear(io);
 
     if (req.connection) |conn| {
+        const handle = conn.stream_reader.stream.socket.handle;
         if (!reused_conn) {
-            setTcpNoDelay(conn.stream_reader.stream.socket.handle);
+            net_util.setTcpNoDelay(handle);
+        }
+        if (socket_timeout_ms > 0) {
+            if (comptime is_posix_sockets) {
+                deadline_io = DeadlineIo.init(io, socket_timeout_ms);
+                saved_reader_io = conn.stream_reader.io;
+                saved_writer_io = conn.stream_writer.io;
+                conn.stream_reader.io = deadline_io.io();
+                conn.stream_writer.io = deadline_io.io();
+                deadline_conn = conn;
+            } else {
+                net_util.setSocketTimeout(handle, socket_timeout_ms);
+            }
         }
         if (guard) |g| {
-            try g.track(io, conn.stream_reader.stream.socket.handle);
+            try g.track(io, handle);
         }
     }
 
@@ -1177,10 +1503,7 @@ fn executeHttpAttempt(
         };
     }
 
-    var redirect_buf_storage: [8192]u8 = undefined;
-    const redirect_buf: []u8 = if (redirect_behavior == .unhandled) &.{} else &redirect_buf_storage;
-
-    var response = req.receiveHead(redirect_buf) catch |err| {
+    var response = req.receiveHead(&.{}) catch |err| {
         if (guard) |g| if (g.isAborted()) return error.Cancelled;
         const mapped = mapReceiveHeadError(&req, err);
         if (reused_conn and !response_started and req.connection == initial_conn and isStaleKeepAliveError(mapped)) {
@@ -1189,19 +1512,6 @@ fn executeHttpAttempt(
         return mapped;
     };
     response_started = true;
-
-    // Re-track connection fd (and ensure TCP_NODELAY) if GET followed a redirect to a new socket.
-    if (req.connection) |conn| {
-        const new_handle = conn.stream_reader.stream.socket.handle;
-        if (req.connection != initial_conn) {
-            setTcpNoDelay(new_handle);
-        }
-        if (guard) |g| {
-            if (@as(i32, @intCast(new_handle)) != g.fd.load(.seq_cst)) {
-                try g.track(io, new_handle);
-            }
-        }
-    }
 
     var meta = try extractResponseMeta(allocator, &response.head);
     errdefer meta.deinit(allocator);
@@ -1223,11 +1533,12 @@ fn executeHttpAttempt(
             .body = &.{},
             .streamed = false,
             .response_started = true,
+            .response_headers = meta.response_headers,
         };
     }
 
     const do_stream = shouldStream(meta.status, meta.content_type, expect_stream, on_chunk != null);
-    const body = try readOrStreamResponseBody(
+    const body_res = try readOrStreamResponseBody(
         allocator,
         &req,
         &response,
@@ -1237,7 +1548,7 @@ fn executeHttpAttempt(
         on_chunk,
         max_body_bytes,
     );
-    errdefer if (body.len > 0) allocator.free(body);
+    errdefer if (body_res.body.len > 0) allocator.free(body_res.body);
 
     // Clear fd tracking BEFORE checking `isAborted()` so no late concurrent `abort()` can
     // call `shutdown()` on a socket we are about to return to the keep-alive pool.
@@ -1245,7 +1556,7 @@ fn executeHttpAttempt(
         g.clear(io);
         if (g.isAborted()) return error.Cancelled;
     }
-    if (keep_alive and req.reader.state == .ready) {
+    if (keep_alive and !body_res.stopped_early and req.reader.state == .ready) {
         keep_connection = true;
     }
 
@@ -1253,9 +1564,10 @@ fn executeHttpAttempt(
         .status = meta.status,
         .content_type = meta.content_type,
         .retry_after = meta.retry_after,
-        .body = body,
+        .body = body_res.body,
         .streamed = do_stream,
         .response_started = true,
+        .response_headers = meta.response_headers,
     };
 }
 
@@ -1289,13 +1601,8 @@ fn requestPlainHttp(
     pool_opt: ?*PlainConnPool,
     method: std.http.Method,
     url: []const u8,
-    headers: []const RawHeader,
-    body_opt: ?[]const u8,
-    expect_stream: bool,
     keep_alive: bool,
-    guard: ?*SocketGuard,
-    on_chunk: ?ChunkCallback,
-    max_body_bytes: usize,
+    opts: RequestOptions,
 ) !HttpResponse {
     const uri = try parseHttpUri(url);
     if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return error.TlsDisabled;
@@ -1320,7 +1627,7 @@ fn requestPlainHttp(
     var connect_port: u16 = target_port;
     var via_proxy = false;
     if (environ_map) |em| {
-        if (!shouldBypassProxy(raw_host, em)) {
+        if (!net_util.shouldBypassProxyFromEnv(raw_host, target_port, em)) {
             const p_raw = em.get("http_proxy") orelse em.get("HTTP_PROXY") orelse "";
             const p_trimmed = std.mem.trim(u8, p_raw, " \t");
             if (p_trimmed.len > 0) {
@@ -1370,16 +1677,11 @@ fn requestPlainHttp(
         default_host,
         method,
         req_target,
-        headers,
-        body_opt,
-        expect_stream,
         keep_alive,
-        guard,
-        on_chunk,
-        max_body_bytes,
+        opts,
         &retry_stale,
     ) catch |err| {
-        if (retry_stale and (guard == null or !guard.?.isAborted())) {
+        if (retry_stale and (opts.guard == null or !opts.guard.?.isAborted())) {
             if (pool_opt) |p| p.close(io);
             return executePlainHttpAttempt(
                 allocator,
@@ -1390,13 +1692,8 @@ fn requestPlainHttp(
                 default_host,
                 method,
                 req_target,
-                headers,
-                body_opt,
-                expect_stream,
                 keep_alive,
-                guard,
-                on_chunk,
-                max_body_bytes,
+                opts,
                 null,
             );
         }
@@ -1405,6 +1702,13 @@ fn requestPlainHttp(
 }
 
 fn connectTcpPlain(io: Io, host: []const u8, port: u16) !Io.net.Stream {
+    return connectTcpPlainTimeout(io, host, port, 0);
+}
+
+fn connectTcpPlainTimeout(io: Io, host: []const u8, port: u16, timeout_ms: u32) !Io.net.Stream {
+    // Zig 0.17.1 `netConnectIpPosix` panics on `.timeout != .none`; subsequent reads/writes
+    // enforce `timeout_ms` safely via `DeadlineIo` (`poll()`).
+    _ = timeout_ms;
     const clean = if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']')
         host[1 .. host.len - 1]
     else
@@ -1415,9 +1719,14 @@ fn connectTcpPlain(io: Io, host: []const u8, port: u16) !Io.net.Stream {
         const host_name = Io.net.HostName.init(clean) catch return error.InvalidHostName;
         break :blk try host_name.connect(io, port, .{ .mode = .stream, .protocol = .tcp, .timeout = .none });
     };
-    setTcpNoDelay(stream.socket.handle);
+    net_util.setTcpNoDelay(stream.socket.handle);
     return stream;
 }
+
+const StreamHttpResult = struct {
+    response: HttpResponse,
+    reusable: bool,
+};
 
 fn executePlainHttpAttempt(
     allocator: Allocator,
@@ -1428,13 +1737,8 @@ fn executePlainHttpAttempt(
     default_host: []const u8,
     method: std.http.Method,
     req_target: []const u8,
-    headers: []const RawHeader,
-    body_opt: ?[]const u8,
-    expect_stream: bool,
     keep_alive: bool,
-    guard: ?*SocketGuard,
-    on_chunk: ?ChunkCallback,
-    max_body_bytes: usize,
+    opts: RequestOptions,
     stale_retry_out: ?*bool,
 ) !HttpResponse {
     if (stale_retry_out) |sr| sr.* = false;
@@ -1450,25 +1754,175 @@ fn executePlainHttpAttempt(
                 pool.close(io);
             }
         }
-        break :blk connectTcpPlain(io, connect_host, connect_port) catch |err| {
-            if (guard) |g| if (g.isAborted()) return error.Cancelled;
+        break :blk connectTcpPlainTimeout(io, connect_host, connect_port, opts.socket_timeout_ms) catch |err| {
+            if (opts.guard) |g| if (g.isAborted()) return error.Cancelled;
             return err;
         };
     };
 
     var keep_stream = false;
     defer if (!keep_stream) stream.close(io);
+
+    const res = try executeHttp1OverStream(
+        allocator,
+        io,
+        stream,
+        reused,
+        method,
+        req_target,
+        default_host,
+        keep_alive,
+        opts,
+        stale_retry_out,
+    );
+
+    if (res.reusable and pool_opt != null) {
+        if (opts.socket_timeout_ms > 0) {
+            net_util.clearSocketTimeout(stream.socket.handle);
+        }
+        pool_opt.?.put(io, connect_host, connect_port, stream);
+        keep_stream = true;
+    }
+    return res.response;
+}
+
+fn requestUnix(
+    allocator: Allocator,
+    io: Io,
+    pool_opt: ?*UnixConnPool,
+    method: std.http.Method,
+    url: []const u8,
+    keep_alive: bool,
+    opts: RequestOptions,
+) !HttpResponse {
+    var target = try parseUnixUrl(allocator, io, url);
+    defer target.deinit(allocator);
+
+    var retry_stale = false;
+    return executeUnixHttpAttempt(
+        allocator,
+        io,
+        pool_opt,
+        target.socket_path,
+        method,
+        target.request_path,
+        keep_alive,
+        opts,
+        &retry_stale,
+    ) catch |err| {
+        if (retry_stale and (opts.guard == null or !opts.guard.?.isAborted())) {
+            if (pool_opt) |p| p.close(io);
+            return executeUnixHttpAttempt(
+                allocator,
+                io,
+                pool_opt,
+                target.socket_path,
+                method,
+                target.request_path,
+                keep_alive,
+                opts,
+                null,
+            );
+        }
+        return err;
+    };
+}
+
+fn executeUnixHttpAttempt(
+    allocator: Allocator,
+    io: Io,
+    pool_opt: ?*UnixConnPool,
+    socket_path: []const u8,
+    method: std.http.Method,
+    request_path: []const u8,
+    keep_alive: bool,
+    opts: RequestOptions,
+    stale_retry_out: ?*bool,
+) !HttpResponse {
+    if (stale_retry_out) |sr| sr.* = false;
+
+    var reused = false;
+    const stream: Io.net.Stream = blk: {
+        if (keep_alive) {
+            if (pool_opt) |pool| {
+                if (pool.take(io, socket_path)) |s| {
+                    reused = true;
+                    break :blk s;
+                }
+            }
+        }
+        const unix_addr = try Io.net.UnixAddress.init(socket_path);
+        break :blk unix_addr.connect(io) catch |err| {
+            if (opts.guard) |g| if (g.isAborted()) return error.Cancelled;
+            return err;
+        };
+    };
+
+    var keep_stream = false;
+    defer if (!keep_stream) stream.close(io);
+
+    const res = try executeHttp1OverStream(
+        allocator,
+        io,
+        stream,
+        reused,
+        method,
+        request_path,
+        "localhost",
+        keep_alive,
+        opts,
+        stale_retry_out,
+    );
+
+    if (res.reusable and pool_opt != null) {
+        if (opts.socket_timeout_ms > 0) {
+            net_util.clearSocketTimeout(stream.socket.handle);
+        }
+        pool_opt.?.put(io, socket_path, stream);
+        keep_stream = true;
+    }
+    return res.response;
+}
+
+/// Shared HTTP/1.1 request/response framing over any `Io.net.Stream` (plain TCP or `AF_UNIX`).
+fn executeHttp1OverStream(
+    allocator: Allocator,
+    io: Io,
+    stream: Io.net.Stream,
+    reused: bool,
+    method: std.http.Method,
+    req_target: []const u8,
+    default_host: []const u8,
+    keep_alive: bool,
+    opts: RequestOptions,
+    stale_retry_out: ?*bool,
+) !StreamHttpResult {
+    const guard = opts.guard;
+    const expect_stream = opts.expect_stream;
+    const on_chunk = opts.on_chunk;
+    const max_body_bytes = opts.max_body_bytes;
+
     defer if (guard) |g| g.clear(io);
 
+    var deadline_io: DeadlineIo = undefined;
+    const stream_io: Io = if (opts.socket_timeout_ms > 0) blk: {
+        if (comptime is_posix_sockets) {
+            deadline_io = DeadlineIo.init(io, opts.socket_timeout_ms);
+            break :blk deadline_io.io();
+        } else {
+            net_util.setSocketTimeout(stream.socket.handle, opts.socket_timeout_ms);
+            break :blk io;
+        }
+    } else io;
     if (guard) |g| {
         try g.track(io, stream.socket.handle);
     }
 
     var write_buf: [4096]u8 = undefined;
-    var sw = stream.writer(io, &write_buf);
+    var sw = stream.writer(stream_io, &write_buf);
     const w = &sw.interface;
 
-    writePlainRequest(w, method, req_target, default_host, headers, body_opt, expect_stream, keep_alive) catch |err| {
+    writeHttp1Request(w, method, req_target, default_host, opts.headers, opts.body, expect_stream, keep_alive) catch |err| {
         if (guard) |g| if (g.isAborted()) return error.Cancelled;
         const mapped = if (err == error.WriteFailed) (sw.err orelse error.WriteFailed) else err;
         if (reused and isStaleKeepAliveError(mapped)) {
@@ -1477,15 +1931,16 @@ fn executePlainHttpAttempt(
         return mapped;
     };
 
+    // Read HTTP/1.1 response head (skipping any 100 Continue interim responses).
     var read_buf: [8192]u8 = undefined;
-    var sr = stream.reader(io, &read_buf);
+    var sr = stream.reader(stream_io, &read_buf);
     const r = &sr.interface;
 
     var head_buf: std.ArrayList(u8) = .empty;
     defer head_buf.deinit(allocator);
     const max_head_len: usize = 64 * 1024;
 
-    const parsed = while (true) {
+    var parsed = while (true) {
         head_buf.clearRetainingCapacity();
         var hp: std.http.HeadParser = .{};
         while (hp.state != .finished) {
@@ -1508,18 +1963,14 @@ fn executePlainHttpAttempt(
             r.toss(consumed);
         }
 
-        const p = try parseHttpHead(allocator, head_buf.items);
+        var p = try parseHttpHead(allocator, head_buf.items);
         if (p.status == 100) {
-            if (p.content_type.len > 0) allocator.free(p.content_type);
-            if (p.retry_after) |ra| allocator.free(ra);
+            p.deinit(allocator);
             continue;
         }
         break p;
     };
-    const content_type = parsed.content_type;
-    errdefer if (content_type.len > 0) allocator.free(content_type);
-    const retry_after = parsed.retry_after;
-    errdefer if (retry_after) |ra| allocator.free(ra);
+    errdefer parsed.deinit(allocator);
 
     const status = parsed.status;
     if (method == .HEAD or status == 204 or status == 304 or (status >= 100 and status < 200)) {
@@ -1527,28 +1978,30 @@ fn executePlainHttpAttempt(
             g.clear(io);
             if (g.isAborted()) return error.Cancelled;
         }
-        if (keep_alive and !parsed.connection_close and pool_opt != null and (method == .HEAD or status == 204 or status == 304)) {
-            pool_opt.?.put(io, connect_host, connect_port, stream);
-            keep_stream = true;
-        }
+        const reusable = keep_alive and !parsed.connection_close and r.buffered().len == 0 and (method == .HEAD or status == 204 or status == 304);
         return .{
-            .status = status,
-            .content_type = content_type,
-            .retry_after = retry_after,
-            .body = &.{},
-            .streamed = false,
-            .response_started = true,
+            .response = .{
+                .status = status,
+                .content_type = parsed.content_type,
+                .retry_after = parsed.retry_after,
+                .body = &.{},
+                .streamed = false,
+                .response_started = true,
+                .response_headers = parsed.response_headers,
+            },
+            .reusable = reusable,
         };
     }
 
-    const do_stream = shouldStream(status, content_type, expect_stream, on_chunk != null);
+    const do_stream = shouldStream(status, parsed.content_type, expect_stream, on_chunk != null);
     var body_list: std.ArrayList(u8) = .empty;
     errdefer body_list.deinit(allocator);
 
     var framing_allows_reuse = false;
+    var stopped_early = false;
     if (parsed.is_chunked) {
-        try readChunkedBody(allocator, r, &sr, guard, do_stream, on_chunk, &body_list, max_body_bytes);
-        framing_allows_reuse = true;
+        stopped_early = try readChunkedBody(allocator, r, &sr, guard, do_stream, on_chunk, &body_list, max_body_bytes);
+        framing_allows_reuse = !stopped_early;
     } else if (parsed.content_length) |cl| {
         if (!do_stream and cl > max_body_bytes) return error.ResponseBodyTooLarge;
         var remaining: u64 = cl;
@@ -1559,17 +2012,15 @@ fn executePlainHttpAttempt(
                 return error.UnexpectedEndOfStream;
             };
             const take_len: usize = @intCast(@min(@as(u64, avail.len), remaining));
-            const slice = avail[0..take_len];
-            if (do_stream) {
-                try on_chunk.?.emit(slice);
-            } else {
-                if (slice.len > max_body_bytes - body_list.items.len) return error.ResponseBodyTooLarge;
-                try body_list.appendSlice(allocator, slice);
-            }
+            const stopped = try deliverBodySlice(allocator, avail[0..take_len], do_stream, on_chunk, &body_list, max_body_bytes);
             r.toss(take_len);
             remaining -= take_len;
+            if (stopped) {
+                stopped_early = true;
+                break;
+            }
         }
-        framing_allows_reuse = true;
+        framing_allows_reuse = !stopped_early;
     } else {
         while (true) {
             const avail = r.peekGreedy(1) catch |err| switch (err) {
@@ -1579,36 +2030,38 @@ fn executePlainHttpAttempt(
                     return sr.err orelse error.ReadFailed;
                 },
             };
-            if (do_stream) {
-                try on_chunk.?.emit(avail);
-            } else {
-                if (avail.len > max_body_bytes - body_list.items.len) return error.ResponseBodyTooLarge;
-                try body_list.appendSlice(allocator, avail);
-            }
+            const stopped = try deliverBodySlice(allocator, avail, do_stream, on_chunk, &body_list, max_body_bytes);
             r.toss(avail.len);
+            if (stopped) {
+                stopped_early = true;
+                break;
+            }
         }
     }
 
+    // Clear fd tracking BEFORE checking `isAborted()` so no late concurrent `abort()` can
+    // shut down a socket right as we hand it back to `PlainConnPool` / `UnixConnPool`.
     if (guard) |g| {
         g.clear(io);
         if (g.isAborted()) return error.Cancelled;
     }
-    if (keep_alive and framing_allows_reuse and !parsed.connection_close and pool_opt != null) {
-        pool_opt.?.put(io, connect_host, connect_port, stream);
-        keep_stream = true;
-    }
 
+    const body: []u8 = if (do_stream) &.{} else try body_list.toOwnedSlice(allocator);
     return .{
-        .status = status,
-        .content_type = content_type,
-        .retry_after = retry_after,
-        .body = if (do_stream) &.{} else try body_list.toOwnedSlice(allocator),
-        .streamed = do_stream,
-        .response_started = true,
+        .response = .{
+            .status = status,
+            .content_type = parsed.content_type,
+            .retry_after = parsed.retry_after,
+            .body = body,
+            .streamed = do_stream,
+            .response_started = true,
+            .response_headers = parsed.response_headers,
+        },
+        .reusable = keep_alive and framing_allows_reuse and !stopped_early and !parsed.connection_close and r.buffered().len == 0,
     };
 }
 
-fn writePlainRequest(
+fn writeHttp1Request(
     w: *Io.Writer,
     method: std.http.Method,
     req_path: []const u8,
@@ -1634,7 +2087,7 @@ fn writePlainRequest(
         try w.print("Host: {s}\r\n", .{default_host});
     }
     if (!has_ua) {
-        try w.writeAll("User-Agent: handz/0.1.0\r\n");
+        try w.writeAll("User-Agent: handz/" ++ core.version ++ "\r\n");
     }
     if (expect_stream and !has_ae) {
         try w.writeAll("Accept-Encoding: identity\r\n");
@@ -1659,152 +2112,6 @@ fn writePlainRequest(
         if (body.len > 0) try w.writeAll(body);
     }
     try w.flush();
-}
-
-fn requestUnix(
-    allocator: Allocator,
-    io: Io,
-    method: std.http.Method,
-    url: []const u8,
-    headers: []const RawHeader,
-    body_opt: ?[]const u8,
-    expect_stream: bool,
-    guard: ?*SocketGuard,
-    on_chunk: ?ChunkCallback,
-    max_body_bytes: usize,
-) !HttpResponse {
-    var target = try parseUnixUrl(allocator, io, url);
-    defer target.deinit(allocator);
-
-    const unix_addr = try Io.net.UnixAddress.init(target.socket_path);
-    const stream = unix_addr.connect(io) catch |err| {
-        if (guard) |g| if (g.isAborted()) return error.Cancelled;
-        return err;
-    };
-    defer stream.close(io);
-    defer if (guard) |g| g.clear(io);
-
-    if (guard) |g| {
-        try g.track(io, stream.socket.handle);
-    }
-
-    // Send HTTP/1.1 request over AF_UNIX stream.
-    var write_buf: [4096]u8 = undefined;
-    var sw = stream.writer(io, &write_buf);
-    const w = &sw.interface;
-
-    writeUnixRequest(w, method, target.request_path, headers, body_opt) catch |err| {
-        if (guard) |g| if (g.isAborted()) return error.Cancelled;
-        if (err == error.WriteFailed) return sw.err orelse error.WriteFailed;
-        return err;
-    };
-
-    // Read HTTP/1.1 response head (skipping any 100 Continue interim responses).
-    var read_buf: [8192]u8 = undefined;
-    var sr = stream.reader(io, &read_buf);
-    const r = &sr.interface;
-
-    var head_buf: std.ArrayList(u8) = .empty;
-    defer head_buf.deinit(allocator);
-    const max_head_len: usize = 64 * 1024;
-
-    const parsed = while (true) {
-        head_buf.clearRetainingCapacity();
-        var hp: std.http.HeadParser = .{};
-        while (hp.state != .finished) {
-            const avail = r.peekGreedy(1) catch |err| {
-                if (guard) |g| if (g.isAborted()) return error.Cancelled;
-                if (err == error.ReadFailed) return sr.err orelse error.ReadFailed;
-                if (head_buf.items.len == 0) return error.HttpConnectionClosing;
-                return error.HttpRequestTruncated;
-            };
-            const consumed = hp.feed(avail);
-            if (head_buf.items.len + consumed > max_head_len) return error.HttpHeadersOversize;
-            try head_buf.appendSlice(allocator, avail[0..consumed]);
-            r.toss(consumed);
-        }
-
-        const p = try parseHttpHead(allocator, head_buf.items);
-        if (p.status == 100) {
-            if (p.content_type.len > 0) allocator.free(p.content_type);
-            if (p.retry_after) |ra| allocator.free(ra);
-            continue;
-        }
-        break p;
-    };
-    const content_type = parsed.content_type;
-    errdefer if (content_type.len > 0) allocator.free(content_type);
-    const retry_after = parsed.retry_after;
-    errdefer if (retry_after) |ra| allocator.free(ra);
-
-    const status = parsed.status;
-    if (method == .HEAD or status == 204 or status == 304 or (status >= 100 and status < 200)) {
-        if (guard) |g| if (g.isAborted()) return error.Cancelled;
-        return .{
-            .status = status,
-            .content_type = content_type,
-            .retry_after = retry_after,
-            .body = &.{},
-            .streamed = false,
-            .response_started = true,
-        };
-    }
-
-    const do_stream = shouldStream(status, content_type, expect_stream, on_chunk != null);
-    var body_list: std.ArrayList(u8) = .empty;
-    errdefer body_list.deinit(allocator);
-
-    if (parsed.is_chunked) {
-        try readChunkedBody(allocator, r, &sr, guard, do_stream, on_chunk, &body_list, max_body_bytes);
-    } else if (parsed.content_length) |cl| {
-        if (!do_stream and cl > max_body_bytes) return error.ResponseBodyTooLarge;
-        var remaining: u64 = cl;
-        while (remaining > 0) {
-            const avail = r.peekGreedy(1) catch |err| {
-                if (guard) |g| if (g.isAborted()) return error.Cancelled;
-                if (err == error.ReadFailed) return sr.err orelse error.ReadFailed;
-                return error.UnexpectedEndOfStream;
-            };
-            const take_len: usize = @intCast(@min(@as(u64, avail.len), remaining));
-            const slice = avail[0..take_len];
-            if (do_stream) {
-                try on_chunk.?.emit(slice);
-            } else {
-                if (slice.len > max_body_bytes - body_list.items.len) return error.ResponseBodyTooLarge;
-                try body_list.appendSlice(allocator, slice);
-            }
-            r.toss(take_len);
-            remaining -= take_len;
-        }
-    } else {
-        while (true) {
-            const avail = r.peekGreedy(1) catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.ReadFailed => {
-                    if (guard) |g| if (g.isAborted()) return error.Cancelled;
-                    return sr.err orelse error.ReadFailed;
-                },
-            };
-            if (do_stream) {
-                try on_chunk.?.emit(avail);
-            } else {
-                if (avail.len > max_body_bytes - body_list.items.len) return error.ResponseBodyTooLarge;
-                try body_list.appendSlice(allocator, avail);
-            }
-            r.toss(avail.len);
-        }
-    }
-
-    if (guard) |g| if (g.isAborted()) return error.Cancelled;
-
-    return .{
-        .status = status,
-        .content_type = content_type,
-        .retry_after = retry_after,
-        .body = if (do_stream) &.{} else try body_list.toOwnedSlice(allocator),
-        .streamed = do_stream,
-        .response_started = true,
-    };
 }
 
 fn sendPayload(req: *std.http.Client.Request, payload: []const u8) !void {
@@ -1853,69 +2160,26 @@ fn extractClientReadError(
     return error.ReadFailed;
 }
 
-fn writeUnixRequest(
-    w: *Io.Writer,
-    method: std.http.Method,
-    req_path: []const u8,
-    headers: []const RawHeader,
-    body_opt: ?[]const u8,
-) Io.Writer.Error!void {
-    try w.print("{s} {s} HTTP/1.1\r\n", .{ @tagName(method), req_path });
-
-    var has_host = false;
-    var has_ua = false;
-    for (headers) |h| {
-        if (!isValidHeaderName(h.name) or !isValidHeaderValue(h.value)) continue;
-        if (std.ascii.eqlIgnoreCase(h.name, "host")) has_host = true;
-        if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) has_ua = true;
-    }
-
-    if (!has_host) {
-        try w.writeAll("Host: localhost\r\n");
-    }
-    if (!has_ua) {
-        try w.writeAll("User-Agent: handz/0.1.0\r\n");
-    }
-    if (body_opt) |body| {
-        try w.print("Content-Length: {d}\r\n", .{body.len});
-    }
-    try w.writeAll("Connection: close\r\n");
-
-    for (headers) |h| {
-        if (!isValidHeaderName(h.name) or !isValidHeaderValue(h.value)) continue;
-        if (std.ascii.eqlIgnoreCase(h.name, "connection") or
-            std.ascii.eqlIgnoreCase(h.name, "content-length") or
-            std.ascii.eqlIgnoreCase(h.name, "transfer-encoding"))
-        {
-            continue;
-        }
-        try w.print("{s}: {s}\r\n", .{ h.name, h.value });
-    }
-    try w.writeAll("\r\n");
-    if (body_opt) |body| {
-        if (body.len > 0) try w.writeAll(body);
-    }
-    try w.flush();
-}
-
 const ParsedHead = struct {
     status: u16,
     content_type: []u8,
     retry_after: ?[]u8,
+    response_headers: []RawHeader,
     content_length: ?u64,
     is_chunked: bool,
     connection_close: bool = false,
+
+    fn deinit(self: *ParsedHead, allocator: Allocator) void {
+        if (self.content_type.len > 0) allocator.free(self.content_type);
+        if (self.retry_after) |ra| allocator.free(ra);
+        freeRawHeaders(allocator, self.response_headers);
+        self.content_type = &.{};
+        self.retry_after = null;
+        self.response_headers = &.{};
+    }
 };
 
 fn parseHttpHead(allocator: Allocator, head_bytes: []const u8) !ParsedHead {
-    var content_type: []u8 = &.{};
-    errdefer if (content_type.len > 0) allocator.free(content_type);
-    var retry_after: ?[]u8 = null;
-    errdefer if (retry_after) |ra| allocator.free(ra);
-    var rl_reset: ?[]u8 = null;
-    errdefer if (rl_reset) |rr| allocator.free(rr);
-    var rl_reset_secs: f64 = -1.0;
-
     var lines = std.mem.splitScalar(u8, head_bytes, '\n');
     const raw_status_line = lines.first();
     const status_line = std.mem.trimEnd(u8, raw_status_line, "\r");
@@ -1927,66 +2191,29 @@ fn parseHttpHead(allocator: Allocator, head_bytes: []const u8) !ParsedHead {
     const status = std.fmt.parseInt(u16, after_sp[0..3], 10) catch return error.HttpHeadersInvalid;
     if (status < 100 or status > 999) return error.HttpHeadersInvalid;
 
-    var content_length: ?u64 = null;
-    var is_chunked = false;
-    var connection_close = false;
+    var acc: HeaderAccumulator = .{};
+    errdefer acc.deinit(allocator);
 
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0) break;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (name.len == 0) continue;
-
-        if (std.ascii.eqlIgnoreCase(name, "content-type")) {
-            if (content_type.len > 0) allocator.free(content_type);
-            content_type = if (value.len > 0) try allocator.dupe(u8, value) else &.{};
-        } else if (std.ascii.eqlIgnoreCase(name, "retry-after")) {
-            if (value.len > 0) {
-                if (retry_after) |old| allocator.free(old);
-                retry_after = try allocator.dupe(u8, value);
-            }
-        } else if (isRateLimitResetHeader(name)) {
-            if (std.fmt.parseFloat(f64, value)) |secs| {
-                if (std.math.isFinite(secs) and secs >= 0.0 and secs > rl_reset_secs) {
-                    if (rl_reset) |old| allocator.free(old);
-                    rl_reset = try allocator.dupe(u8, value);
-                    rl_reset_secs = secs;
-                }
-            } else |_| {}
-        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            if (core.errors.containsIgnoreCase(value, "chunked")) {
-                is_chunked = true;
-            }
-        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            const parsed_cl = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
-            content_length = parsed_cl;
-        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
-            if (core.errors.containsIgnoreCase(value, "close")) {
-                connection_close = true;
-            }
-        }
+        try acc.feed(allocator, line[0..colon], line[colon + 1 ..], true);
     }
 
-    if (retry_after == null and rl_reset != null) {
-        retry_after = rl_reset;
-        rl_reset = null;
-    } else if (rl_reset) |rr| {
-        allocator.free(rr);
-    }
-
+    const res = try acc.finish(allocator);
     return .{
         .status = status,
-        .content_type = content_type,
-        .retry_after = retry_after,
-        .content_length = content_length,
-        .is_chunked = is_chunked,
-        .connection_close = connection_close,
+        .content_type = res.content_type,
+        .retry_after = res.retry_after,
+        .response_headers = res.response_headers,
+        .content_length = res.content_length,
+        .is_chunked = res.is_chunked,
+        .connection_close = res.connection_close,
     };
 }
 
-fn readLineUnix(
+fn readLineStream(
     allocator: Allocator,
     r: *Io.Reader,
     sr: *Io.net.Stream.Reader,
@@ -2022,6 +2249,7 @@ fn readLineUnix(
     }
 }
 
+/// Reads an HTTP/1.1 chunked body. Returns `true` if streaming was ended early via `error.StopStream`.
 fn readChunkedBody(
     allocator: Allocator,
     r: *Io.Reader,
@@ -2031,12 +2259,12 @@ fn readChunkedBody(
     on_chunk: ?ChunkCallback,
     body_list: *std.ArrayList(u8),
     max_body_bytes: usize,
-) !void {
+) !bool {
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(allocator);
 
     while (true) {
-        const got_line = try readLineUnix(allocator, r, sr, guard, &line_buf);
+        const got_line = try readLineStream(allocator, r, sr, guard, &line_buf);
         if (!got_line) return error.HttpChunkTruncated;
 
         // Strip optional chunk extensions (`;ext=val`) and whitespace.
@@ -2051,10 +2279,10 @@ fn readChunkedBody(
         if (chunk_size == 0) {
             // Drain optional trailer headers up to terminating empty line.
             while (true) {
-                const got_trailer = try readLineUnix(allocator, r, sr, guard, &line_buf);
+                const got_trailer = try readLineStream(allocator, r, sr, guard, &line_buf);
                 if (!got_trailer or line_buf.items.len == 0) break;
             }
-            return;
+            return false;
         }
 
         var remaining: u64 = chunk_size;
@@ -2070,19 +2298,14 @@ fn readChunkedBody(
                 },
             };
             const take_len: usize = @intCast(@min(@as(u64, avail.len), remaining));
-            const slice = avail[0..take_len];
-            if (do_stream) {
-                try on_chunk.?.emit(slice);
-            } else {
-                if (slice.len > max_body_bytes - body_list.items.len) return error.ResponseBodyTooLarge;
-                try body_list.appendSlice(allocator, slice);
-            }
+            const stopped = try deliverBodySlice(allocator, avail[0..take_len], do_stream, on_chunk, body_list, max_body_bytes);
             r.toss(take_len);
             remaining -= take_len;
+            if (stopped) return true;
         }
 
         // Consume CRLF (or LF) after chunk data.
-        const crlf_line = try readLineUnix(allocator, r, sr, guard, &line_buf);
+        const crlf_line = try readLineStream(allocator, r, sr, guard, &line_buf);
         if (!crlf_line or line_buf.items.len != 0) return error.HttpChunkInvalid;
     }
 }
@@ -3331,16 +3554,15 @@ test "parseHttpHead falls back to x-ratelimit-reset-* headers when Retry-After i
     const raw1 =
         "HTTP/1.1 429 Too Many Requests\r\n" ++
         "Content-Type: application/json\r\n" ++
+        "Mcp-Session-Id: sess-abc\r\n" ++
         "x-ratelimit-reset-tokens-minute: 12.5\r\n" ++
         "x-ratelimit-reset-requests-minute: 48.2\r\n" ++
         "Content-Length: 2\r\n\r\n";
-    const h1 = try parseHttpHead(alloc, raw1);
-    defer {
-        if (h1.content_type.len > 0) alloc.free(h1.content_type);
-        if (h1.retry_after) |ra| alloc.free(ra);
-    }
+    var h1 = try parseHttpHead(alloc, raw1);
+    defer h1.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 429), h1.status);
     try std.testing.expectEqualStrings("48.2", h1.retry_after.?);
+    try std.testing.expectEqual(@as(usize, 5), h1.response_headers.len);
 
     // 2. Explicit Retry-After takes precedence over x-ratelimit-reset-*
     const raw2 =
@@ -3348,10 +3570,474 @@ test "parseHttpHead falls back to x-ratelimit-reset-* headers when Retry-After i
         "x-ratelimit-reset-requests-minute: 60\r\n" ++
         "Retry-After: 9\r\n" ++
         "Content-Length: 2\r\n\r\n";
-    const h2 = try parseHttpHead(alloc, raw2);
-    defer {
-        if (h2.content_type.len > 0) alloc.free(h2.content_type);
-        if (h2.retry_after) |ra| alloc.free(ra);
-    }
+    var h2 = try parseHttpHead(alloc, raw2);
+    defer h2.deinit(alloc);
     try std.testing.expectEqualStrings("9", h2.retry_after.?);
+}
+
+test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX Accept-Encoding: identity, and StopStream" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // --- 1. TCP HTTP: POST with MCP headers, response_headers + case-insensitive getHeader, DELETE, and StopStream ---
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.getPort();
+
+        const SrvCtx = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            req1: ?[]u8 = null,
+            req2: ?[]u8 = null,
+
+            fn run(ctx: *@This()) !void {
+                // Request 1: POST returning JSON + Mcp-Session-Id + duplicate X-Custom
+                {
+                    const conn = try ctx.srv.accept(ctx.io);
+                    defer conn.close(ctx.io);
+                    ctx.req1 = try readHttpRequestFromStream(ctx.alloc, ctx.io, conn);
+                    const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+                    const resp = try std.fmt.allocPrint(
+                        ctx.alloc,
+                        "HTTP/1.1 200 OK\r\n" ++
+                            "Content-Type: application/json\r\n" ++
+                            "Mcp-Session-Id: mcp-sess-42\r\n" ++
+                            "X-Custom: first\r\n" ++
+                            "X-Custom: second\r\n" ++
+                            "Content-Length: {d}\r\n" ++
+                            "Connection: close\r\n\r\n{s}",
+                        .{ body.len, body },
+                    );
+                    defer ctx.alloc.free(resp);
+                    try writeAllStream(ctx.io, conn, resp);
+                }
+                // Request 2: DELETE returning 204 No Content + Mcp-Session-Id
+                {
+                    const conn = try ctx.srv.accept(ctx.io);
+                    defer conn.close(ctx.io);
+                    ctx.req2 = try readHttpRequestFromStream(ctx.alloc, ctx.io, conn);
+                    try writeAllStream(
+                        ctx.io,
+                        conn,
+                        "HTTP/1.1 204 No Content\r\nMcp-Session-Id: mcp-sess-42\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                // Request 3: POST returning infinite SSE stream; client stops early via error.StopStream
+                {
+                    const conn = try ctx.srv.accept(ctx.io);
+                    defer conn.close(ctx.io);
+                    const req3 = try readHttpRequestFromStream(ctx.alloc, ctx.io, conn);
+                    ctx.alloc.free(req3);
+                    const ev1 = "data: {\"id\":99,\"result\":true}\n\n";
+                    var wbuf: [1024]u8 = undefined;
+                    var sw = conn.writer(ctx.io, &wbuf);
+                    const w = &sw.interface;
+                    try w.writeAll(
+                        "HTTP/1.1 200 OK\r\n" ++
+                            "Content-Type: text/event-stream\r\n" ++
+                            "Mcp-Session-Id: sse-sess-7\r\n" ++
+                            "Transfer-Encoding: chunked\r\n\r\n",
+                    );
+                    try w.print("{x}\r\n{s}\r\n", .{ ev1.len, ev1 });
+                    try w.flush();
+                    // Hold stream open until client closes upon StopStream.
+                    var tmp: [32]u8 = undefined;
+                    var vecs = [_][]u8{&tmp};
+                    while (true) {
+                        const n = conn.read(ctx.io, &vecs) catch break;
+                        if (n == 0) break;
+                    }
+                }
+            }
+        };
+
+        var sctx = SrvCtx{ .srv = &server, .io = io, .alloc = alloc };
+        var fut = try io.concurrent(SrvCtx.run, .{&sctx});
+
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/mcp", .{port});
+        defer alloc.free(url);
+
+        var st = SessionTransport.init(alloc, io, null);
+        defer st.deinit();
+
+        const req_hdrs = [_]RawHeader{
+            .{ .name = "Accept", .value = "application/json, text/event-stream" },
+            .{ .name = "Content-Type", .value = "application/json" },
+            .{ .name = "MCP-Protocol-Version", .value = "2025-03-26" },
+        };
+
+        // Case 1: POST JSON + response header lookup
+        var r1 = try st.request(.POST, url, .{
+            .headers = &req_hdrs,
+            .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+            .socket_timeout_ms = 5000,
+        });
+        defer r1.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 200), r1.status);
+        try std.testing.expectEqualStrings("mcp-sess-42", r1.getHeader("mcp-session-id").?);
+        try std.testing.expectEqualStrings("mcp-sess-42", r1.getHeader("MCP-SESSION-ID").?);
+        try std.testing.expectEqualStrings("application/json", r1.getHeader("content-type").?);
+        try std.testing.expectEqualStrings("second", r1.getHeader("x-custom").?);
+        try std.testing.expect(r1.getHeader("x-missing") == null);
+
+        // Case 2: DELETE bodiless request
+        const del_hdrs = [_]RawHeader{
+            .{ .name = "Mcp-Session-Id", .value = "mcp-sess-42" },
+        };
+        var r2 = try st.requestRaw(.DELETE, url, &del_hdrs, null, false, null, null, DEFAULT_MAX_BODY_BYTES);
+        defer r2.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 204), r2.status);
+        try std.testing.expectEqual(@as(usize, 0), r2.body.len);
+        try std.testing.expectEqualStrings("mcp-sess-42", r2.getHeader("Mcp-Session-Id").?);
+
+        // Case 3: SSE early stop via error.StopStream returns full HttpResponse + headers
+        const Stopper = struct {
+            allocator: Allocator,
+            seen: std.ArrayList(u8) = .empty,
+
+            fn deinit(self: *@This()) void {
+                self.seen.deinit(self.allocator);
+            }
+
+            fn onChunk(ctx: *anyopaque, chunk: []const u8) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.seen.appendSlice(self.allocator, chunk);
+                return error.StopStream;
+            }
+        };
+        var stopper = Stopper{ .allocator = alloc };
+        defer stopper.deinit();
+
+        var r3 = try st.requestRaw(
+            .POST,
+            url,
+            &req_hdrs,
+            "{\"id\":99}",
+            false,
+            null,
+            .{ .ctx = &stopper, .func = Stopper.onChunk },
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        defer r3.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 200), r3.status);
+        try std.testing.expect(r3.streamed);
+        try std.testing.expectEqualStrings("sse-sess-7", r3.getHeader("mcp-session-id").?);
+        try std.testing.expect(std.mem.indexOf(u8, stopper.seen.items, "\"id\":99") != null);
+
+        try fut.await(io);
+        defer if (sctx.req1) |b| alloc.free(b);
+        defer if (sctx.req2) |b| alloc.free(b);
+
+        try std.testing.expect(core.errors.containsIgnoreCase(sctx.req1.?, "accept: application/json, text/event-stream"));
+        try std.testing.expect(core.errors.containsIgnoreCase(sctx.req1.?, "mcp-protocol-version: 2025-03-26"));
+        try std.testing.expect(std.mem.startsWith(u8, sctx.req2.?, "DELETE /mcp HTTP/1.1"));
+        try std.testing.expect(core.errors.containsIgnoreCase(sctx.req2.?, "mcp-session-id: mcp-sess-42"));
+    }
+
+    // --- 2. AF_UNIX: Accept-Encoding: identity on streaming, DELETE, unix:///path & unix:///path:/subpath ---
+    {
+        var rand_bytes: [6]u8 = undefined;
+        io.random(&rand_bytes);
+        const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+        const sock_path = try std.fmt.allocPrint(alloc, "/tmp/hz-http-mcp-{s}.sock", .{&hex});
+        defer alloc.free(sock_path);
+        Io.Dir.deleteFileAbsolute(io, sock_path) catch {};
+        defer Io.Dir.deleteFileAbsolute(io, sock_path) catch {};
+
+        const ua = try Io.net.UnixAddress.init(sock_path);
+        var server = try ua.listen(io, .{});
+        defer server.deinit(io);
+
+        const UnixSrv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            req1: ?[]u8 = null,
+            req2: ?[]u8 = null,
+
+            fn run(ctx: *@This()) !void {
+                // 1. Streaming POST to unix:///path (expect Accept-Encoding: identity + Mcp-Session-Id response)
+                {
+                    const conn = try ctx.srv.accept(ctx.io);
+                    defer conn.close(ctx.io);
+                    ctx.req1 = try readHttpRequestFromStream(ctx.alloc, ctx.io, conn);
+                    try writeAllStream(
+                        ctx.io,
+                        conn,
+                        "HTTP/1.1 200 OK\r\n" ++
+                            "Content-Type: text/event-stream\r\n" ++
+                            "Mcp-Session-Id: unix-sess-1\r\n" ++
+                            "Connection: close\r\n\r\n" ++
+                            "data: {\"ok\":1}\n\n",
+                    );
+                }
+                // 2. DELETE to unix:///path:/mcp
+                {
+                    const conn = try ctx.srv.accept(ctx.io);
+                    defer conn.close(ctx.io);
+                    ctx.req2 = try readHttpRequestFromStream(ctx.alloc, ctx.io, conn);
+                    try writeAllStream(
+                        ctx.io,
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+            }
+        };
+
+        var uctx = UnixSrv{ .srv = &server, .io = io, .alloc = alloc };
+        var ufut = try io.concurrent(UnixSrv.run, .{&uctx});
+
+        const transport = Transport.init(alloc, io, null);
+
+        const root_url = try std.fmt.allocPrint(alloc, "unix://{s}", .{sock_path});
+        defer alloc.free(root_url);
+        var col = TestChunkCollector{ .allocator = alloc };
+        defer col.deinit();
+        var ur1 = try transport.requestRaw(.POST, root_url, &.{}, "{}", true, null, col.callback(), DEFAULT_MAX_BODY_BYTES);
+        defer ur1.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 200), ur1.status);
+        try std.testing.expect(ur1.streamed);
+        try std.testing.expectEqualStrings("unix-sess-1", ur1.getHeader("mcp-session-id").?);
+        try std.testing.expectEqualStrings("data: {\"ok\":1}\n\n", col.all.items);
+
+        const sub_url = try std.fmt.allocPrint(alloc, "unix://{s}:/mcp", .{sock_path});
+        defer alloc.free(sub_url);
+        var ur2 = try transport.requestRaw(.DELETE, sub_url, &.{}, null, false, null, null, DEFAULT_MAX_BODY_BYTES);
+        defer ur2.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 200), ur2.status);
+        try std.testing.expectEqualStrings("{}", ur2.body);
+
+        try ufut.await(io);
+        defer if (uctx.req1) |b| alloc.free(b);
+        defer if (uctx.req2) |b| alloc.free(b);
+
+        try std.testing.expect(std.mem.startsWith(u8, uctx.req1.?, "POST / HTTP/1.1"));
+        try std.testing.expect(core.errors.containsIgnoreCase(uctx.req1.?, "accept-encoding: identity"));
+        try std.testing.expect(std.mem.startsWith(u8, uctx.req2.?, "DELETE /mcp HTTP/1.1"));
+    }
+}
+
+test "HeaderAccumulator deinit has no wrong-size free or double-free on parseHttpHead error" {
+    const alloc = std.testing.allocator;
+    const bad = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nX-Custom: abc\r\nContent-Length: not-a-number\r\n\r\n";
+    try std.testing.expectError(error.InvalidContentLength, parseHttpHead(alloc, bad));
+}
+
+test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale close, rejects EOF pooling, and times out cleanly" {
+    if (comptime !build_options.enable_net) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const sock_path = try std.fmt.allocPrint(alloc, "/tmp/hz-http-unix-ka-{s}.sock", .{&hex});
+    defer alloc.free(sock_path);
+
+    Io.Dir.deleteFileAbsolute(io, sock_path) catch {};
+    defer Io.Dir.deleteFileAbsolute(io, sock_path) catch {};
+
+    const ua = try Io.net.UnixAddress.init(sock_path);
+    var server = try ua.listen(io, .{});
+    defer server.deinit(io);
+
+    var accept_count = std.atomic.Value(usize).init(0);
+    var req_count = std.atomic.Value(usize).init(0);
+    var req2_done = std.atomic.Value(bool).init(false);
+    var conn1_closed = std.atomic.Value(bool).init(false);
+
+    const SrvCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        accept_count: *std.atomic.Value(usize),
+        req_count: *std.atomic.Value(usize),
+        req2_done: *std.atomic.Value(bool),
+        conn1_closed: *std.atomic.Value(bool),
+        req1_raw: ?[]u8 = null,
+
+        fn run(ctx: *@This()) !void {
+            // Connection #1: serve 2 sequential keep-alive requests (Content-Length + chunked SSE), then close idle.
+            {
+                const conn1 = try ctx.srv.accept(ctx.io);
+                _ = ctx.accept_count.fetchAdd(1, .acq_rel);
+
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var sr = conn1.reader(ctx.io, &rbuf);
+                var sw = conn1.writer(ctx.io, &wbuf);
+                const r = &sr.interface;
+                const w = &sw.interface;
+
+                ctx.req1_raw = (try readHttpRequestFromReader(ctx.alloc, r)) orelse return error.UnexpectedEndOfStream;
+                _ = ctx.req_count.fetchAdd(1, .acq_rel);
+                const body1 = "{\"n\":1}";
+                try w.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                    .{ body1.len, body1 },
+                );
+                try w.flush();
+
+                const req2 = (try readHttpRequestFromReader(ctx.alloc, r)) orelse return error.UnexpectedEndOfStream;
+                ctx.alloc.free(req2);
+                _ = ctx.req_count.fetchAdd(1, .acq_rel);
+                const sse2 = "data: {\"n\":2}\n\n";
+                try w.writeAll(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                );
+                try w.print("{x}\r\n{s}\r\n0\r\n\r\n", .{ sse2.len, sse2 });
+                try w.flush();
+
+                while (!ctx.req2_done.load(.acquire)) {
+                    ctx.io.sleep(.fromMilliseconds(1), .awake) catch {};
+                }
+                conn1.close(ctx.io);
+                ctx.conn1_closed.store(true, .release);
+            }
+
+            // Connection #2: accept transparent fresh retry for Req 3, reuse for Req 4 (EOF-delimited, must not pool).
+            {
+                const conn2 = try ctx.srv.accept(ctx.io);
+                defer conn2.close(ctx.io);
+                _ = ctx.accept_count.fetchAdd(1, .acq_rel);
+
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var sr = conn2.reader(ctx.io, &rbuf);
+                var sw = conn2.writer(ctx.io, &wbuf);
+                const r = &sr.interface;
+                const w = &sw.interface;
+
+                const req3 = (try readHttpRequestFromReader(ctx.alloc, r)) orelse return error.UnexpectedEndOfStream;
+                ctx.alloc.free(req3);
+                _ = ctx.req_count.fetchAdd(1, .acq_rel);
+                const body3 = "{\"n\":3}";
+                try w.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                    .{ body3.len, body3 },
+                );
+                try w.flush();
+
+                const req4 = (try readHttpRequestFromReader(ctx.alloc, r)) orelse return error.UnexpectedEndOfStream;
+                ctx.alloc.free(req4);
+                _ = ctx.req_count.fetchAdd(1, .acq_rel);
+                try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\neof-body");
+                try w.flush();
+            }
+
+            // Connection #3: stall without replying so socket_timeout_ms aborts cleanly.
+            {
+                const conn3 = try ctx.srv.accept(ctx.io);
+                defer conn3.close(ctx.io);
+                _ = ctx.accept_count.fetchAdd(1, .acq_rel);
+
+                var rbuf: [4096]u8 = undefined;
+                var sr = conn3.reader(ctx.io, &rbuf);
+                const req5 = (try readHttpRequestFromReader(ctx.alloc, &sr.interface)) orelse return error.UnexpectedEndOfStream;
+                ctx.alloc.free(req5);
+
+                var drain_buf: [64]u8 = undefined;
+                var slices = [_][]u8{&drain_buf};
+                while (true) {
+                    const n = conn3.read(ctx.io, &slices) catch break;
+                    if (n == 0) break;
+                }
+            }
+        }
+    };
+
+    var sctx = SrvCtx{
+        .srv = &server,
+        .io = io,
+        .alloc = alloc,
+        .accept_count = &accept_count,
+        .req_count = &req_count,
+        .req2_done = &req2_done,
+        .conn1_closed = &conn1_closed,
+    };
+    var srv_future = try io.concurrent(SrvCtx.run, .{&sctx});
+
+    var st = SessionTransport.init(alloc, io, null);
+    defer st.deinit();
+
+    const url1 = try std.fmt.allocPrint(alloc, "unix://{s}:/req1", .{sock_path});
+    defer alloc.free(url1);
+    const url2 = try std.fmt.allocPrint(alloc, "unix://{s}:/req2", .{sock_path});
+    defer alloc.free(url2);
+    const url3 = try std.fmt.allocPrint(alloc, "unix://{s}:/req3", .{sock_path});
+    defer alloc.free(url3);
+    const url4 = try std.fmt.allocPrint(alloc, "unix://{s}:/req4", .{sock_path});
+    defer alloc.free(url4);
+    const url5 = try std.fmt.allocPrint(alloc, "unix://{s}:/stall", .{sock_path});
+    defer alloc.free(url5);
+
+    // 1. First AF_UNIX request with per-request socket_timeout_ms pools the socket cleanly.
+    var r1 = try st.request(.POST, url1, .{
+        .body = "{\"r\":1}",
+        .socket_timeout_ms = 5000,
+    });
+    defer r1.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), r1.status);
+    try std.testing.expectEqualStrings("{\"n\":1}", r1.body);
+    try std.testing.expectEqual(@as(usize, 1), accept_count.load(.acquire));
+    try std.testing.expect(st.unix_pool.stream != null);
+
+    // 2. Second sequential AF_UNIX request reuses the exact same accepted socket (accept_count == 1).
+    var col = TestChunkCollector{ .allocator = alloc };
+    defer col.deinit();
+    var r2 = try st.post(url2, &.{}, "{\"r\":2}", true, null, col.callback());
+    defer r2.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), r2.status);
+    try std.testing.expect(r2.streamed);
+    try std.testing.expectEqualStrings("data: {\"n\":2}\n\n", col.all.items);
+    try std.testing.expectEqual(@as(usize, 1), accept_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), req_count.load(.acquire));
+    try std.testing.expect(st.unix_pool.stream != null);
+
+    // 3. Server closes idle Conn #1 -> Req 3 transparently recovers on a fresh dial (accept_count == 2).
+    req2_done.store(true, .release);
+    while (!conn1_closed.load(.acquire)) {
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    io.sleep(.fromMilliseconds(5), .awake) catch {};
+
+    var r3 = try st.post(url3, &.{}, "{\"r\":3}", false, null, null);
+    defer r3.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), r3.status);
+    try std.testing.expectEqualStrings("{\"n\":3}", r3.body);
+    try std.testing.expectEqual(@as(usize, 2), accept_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 3), req_count.load(.acquire));
+    try std.testing.expect(st.unix_pool.stream != null);
+
+    // 4. Req 4 reuses Conn #2, receives EOF-delimited body -> must NOT return socket to pool.
+    var r4 = try st.post(url4, &.{}, "{\"r\":4}", false, null, null);
+    defer r4.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), r4.status);
+    try std.testing.expectEqualStrings("eof-body", r4.body);
+    try std.testing.expectEqual(@as(usize, 2), accept_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4), req_count.load(.acquire));
+    try std.testing.expect(st.unix_pool.stream == null);
+
+    // 5. Req 5 stalls on Conn #3 -> socket_timeout_ms aborts cleanly with ConnectionTimedOut.
+    const stall_start = Io.Clock.awake.now(io);
+    try std.testing.expectError(
+        error.ConnectionTimedOut,
+        st.request(.POST, url5, .{ .body = "{}", .socket_timeout_ms = 80 }),
+    );
+    try std.testing.expect(stall_start.untilNow(io, .awake).toMilliseconds() < 1000);
+    try std.testing.expect(st.unix_pool.stream == null);
+
+    try srv_future.await(io);
+    defer if (sctx.req1_raw) |b| alloc.free(b);
+    try std.testing.expectEqual(@as(usize, 3), accept_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4), req_count.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, sctx.req1_raw.?, "User-Agent: handz/" ++ core.version ++ "\r\n") != null);
+    try std.testing.expect(core.errors.containsIgnoreCase(sctx.req1_raw.?, "connection: keep-alive"));
+
+    st.resetConnections();
+    try std.testing.expect(st.unix_pool.stream == null);
 }

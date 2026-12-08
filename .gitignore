@@ -6,6 +6,9 @@ zig-out/
 *.so
 *.wasm
 .DS_Store
+.env
+*.swp
+memory.db*
 __pycache__/
 *.pyc
 .pytest_cache/

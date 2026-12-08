@@ -1,30 +1,33 @@
 # `handz` Benchmarks & Bottleneck Analysis
 
-This document consolidates `handz` (`hz`) measurements across four complementary layers:
+This document consolidates `handz` (`hz`) measurements across five complementary layers:
 
 1. **Binary, WASM & Memory Footprint** across compile-time build profiles (`aarch64-macos` & `x86_64-linux`).
 2. **Core 5-Seam Runtime Microbenchmarks** (`WireCache`, 3-Tier Bash Router, parallel tools, CodeMode MCP, mock `EnginePlugin`, 10k-seed VOPR simulator).
 3. **Live Cloud Head-to-Head (`gpt-6.2-sol`, `medium` + `ultrafast`)** comparing `handz` vs. Python `FreeHand` vs. `Codex CLI`.
 4. **Ultra-Fast Inference Stress Tests (1k–3k tok/s):** Local RTX PRO 6000 Blackwell (`qwengine` + zero-network `-Dno-net` `libqwengine_hz.so` `EnginePlugin`) and remote Cerebras wafer-scale (`qwen-3.8-27b`, `gpt-oss-120b`), plus the resulting 1k–5k tok/s bottleneck hierarchy.
+5. **Design Evolution — Minimal Baseline (`4a483e4`) vs. Current `handz`:** Controlled harness overhead, output hygiene, signal/PGID teardown, and live multi-provider E2E comparison.
 
 ---
 
 ## 1. Binary, WASM & Footprint Overview
 
-### Compile-Time Profile Size Matrix (`ReleaseSmall`, Zig `0.17.1`, `-Dstrip=true`)
+### Compile-Time Profile Size Matrix (`0.0.1`, `ReleaseSmall`, Zig `0.17.1`, `-Dstrip=true`)
 
-| Profile / Artifact | `aarch64-macos` | `x86_64-linux` |
-| --- | ---: | ---: |
-| Full `hz` (all 3 providers, all 6 surfaces, TLS, WS, OAuth) | **1.46 MiB** (`1,535,504 B`) | **1.58 MiB** static (`1,658,552 B`) / **1.59 MiB** glibc (`1,664,376 B`) |
-| `-Dsurfaces=cli` (`-Dcli-only=true`, all 3 providers + TLS + OAuth) | **1.22 MiB** (`1,278,048 B`) | **1.31 MiB** static (`1,368,696 B`) |
-| Local GPU HTTP/`AF_UNIX` (`-Dsurfaces=cli -Dproviders=chat -Dno-tls -Dno-oauth`) | **792 KiB** (`811,296 B`) | **825 KiB** static (`844,760 B`) |
-| Zero-Network Co-Located `EnginePlugin` (`-Dproviders=responses -Dno-net`) | **683 KiB** (`699,584 B`) | **707 KiB** static (`723,712 B`) / **696 KiB** glibc (`713,008 B`) |
-| Zero-Network Chat `EnginePlugin` (`-Dproviders=chat -Dno-net -Dlink-libc`) | — | **726 KiB** glibc (`743,304 B`) |
-| `libhandz.{dylib,so}` (C ABI shared) | **432 KiB** (`442,848 B`) | — |
-| `handz.wasm` (all 3 providers + full ABI) | **410 KiB** (`419,962 B`) / **161 KiB** gz | — |
-| `handz.wasm` (`-Dproviders=responses` single-provider) | **294 KiB** (`301,248 B`) / **118 KiB** gz | — |
-| `handz.wasm` (`-Dproviders=chat` single-provider) | **311 KiB** (`318,396 B`) / **125 KiB** gz | — |
-| `handz-wasi.wasm` (`wasm32-wasi`, all 3 providers) | **413 KiB** (`423,160 B`) / **162 KiB** gz | — |
+| Profile / Artifact | `aarch64-macos` | `x86_64-linux` | `aarch64-linux` |
+| --- | ---: | ---: | ---: |
+| Full `hz` (all 3 providers, all 6 surfaces, TLS, WS, OAuth) | **1.55 MiB** (`1,629,952 B`) / `x86_64`: **1.63 MiB** (`1,712,641 B`) | **1.69 MiB** static (`1,776,648 B`) / **1.71 MiB** glibc (`1,787,872 B`) | **1.49 MiB** static (`1,560,520 B`) / **1.49 MiB** glibc (`1,560,392 B`) |
+| `-Dsurfaces=cli` (`-Dcli-only=true`, all 3 providers + TLS + OAuth) | **1.31 MiB** (`1,377,248 B`) | **1.40 MiB** static (`1,465,512 B`) | — |
+| Local GPU HTTP/`AF_UNIX` (`-Dsurfaces=cli -Dproviders=chat -Dno-tls -Dno-oauth`) | **885 KiB** (`906,256 B`) | **919 KiB** static (`941,088 B`) | — |
+| Stdio IDE/RPC Chat `EnginePlugin` (`-Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net`) | **834 KiB** (`853,680 B`) | **863 KiB** static (`883,400 B`) | — |
+| Zero-Network Chat `EnginePlugin` (`-Dsurfaces=cli -Dproviders=chat -Dno-net`) | **778 KiB** (`796,752 B`) | **813 KiB** static (`832,536 B`) / **809 KiB** glibc (`828,912 B`) | — |
+| Zero-Network Responses `EnginePlugin` (`-Dsurfaces=cli -Dproviders=responses -Dno-net`) | **759 KiB** (`777,056 B`) | **796 KiB** static (`815,608 B`) / **793 KiB** glibc (`811,792 B`) | — |
+| `libhandz.{dylib,so}` (C ABI shared, PIE-safe) | **454 KiB** (`464,544 B`) | **443 KiB** (`453,128 B`) | **404 KiB** (`413,960 B`) |
+| `handz.wasm` (all 3 providers + full streaming ABI) | **432 KiB** (`441,997 B`) / **169 KiB** gz | **432 KiB** (`441,997 B`) | — |
+| `handz.wasm` (`-Dproviders=responses` / `-Dproviders=chat`) | **311 KiB** (`124 KiB` gz) / **326 KiB** (`131 KiB` gz) | — | — |
+| `handz-wasi.wasm` (`wasm32-wasi`, all 3 providers) | **435 KiB** (`445,208 B`) / **171 KiB** gz | **435 KiB** (`445,208 B`) | — |
+
+*All 5 non-CLI host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, `rpc`) combined add `247 KiB` on `aarch64-macos` (`304 KiB` on static `x86_64-linux`).*
 
 ### Cold Startup & True Own Process Peak RSS (`VmHWM`, Xeon 6960P Linux)
 
@@ -47,13 +50,13 @@ Measured with `tests/seams_e2e.py` and unit microbenchmarks on Apple Silicon (`a
 
 | Benchmark | `aarch64-macos` | `x86_64-linux` |
 | --- | ---: | ---: |
-| 100-turn growing transcript (`436.5 KiB`, DOM-free `WireCache`) — `ephemeral` / `fast` / `durable` | **2.84** / **4.24** / **4.32 ms/turn** | **1.13** / **1.80** / **1.92 ms/turn** |
-| 50-cmd bash loop (`--shell-mode persistent` vs `fast`, incl. HTTP + harness) | **1.79 ms/cmd** (`89.6 ms`) vs `9.65 ms/cmd` | **0.51 ms/cmd** (`25.7 ms`) vs `1.17 ms/cmd` |
+| 100-turn growing transcript (`429.8 KiB`, DOM-free `WireCache`) — `ephemeral` / `fast` / `durable` | **2.66** / **4.33** / **4.13 ms/turn** | **1.66** / **3.40** / **3.76 ms/turn** |
+| 50-cmd bash loop (`--shell-mode persistent` vs `fast`, incl. HTTP + harness) | **1.67 ms/cmd** (`83.3 ms`) vs `8.82 ms/cmd` | **0.72 ms/cmd** (`35.8 ms`) vs `1.18 ms/cmd` |
 | 3-Tier Bash microbenchmark (`nl -ba \| sed -n`) — Tier-1 NOFORK / Tier-3 Persistent / Cold Bash | **39 µs** / **122 µs** / `11,071 µs` (**284×**) | — |
-| Parallel tools (`--parallel-tools 4`, 4×150 ms, deterministic `call_id` order) | **217.0 ms** vs `766.9 ms` serial (**3.5×**) | **158.1 ms** vs `619.6 ms` serial (**3.9×**) |
-| CodeMode MCP (`hz mcp batch --concurrency 8`, 8×100 ms / zero-fork `AF_UNIX` 6×100 ms) | **119.0 ms** / **105.4 ms** | **104.3 ms** / **106.2 ms** |
-| Mock zero-HTTP `dlopen` `EnginePlugin` (2-turn streaming + bash / mid-gen cancel) | **35.5 ms** / **14.7 ms** | **3.2 ms** / **12.5 ms** |
-| Deterministic 10,000-seed VOPR-lite simulator (`ReleaseSafe`, `DebugAllocator` leak check) | **~9.7 s** (29K+ calls, 16K+ faults, 0 leaks) | **~10.4 s** |
+| Parallel tools (`--parallel-tools 4`, 4×150 ms, deterministic `call_id` order) | **232.6 ms** vs `806.8 ms` serial (**3.5×**) | **156.8 ms** vs `614.6 ms` serial (**3.9×**) |
+| CodeMode MCP (`hz mcp batch --concurrency 8`, 8×100 ms / zero-fork `AF_UNIX` 6×100 ms) | **110.1 ms** / **110.1 ms** | **104.2 ms** / **104.7 ms** |
+| Mock zero-HTTP `dlopen` `EnginePlugin` (CLI 2-turn / `hz acp` 2-turn / `hz serve` mid-gen cancel) | **53.1 ms** / **32.6 ms** / **15.4 ms** | **12.8 ms** / **2.3 ms** / **12.1 ms** |
+| Deterministic 10,000-seed VOPR-lite simulator (`ReleaseSafe`, `DebugAllocator` leak check) | **7.72 s** (28.3K calls, 16.4K faults, 1.2K Stage-1 masks, 1.3K compactions, 961 attachments, 0 leaks) | **7.54 s** (`ReleaseSafe`, 0 leaks) |
 
 ---
 
@@ -189,3 +192,43 @@ A 17-turn growing-context run on Blackwell (+859 new tokens/turn, `effort=off`, 
 3. **Remote wafer-scale cloud — WAN RTT + provider prefill (`~180–250 ms/turn`):** At 2k–3k tok/s, a 500–1,000 token turn decodes in 250–500 ms, making network RTT ~25–45% of wall time. Minimizing turn count (via parallel tool batching), keeping TLS 1.3 keep-alive warm, and preserving automatic KV prefix caching matter far more than shaving microseconds off local JSON parsing.
 4. **Cold shell spawning without Tier-1 NOFORK:** `bash -lc` adds ~14–16 ms per read-only tool call (`124 ms` over 8 calls vs `5.0 ms` in `handz`).
 5. **`handz` harness core (`<1%` of wall):** `2.05 ms` startup, `3.40–4.39 MiB` footprint, `0.56–1.0 ms` turn gaps, `0.62 ms` NOFORK tool execution, and `2.3–3.1 ms` in-process CUDA-graph cancel.
+
+---
+
+## 8. Design Evolution: Minimal Baseline (4a483e4) vs. Current handz
+
+Controlled benchmarks (`aarch64-macos`, `ReleaseSmall`) and live multi-provider E2E verification comparing the earlier minimal baseline (`4a483e4`) against current `handz`:
+
+### Controlled Harness Overhead, Hygiene & Signal Cleanup
+
+| Dimension | Minimal Baseline (`4a483e4`) | Current `handz` | Delta |
+| --- | ---: | ---: | ---: |
+| Turn-1 static prompt + `bash` schema (durable) | `3,027 B` (~756 tok; `required: [command, description]`) | **`1,805 B`** (~451 tok; `required: [command]`) | **-40.4%** |
+| Turn-1 static prompt + `bash` schema (ephemeral) | `3,027 B` (~756 tok) | **`1,381 B`** (~345 tok) | **-54.4%** |
+| Default shell latency (15 × `cat sample.txt`) | `202.1 ms` (`13.48 ms/cmd`, `login`) | **`20.1 ms`** (`1.34 ms/cmd`, `fast` + NOFORK) | **10.1× faster** |
+| Noisy ANSI + `\r` build output (400 progress frames + 120 colored lines + tail error) | `19,481 chars` (~4,870 tok, ANSI leaked) | **`2,489 chars`** (~622 tok, 0 ANSI, tail error preserved) | **-87.2%** |
+| `SIGINT` during nested grandchild command | `exit=-2`, `grandchild_orphaned=True` | **`exit=130`**, `22.6 ms` cancel, **`grandchild_orphaned=False`** | Leak fixed |
+| Full `ReleaseSmall` binary (`aarch64-macos`) | `1,536,272 B` (`1.46 MiB`) | `1,629,952 B` (`1.55 MiB`) | `+91.5 KiB` (`+6.1%`) |
+
+### Live Multi-Provider `0.0.1` Verification (`minidb` 4-Module / 14-Test Suite, Pager, Vision & 3-Way `--resume`)
+
+| Scenario & Provider / Model | Pass | Wall | Turns / Tools | Final Context (Prompt Reuse) | Output tok | Est. Cost |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| OpenAI OAuth `gpt-6.2-sol` (`medium` + `ultrafast`) — 14-test `minidb` | **14/14** | **7.26 s** | 4 / 3 | `3,833` (**73.5% cached**) | 628 | `$0.0172` |
+| Cerebras `qwen-3.8-27b` (`high`, `--shell-mode persistent`) — 14-test `minidb` | **14/14** | **2.56 s** | 4 / 3 | `6,126` (**50.1% cached**) | 2,038 | `$0.0149` |
+| Anthropic `claude-haiku-5-5` (`medium`) — 14-test `minidb` | **14/14** | **10.73 s** | 4 / 3 | `9,435` (**81.1% cached**) | 2,116 | `$0.0024` |
+| Anthropic `claude-sonnet-5-5` (`medium`) — 14-test `minidb` | **14/14** | **10.73 s** | 4 / 3 | `7,014` (**80.7% cached**) | 1,078 | `$0.0303` |
+| OpenAI OAuth `gpt-6.2-sol` (`low` + `ultrafast`) — Live 2-Stage Virtual Memory Pager | **Exact marker** | 15.86 s | 5 / 4 | `5,647` (**90.7% cached**) | 1,352 | `$0.0357` |
+| OpenAI OAuth `gpt-6.2-sol` (`--persist ephemeral`, `hz attach` vision) | **Pass (`"blue"`)** | **2.88 s** | 2 / 1 | Immutable blob survived `rm swatch.png` | 37 | `$0.0025` |
+| **Live 3-way cross-provider `--resume`:** `gpt-6.2-sol` (`ultrafast`, `4.39 s`) → `claude-sonnet-5-5` (`6.47 s`, auto-cleared `speed`) → Cerebras `qwen-3.8-27b` (`1.50 s`) | **4/4** | **12.36 s** | 8 / 5 | Seamless 3-format `transcript.json` + `config.json` switch | 1,921 | `$0.0391` |
+
+### Earlier Controlled Live Delta vs. `4a483e4` (`ledger.py` 5-Test Task)
+
+| Provider & Model | Run | Pass | Wall | Turns | Final Context (Prompt Reuse) | Output tok | Est. Cost |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Cerebras `qwen-3.8-27b` (`--effort high`) | Baseline `4a483e4` | 5/5 | 1.81 s | 3 | `4,615` | 1,364 | `$0.00988` |
+| Cerebras `qwen-3.8-27b` (`--effort high`) | **Native `handz`** | **5/5** | 2.89 s | 4 | **`3,180 / 131,072` (`64% cached`)** | **1,214** | `$0.01060` |
+| OpenAI OAuth `gpt-6.2-sol` (`--effort medium --speed ultrafast`) | Baseline `4a483e4` | 5/5 | 9.45 s | 5 | `5,632` (`in=16,534`) | 898 | `$0.03232` |
+| OpenAI OAuth `gpt-6.2-sol` (`--effort medium --speed ultrafast`) | **Native `handz`** | **5/5** | **4.72 s** | **3** | **`2,651 / 1,050,000` (`67% cached`)** (`in=5,361`) | **384** | **`$0.01116`** |
+| Anthropic `claude-haiku-4-5` (`--effort low`) | **Native `handz`** | **5/5** | 9.38 s | 5 | `4,136 / 200,000` (`0% cached`) | — | `$0.01985` |
+| OpenAI OAuth `gpt-6.2-sol` (`--persist ephemeral`, `hz attach` vision) | **Native `handz`** | **Pass (`"red"`)** | **2.18 s** | 2 | Immutable `.state/blobs/<sha256>.png` survived `rm swatch.png` | — | — |

@@ -50,13 +50,7 @@ pub fn isNonRetryableCode(code: ?[]const u8) bool {
 }
 
 pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
+    return json_util.indexOfIgnoreCase(haystack, needle) != null;
 }
 
 fn isWordChar(c: u8) bool {
@@ -79,13 +73,8 @@ pub fn containsWordIgnoreCase(haystack: []const u8, word: []const u8) bool {
 /// Checks if `a` appears before `b` (case-insensitive) in `haystack`.
 fn containsOrderIgnoreCase(haystack: []const u8, a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0 or a.len + b.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + a.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + a.len], a)) {
-            if (containsIgnoreCase(haystack[i + a.len ..], b)) return true;
-        }
-    }
-    return false;
+    const first_a = json_util.indexOfIgnoreCase(haystack, a) orelse return false;
+    return containsIgnoreCase(haystack[first_a + a.len ..], b);
 }
 
 /// HTTP 400 effort validation error: cannot be repaired by rewriting conversation or stripping thinking.
@@ -94,7 +83,7 @@ pub fn isEffortError(status: u16, body: []const u8) bool {
     return containsWordIgnoreCase(body, "effort") or containsWordIgnoreCase(body, "reasoning_effort");
 }
 
-/// Matches FreeHand's `compaction.overflow`: true for context-window overflow, false for rate limits/throttling.
+/// Returns true for context-window overflow errors and false for rate limits or throttling.
 pub fn isOverflowError(status: u16, code: ?[]const u8, body: []const u8) bool {
     if (containsIgnoreCase(body, "rate limit") or
         containsIgnoreCase(body, "too many requests") or
@@ -127,7 +116,7 @@ pub fn isOverflowError(status: u16, code: ?[]const u8, body: []const u8) bool {
         containsIgnoreCase(body, "exceeds the available context size"));
 }
 
-/// Fallback context-full check in `agent.py` (when compaction is disabled).
+/// Fallback context-full detector used when automatic compaction is disabled or exhausted.
 pub fn isContextFullError(code: ?[]const u8, body: []const u8) bool {
     if (code) |c| {
         if (std.mem.eql(u8, c, "context_length_exceeded")) return true;
@@ -139,7 +128,7 @@ pub fn isContextFullError(code: ?[]const u8, body: []const u8) bool {
         containsOrderIgnoreCase(body, "input token count", "exceeds");
 }
 
-/// Matches FreeHand's `UNPAIRED` regex across Messages, Responses, and Chat Completions.
+/// Detects unpaired tool-call / tool-result validation errors across Messages, Responses, and Chat Completions.
 pub fn isUnpairedToolError(body: []const u8) bool {
     return containsIgnoreCase(body, "`tool_use` ids were found without `tool_result` blocks") or
         containsIgnoreCase(body, "No tool output found for function call") or
@@ -148,7 +137,7 @@ pub fn isUnpairedToolError(body: []const u8) bool {
         containsIgnoreCase(body, "not the same number of function calls and responses");
 }
 
-/// Matches FreeHand's `image_input_error` (streamed HTTP 200 image validation rejection).
+/// Detects image input validation rejections returned inside streamed HTTP 200 error payloads.
 pub fn isImageInputError(body: []const u8) bool {
     if (containsIgnoreCase(body, "input_image image_url normalization error")) return true;
     if (containsWordIgnoreCase(body, "invalid image")) return true;
@@ -243,7 +232,7 @@ fn hasIndexedContentPath(text: []const u8) bool {
     return false;
 }
 
-/// Matches `ModelError.rejects_transcript_edit()` in `agent.py`.
+/// Returns true when a provider error indicates a recently edited transcript was rejected and should be reverted.
 pub fn rejectsTranscriptEdit(allocator: Allocator, status: u16, code: ?[]const u8, body: []const u8) bool {
     if (status == 400) return true;
     const msg = errorDetail(allocator, body) catch body;
@@ -285,7 +274,7 @@ pub fn extractErrorCode(allocator: Allocator, body: []const u8) !?[]u8 {
     return null;
 }
 
-/// Extracts clean human-readable error detail matching `agent.py`'s `error_detail()` and `_innermost()`.
+/// Extracts the innermost human-readable error message from nested JSON or plain-text provider error bodies.
 pub fn errorDetail(allocator: Allocator, body: []const u8) ![]u8 {
     return errorDetailDepth(allocator, body, 0);
 }
@@ -643,7 +632,7 @@ fn endsWithUrl(s: []const u8) bool {
     return std.mem.startsWith(u8, token, "http://") or std.mem.startsWith(u8, token, "https://");
 }
 
-test "errors scanners match FreeHand rules" {
+test "errors scanners classify provider failures" {
     const gpa = std.testing.allocator;
 
     try std.testing.expect(isNonRetryableCode("insufficient_quota"));

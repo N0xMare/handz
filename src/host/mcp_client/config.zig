@@ -43,56 +43,8 @@ pub fn isValidServerName(name: []const u8) bool {
     return true;
 }
 
-fn isEnvVarStart(c: u8) bool {
-    return std.ascii.isAlphabetic(c) or c == '_';
-}
-
-fn isEnvVarCont(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_';
-}
-
-fn isValidEnvVarName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (!isEnvVarStart(name[0])) return false;
-    for (name[1..]) |c| {
-        if (!isEnvVarCont(c)) return false;
-    }
-    return true;
-}
-
-/// Expands `${VAR}` placeholders using `environ_map` (matching `\$\{([A-Za-z_][A-Za-z0-9_]*)\}`).
-/// Unset variables expand to empty string; malformed `${...}` sequences are preserved verbatim.
-pub fn expandEnvVars(
-    allocator: Allocator,
-    input: []const u8,
-    environ_map: ?*const std.process.Environ.Map,
-) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, input.len);
-
-    var i: usize = 0;
-    while (i < input.len) {
-        if (input[i] == '$' and i + 2 < input.len and input[i + 1] == '{') {
-            if (std.mem.indexOfScalarPos(u8, input, i + 2, '}')) |close_idx| {
-                const var_name = input[i + 2 .. close_idx];
-                if (isValidEnvVarName(var_name)) {
-                    if (environ_map) |em| {
-                        if (em.get(var_name)) |val| {
-                            try out.appendSlice(allocator, val);
-                        }
-                    }
-                    i = close_idx + 1;
-                    continue;
-                }
-            }
-        }
-        try out.append(allocator, input[i]);
-        i += 1;
-    }
-
-    return out.toOwnedSlice(allocator);
-}
+/// Expands `${VAR}` placeholders using `environ_map` (delegated to `native.exec.hooks.expandEnvVars`).
+pub const expandEnvVars = native.exec.hooks.expandEnvVars;
 
 pub const KV = struct {
     key: []u8,
@@ -435,20 +387,6 @@ pub fn extractJsonRpcResult(allocator: Allocator, msg_val: Value, err_detail: ?*
 // Cross-Platform POSIX & I/O Helpers (aarch64-macos + x86_64-linux-none)
 // =============================================================================
 
-pub fn setSocketTimeout(fd: std.posix.socket_t, timeout_s: f64) void {
-    if (timeout_s <= 0) return;
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
-    const clamped = @min(timeout_s, 3600.0);
-    const total_us: i64 = @intFromFloat(@max(1000.0, clamped * 1_000_000.0));
-    const tv: std.posix.timeval = .{
-        .sec = @intCast(@divTrunc(total_us, 1_000_000)),
-        .usec = @intCast(@mod(total_us, 1_000_000)),
-    };
-    // Best-effort socket timeout options; some socket types/platforms reject SO_RCVTIMEO/SO_SNDTIMEO.
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
-}
-
 pub fn getUid() u32 {
     if (builtin.link_libc) {
         return @intCast(std.c.getuid());
@@ -459,23 +397,9 @@ pub fn getUid() u32 {
     }
 }
 
-pub fn tryWaitChildPosix(pid: std.posix.pid_t) ?u32 {
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return null;
-    var status: if (builtin.link_libc) c_int else i32 = 0;
-    const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
-    if (std.posix.errno(rc) != .SUCCESS) return null;
-    if (rc == 0) return null;
-    return @bitCast(status);
-}
+pub const tryWaitChildPosix = native.exec.process.tryWaitChildPosix;
 
-pub fn killProcessGroup(pid: std.posix.pid_t, sig: std.posix.SIG) void {
-    if (pid <= 0) return;
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
-    std.posix.kill(-pid, sig) catch {
-        // Fallback to direct pid signal; ignore ESRCH if process already exited.
-        std.posix.kill(pid, sig) catch {};
-    };
-}
+pub const killProcessGroup = native.exec.process.signalProcessGroup;
 
 pub fn cloneOrFallbackEnv(
     allocator: Allocator,
@@ -496,73 +420,13 @@ pub fn cloneOrFallbackEnv(
         return env_map;
     }
 
-    if (builtin.os.tag == .linux) {
-        if (store.readFileAllocAuto(allocator, io, "/proc/self/environ", 1024 * 1024)) |raw| {
-            defer allocator.free(raw);
-            var it = std.mem.splitScalar(u8, raw, 0);
-            while (it.next()) |entry| {
-                if (entry.len == 0) continue;
-                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
-                const k = entry[0..eq];
-                const v = entry[eq + 1 ..];
-                if (std.process.Environ.Map.validateKeyForPut(k)) {
-                    try env_map.put(k, v);
-                }
-            }
-            if (env_map.count() > 0) return env_map;
-        } else |_| {
-            // /proc may be unmounted in minimal containers; fall back to default PATH below.
-        }
-    } else if (builtin.os.tag == .macos and builtin.link_libc) {
-        const darwin = struct {
-            extern "c" fn _NSGetEnviron() *?[*:null]?[*:0]u8;
-        };
-        if (darwin._NSGetEnviron().*) |envp| {
-            var idx: usize = 0;
-            while (envp[idx]) |ptr| : (idx += 1) {
-                const entry = std.mem.span(ptr);
-                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
-                const k = entry[0..eq];
-                const v = entry[eq + 1 ..];
-                if (std.process.Environ.Map.validateKeyForPut(k)) {
-                    try env_map.put(k, v);
-                }
-            }
-            if (env_map.count() > 0) return env_map;
-        }
-    } else if (builtin.link_libc) {
-        var idx: usize = 0;
-        while (std.c.environ[idx]) |ptr| : (idx += 1) {
-            const entry = std.mem.span(ptr);
-            const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
-            const k = entry[0..eq];
-            const v = entry[eq + 1 ..];
-            if (std.process.Environ.Map.validateKeyForPut(k)) {
-                try env_map.put(k, v);
-            }
-        }
-        if (env_map.count() > 0) return env_map;
-    }
-
-    try env_map.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try native.exec.process.populateFallbackEnvMap(allocator, io, &env_map);
     return env_map;
 }
 
-pub fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
-    if (haystack.len < prefix.len) return false;
-    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
-}
-
-pub fn utf8PrefixBytes(s: []const u8, max_bytes: usize) usize {
-    if (s.len <= max_bytes) return s.len;
-    var i: usize = 0;
-    while (i < s.len) {
-        const step = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        if (i + step > max_bytes) break;
-        i += step;
-    }
-    return i;
-}
+pub const startsWithIgnoreCase = core.json_util.startsWithIgnoreCase;
+pub const utf8FloorBoundary = core.output.utf8FloorBoundary;
+pub const utf8PrefixBytes = core.output.utf8FloorBoundary;
 
 pub var test_stdout_buf: ?*std.ArrayList(u8) = null;
 pub var test_stderr_buf: ?*std.ArrayList(u8) = null;
@@ -659,8 +523,7 @@ test "expandEnvVars, isValidServerName, and formatToolResult" {
 
     // formatToolResult covering text, image, resource.text, resource_link, and structuredContent
     {
-        var parsed = try json_util.parse(
-            gpa,
+        var parsed = try json_util.parse(gpa,
             \\{"content":[
             \\  {"type":"text","text":"line one"},
             \\  {"type":"image","mimeType":"image/png","data":"iVBORw=="},

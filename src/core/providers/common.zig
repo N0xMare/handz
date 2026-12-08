@@ -1,0 +1,275 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const json_util = @import("../json_util.zig");
+const mod = @import("mod.zig");
+
+pub const Value = json_util.Value;
+
+pub const startsWithIgnoreCase = json_util.startsWithIgnoreCase;
+pub const endsWithIgnoreCase = json_util.endsWithIgnoreCase;
+pub const indexOfIgnoreCase = json_util.indexOfIgnoreCase;
+
+pub fn startsWithAnyIgnoreCase(haystack: []const u8, prefixes: []const []const u8) bool {
+    for (prefixes) |p| {
+        if (startsWithIgnoreCase(haystack, p)) return true;
+    }
+    return false;
+}
+
+pub fn endsWithAnyIgnoreCase(haystack: []const u8, suffixes: []const []const u8) bool {
+    for (suffixes) |s| {
+        if (endsWithIgnoreCase(haystack, s)) return true;
+    }
+    return false;
+}
+
+pub fn nonEmpty(opt: ?[]const u8) ?[]const u8 {
+    const s = opt orelse return null;
+    return if (s.len > 0) s else null;
+}
+
+/// Python-compatible JSON truthiness check (treating null, false, 0, 0.0, "", "0" number_string, [], {} as falsy).
+pub fn isTruthy(opt: ?Value) bool {
+    const v = opt orelse return false;
+    return switch (v) {
+        .null => false,
+        .bool => |b| b,
+        .integer => |i| i != 0,
+        .float => |f| f != 0.0,
+        .number_string => |s| s.len > 0 and !std.mem.eql(u8, s, "0"),
+        .string => |s| s.len > 0,
+        .array => |a| a.items.len > 0,
+        .object => |o| o.count() > 0,
+    };
+}
+
+pub fn getU64(val: Value, key: []const u8) u64 {
+    const v = json_util.getInt(val, key) orelse return 0;
+    return if (v > 0) @intCast(v) else 0;
+}
+
+pub fn getOptU64(val: Value, key: []const u8) ?u64 {
+    if (val != .object) return null;
+    const raw = val.object.get(key) orelse return null;
+    return switch (raw) {
+        .integer => |v| if (v >= 0) @intCast(v) else null,
+        else => null,
+    };
+}
+
+/// Case-insensitively replaces an existing header's value or appends a new header.
+/// Assumes all header names/values in `headers` were allocated with `allocator`.
+pub fn upsertHeader(
+    allocator: Allocator,
+    headers: *std.ArrayList(mod.Header),
+    name: []const u8,
+    value: []const u8,
+) Allocator.Error!void {
+    for (headers.items) |*h| {
+        if (std.ascii.eqlIgnoreCase(h.name, name)) {
+            const new_val = try allocator.dupe(u8, value);
+            allocator.free(h.value);
+            h.value = new_val;
+            return;
+        }
+    }
+    const name_dup = try allocator.dupe(u8, name);
+    errdefer allocator.free(name_dup);
+    const val_dup = try allocator.dupe(u8, value);
+    errdefer allocator.free(val_dup);
+    try headers.append(allocator, .{
+        .name = name_dup,
+        .value = val_dup,
+    });
+}
+
+pub fn extraOverridesKey(extra_opt: ?Value, key: []const u8) bool {
+    const extra = extra_opt orelse return false;
+    if (extra != .object) return false;
+    return extra.object.contains(key);
+}
+
+/// Merges top-level key/value pairs from `ctx.request_extra` onto `body` (cloning into `allocator`).
+pub fn applyRequestExtra(
+    allocator: Allocator,
+    body: *json_util.ObjectMap,
+    extra_opt: ?Value,
+) Allocator.Error!void {
+    const extra = extra_opt orelse return;
+    if (extra != .object) return;
+    var it = extra.object.iterator();
+    while (it.next()) |entry| {
+        try body.put(
+            allocator,
+            try allocator.dupe(u8, entry.key_ptr.*),
+            try json_util.clone(allocator, entry.value_ptr.*),
+        );
+    }
+}
+
+/// Checks whether an Anthropic `image.source` object matches the API's schema (`url` or `base64` with allowed media type).
+pub fn validImageSource(source: ?Value) bool {
+    const src = source orelse return false;
+    if (src != .object) return false;
+    const t = json_util.getString(src, "type") orelse return false;
+    if (std.mem.eql(u8, t, "url")) {
+        const u = json_util.getString(src, "url") orelse return false;
+        return u.len > 0;
+    }
+    if (std.mem.eql(u8, t, "base64")) {
+        const mt = json_util.getString(src, "media_type") orelse return false;
+        const ok_mt = std.mem.eql(u8, mt, "image/png") or
+            std.mem.eql(u8, mt, "image/jpeg") or
+            std.mem.eql(u8, mt, "image/gif") or
+            std.mem.eql(u8, mt, "image/webp");
+        if (!ok_mt) return false;
+        const data = json_util.getString(src, "data") orelse return false;
+        return data.len > 0;
+    }
+    return false;
+}
+
+pub const LoadedLocalImage = union(enum) {
+    ok: struct {
+        media_type: []const u8,
+        base64_data: []const u8,
+        is_immutable_blob: bool,
+    },
+    unavailable: []const u8,
+};
+
+/// Shared local-image loader for Responses, Anthropic, and Chat providers.
+/// Validates the `path` field (non-empty, NUL-free), invokes `loader_fn`, and clears
+/// `all_blobs_immutable.* = false` whenever a blob is unavailable or not verified immutable.
+pub fn loadLocalImageFromPart(
+    allocator: Allocator,
+    part: Value,
+    loader_ctx: ?*anyopaque,
+    loader_fn: ?*const fn (ctx: *anyopaque, allocator: Allocator, path: []const u8) mod.ImageLoadResult,
+    all_blobs_immutable: ?*bool,
+) LoadedLocalImage {
+    const raw = json_util.getString(part, "path") orelse {
+        if (all_blobs_immutable) |abi| abi.* = false;
+        return .{ .unavailable = "missing or invalid source and no local image path." };
+    };
+    if (raw.len == 0) {
+        if (all_blobs_immutable) |abi| abi.* = false;
+        return .{ .unavailable = "missing or invalid source and no local image path." };
+    }
+    if (std.mem.indexOfScalar(u8, raw, 0) != null) {
+        if (all_blobs_immutable) |abi| abi.* = false;
+        return .{ .unavailable = "local image path contains a NUL byte." };
+    }
+    if (loader_fn) |lfn| {
+        if (loader_ctx) |lctx| {
+            switch (lfn(lctx, allocator, raw)) {
+                .ok => |img| {
+                    if (!img.is_immutable_blob) {
+                        if (all_blobs_immutable) |abi| abi.* = false;
+                    }
+                    return .{ .ok = .{
+                        .media_type = img.media_type,
+                        .base64_data = img.base64_data,
+                        .is_immutable_blob = img.is_immutable_blob,
+                    } };
+                },
+                .unavailable => |reason| {
+                    if (all_blobs_immutable) |abi| abi.* = false;
+                    return .{ .unavailable = reason };
+                },
+            }
+        }
+    }
+    if (all_blobs_immutable) |abi| abi.* = false;
+    return .{ .unavailable = "local image loader is not available." };
+}
+
+pub fn formatDataUrl(allocator: Allocator, media_type: []const u8, base64_data: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "data:{s};base64,{s}", .{ media_type, base64_data });
+}
+
+/// Formats a provider-native `[harness] image not sent: {reason}` fallback text block,
+/// preserving optional `cache_control`.
+pub fn unavailableImagePart(
+    allocator: Allocator,
+    text_type: []const u8,
+    reason: []const u8,
+    cache_control: ?Value,
+) Allocator.Error!Value {
+    const msg = try std.fmt.allocPrint(allocator, "[harness] image not sent: {s}", .{reason});
+    var obj: json_util.ObjectMap = .empty;
+    try json_util.putString(allocator, &obj, "type", text_type);
+    try obj.put(allocator, try allocator.dupe(u8, "text"), .{ .string = msg });
+    if (cache_control) |cc| {
+        try json_util.putValue(allocator, &obj, "cache_control", try json_util.clone(allocator, cc));
+    }
+    return .{ .object = obj };
+}
+
+test "providers/common: upsertHeader, isTruthy, getU64/getOptU64, validImageSource, loadLocalImageFromPart" {
+    const gpa = std.testing.allocator;
+
+    // upsertHeader replaces case-insensitively without leaking or duplicating
+    var hdrs: std.ArrayList(mod.Header) = .empty;
+    defer {
+        for (hdrs.items) |h| h.deinit(gpa);
+        hdrs.deinit(gpa);
+    }
+    try upsertHeader(gpa, &hdrs, "Content-Type", "application/json");
+    try upsertHeader(gpa, &hdrs, "User-Agent", mod.default_user_agent);
+    try upsertHeader(gpa, &hdrs, "user-agent", "custom/2.0");
+    try upsertHeader(gpa, &hdrs, "X-Test", "1");
+    try std.testing.expectEqual(@as(usize, 3), hdrs.items.len);
+    try std.testing.expectEqualStrings("custom/2.0", hdrs.items[1].value);
+    try std.testing.expectEqualStrings("1", hdrs.items[2].value);
+
+    // isTruthy, getU64, getOptU64, validImageSource
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    try std.testing.expect(!isTruthy(null));
+    try std.testing.expect(!isTruthy(.null));
+    try std.testing.expect(!isTruthy(.{ .bool = false }));
+    try std.testing.expect(isTruthy(.{ .bool = true }));
+    try std.testing.expect(!isTruthy(.{ .string = "" }));
+    try std.testing.expect(isTruthy(.{ .string = "x" }));
+    try std.testing.expect(!isTruthy(.{ .number_string = "0" }));
+    try std.testing.expect(isTruthy(.{ .number_string = "1" }));
+
+    const nums = try json_util.parseLeaky(aa, "{\"pos\":42,\"zero\":0,\"neg\":-3}");
+    try std.testing.expectEqual(@as(u64, 42), getU64(nums, "pos"));
+    try std.testing.expectEqual(@as(u64, 0), getU64(nums, "neg"));
+    try std.testing.expectEqual(@as(?u64, 0), getOptU64(nums, "zero"));
+    try std.testing.expectEqual(@as(?u64, null), getOptU64(nums, "neg"));
+    try std.testing.expectEqual(@as(?u64, null), getOptU64(nums, "missing"));
+
+    try std.testing.expect(validImageSource(try json_util.parseLeaky(aa, "{\"type\":\"base64\",\"media_type\":\"image/webp\",\"data\":\"AA\"}")));
+    try std.testing.expect(!validImageSource(try json_util.parseLeaky(aa, "{\"type\":\"base64\",\"media_type\":\"image/svg+xml\",\"data\":\"AA\"}")));
+
+    // loadLocalImageFromPart immutability gating & NUL check
+    const Loader = struct {
+        fn load(_: *anyopaque, _: Allocator, path: []const u8) mod.ImageLoadResult {
+            if (std.mem.eql(u8, path, "/imm.png")) {
+                return .{ .ok = .{ .media_type = "image/png", .base64_data = "QUJD", .is_immutable_blob = true } };
+            }
+            return .{ .ok = .{ .media_type = "image/png", .base64_data = "QUJD", .is_immutable_blob = false } };
+        }
+    };
+    var dummy: u8 = 0;
+
+    var imm = true;
+    const ok_imm = loadLocalImageFromPart(aa, try json_util.parseLeaky(aa, "{\"path\":\"/imm.png\"}"), &dummy, Loader.load, &imm);
+    try std.testing.expect(ok_imm == .ok);
+    try std.testing.expect(imm);
+
+    var mut = true;
+    const ok_mut = loadLocalImageFromPart(aa, try json_util.parseLeaky(aa, "{\"path\":\"/mut.png\"}"), &dummy, Loader.load, &mut);
+    try std.testing.expect(ok_mut == .ok);
+    try std.testing.expect(!mut);
+
+    var nul = true;
+    const bad_nul = loadLocalImageFromPart(aa, try json_util.parseLeaky(aa, "{\"path\":\"a\\u0000b\"}"), &dummy, Loader.load, &nul);
+    try std.testing.expect(bad_nul == .unavailable);
+    try std.testing.expect(!nul);
+}

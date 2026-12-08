@@ -14,19 +14,16 @@ const exec = @import("exec.zig");
 const auth = @import("auth.zig");
 const engine_plugin = @import("engine_plugin.zig");
 
-const NoNetSocketGuard = struct {
-    pub fn reset(_: *@This(), _: Io) void {}
-    pub fn abort(_: *@This(), _: Io) void {}
-};
-const NetSocketGuard = if (build_options.enable_net) http.SocketGuard else NoNetSocketGuard;
-const NetWsClientPtr = if (build_options.enable_net) ?*ws.WsClient else ?*anyopaque;
+pub const config = @import("runner/config.zig");
+pub const transports = @import("runner/transports.zig");
 
-fn warnRunner(io: Io, context: []const u8, err: anyerror) void {
-    var buf: [256]u8 = undefined;
-    var w: Io.File.Writer = .init(.stderr(), io, &buf);
-    w.interface.print("hz warning: {s}: {s}\n", .{ context, @errorName(err) }) catch return;
-    w.interface.flush() catch {};
-}
+const NetSocketGuard = transports.NetSocketGuard;
+const NetWsClientPtr = transports.NetWsClientPtr;
+const PersistentWs = transports.PersistentWs;
+const SessionLogHandles = config.SessionLogHandles;
+const TranscriptStatCache = config.TranscriptStatCache;
+const PersistState = config.PersistState;
+const SessionDirs = config.SessionDirs;
 
 fn resetNetConnections(session_transport: *exec.HookTransport) void {
     if (comptime build_options.enable_net) {
@@ -37,17 +34,10 @@ fn resetNetConnections(session_transport: *exec.HookTransport) void {
 pub const Value = json_util.Value;
 
 pub const MAX_HOOK_CONTINUATIONS: u32 = 16;
-pub const MAX_PARALLEL_TOOLS: u8 = 8;
+pub const MAX_PARALLEL_TOOLS: u8 = config.MAX_PARALLEL_TOOLS;
 const HOOK_OUTPUT_PREVIEW_BYTES: usize = 2048;
 
-pub const EventSink = struct {
-    ctx: *anyopaque,
-    func: *const fn (ctx: *anyopaque, ev: *const harness.HarnessEvent) void,
-
-    pub fn emit(self: EventSink, ev: *const harness.HarnessEvent) void {
-        self.func(self.ctx, ev);
-    }
-};
+pub const EventSink = config.EventSink;
 
 pub const RunOutcome = struct {
     status: harness.SessionStatus,
@@ -202,390 +192,66 @@ pub const RunOptions = struct {
     parallel_tools_override: ?u8 = null,
     speed_override: ?[]const u8 = null,
     service_tier_override: ?[]const u8 = null,
+    max_turns_override: ?u64 = null,
+    max_cost_override: ?f64 = null,
+    bash_timeout_override: ?u32 = null,
+    context_window_override: ?u64 = null,
+    compaction_mode_override: ?core.compaction.CompactionMode = null,
+    compaction_threshold_override: ?u64 = null,
+    raw_output_override: ?bool = null,
+    provider_override: ?pmod.ProviderKind = null,
+    api_base_override: ?[]const u8 = null,
+    api_key_env_override: ?[]const u8 = null,
+    auth_mode_override: ?harness.AuthMode = null,
+    no_stream_override: ?bool = null,
+    max_output_tokens_override: ?u64 = null,
+    extra_headers_override: ?[]const pmod.Header = null,
     engine_plugin_path: ?[]const u8 = null,
     engine_config_json: ?[]const u8 = null,
     shared_engine: ?*engine_plugin.SharedEngine = null,
-};
 
-const PersistentWs = if (build_options.enable_net) struct {
-    client: ?ws.WsClient = null,
-    url: []u8 = &.{},
-    headers_hash: [32]u8 = @splat(0),
-
-    fn init() @This() {
-        return .{};
-    }
-
-    fn deinit(self: *@This(), allocator: Allocator) void {
-        self.close(allocator);
-    }
-
-    fn close(self: *@This(), allocator: Allocator) void {
-        if (self.client) |*c| {
-            c.deinit();
-            self.client = null;
-        }
-        if (self.url.len > 0) {
-            allocator.free(self.url);
-            self.url = &.{};
-        }
-        self.headers_hash = @splat(0);
-    }
-
-    fn matches(self: *const @This(), url: []const u8, headers_hash: [32]u8) bool {
-        return self.client != null and
-            std.mem.eql(u8, self.url, url) and
-            std.mem.eql(u8, &self.headers_hash, &headers_hash);
-    }
-} else struct {
-    fn init() @This() {
-        return .{};
-    }
-    fn deinit(_: *@This(), _: Allocator) void {}
-    fn close(_: *@This(), _: Allocator) void {}
-};
-
-fn hashHeaders(headers: []const pmod.Header) [32]u8 {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    for (headers) |h| {
-        var lens: [16]u8 = undefined;
-        std.mem.writeInt(u64, lens[0..8], h.name.len, .little);
-        std.mem.writeInt(u64, lens[8..16], h.value.len, .little);
-        hasher.update(&lens);
-        hasher.update(h.name);
-        hasher.update(h.value);
-    }
-    return hasher.finalResult();
-}
-
-const PersistState = struct {
-    last_good_sha: [32]u8 = @splat(0),
-    has_last_good_sha: bool = false,
-
-    fn initFromTranscript(tr: *const core.transcript.Transcript) PersistState {
-        var ps: PersistState = .{};
-        if (tr.last_good_json) |lg| {
-            std.crypto.hash.sha2.Sha256.hash(lg, &ps.last_good_sha, .{});
-            ps.has_last_good_sha = true;
-        }
-        return ps;
-    }
-};
-
-/// Git-style racy-clean guard window: any file modified within the last 10 ms falls back to
-/// full SHA-256 verification so rapid same-tick same-length in-place edits are never missed.
-const RACY_CLEAN_WINDOW_NS: u96 = 10 * std.time.ns_per_ms;
-
-/// O(1) stat-signature cache avoiding redundant full reads & SHA-256 hashes of `transcript.json`
-/// when unchanged since our last write or read (guarded by `ctime_ns` + 10 ms racy-clean window).
-const TranscriptStatCache = struct {
-    last_stat: ?store.FileStatSig = null,
-
-    fn update(self: *TranscriptStatCache, io: Io, tr_path: []const u8) void {
-        self.last_stat = store.statFileSig(io, tr_path);
-    }
-
-    fn sigIsUnchanged(self: *const TranscriptStatCache, io: Io, cur: store.FileStatSig) bool {
-        const prev = self.last_stat orelse return false;
-        if (!prev.eql(cur)) return false;
-        const now_ns: i96 = Io.Clock.real.now(io).nanoseconds;
-        if (@abs(now_ns - cur.mtime_ns) < RACY_CLEAN_WINDOW_NS) return false;
-        if (@abs(now_ns - cur.ctime_ns) < RACY_CLEAN_WINDOW_NS) return false;
-        return true;
-    }
-
-    fn isUnchanged(self: *const TranscriptStatCache, io: Io, tr_path: []const u8) bool {
-        const cur = store.statFileSig(io, tr_path) orelse return false;
-        return self.sigIsUnchanged(io, cur);
-    }
-};
-
-/// Lazily opened persistent append handles for `journal.jsonl`, `blobs.jsonl`, and `requests.jsonl`
-/// (zero open/stat/close syscalls per flush; completely unused in `.ephemeral` mode).
-const SessionLogHandles = struct {
-    journal: store.AppendHandle = .{},
-    blobs: store.AppendHandle = .{},
-    requests: store.AppendHandle = .{},
-    warned_journal: bool = false,
-    warned_blobs: bool = false,
-    warned_requests: bool = false,
-
-    fn close(self: *SessionLogHandles, io: Io) void {
-        self.journal.close(io);
-        self.blobs.close(io);
-        self.requests.close(io);
-    }
-
-    fn appendJournal(self: *SessionLogHandles, allocator: Allocator, io: Io, session_dir: []const u8, data: []const u8) void {
-        if (data.len == 0) return;
-        if (self.journal.file == null) {
-            const jpath = std.fmt.allocPrint(allocator, "{s}/log/journal.jsonl", .{session_dir}) catch |err| {
-                if (!self.warned_journal) {
-                    warnRunner(io, "failed to allocate log/journal.jsonl path", err);
-                    self.warned_journal = true;
-                }
-                return;
-            };
-            defer allocator.free(jpath);
-            self.journal = store.AppendHandle.open(io, jpath) catch |err| {
-                if (!self.warned_journal) {
-                    warnRunner(io, "failed to open log/journal.jsonl", err);
-                    self.warned_journal = true;
-                }
-                return;
-            };
-        }
-        self.journal.append(io, data) catch |err| {
-            if (!self.warned_journal) {
-                warnRunner(io, "failed to append log/journal.jsonl", err);
-                self.warned_journal = true;
-            }
+    pub fn toConfigLoadOptions(self: RunOptions) config.ConfigLoadOptions {
+        return .{
+            .session_dir = self.session_dir,
+            .environ_map = self.environ_map,
+            .interactive = self.interactive,
+            .steerable = self.steerable,
+            .model_override = self.model_override,
+            .effort_override = self.effort_override,
+            .persist_mode_override = self.persist_mode_override,
+            .ws_mode_override = self.ws_mode_override,
+            .shell_mode_override = self.shell_mode_override,
+            .parallel_tools_override = self.parallel_tools_override,
+            .speed_override = self.speed_override,
+            .service_tier_override = self.service_tier_override,
+            .max_turns_override = self.max_turns_override,
+            .max_cost_override = self.max_cost_override,
+            .bash_timeout_override = self.bash_timeout_override,
+            .context_window_override = self.context_window_override,
+            .compaction_mode_override = self.compaction_mode_override,
+            .compaction_threshold_override = self.compaction_threshold_override,
+            .raw_output_override = self.raw_output_override,
+            .engine_plugin_path = self.engine_plugin_path,
+            .engine_config_json = self.engine_config_json,
+            .provider_override = self.provider_override,
+            .api_base_override = self.api_base_override,
+            .api_key_env_override = self.api_key_env_override,
+            .auth_mode_override = self.auth_mode_override,
+            .no_stream_override = self.no_stream_override,
+            .max_output_tokens_override = self.max_output_tokens_override,
+            .extra_headers_override = self.extra_headers_override,
         };
     }
 
-    fn appendBlobs(self: *SessionLogHandles, allocator: Allocator, io: Io, trace_dir: []const u8, data: []const u8) void {
-        if (data.len == 0 or trace_dir.len == 0) return;
-        if (self.blobs.file == null) {
-            const bpath = std.fmt.allocPrint(allocator, "{s}/blobs.jsonl", .{trace_dir}) catch |err| {
-                if (!self.warned_blobs) {
-                    warnRunner(io, "failed to allocate trace/blobs.jsonl path", err);
-                    self.warned_blobs = true;
-                }
-                return;
-            };
-            defer allocator.free(bpath);
-            self.blobs = store.AppendHandle.open(io, bpath) catch |err| {
-                if (!self.warned_blobs) {
-                    warnRunner(io, "failed to open trace/blobs.jsonl", err);
-                    self.warned_blobs = true;
-                }
-                return;
-            };
-        }
-        self.blobs.append(io, data) catch |err| {
-            if (!self.warned_blobs) {
-                warnRunner(io, "failed to append trace/blobs.jsonl", err);
-                self.warned_blobs = true;
-            }
-        };
-    }
-
-    fn appendRequests(self: *SessionLogHandles, allocator: Allocator, io: Io, trace_dir: []const u8, data: []const u8) void {
-        if (data.len == 0 or trace_dir.len == 0) return;
-        if (self.requests.file == null) {
-            const rpath = std.fmt.allocPrint(allocator, "{s}/requests.jsonl", .{trace_dir}) catch |err| {
-                if (!self.warned_requests) {
-                    warnRunner(io, "failed to allocate trace/requests.jsonl path", err);
-                    self.warned_requests = true;
-                }
-                return;
-            };
-            defer allocator.free(rpath);
-            self.requests = store.AppendHandle.open(io, rpath) catch |err| {
-                if (!self.warned_requests) {
-                    warnRunner(io, "failed to open trace/requests.jsonl", err);
-                    self.warned_requests = true;
-                }
-                return;
-            };
-        }
-        self.requests.append(io, data) catch |err| {
-            if (!self.warned_requests) {
-                warnRunner(io, "failed to append trace/requests.jsonl", err);
-                self.warned_requests = true;
-            }
+    pub fn toTransportContext(self: RunOptions) transports.TransportContext {
+        return .{
+            .session_dir = self.session_dir,
+            .environ_map = self.environ_map,
+            .sink = self.sink,
+            .control = self.control,
         };
     }
 };
-
-const SessionDirs = struct {
-    out_dir: []u8,
-    trace_dir: []u8,
-
-    fn deinit(self: *SessionDirs, allocator: Allocator) void {
-        allocator.free(self.out_dir);
-        allocator.free(self.trace_dir);
-    }
-};
-
-fn ensureSessionDirs(allocator: Allocator, io: Io, session_dir: []const u8) !SessionDirs {
-    const log_dir = try std.fmt.allocPrint(allocator, "{s}/log", .{session_dir});
-    defer allocator.free(log_dir);
-    const out_dir = try std.fmt.allocPrint(allocator, "{s}/log/outputs", .{session_dir});
-    errdefer allocator.free(out_dir);
-    const state_dir = try std.fmt.allocPrint(allocator, "{s}/.state", .{session_dir});
-    defer allocator.free(state_dir);
-    const trace_dir = try store.traceDir(allocator, session_dir);
-    errdefer allocator.free(trace_dir);
-
-    try store.ensureDir(io, log_dir);
-    try store.ensureDir(io, out_dir);
-    try store.ensureDir(io, state_dir);
-    try store.ensureDir(io, trace_dir);
-
-    return .{
-        .out_dir = out_dir,
-        .trace_dir = trace_dir,
-    };
-}
-
-const RunnerConfigExtra = struct {
-    persist_mode: store.PersistMode = .durable,
-    parallel_tools: u8 = 1,
-    engine_plugin_path: ?[]const u8 = null,
-    engine_config_json: ?[]const u8 = null,
-};
-
-const LoadedConfig = struct {
-    scfg: harness.SessionConfig,
-    env_policy: ?core.prompt.EnvPolicy,
-    extra: RunnerConfigExtra,
-};
-
-fn clampParallelTools(n: u8) u8 {
-    return std.math.clamp(n, 1, MAX_PARALLEL_TOOLS);
-}
-
-fn loadSessionConfig(ca: Allocator, io: Io, opts: RunOptions) !LoadedConfig {
-    var scfg = harness.SessionConfig{
-        .interactive = opts.interactive,
-        .steerable = opts.steerable,
-        .transcript_path = try std.fmt.allocPrint(ca, "{s}/transcript.json", .{opts.session_dir}),
-        .user_name = resolveUserName(opts.environ_map),
-    };
-
-    var env_policy: ?core.prompt.EnvPolicy = null;
-    var extra: RunnerConfigExtra = .{};
-    const cfg_path = try std.fmt.allocPrint(ca, "{s}/config.json", .{opts.session_dir});
-    if (store.readFileAllocAuto(ca, io, cfg_path, 4 * 1024 * 1024)) |cfg_raw| {
-        if (json_util.parseLeaky(ca, cfg_raw)) |v| {
-            try applyConfigFile(ca, io, &scfg, &env_policy, &extra, v);
-        } else |err| {
-            warnRunner(io, "failed to parse session config.json", err);
-        }
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => warnRunner(io, "failed to read session config.json", err),
-    }
-
-    if (opts.model_override) |m| scfg.model = try ca.dupe(u8, m);
-    if (opts.effort_override) |e| scfg.reasoning_effort = try ca.dupe(u8, e);
-    if (opts.ws_mode_override) |wm| scfg.ws_mode = wm;
-    if (opts.shell_mode_override) |sm| scfg.shell_mode = sm;
-    if (opts.speed_override) |sp| scfg.speed = try ca.dupe(u8, sp);
-    if (opts.service_tier_override) |st| scfg.service_tier = try ca.dupe(u8, st);
-    if (opts.parallel_tools_override) |pt| extra.parallel_tools = clampParallelTools(pt);
-    if (opts.engine_plugin_path) |ep| {
-        if (ep.len > 0) extra.engine_plugin_path = try ca.dupe(u8, ep);
-    }
-    if (opts.engine_config_json) |ec| extra.engine_config_json = try ca.dupe(u8, ec);
-    if (opts.persist_mode_override) |pm| extra.persist_mode = pm;
-
-    const prompt_path = try std.fmt.allocPrint(ca, "{s}/prompt.md", .{opts.session_dir});
-    if (store.readFileAllocAuto(ca, io, prompt_path, 1024 * 1024)) |p_raw| {
-        scfg.prompt_template = p_raw;
-    } else |_| {}
-
-    return .{
-        .scfg = scfg,
-        .env_policy = env_policy,
-        .extra = extra,
-    };
-}
-
-fn loadPriorMetaAndSessionId(
-    ca: Allocator,
-    io: Io,
-    session_dir: []const u8,
-    persist_mode: store.PersistMode,
-    scfg: *harness.SessionConfig,
-) !?Value {
-    var prior_meta: ?Value = null;
-    if (persist_mode != .ephemeral) {
-        const meta_path = try std.fmt.allocPrint(ca, "{s}/.state/meta.json", .{session_dir});
-        if (store.readFileAllocAuto(ca, io, meta_path, 1024 * 1024)) |m_raw| {
-            if (json_util.parseLeaky(ca, m_raw)) |mv| {
-                if (mv == .object) prior_meta = mv;
-            } else |err| {
-                warnRunner(io, "failed to parse .state/meta.json", err);
-            }
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => warnRunner(io, "failed to read .state/meta.json", err),
-        }
-    }
-
-    if (prior_meta) |pm| {
-        if (json_util.getString(pm, "session_id")) |sid| {
-            if (sid.len > 0) {
-                scfg.session_id = sid;
-                return prior_meta;
-            }
-        }
-    }
-    const fresh = store.generateUuidHex32(io);
-    scfg.session_id = try ca.dupe(u8, &fresh);
-    return prior_meta;
-}
-
-fn loadExistingCalltrace(allocator: Allocator, io: Io, trace_dir: []const u8, sess: *harness.Session) !void {
-    const blobs_path = try std.fmt.allocPrint(allocator, "{s}/blobs.jsonl", .{trace_dir});
-    defer allocator.free(blobs_path);
-    const reqs_path = try std.fmt.allocPrint(allocator, "{s}/requests.jsonl", .{trace_dir});
-    defer allocator.free(reqs_path);
-    const b_raw = store.readFileAllocAuto(allocator, io, blobs_path, 64 * 1024 * 1024) catch null;
-    defer if (b_raw) |b| allocator.free(b);
-    const r_raw = store.readFileAllocAuto(allocator, io, reqs_path, 64 * 1024 * 1024) catch null;
-    defer if (r_raw) |r| allocator.free(r);
-    if (b_raw != null or r_raw != null) {
-        try sess.trace.loadExisting(b_raw orelse "", r_raw orelse "");
-    }
-}
-
-fn utf8HeadSlice(s: []const u8, max_bytes: usize) []const u8 {
-    if (s.len <= max_bytes) return s;
-    var end = max_bytes;
-    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
-    return s[0..end];
-}
-
-fn utf8TailSlice(s: []const u8, max_bytes: usize) []const u8 {
-    if (s.len <= max_bytes) return s;
-    var start = s.len - max_bytes;
-    while (start < s.len and (s[start] & 0xC0) == 0x80) : (start += 1) {}
-    return s[start..];
-}
-
-fn checkTranscriptEdit(
-    allocator: Allocator,
-    io: Io,
-    tr_path: []const u8,
-    sess: *harness.Session,
-    persist_mode: store.PersistMode,
-    stat_cache: *TranscriptStatCache,
-) !bool {
-    const now = store.nowMs(io);
-    if (persist_mode == .ephemeral) {
-        try sess.feedTranscriptUnchanged(now);
-        return true;
-    }
-    const cur = store.statFileSig(io, tr_path);
-    if (cur) |c| {
-        if (stat_cache.sigIsUnchanged(io, c)) {
-            try sess.feedTranscriptUnchanged(now);
-            return true;
-        }
-    } else {
-        stat_cache.last_stat = null;
-        try sess.feedTranscriptUnchanged(now);
-        return false;
-    }
-    const disk = store.readFileAllocAuto(allocator, io, tr_path, 64 * 1024 * 1024) catch null;
-    defer if (disk) |d| allocator.free(d);
-    try sess.feedTranscriptDisk(disk, now);
-    stat_cache.last_stat = if (disk != null) cur else null;
-    return false;
-}
 
 fn runSessionStartHook(
     allocator: Allocator,
@@ -593,17 +259,30 @@ fn runSessionStartHook(
     hook_cfg: *const exec.HookConfig,
     session_dir: []const u8,
     workdir: []const u8,
+    ephemeral: bool,
     session_transport: *exec.HookTransport,
     sess: *harness.Session,
 ) !void {
     if (hook_cfg.on_session_start.len == 0) return;
-    const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, session_dir, "/"));
+    const clean_sdir = std.mem.trimEnd(u8, session_dir, "/");
+    const sid_name = std.fs.path.basename(clean_sdir);
     var pa = std.heap.ArenaAllocator.init(allocator);
     defer pa.deinit();
+    const aa = pa.allocator();
     var po: json_util.ObjectMap = .empty;
-    try json_util.putString(pa.allocator(), &po, "session", sid_name);
-    try json_util.putString(pa.allocator(), &po, "cwd", workdir);
-    const pjson = try json_util.stringify(pa.allocator(), Value{ .object = po });
+    try json_util.putString(aa, &po, "session", sid_name);
+    try json_util.putString(aa, &po, "session_dir", session_dir);
+    if (!ephemeral) {
+        const jpath = try std.fmt.allocPrint(aa, "{s}/log/journal.jsonl", .{clean_sdir});
+        const odir = try std.fmt.allocPrint(aa, "{s}/log/outputs", .{clean_sdir});
+        try json_util.putString(aa, &po, "journal_path", jpath);
+        try json_util.putString(aa, &po, "outputs_dir", odir);
+    } else {
+        try json_util.putValue(aa, &po, "journal_path", .null);
+        try json_util.putValue(aa, &po, "outputs_dir", .null);
+    }
+    try json_util.putString(aa, &po, "cwd", workdir);
+    const pjson = try json_util.stringify(aa, Value{ .object = po });
     var dec = exec.runHookEventStructured(
         allocator,
         io,
@@ -613,7 +292,7 @@ fn runSessionStartHook(
         workdir,
         session_transport,
     ) catch |err| {
-        warnRunner(io, "on_session_start hook failed", err);
+        config.warnRunner(io, "on_session_start hook failed", err);
         return;
     };
     defer dec.deinit(allocator);
@@ -731,8 +410,13 @@ fn runPostBashHook(
     try json_util.putInt(aa, &po, "exit_code", bres.exit_code);
     try json_util.putFloat(aa, &po, "duration_s", @round(bres.duration_s * 1000.0) / 1000.0);
     try json_util.putInt(aa, &po, "output_chars", @intCast(bres.output.len));
-    try json_util.putString(aa, &po, "output_head", utf8HeadSlice(bres.output, HOOK_OUTPUT_PREVIEW_BYTES));
-    try json_util.putString(aa, &po, "output_tail", utf8TailSlice(bres.output, HOOK_OUTPUT_PREVIEW_BYTES));
+    const head_slice = bres.output[0..core.output.utf8FloorBoundary(bres.output, HOOK_OUTPUT_PREVIEW_BYTES)];
+    const tail_slice = if (bres.output.len <= HOOK_OUTPUT_PREVIEW_BYTES)
+        bres.output
+    else
+        bres.output[core.output.utf8CeilBoundary(bres.output, bres.output.len - HOOK_OUTPUT_PREVIEW_BYTES)..];
+    try json_util.putString(aa, &po, "output_head", head_slice);
+    try json_util.putString(aa, &po, "output_tail", tail_slice);
     if (output_file_opt) |of| {
         try json_util.putString(aa, &po, "output_file", of);
     } else {
@@ -756,22 +440,34 @@ fn runPostTurnHook(
     hook_cfg: *const exec.HookConfig,
     session_dir: []const u8,
     workdir: []const u8,
+    ephemeral: bool,
     status: harness.SessionStatus,
     turn: u64,
     summary: []const u8,
     session_transport: *exec.HookTransport,
 ) !exec.HookDecision {
     if (hook_cfg.post_turn.len == 0) return .{};
-    const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, session_dir, "/"));
+    const clean_sdir = std.mem.trimEnd(u8, session_dir, "/");
+    const sid_name = std.fs.path.basename(clean_sdir);
     var pa = std.heap.ArenaAllocator.init(allocator);
     defer pa.deinit();
     const aa = pa.allocator();
     var po: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &po, "session", sid_name);
+    try json_util.putString(aa, &po, "session_dir", session_dir);
+    if (!ephemeral) {
+        const jpath = try std.fmt.allocPrint(aa, "{s}/log/journal.jsonl", .{clean_sdir});
+        const odir = try std.fmt.allocPrint(aa, "{s}/log/outputs", .{clean_sdir});
+        try json_util.putString(aa, &po, "journal_path", jpath);
+        try json_util.putString(aa, &po, "outputs_dir", odir);
+    } else {
+        try json_util.putValue(aa, &po, "journal_path", .null);
+        try json_util.putValue(aa, &po, "outputs_dir", .null);
+    }
     try json_util.putString(aa, &po, "cwd", workdir);
     try json_util.putString(aa, &po, "status", status.toString());
     try json_util.putInt(aa, &po, "turn", @intCast(turn));
-    try json_util.putString(aa, &po, "summary", utf8HeadSlice(summary, 4096));
+    try json_util.putString(aa, &po, "summary", summary[0..core.output.utf8FloorBoundary(summary, 4096)]);
     const pjson = try json_util.stringify(aa, Value{ .object = po });
     return exec.runHookEventStructured(
         allocator,
@@ -860,6 +556,7 @@ fn executeToolAction(
     pws: *PersistentWs,
     session_transport: *exec.HookTransport,
     last_tool_exit: *?i32,
+    child_handz_depth: u32,
     t: @FieldType(harness.Action, "tool_exec"),
 ) !void {
     const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, opts.session_dir, "/"));
@@ -875,7 +572,7 @@ fn executeToolAction(
         const msg = try std.fmt.allocPrint(allocator, "bash: blocked by hook: {s}", .{reason});
         defer allocator.free(msg);
         try sess.feedToolRawResult(t.call_id, msg);
-        try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
+        try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
         return;
     }
     const exec_command: []const u8 = if (pre_dec.kind == .rewrite and pre_dec.command != null)
@@ -909,6 +606,7 @@ fn executeToolAction(
             .env_policy = env_policy,
             .base_environ = opts.environ_map,
             .active_proc = aproc,
+            .handz_depth = child_handz_depth,
         });
 
     if (bash_call_res) |bres_val| {
@@ -937,7 +635,7 @@ fn executeToolAction(
             reported_out_file,
             session_transport,
         ) catch |err| blk: {
-            warnRunner(io, "post_bash hook failed", err);
+            config.warnRunner(io, "post_bash hook failed", err);
             break :blk exec.HookDecision{};
         };
         defer post_dec.deinit(allocator);
@@ -949,21 +647,23 @@ fn executeToolAction(
         else
             bres.output;
 
-        try sess.feedToolResult(
+        try sess.feedToolResultWithCwd(
             t.call_id,
             final_output,
             bres.exit_code,
             bres.timed_out,
             bres.duration_s,
             reported_out_file,
+            bres.cwd,
             store.nowMs(io),
         );
+        try config.drainPendingAttachmentsToSession(allocator, io, opts.session_dir, sess);
     } else |err| {
         const err_msg = try std.fmt.allocPrint(allocator, "bash: the tool call failed ({s})", .{@errorName(err)});
         defer allocator.free(err_msg);
         try sess.feedToolRawResult(t.call_id, err_msg);
     }
-    try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
+    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
 }
 
 const ParallelSlot = struct {
@@ -997,6 +697,7 @@ const ParallelWorkerCtx = struct {
     env_policy: ?core.prompt.EnvPolicy,
     base_environ: ?*const std.process.Environ.Map,
     aproc: *exec.ActiveProcess,
+    handz_depth: u32,
 
     fn run(ctx: *ParallelWorkerCtx) void {
         const oi = ctx.slot.out_info orelse {
@@ -1013,6 +714,7 @@ const ParallelWorkerCtx = struct {
             .env_policy = ctx.env_policy,
             .base_environ = ctx.base_environ,
             .active_proc = ctx.aproc,
+            .handz_depth = ctx.handz_depth,
         })) |bres| {
             ctx.slot.bash_res = bres;
         } else |err| {
@@ -1036,6 +738,7 @@ fn executeParallelBashBatch(
     pws: *PersistentWs,
     session_transport: *exec.HookTransport,
     last_tool_exit: *?i32,
+    child_handz_depth: u32,
     batch_n: usize,
 ) !void {
     const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, opts.session_dir, "/"));
@@ -1045,7 +748,7 @@ fn executeParallelBashBatch(
     if (batch.len == 0) return;
 
     // Emit all tool_start events before workers spawn.
-    try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
+    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
 
     var slots: [MAX_PARALLEL_TOOLS]ParallelSlot = @splat(.{});
     defer for (slots[0..batch.len]) |*s| s.deinit(allocator, io);
@@ -1123,6 +826,7 @@ fn executeParallelBashBatch(
                 .env_policy = env_policy,
                 .base_environ = opts.environ_map,
                 .aproc = &procs[i],
+                .handz_depth = child_handz_depth,
             };
             if (i == inline_idx) continue;
             if (std.Thread.spawn(.{}, ParallelWorkerCtx.run, .{&ctxs[i]})) |th| {
@@ -1195,7 +899,7 @@ fn executeParallelBashBatch(
                 reported_out_file,
                 session_transport,
             ) catch |err| blk: {
-                warnRunner(io, "post_bash hook failed", err);
+                config.warnRunner(io, "post_bash hook failed", err);
                 break :blk exec.HookDecision{};
             };
             defer post_dec.deinit(allocator);
@@ -1207,42 +911,20 @@ fn executeParallelBashBatch(
             else
                 bres.output;
 
-            try sess.feedToolResult(
+            try sess.feedToolResultWithCwd(
                 slot.call_id,
                 final_output,
                 bres.exit_code,
                 bres.timed_out,
                 bres.duration_s,
                 reported_out_file,
+                bres.cwd,
                 store.nowMs(io),
             );
         }
     }
-    try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
-}
-
-fn writeResultMarkdown(
-    allocator: Allocator,
-    io: Io,
-    session_dir: []const u8,
-    status: harness.SessionStatus,
-    summary: []const u8,
-    persist_mode: store.PersistMode,
-) void {
-    if (persist_mode == .ephemeral) return;
-    const res_path = std.fmt.allocPrint(allocator, "{s}/log/result.md", .{session_dir}) catch |err| {
-        warnRunner(io, "failed to allocate log/result.md path", err);
-        return;
-    };
-    defer allocator.free(res_path);
-    const res_md = std.fmt.allocPrint(allocator, "# {s}\n\n{s}\n", .{ status.toString(), summary }) catch |err| {
-        warnRunner(io, "failed to format log/result.md", err);
-        return;
-    };
-    defer allocator.free(res_md);
-    store.writeFileAtomicOpts(allocator, io, res_path, res_md, false, persist_mode == .durable) catch |err| {
-        warnRunner(io, "failed to write log/result.md", err);
-    };
+    try config.drainPendingAttachmentsToSession(allocator, io, opts.session_dir, sess);
+    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
 }
 
 /// Drives `core.harness.Session` against real disk, HTTP/TLS/`AF_UNIX`, WebSocket, EnginePlugin, `bash`, auth, and hooks.
@@ -1251,8 +933,9 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     //    Load config first so `.ephemeral` mode skips advisory locking and directory creation entirely.
     var cfg_arena = std.heap.ArenaAllocator.init(allocator);
     defer cfg_arena.deinit();
-    var loaded = try loadSessionConfig(cfg_arena.allocator(), io, opts);
-    var scfg = &loaded.scfg;
+    const ca = cfg_arena.allocator();
+    var loaded = try config.loadSessionConfig(ca, io, opts.toConfigLoadOptions());
+    const scfg = &loaded.scfg;
     const effective_persist_mode = loaded.extra.persist_mode;
     const parallel_tools = loaded.extra.parallel_tools;
 
@@ -1265,14 +948,14 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
 
     var dirs: ?SessionDirs = null;
     if (effective_persist_mode != .ephemeral) {
-        dirs = try ensureSessionDirs(allocator, io, opts.session_dir);
+        dirs = try config.ensureSessionDirs(allocator, io, opts.session_dir);
     }
     defer if (dirs) |*d| d.deinit(allocator);
     const out_dir_opt: ?[]const u8 = if (dirs) |d| d.out_dir else null;
     const trace_dir: []const u8 = if (dirs) |d| d.trace_dir else "";
 
-    const prior_meta = try loadPriorMetaAndSessionId(
-        cfg_arena.allocator(),
+    const prior_meta = try config.loadPriorMetaAndSessionId(
+        ca,
         io,
         opts.session_dir,
         effective_persist_mode,
@@ -1297,41 +980,18 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
         scfg.ws_mode = .off;
     }
 
-    // Resolve credentials via AuthStore (bypassed for local zero-HTTP EnginePlugin sessions)
+    // Owned credentials buffer lives strictly longer than `sess` (LIFO defer frees `sess` first).
     const auth_store = auth.AuthStore.init(allocator, io, opts.home_dir, opts.environ_map);
-    var creds: auth.ResolvedCreds = if (active_eng != null)
-        .{ .token = null, .auth_kind = "engine_plugin", .is_chatgpt_plan = false }
-    else
-        auth_store.resolveCredentials(
-            scfg.provider,
-            scfg.auth_mode,
-            if (scfg.api_base.len > 0) scfg.api_base else scfg.provider.defaultApiBase(),
-            scfg.api_key_env,
-            false,
-        ) catch |err| switch (err) {
-            error.NeedLogin => {
-                return .{
-                    .status = .@"error",
-                    .summary = try allocator.dupe(u8, "Not signed in with ChatGPT; run `hz login` or configure an API key."),
-                    .meta = .{},
-                    .model = try allocator.dupe(u8, scfg.model),
-                    .session_dir = try allocator.dupe(u8, opts.session_dir),
-                };
-            },
-            else => return err,
-        };
+    var creds: auth.ResolvedCreds = .{ .token = null, .auth_kind = "none", .is_chatgpt_plan = false };
     defer creds.deinit(allocator);
 
-    scfg.token = creds.token;
-    scfg.auth_kind = creds.auth_kind;
-    scfg.is_chatgpt_plan = creds.is_chatgpt_plan;
-
-    // Anthropic local image path materializer hook
-    var img_ctx = store.ImageLoaderCtx{ .io = io, .workdir = scfg.workdir };
+    // Local image path materializer hook (unconditional across Responses, Anthropic, and Chat providers)
+    var img_ctx = store.ImageLoaderCtx{ .io = io, .workdir = scfg.workdir, .session_dir = opts.session_dir };
     scfg.image_loader_ctx = @ptrCast(&img_ctx);
-    scfg.image_loader_fn = store.loadImageForAnthropic;
+    scfg.image_loader_fn = store.loadImageBlob;
 
-    // 4. Initialize Sans-IO Session, O(1) stat cache & log handles, restore prior state & calltrace
+    // 4. Initialize Sans-IO Session with original provider config so any prior `transcript.json`
+    //    is restored in its original provider format before an optional cross-provider switch.
     var sess = try harness.Session.init(allocator, scfg.*, store.nowMs(io));
     defer sess.deinit();
 
@@ -1340,12 +1000,117 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     defer log_handles.close(io);
 
     const resumed = if (effective_persist_mode != .ephemeral)
-        try loadPriorState(allocator, io, opts.session_dir, prior_meta, &sess, &stat_cache)
+        try config.loadPriorState(allocator, io, opts.session_dir, prior_meta, &sess, &stat_cache)
     else
         false;
+    if (prior_meta != null and !scfg.ephemeral) {
+        try config.rehydrateToolOutputPaths(allocator, io, opts.session_dir, &sess);
+    }
     var persist_state = PersistState.initFromTranscript(&sess.transcript);
     if (effective_persist_mode != .ephemeral and trace_dir.len > 0) {
-        try loadExistingCalltrace(allocator, io, trace_dir, &sess);
+        try config.loadExistingCalltrace(allocator, io, trace_dir, &sess);
+    }
+
+    // 4b. Optional cross-provider `--resume` via `Session.switchApi`:
+    //     converts restored transcript, updates endpoint/auth defaults, re-resolves context window & compaction.
+    var switched_provider = false;
+    if (opts.provider_override) |new_provider| {
+        if (new_provider != sess.cfg.provider) {
+            const new_model: []const u8 = if (opts.model_override) |m|
+                try ca.dupe(u8, m)
+            else
+                sess.cfg.model;
+            const new_api_base: []const u8 = if (opts.api_base_override) |ab|
+                try ca.dupe(u8, ab)
+            else
+                new_provider.defaultApiBase();
+            const new_api_key_env: ?[]const u8 = if (opts.api_key_env_override) |ake|
+                (if (ake.len > 0) try ca.dupe(u8, ake) else null)
+            else
+                new_provider.defaultApiKeyEnv();
+            const new_auth_mode: harness.AuthMode = opts.auth_mode_override orelse .auto;
+
+            sess.cfg.api_base = new_api_base;
+            sess.cfg.api_key_env = new_api_key_env;
+            sess.cfg.auth_mode = new_auth_mode;
+            // Clear provider-specific speed / service_tier on cross-provider switch unless explicitly overridden
+            // (e.g. OpenAI `--speed ultrafast` is rejected with HTTP 400 by Anthropic Messages API).
+            if (opts.speed_override == null) sess.cfg.speed = null;
+            if (opts.service_tier_override == null) sess.cfg.service_tier = null;
+            try sess.switchApi(new_model, new_provider, store.nowMs(io));
+
+            if (opts.context_window_override) |cw| {
+                if (cw > 0) sess.cfg.context_window = cw;
+            }
+            config.resolveCompactionSettings(
+                io,
+                &sess.cfg,
+                loaded.extra.raw_compaction,
+                opts.compaction_mode_override,
+                opts.compaction_threshold_override,
+            );
+            scfg.* = sess.cfg;
+            switched_provider = true;
+        }
+    }
+
+    // 4c. Resolve credentials for the final effective `(provider, auth_mode, api_base, api_key_env)`.
+    if (active_eng != null) {
+        creds = .{ .token = null, .auth_kind = "engine_plugin", .is_chatgpt_plan = false };
+    } else {
+        creds = auth_store.resolveCredentials(
+            sess.cfg.provider,
+            sess.cfg.auth_mode,
+            if (sess.cfg.api_base.len > 0) sess.cfg.api_base else sess.cfg.provider.defaultApiBase(),
+            sess.cfg.api_key_env,
+            false,
+        ) catch |err| switch (err) {
+            error.NeedLogin => {
+                return .{
+                    .status = .@"error",
+                    .summary = try allocator.dupe(u8, "Not signed in with ChatGPT; run `hz login` or configure an API key."),
+                    .meta = .{},
+                    .model = try allocator.dupe(u8, sess.cfg.model),
+                    .session_dir = try allocator.dupe(u8, opts.session_dir),
+                };
+            },
+            else => return err,
+        };
+    }
+    sess.cfg.token = creds.token;
+    sess.cfg.auth_kind = creds.auth_kind;
+    sess.cfg.is_chatgpt_plan = creds.is_chatgpt_plan;
+    scfg.token = creds.token;
+    scfg.auth_kind = creds.auth_kind;
+    scfg.is_chatgpt_plan = creds.is_chatgpt_plan;
+
+    // Persist updated `config.json` (plus converted `transcript.json` and `prompt.md` on cross-API switches)
+    // after credential resolution succeeds so subsequent `--resume` runs stay on the new provider/service preset.
+    if ((switched_provider or loaded.extra.endpoint_switched) and effective_persist_mode != .ephemeral) {
+        try config.persistSwitchedSessionConfig(allocator, io, opts.session_dir, &sess.cfg, effective_persist_mode);
+        if (switched_provider) {
+            try config.persistPromptFile(
+                allocator,
+                io,
+                opts.session_dir,
+                sess.rendered_prompt,
+                sess.cfg.progress_updates,
+                effective_persist_mode,
+            );
+            try config.persistSessionFiles(
+                allocator,
+                io,
+                opts.session_dir,
+                &sess,
+                &persist_state,
+                true,
+                true,
+                false,
+                effective_persist_mode,
+                false,
+                &stat_cache,
+            );
+        }
     }
 
     // Persistent session-scoped HTTP keep-alive pool, Responses WebSocket handle, and optional PersistentShell.
@@ -1357,24 +1122,28 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     var pws = PersistentWs.init();
     defer pws.deinit(allocator);
 
-    var persistent_shell: ?exec.PersistentShell = if (scfg.shell_mode == .persistent)
-        exec.PersistentShell.init(allocator, io, scfg.workdir, opts.session_dir, loaded.env_policy, opts.environ_map)
-    else
-        null;
+    const child_handz_depth: u32 = config.resolveCurrentDepth(opts.environ_map) +| 1;
+
+    var persistent_shell: ?exec.PersistentShell = if (scfg.shell_mode == .persistent) blk: {
+        var ps = exec.PersistentShell.init(allocator, io, scfg.workdir, opts.session_dir, loaded.env_policy, opts.environ_map);
+        ps.handz_depth = child_handz_depth;
+        break :blk ps;
+    } else null;
     defer if (persistent_shell) |*ps| ps.deinit();
 
     // Load user lifecycle hooks strictly from `~/.handz/config.json` (never from a repository!)
     var hook_cfg = exec.HookConfig.loadFromHome(allocator, io, opts.home_dir) catch |err| blk: {
-        warnRunner(io, "failed to load hooks from config.json", err);
+        config.warnRunner(io, "failed to load hooks from config.json", err);
         break :blk exec.HookConfig{};
     };
     defer hook_cfg.deinit(allocator);
-    try runSessionStartHook(allocator, io, &hook_cfg, opts.session_dir, scfg.workdir, &session_transport, &sess);
+    try runSessionStartHook(allocator, io, &hook_cfg, opts.session_dir, scfg.workdir, scfg.ephemeral, &session_transport, &sess);
 
     var local_guard = NetSocketGuard{};
     var local_proc = exec.ActiveProcess{};
     const guard: *NetSocketGuard = if (opts.control) |c| &c.socket_guard else &local_guard;
     const aproc: *exec.ActiveProcess = if (opts.control) |c| &c.active_proc else &local_proc;
+    const transport_ctx = opts.toTransportContext();
 
     // Wire RunControl if provided. Callers reset RunControl before spawning a new turn
     // so an early cancel() arriving immediately after spawn is never lost here.
@@ -1454,7 +1223,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     last_tool_exit,
                     &session_transport,
                 ) catch |err| blk: {
-                    warnRunner(io, "pre_turn hook failed", err);
+                    config.warnRunner(io, "pre_turn hook failed", err);
                     break :blk exec.HookDecision{};
                 };
                 defer dec.deinit(allocator);
@@ -1465,9 +1234,9 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     final_summary = try allocator.dupe(u8, reason);
                     try sess.stopWith(final_status, final_summary, store.nowMs(io));
                     if (!opts.interactive) {
-                        writeResultMarkdown(allocator, io, opts.session_dir, final_status, final_summary, effective_persist_mode);
+                        config.writeResultMarkdown(allocator, io, opts.session_dir, final_status, final_summary, effective_persist_mode);
                     }
-                    try persistSessionFiles(
+                    try config.persistSessionFiles(
                         allocator,
                         io,
                         opts.session_dir,
@@ -1480,7 +1249,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         true,
                         &stat_cache,
                     );
-                    try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
                     break;
                 }
 
@@ -1497,14 +1266,14 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
         }
 
         const act = try sess.step(store.nowMs(io));
-        try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+        try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
 
         switch (act) {
             .idle => break,
 
             .check_transcript_edit => {
-                _ = try checkTranscriptEdit(allocator, io, scfg.transcript_path, &sess, effective_persist_mode, &stat_cache);
-                try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                _ = try config.checkTranscriptEdit(allocator, io, scfg.transcript_path, &sess, effective_persist_mode, &stat_cache);
+                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
             },
 
             .need_auth_refresh => {
@@ -1526,7 +1295,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
             },
 
             .persist => |p| {
-                try persistSessionFiles(
+                try config.persistSessionFiles(
                     allocator,
                     io,
                     opts.session_dir,
@@ -1539,7 +1308,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     false,
                     &stat_cache,
                 );
-                try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
             },
 
             .sleep => |sl| {
@@ -1566,12 +1335,14 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
 
             .http_request => |req| {
                 if (active_eng) |eng| {
-                    try executeEnginePluginRequest(
+                    const built_req_ptr: ?*const pmod.BuiltRequest = if (sess.built_req) |*br| br else null;
+                    try transports.executeEnginePluginRequest(
                         allocator,
                         io,
                         eng,
-                        opts,
+                        transport_ctx,
                         &sess,
+                        built_req_ptr,
                         req.body_json,
                         trace_dir,
                         effective_persist_mode,
@@ -1580,11 +1351,11 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                 } else if (comptime !build_options.enable_net) {
                     return error.NetworkDisabled;
                 } else if (req.use_ws) {
-                    try executeWsRequest(
+                    try transports.executeWsRequest(
                         allocator,
                         io,
                         &pws,
-                        opts,
+                        transport_ctx,
                         &sess,
                         guard,
                         req.url,
@@ -1595,11 +1366,11 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         &log_handles,
                     );
                 } else {
-                    try executeHttpRequest(
+                    try transports.executeHttpRequest(
                         allocator,
                         io,
                         &session_transport,
-                        opts,
+                        transport_ctx,
                         &sess,
                         guard,
                         req.url,
@@ -1615,7 +1386,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     pws.close(allocator);
                     resetNetConnections(&session_transport);
                 }
-                try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
             },
 
             .tool_exec => |t| {
@@ -1637,6 +1408,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                             &pws,
                             &session_transport,
                             &last_tool_exit,
+                            child_handz_depth,
                             batch_n,
                         );
                         continue;
@@ -1659,6 +1431,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     &pws,
                     &session_transport,
                     &last_tool_exit,
+                    child_handz_depth,
                     t,
                 );
             },
@@ -1666,7 +1439,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
             .done => |d| {
                 if (hook_cfg.post_turn.len > 0) {
                     // Flush state before invoking `post_turn` so external evaluators see fresh disk files.
-                    try persistSessionFiles(
+                    try config.persistSessionFiles(
                         allocator,
                         io,
                         opts.session_dir,
@@ -1679,7 +1452,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         false,
                         &stat_cache,
                     );
-                    try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
 
                     var post_dec = runPostTurnHook(
                         allocator,
@@ -1687,12 +1460,13 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         &hook_cfg,
                         opts.session_dir,
                         scfg.workdir,
+                        scfg.ephemeral,
                         d.status,
                         sess.meta.turn,
                         d.summary,
                         &session_transport,
                     ) catch |err| blk: {
-                        warnRunner(io, "post_turn hook failed", err);
+                        config.warnRunner(io, "post_turn hook failed", err);
                         break :blk exec.HookDecision{};
                     };
                     defer post_dec.deinit(allocator);
@@ -1715,9 +1489,9 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                 final_status = d.status;
                 final_summary = try allocator.dupe(u8, d.summary);
                 if (!opts.interactive) {
-                    writeResultMarkdown(allocator, io, opts.session_dir, d.status, d.summary, effective_persist_mode);
+                    config.writeResultMarkdown(allocator, io, opts.session_dir, d.status, d.summary, effective_persist_mode);
                 }
-                try persistSessionFiles(
+                try config.persistSessionFiles(
                     allocator,
                     io,
                     opts.session_dir,
@@ -1730,7 +1504,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     true,
                     &stat_cache,
                 );
-                try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
                 break;
             },
         }
@@ -1745,998 +1519,14 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     };
 }
 
-const SseStreamBridge = struct {
-    allocator: Allocator,
-    io: Io,
-    session_dir: []const u8,
-    trace_dir: []const u8,
-    sess: *harness.Session,
-    sink: ?EventSink,
-    control: ?*RunControl,
-    persist_mode: store.PersistMode,
-    log_handles: ?*SessionLogHandles,
-
-    fn onChunk(ctx_ptr: *anyopaque, chunk: []const u8) anyerror!void {
-        const self: *SseStreamBridge = @ptrCast(@alignCast(ctx_ptr));
-        if (self.control) |c| {
-            if (c.isCancelled()) {
-                self.sess.cancel();
-                return error.Cancelled;
-            }
-            try c.drainSteers(self.sess, null);
-        }
-        try self.sess.feedSseChunk(chunk, store.nowMs(self.io));
-        try flushEventsAndLogs(
-            self.allocator,
-            self.io,
-            self.session_dir,
-            self.trace_dir,
-            self.sess,
-            self.sink,
-            self.persist_mode,
-            self.log_handles,
-        );
-    }
-};
-
-fn executeHttpRequest(
-    allocator: Allocator,
-    io: Io,
-    transport: *http.SessionTransport,
-    opts: RunOptions,
-    sess: *harness.Session,
-    guard: *http.SocketGuard,
-    url: []const u8,
-    headers: []const pmod.Header,
-    body_json: []const u8,
-    is_stream: bool,
-    trace_dir: []const u8,
-    persist_mode: store.PersistMode,
-    log_handles: ?*SessionLogHandles,
-) !void {
-    if (opts.control) |c| {
-        if (c.isCancelled()) {
-            transport.resetConnections();
-            sess.cancel();
-            return;
-        }
-    }
-    guard.reset(io);
-    if (opts.control) |c| {
-        if (c.isCancelled()) {
-            transport.resetConnections();
-            sess.cancel();
-            return;
-        }
-    }
-
-    var bridge = SseStreamBridge{
-        .allocator = allocator,
-        .io = io,
-        .session_dir = opts.session_dir,
-        .trace_dir = trace_dir,
-        .sess = sess,
-        .sink = opts.sink,
-        .control = opts.control,
-        .persist_mode = persist_mode,
-        .log_handles = log_handles,
-    };
-    const cb = http.ChunkCallback{
-        .ctx = @ptrCast(&bridge),
-        .func = SseStreamBridge.onChunk,
-    };
-
-    const res = transport.post(url, headers, body_json, is_stream, guard, if (is_stream) cb else null);
-    if (res) |resp_val| {
-        var resp = resp_val;
-        defer resp.deinit(allocator);
-        if (resp.streamed) {
-            try sess.feedSseEof(resp.retry_after, store.nowMs(io));
-        } else {
-            try sess.feedHttpResponse(resp.status, resp.retry_after, resp.body, store.nowMs(io));
-        }
-    } else |err| {
-        if (err == error.Cancelled or (opts.control != null and opts.control.?.isCancelled())) {
-            transport.resetConnections();
-            sess.cancel();
-            return;
-        }
-        if (err == error.TlsDisabled or err == error.NetworkDisabled) {
-            return err;
-        }
-        const nk = http.classifyNetworkError(err);
-        try sess.feedNetworkError(nk, @errorName(err), store.nowMs(io));
-    }
-}
-
-const ExtractedEngineParams = struct {
-    prompt: []const u8,
-    messages_json: []const u8,
-    tools_json: []const u8,
-    max_tokens: u32,
-    temperature: f32,
-};
-
-fn extractEngineParams(aa: Allocator, sess: *const harness.Session, body_json: []const u8) !ExtractedEngineParams {
-    var prompt: []const u8 = sess.rendered_prompt;
-    var messages_json: []const u8 = body_json;
-    var tools_json: []const u8 = "[]";
-    var max_tokens: u32 = if (sess.cfg.max_output_tokens) |mt|
-        @intCast(@min(mt, std.math.maxInt(u32)))
-    else
-        0;
-    var temperature: f32 = 0.0;
-
-    if (json_util.parseLeaky(aa, body_json)) |root| {
-        if (root == .object) {
-            if (root.object.get("instructions")) |iv| {
-                if (iv == .string) prompt = iv.string;
-            } else if (root.object.get("system")) |sv| {
-                switch (sv) {
-                    .string => |s| prompt = s,
-                    .array => |arr| {
-                        var joined: std.ArrayList(u8) = .empty;
-                        for (arr.items) |part| {
-                            if (json_util.getString(part, "text")) |t| {
-                                if (joined.items.len > 0) try joined.append(aa, '\n');
-                                try joined.appendSlice(aa, t);
-                            }
-                        }
-                        if (joined.items.len > 0) prompt = joined.items;
-                    },
-                    else => {},
-                }
-            }
-
-            if (root.object.get("input")) |inp| {
-                if (json_util.stringify(aa, inp)) |s| {
-                    messages_json = s;
-                } else |_| {}
-            } else if (root.object.get("messages")) |msgs| {
-                if (json_util.stringify(aa, msgs)) |s| {
-                    messages_json = s;
-                } else |_| {}
-            }
-
-            if (root.object.get("tools")) |tv| {
-                if (json_util.stringify(aa, tv)) |s| {
-                    tools_json = s;
-                } else |_| {}
-            }
-
-            if (json_util.getInt(root, "max_output_tokens") orelse
-                json_util.getInt(root, "max_completion_tokens") orelse
-                json_util.getInt(root, "max_tokens")) |mt|
-            {
-                if (mt > 0) {
-                    max_tokens = @intCast(@min(@as(u64, @intCast(mt)), std.math.maxInt(u32)));
-                }
-            }
-
-            if (json_util.getFloat(root, "temperature")) |temp| {
-                if (std.math.isFinite(temp)) {
-                    temperature = @floatCast(temp);
-                }
-            }
-        }
-    } else |_| {}
-
-    return .{
-        .prompt = prompt,
-        .messages_json = messages_json,
-        .tools_json = tools_json,
-        .max_tokens = max_tokens,
-        .temperature = temperature,
-    };
-}
-
-const EngineTokenCtx = struct {
-    allocator: Allocator,
-    io: Io,
-    session_dir: []const u8,
-    trace_dir: []const u8,
-    sess: *harness.Session,
-    sink: ?EventSink,
-    control: ?*RunControl,
-    persist_mode: store.PersistMode,
-    log_handles: ?*SessionLogHandles,
-    cancelled: bool = false,
-
-    fn onToken(
-        user_data: ?*anyopaque,
-        text_ptr: ?[*]const u8,
-        text_len: usize,
-        is_reasoning: u8,
-    ) callconv(.c) c_int {
-        const ctx: *EngineTokenCtx = @ptrCast(@alignCast(user_data orelse return 0));
-        if (ctx.control) |ctrl| {
-            if (ctrl.isCancelled()) {
-                ctx.cancelled = true;
-                return 1;
-            }
-        }
-        const ptr = text_ptr orelse return 0;
-        if (text_len == 0) return 0;
-        ctx.sess.emitStreamDelta(ptr[0..text_len], is_reasoning != 0) catch |err| {
-            warnRunner(ctx.io, "failed to emit engine stream delta", err);
-        };
-        flushEventsAndLogs(
-            ctx.allocator,
-            ctx.io,
-            ctx.session_dir,
-            ctx.trace_dir,
-            ctx.sess,
-            ctx.sink,
-            ctx.persist_mode,
-            ctx.log_handles,
-        ) catch |err| {
-            warnRunner(ctx.io, "failed to flush events/logs during engine streaming", err);
-        };
-        if (ctx.control) |ctrl| {
-            if (ctrl.isCancelled()) {
-                ctx.cancelled = true;
-                return 1;
-            }
-        }
-        return 0;
-    }
-};
-
-fn executeEnginePluginRequest(
-    allocator: Allocator,
-    io: Io,
-    eng: *engine_plugin.SharedEngine,
-    opts: RunOptions,
-    sess: *harness.Session,
-    body_json: []const u8,
-    trace_dir: []const u8,
-    persist_mode: store.PersistMode,
-    log_handles: ?*SessionLogHandles,
-) !void {
-    if (opts.control) |ctrl| {
-        if (ctrl.isCancelled()) {
-            sess.cancel();
-            return;
-        }
-    }
-
-    var scratch = std.heap.ArenaAllocator.init(allocator);
-    defer scratch.deinit();
-    const extracted = try extractEngineParams(scratch.allocator(), sess, body_json);
-
-    var tctx = EngineTokenCtx{
-        .allocator = allocator,
-        .io = io,
-        .session_dir = opts.session_dir,
-        .trace_dir = trace_dir,
-        .sess = sess,
-        .sink = opts.sink,
-        .control = opts.control,
-        .persist_mode = persist_mode,
-        .log_handles = log_handles,
-    };
-
-    const params = engine_plugin.GenerateParams{
-        .prompt_ptr = extracted.prompt.ptr,
-        .prompt_len = extracted.prompt.len,
-        .messages_json_ptr = extracted.messages_json.ptr,
-        .messages_json_len = extracted.messages_json.len,
-        .tools_json_ptr = extracted.tools_json.ptr,
-        .tools_json_len = extracted.tools_json.len,
-        .max_tokens = extracted.max_tokens,
-        .temperature = extracted.temperature,
-        .on_token = EngineTokenCtx.onToken,
-        .user_data = @ptrCast(&tctx),
-    };
-
-    // Check cancellation before blocking on `eng.mutex`.
-    if (opts.control) |ctrl| {
-        if (ctrl.isCancelled()) {
-            sess.cancel();
-            return;
-        }
-    }
-
-    // Serialize `generate_fn` per SharedEngine handle while keeping `eng.cancel()` strictly lock-free.
-    eng.mutex.lockUncancelable(io);
-    defer eng.mutex.unlock(io);
-
-    // Re-check cancellation immediately after acquiring `eng.mutex`, and only register
-    // `ctrl.active_engine` while holding `eng.mutex`. LIFO defer clears `ctrl.active_engine`
-    // under `ctrl.mutex` BEFORE `eng.mutex` is released.
-    if (opts.control) |ctrl| {
-        if (ctrl.isCancelled()) {
-            sess.cancel();
-            return;
-        }
-        ctrl.mutex.lockUncancelable(io);
-        const cancelled = ctrl.isCancelled();
-        if (!cancelled) {
-            ctrl.active_engine = eng;
-        }
-        ctrl.mutex.unlock(io);
-        if (cancelled) {
-            sess.cancel();
-            return;
-        }
-    }
-    defer if (opts.control) |ctrl| {
-        ctrl.mutex.lockUncancelable(io);
-        ctrl.active_engine = null;
-        ctrl.mutex.unlock(io);
-    };
-
-    var result = std.mem.zeroes(engine_plugin.GenerateResult);
-    const call_rc = eng.plugin.generate_fn(eng.handle, &params, &result);
-    defer if (result.response_json_ptr != null) {
-        if (eng.plugin.free_result_fn) |free_fn| {
-            free_fn(eng.handle, &result);
-        }
-    };
-
-    // Clear active_engine immediately after generate_fn finishes (still holding `eng.mutex`).
-    if (opts.control) |ctrl| {
-        ctrl.mutex.lockUncancelable(io);
-        ctrl.active_engine = null;
-        ctrl.mutex.unlock(io);
-    }
-
-    if (tctx.cancelled or
-        result.status == -2 or
-        call_rc == -2 or
-        (opts.control != null and opts.control.?.isCancelled()))
-    {
-        sess.cancel();
-        return;
-    }
-
-    if (call_rc == 0 and result.status == 0 and result.response_json_ptr != null and result.response_json_len > 0) {
-        const resp_json = result.response_json_ptr.?[0..result.response_json_len];
-        try sess.feedHttpResponse(200, null, resp_json, store.nowMs(io));
-    } else {
-        try sess.feedNetworkError(.other, "engine_plugin error", store.nowMs(io));
-    }
-}
-
-fn isWsCancelled(ctrl_opt: ?*RunControl, guard: *const http.SocketGuard) bool {
-    return guard.isAborted() or (ctrl_opt != null and ctrl_opt.?.isCancelled());
-}
-
-fn detachWsControl(io: Io, ctrl_opt: ?*RunControl, guard: *http.SocketGuard) bool {
-    guard.clear(io);
-    if (ctrl_opt) |ctrl| {
-        ctrl.mutex.lockUncancelable(io);
-        ctrl.ws_in_recv = false;
-        ctrl.active_session = null;
-        ctrl.active_ws = null;
-        const cancelled = ctrl.isCancelled();
-        ctrl.mutex.unlock(io);
-        return cancelled or guard.isAborted();
-    }
-    return guard.isAborted();
-}
-
-fn openFreshWsInto(
-    allocator: Allocator,
-    io: Io,
-    pws: *PersistentWs,
-    opts: RunOptions,
-    sess: *harness.Session,
-    guard: *http.SocketGuard,
-    url: []const u8,
-    headers: []const pmod.Header,
-    hhash: [32]u8,
-) !bool {
-    if (isWsCancelled(opts.control, guard)) {
-        sess.cancel();
-        return false;
-    }
-
-    var hs_fail: ?ws.HandshakeFailure = null;
-    defer if (hs_fail) |*hf| hf.deinit(allocator);
-
-    const TrackCtx = struct { guard: *http.SocketGuard, io: Io };
-    var tctx = TrackCtx{ .guard = guard, .io = io };
-
-    const client_res = ws.WsClient.connect(allocator, io, url, .{
-        .headers = headers,
-        .environ_map = opts.environ_map,
-        .handshake_err_out = &hs_fail,
-        .on_socket_ctx = @ptrCast(&tctx),
-        .on_socket_fn = struct {
-            fn track(ctx_ptr: ?*anyopaque, fd: std.posix.fd_t) void {
-                const tc: *TrackCtx = @ptrCast(@alignCast(ctx_ptr.?));
-                // `track()` only errors on `error.Cancelled` and has already called `shutdown(fd)`;
-                // `openFreshWsInto` checks `isWsCancelled()` immediately when connect returns.
-                tc.guard.track(tc.io, fd) catch {};
-            }
-        }.track,
-    });
-
-    var client = client_res catch |err| {
-        guard.clear(io);
-        if (err == error.TlsDisabled or err == error.NetworkDisabled) {
-            return err;
-        }
-        if (err == error.HandshakeFailed) {
-            if (hs_fail) |hf| {
-                try sess.feedWsHandshakeError(hf.status, hf.retry_after, hf.body, store.nowMs(io));
-                return false;
-            }
-        }
-        if (isWsCancelled(opts.control, guard)) {
-            sess.cancel();
-            return false;
-        }
-        try sess.feedNetworkError(http.classifyNetworkError(err), @errorName(err), store.nowMs(io));
-        return false;
-    };
-    errdefer {
-        guard.clear(io);
-        client.deinit();
-    }
-
-    const url_dup = try allocator.dupe(u8, url);
-    pws.client = client;
-    pws.url = url_dup;
-    pws.headers_hash = hhash;
-
-    if (opts.control) |ctrl| {
-        ctrl.mutex.lockUncancelable(io);
-        const cancelled = ctrl.isCancelled();
-        if (!cancelled) {
-            ctrl.active_ws = &pws.client.?;
-        }
-        ctrl.mutex.unlock(io);
-        if (cancelled) {
-            guard.clear(io);
-            pws.close(allocator);
-            sess.cancel();
-            return false;
-        }
-    }
-    return true;
-}
-
-fn executeWsRequest(
-    allocator: Allocator,
-    io: Io,
-    pws: *PersistentWs,
-    opts: RunOptions,
-    sess: *harness.Session,
-    guard: *http.SocketGuard,
-    url: []const u8,
-    headers: []const pmod.Header,
-    create_frame: []const u8,
-    trace_dir: []const u8,
-    persist_mode: store.PersistMode,
-    log_handles: ?*SessionLogHandles,
-) !void {
-    if (opts.control) |ctrl| {
-        if (ctrl.isCancelled()) {
-            pws.close(allocator);
-            sess.cancel();
-            return;
-        }
-    }
-    guard.reset(io);
-    if (opts.control) |ctrl| {
-        if (ctrl.isCancelled()) {
-            pws.close(allocator);
-            sess.cancel();
-            return;
-        }
-    }
-
-    var keep_ws = false;
-    defer {
-        _ = detachWsControl(io, opts.control, guard);
-        if (!keep_ws) {
-            pws.close(allocator);
-        }
-    }
-
-    const hhash = hashHeaders(headers);
-    var reused = false;
-    if (pws.matches(url, hhash)) {
-        reused = true;
-        guard.track(io, pws.client.?.socketHandle()) catch {
-            sess.cancel();
-            return;
-        };
-        if (opts.control) |ctrl| {
-            ctrl.mutex.lockUncancelable(io);
-            const cancelled = ctrl.isCancelled();
-            if (!cancelled) {
-                ctrl.active_ws = &pws.client.?;
-            }
-            ctrl.mutex.unlock(io);
-            if (cancelled) {
-                sess.cancel();
-                return;
-            }
-        }
-    } else {
-        pws.close(allocator);
-        if (!try openFreshWsInto(allocator, io, pws, opts, sess, guard, url, headers, hhash)) return;
-    }
-
-    if (pws.client.?.sendText(create_frame)) |_| {} else |err| {
-        if (isWsCancelled(opts.control, guard)) {
-            sess.cancel();
-            return;
-        }
-        if (reused) {
-            if (detachWsControl(io, opts.control, guard)) {
-                sess.cancel();
-                return;
-            }
-            pws.close(allocator);
-            reused = false;
-            if (!try openFreshWsInto(allocator, io, pws, opts, sess, guard, url, headers, hhash)) return;
-            pws.client.?.sendText(create_frame) catch |err2| {
-                if (isWsCancelled(opts.control, guard)) {
-                    sess.cancel();
-                    return;
-                }
-                try sess.feedNetworkError(.connection_reset, @errorName(err2), store.nowMs(io));
-                return;
-            };
-        } else {
-            try sess.feedNetworkError(.connection_reset, @errorName(err), store.nowMs(io));
-            return;
-        }
-    }
-
-    var saw_server_event = false;
-    while (sess.phase == .awaiting_http) {
-        if (opts.control) |ctrl| {
-            if (ctrl.isCancelled()) {
-                sess.cancel();
-                return;
-            }
-            try ctrl.drainSteers(sess, &pws.client.?);
-            ctrl.mutex.lockUncancelable(io);
-            ctrl.active_session = sess;
-            ctrl.ws_in_recv = true;
-            ctrl.mutex.unlock(io);
-        }
-        const recv_res = pws.client.?.recvText(allocator);
-        if (opts.control) |ctrl| {
-            ctrl.mutex.lockUncancelable(io);
-            ctrl.ws_in_recv = false;
-            ctrl.active_session = null;
-            ctrl.mutex.unlock(io);
-        }
-        const frame = recv_res catch |err| {
-            if (isWsCancelled(opts.control, guard)) {
-                sess.cancel();
-                return;
-            }
-            if (reused and !saw_server_event) {
-                if (detachWsControl(io, opts.control, guard)) {
-                    sess.cancel();
-                    return;
-                }
-                pws.close(allocator);
-                reused = false;
-                if (!try openFreshWsInto(allocator, io, pws, opts, sess, guard, url, headers, hhash)) return;
-                pws.client.?.sendText(create_frame) catch |send_err| {
-                    if (isWsCancelled(opts.control, guard)) {
-                        sess.cancel();
-                        return;
-                    }
-                    try sess.feedNetworkError(.connection_reset, @errorName(send_err), store.nowMs(io));
-                    return;
-                };
-                continue;
-            }
-            try sess.feedNetworkError(.connection_reset, @errorName(err), store.nowMs(io));
-            return;
-        };
-        saw_server_event = true;
-        defer allocator.free(frame);
-
-        if (try sess.feedWsTextFrame(frame, store.nowMs(io))) |out_frames| {
-            defer {
-                for (out_frames) |f| allocator.free(f);
-                allocator.free(out_frames);
-            }
-            for (out_frames) |f| {
-                // Best-effort steer frame flush; recvText handles socket drop on next iteration.
-                pws.client.?.sendText(f) catch {};
-            }
-        }
-        try flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
-    }
-
-    // Detach control handle & fd guard BEFORE checking cancel so a late concurrent `cancel()`
-    // cannot close a WebSocket we decide to keep open for the next turn.
-    if (detachWsControl(io, opts.control, guard)) {
-        sess.cancel();
-        return;
-    }
-    if (!sess.cancelled and sess.phase == .executing_tools and pws.client != null) {
-        keep_ws = true;
-    }
-}
-
-fn persistSessionFiles(
-    allocator: Allocator,
-    io: Io,
-    session_dir: []const u8,
-    sess: *harness.Session,
-    persist_state: *PersistState,
-    save_transcript: bool,
-    save_last_good: bool,
-    save_meta: bool,
-    persist_mode: store.PersistMode,
-    is_final: bool,
-    stat_cache: ?*TranscriptStatCache,
-) !void {
-    if (persist_mode == .ephemeral) return;
-    const do_fsync = (persist_mode == .durable) and is_final;
-
-    if (save_transcript) {
-        const raw = try sess.transcript.serialize(allocator);
-        defer allocator.free(raw);
-        const tr_path = try std.fmt.allocPrint(allocator, "{s}/transcript.json", .{session_dir});
-        defer allocator.free(tr_path);
-        try store.writeFileAtomicOpts(allocator, io, tr_path, raw, false, do_fsync);
-        if (stat_cache) |sc| sc.update(io, tr_path);
-        try sess.transcript.markSaved(raw, save_last_good);
-        if (save_last_good and !sess.transcript.edited_pending) {
-            var sha: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(raw, &sha, .{});
-            if (!persist_state.has_last_good_sha or !std.mem.eql(u8, &persist_state.last_good_sha, &sha)) {
-                const lg_path = try std.fmt.allocPrint(allocator, "{s}/.state/transcript.last_good.json", .{session_dir});
-                defer allocator.free(lg_path);
-                try store.writeFileAtomicOpts(allocator, io, lg_path, raw, false, do_fsync);
-                persist_state.last_good_sha = sha;
-                persist_state.has_last_good_sha = true;
-            }
-        }
-    }
-    if (save_meta) {
-        const meta_json = try sess.serializeMetaJson(allocator, store.nowMs(io));
-        defer allocator.free(meta_json);
-        const meta_path = try std.fmt.allocPrint(allocator, "{s}/.state/meta.json", .{session_dir});
-        defer allocator.free(meta_path);
-        try store.writeFileAtomicOpts(allocator, io, meta_path, meta_json, false, do_fsync);
-    }
-}
-
-fn flushEventsAndLogs(
-    allocator: Allocator,
-    io: Io,
-    session_dir: []const u8,
-    trace_dir: []const u8,
-    sess: *harness.Session,
-    sink: ?EventSink,
-    persist_mode: store.PersistMode,
-    log_handles: ?*SessionLogHandles,
-) !void {
-    if (sess.pending_events.items.len > 0) {
-        for (sess.pending_events.items) |*ev| {
-            if (sink) |s| s.emit(ev);
-        }
-        sess.clearEvents();
-    }
-    if (persist_mode == .ephemeral) {
-        sess.clearJournal();
-        sess.trace.clearPending();
-        return;
-    }
-    if (sess.pending_journal.items.len > 0) {
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(allocator);
-        for (sess.pending_journal.items) |line| try buf.appendSlice(allocator, line);
-        if (log_handles) |lh| {
-            lh.appendJournal(allocator, io, session_dir, buf.items);
-        } else {
-            const jpath = try std.fmt.allocPrint(allocator, "{s}/log/journal.jsonl", .{session_dir});
-            defer allocator.free(jpath);
-            store.appendFile(io, jpath, buf.items) catch |err| {
-                warnRunner(io, "failed to append log/journal.jsonl", err);
-            };
-        }
-        sess.clearJournal();
-    }
-    if (sess.trace.pending_blobs.items.len > 0) {
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(allocator);
-        for (sess.trace.pending_blobs.items) |line| try buf.appendSlice(allocator, line);
-        if (log_handles) |lh| {
-            lh.appendBlobs(allocator, io, trace_dir, buf.items);
-        } else if (trace_dir.len > 0) {
-            const bpath = try std.fmt.allocPrint(allocator, "{s}/blobs.jsonl", .{trace_dir});
-            defer allocator.free(bpath);
-            store.appendFile(io, bpath, buf.items) catch |err| {
-                warnRunner(io, "failed to append trace/blobs.jsonl", err);
-            };
-        }
-    }
-    if (sess.trace.pending_requests.items.len > 0) {
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(allocator);
-        for (sess.trace.pending_requests.items) |line| try buf.appendSlice(allocator, line);
-        if (log_handles) |lh| {
-            lh.appendRequests(allocator, io, trace_dir, buf.items);
-        } else if (trace_dir.len > 0) {
-            const rpath = try std.fmt.allocPrint(allocator, "{s}/requests.jsonl", .{trace_dir});
-            defer allocator.free(rpath);
-            store.appendFile(io, rpath, buf.items) catch |err| {
-                warnRunner(io, "failed to append trace/requests.jsonl", err);
-            };
-        }
-    }
-    sess.trace.clearPending();
-}
-
-fn loadPriorState(
-    allocator: Allocator,
-    io: Io,
-    session_dir: []const u8,
-    prior_meta: ?Value,
-    sess: *harness.Session,
-    stat_cache: ?*TranscriptStatCache,
-) !bool {
-    const pm = prior_meta orelse return false;
-    if (json_util.getInt(pm, "turn")) |v| sess.meta.turn = @intCast(@max(0, v));
-    if (json_util.getFloat(pm, "t0")) |v| sess.meta.t0_ms = @intFromFloat(v * 1000.0);
-    if (json_util.getInt(pm, "model_calls")) |v| sess.meta.model_calls = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "input_tokens")) |v| sess.meta.input_tokens = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "cached_tokens")) |v| sess.meta.cached_tokens = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "cache_write_tokens")) |v| sess.meta.cache_write_tokens = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "output_tokens")) |v| sess.meta.output_tokens = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "reasoning_tokens")) |v| sess.meta.reasoning_tokens = @intCast(@max(0, v));
-    if (json_util.getFloat(pm, "cost_usd")) |v| sess.meta.cost_usd = v;
-    if (json_util.getBool(pm, "cost_known")) |v| sess.meta.cost_known = v;
-    if (json_util.getInt(pm, "last_context_tokens")) |v| sess.meta.last_context_tokens = @intCast(@max(0, v));
-    if (json_util.getFloat(pm, "model_latency_s")) |v| sess.meta.model_latency_s = v;
-    if (json_util.getInt(pm, "throttle_waits")) |v| sess.meta.throttle_waits = @intCast(@max(0, v));
-    if (json_util.getFloat(pm, "throttle_wait_s")) |v| sess.meta.throttle_wait_s = v;
-    if (json_util.getInt(pm, "tool_calls")) |v| sess.meta.tool_calls = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "bash_calls")) |v| sess.meta.bash_calls = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "transcript_edits")) |v| sess.meta.transcript_edits = @intCast(@max(0, v));
-    if (json_util.getBool(pm, "transcript_edit_pending")) |v| sess.transcript.edited_pending = v;
-
-    const tr_path = try std.fmt.allocPrint(allocator, "{s}/transcript.json", .{session_dir});
-    defer allocator.free(tr_path);
-    const lg_path = try std.fmt.allocPrint(allocator, "{s}/.state/transcript.last_good.json", .{session_dir});
-    defer allocator.free(lg_path);
-
-    if (store.readFileAllocAuto(allocator, io, lg_path, 64 * 1024 * 1024)) |lg_raw| {
-        if (lg_raw.len > 0) {
-            sess.transcript.last_good_json = lg_raw;
-        } else {
-            allocator.free(lg_raw);
-        }
-    } else |_| {}
-
-    if (store.readFileAllocAuto(allocator, io, tr_path, 64 * 1024 * 1024)) |raw| {
-        defer allocator.free(raw);
-        if (json_util.parse(allocator, raw)) |p_val| {
-            var p = p_val;
-            defer p.deinit();
-            if (p.value == .object) {
-                if (json_util.getArray(p.value, "items")) |arr| {
-                    try sess.transcript.replaceItemsClone(arr);
-                    try sess.transcript.markSaved(raw, false);
-                    if (stat_cache) |sc| sc.update(io, tr_path);
-                    return true;
-                }
-            }
-        } else |_| {
-            _ = try sess.transcript.revertToLastGood();
-        }
-    } else |_| {}
-    return true;
-}
-
-fn resolveUserName(environ_map: ?*const std.process.Environ.Map) []const u8 {
-    if (environ_map) |em| {
-        if (em.get("USER")) |u| if (u.len > 0) return u;
-        if (em.get("LOGNAME")) |u| if (u.len > 0) return u;
-    }
-    return "root";
-}
-
-fn clampConfigInt(comptime T: type, val: i64, min_v: T, max_v: T) T {
-    if (val <= 0) return min_v;
-    const uval: u64 = @intCast(val);
-    const clamped = std.math.clamp(uval, @as(u64, min_v), @as(u64, max_v));
-    return @intCast(clamped);
-}
-
-fn applyConfigFile(
-    aa: Allocator,
-    io: Io,
-    cfg: *harness.SessionConfig,
-    env_policy: *?core.prompt.EnvPolicy,
-    extra: *RunnerConfigExtra,
-    v: Value,
-) !void {
-    if (v != .object) return;
-    if (json_util.getString(v, "provider")) |s| {
-        if (pmod.ProviderKind.fromString(s)) |pk| cfg.provider = pk;
-    }
-    if (json_util.getString(v, "model")) |s| cfg.model = s;
-    if (json_util.getString(v, "api_base")) |s| cfg.api_base = s;
-    if (v.object.get("api_key_env")) |akv| {
-        cfg.api_key_env = if (akv == .string) akv.string else null;
-    }
-    if (json_util.getString(v, "auth")) |s| cfg.auth_mode = harness.AuthMode.fromString(s);
-    if (json_util.getBool(v, "stream")) |b| cfg.stream = b;
-    if (json_util.getBool(v, "prompt_cache_key")) |b| cfg.prompt_cache_key = b;
-    if (v.object.get("reasoning_effort")) |rv| {
-        cfg.reasoning_effort = if (rv == .string) rv.string else null;
-    }
-    if (v.object.get("reasoning_summary")) |rv| {
-        cfg.reasoning_summary = if (rv == .string) rv.string else null;
-    }
-    if (v.object.get("service_tier")) |sv| {
-        cfg.service_tier = if (sv == .string) sv.string else null;
-    }
-    if (v.object.get("speed")) |sv| {
-        cfg.speed = if (sv == .string) sv.string else null;
-    }
-    if (json_util.getBool(v, "progress_updates")) |b| cfg.progress_updates = b;
-    if (json_util.getInt(v, "max_output_tokens")) |i| if (i > 0) {
-        cfg.max_output_tokens = @intCast(i);
-    };
-    if (json_util.getBool(v, "parallel_tool_calls")) |b| cfg.parallel_tool_calls = b;
-    if (json_util.getBool(v, "keep_reasoning_items")) |b| cfg.keep_reasoning_items = b;
-    if (json_util.getString(v, "workdir")) |s| cfg.workdir = s;
-    if (json_util.getInt(v, "bash_timeout_s")) |i| if (i > 0) {
-        cfg.bash_timeout_s = clampConfigInt(u32, i, 1, std.math.maxInt(u32));
-    };
-    if (json_util.getString(v, "shell_mode")) |s| cfg.shell_mode = core.prompt.ShellMode.fromString(s);
-    if (json_util.getString(v, "ws_mode")) |s| cfg.ws_mode = harness.WsMode.fromString(s);
-    if (json_util.getBool(v, "ws_mode")) |b| cfg.ws_mode = if (b) .on else .off;
-    if (json_util.getInt(v, "parallel_tools")) |i| {
-        extra.parallel_tools = clampConfigInt(u8, i, 1, MAX_PARALLEL_TOOLS);
-    }
-    if (json_util.getString(v, "persist_mode")) |s| {
-        extra.persist_mode = store.PersistMode.fromString(s);
-    }
-    if (json_util.getString(v, "engine_plugin")) |s| {
-        if (s.len > 0) extra.engine_plugin_path = s;
-    }
-    if (v.object.get("engine_config")) |ecv| {
-        switch (ecv) {
-            .string => |s| extra.engine_config_json = s,
-            .object => {
-                extra.engine_config_json = try json_util.stringify(aa, ecv);
-            },
-            else => {},
-        }
-    }
-    if (json_util.getInt(v, "tool_output_max_chars")) |i| if (i >= 0) {
-        cfg.tool_output_max_chars = clampConfigInt(usize, i, 0, std.math.maxInt(usize));
-    };
-    if (json_util.getBool(v, "status_line")) |b| cfg.status_line = b;
-    if (v.object.get("max_turns")) |mtv| {
-        cfg.max_turns = if (mtv == .integer and mtv.integer > 0) @intCast(mtv.integer) else null;
-    }
-    if (json_util.getFloat(v, "max_cost_usd")) |f| cfg.max_cost_usd = f;
-    if (json_util.getInt(v, "context_window")) |i| if (i > 0) {
-        cfg.context_window = @intCast(i);
-    };
-    if (json_util.getString(v, "send_reasoning")) |s| cfg.send_reasoning = pmod.SendReasoningMode.fromString(s);
-    if (json_util.getBool(v, "send_reasoning")) |b| cfg.send_reasoning = if (b) .on else .off;
-    if (json_util.getString(v, "mid_turn_steering")) |s| cfg.mid_turn_steering = pmod.MidTurnSteering.fromString(s);
-    if (json_util.getBool(v, "mid_turn_steering")) |b| cfg.mid_turn_steering = if (b) .on else .off;
-    if (json_util.getFloat(v, "retry_budget_s")) |f| cfg.retry_budget_s = f;
-    if (json_util.getInt(v, "request_max_retries")) |i| if (i >= 0) {
-        cfg.request_max_retries = clampConfigInt(u32, i, 0, std.math.maxInt(u32));
-    };
-    if (json_util.getInt(v, "stream_max_retries")) |i| if (i >= 0) {
-        cfg.stream_max_retries = clampConfigInt(u32, i, 0, std.math.maxInt(u32));
-    };
-    if (json_util.getBool(v, "unbounded_connection_retries")) |b| cfg.unbounded_connection_retries = b;
-    if (json_util.getInt(v, "stream_idle_timeout_ms")) |i| if (i > 0) {
-        cfg.stream_idle_timeout_ms = @intCast(i);
-    };
-    if (json_util.getInt(v, "retry_delay_base_ms")) |i| if (i >= 0) {
-        cfg.retry_delay_base_ms = @intCast(i);
-    };
-
-    if (v.object.get("pricing_per_token")) |pv| {
-        if (pv == .object) {
-            const inp = json_util.getFloat(pv, "input") orelse 0.0;
-            const cached = json_util.getFloat(pv, "cached_input") orelse 0.0;
-            const write = json_util.getFloat(pv, "cache_write") orelse inp;
-            const outp = json_util.getFloat(pv, "output") orelse 0.0;
-            cfg.pricing_override = .{ .standard = .{
-                .input = inp,
-                .cached_input = cached,
-                .cache_write = write,
-                .output = outp,
-            } };
-        }
-    }
-
-    if (v.object.get("compaction")) |cv| {
-        if (core.compaction.parseSettings(cv, cfg.provider.toString(), cfg.model)) |cs| {
-            cfg.compaction = cs;
-        } else |err| {
-            warnRunner(io, "ignoring invalid compaction settings in config.json", err);
-        }
-    }
-
-    if (v.object.get("request_extra")) |re| {
-        if (re == .object) {
-            cfg.request_extra_json = try json_util.stringify(aa, re);
-        }
-    }
-
-    if (v.object.get("accounts")) |av| {
-        if (av == .object) {
-            var accs: std.ArrayList(core.meter.AccountMapping) = .empty;
-            var it = av.object.iterator();
-            while (it.next()) |e| {
-                if (e.value_ptr.* == .string) {
-                    try accs.append(aa, .{ .prefix = e.key_ptr.*, .account = e.value_ptr.string });
-                }
-            }
-            cfg.accounts = accs.items;
-        }
-    }
-
-    if (v.object.get("extra_headers")) |hv| {
-        if (hv == .object) {
-            var hdrs: std.ArrayList(pmod.Header) = .empty;
-            var it = hv.object.iterator();
-            while (it.next()) |e| {
-                if (e.value_ptr.* == .string) {
-                    try hdrs.append(aa, .{
-                        .name = try aa.dupe(u8, e.key_ptr.*),
-                        .value = try aa.dupe(u8, e.value_ptr.string),
-                    });
-                }
-            }
-            cfg.extra_headers = hdrs.items;
-        }
-    }
-
-    if (v.object.get("shell_environment_policy")) |epv| {
-        if (epv == .object) {
-            var ep = core.prompt.EnvPolicy{};
-            if (json_util.getString(epv, "inherit")) |inh| {
-                if (std.ascii.eqlIgnoreCase(inh, "none")) ep.inherit = .none else if (std.ascii.eqlIgnoreCase(inh, "core")) ep.inherit = .core else ep.inherit = .all;
-            }
-            if (json_util.getBool(epv, "ignore_default_excludes")) |b| ep.ignore_default_excludes = b;
-            if (json_util.getArray(epv, "exclude")) |arr| {
-                var ex: std.ArrayList([]const u8) = .empty;
-                for (arr) |x| if (x == .string) try ex.append(aa, x.string);
-                ep.exclude = ex.items;
-            }
-            if (json_util.getArray(epv, "include_only")) |arr| {
-                var inc: std.ArrayList([]const u8) = .empty;
-                for (arr) |x| if (x == .string) try inc.append(aa, x.string);
-                ep.include_only = inc.items;
-            }
-            if (epv.object.get("set")) |sv| {
-                if (sv == .object) {
-                    var sets: std.ArrayList(core.prompt.EnvPair) = .empty;
-                    var it = sv.object.iterator();
-                    while (it.next()) |e| {
-                        if (e.value_ptr.* == .string) {
-                            try sets.append(aa, .{ .key = e.key_ptr.*, .val = e.value_ptr.string });
-                        }
-                    }
-                    ep.set = sets.items;
-                }
-            }
-            env_policy.* = ep;
-        }
-    }
-}
-
 // =============================================================================
 // Unit Tests
 // =============================================================================
+
+test {
+    _ = config;
+    _ = transports;
+}
 
 fn testWsReadHttpHead(allocator: Allocator, r: *Io.Reader) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -2830,7 +1620,7 @@ fn stepUntilHttpOrDone(sess: *harness.Session, now_ms: i64) !harness.Action {
         switch (act) {
             .check_transcript_edit => try sess.feedTranscriptDisk(null, now_ms),
             .persist => {},
-            .tool_exec => |t| try sess.feedToolResult(t.call_id, "ok\n", 0, false, 0.01, "out.txt", now_ms),
+            .tool_exec => |t| try sess.feedToolResultWithCwd(t.call_id, "ok\n", 0, false, 0.01, "out.txt", null, now_ms),
             else => return act,
         }
     }
@@ -2849,7 +1639,7 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
     defer alloc.free(tmp_dir);
     defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
 
-    var dirs = try ensureSessionDirs(alloc, io, tmp_dir);
+    var dirs = try config.ensureSessionDirs(alloc, io, tmp_dir);
     defer dirs.deinit(alloc);
 
     const turn1_created = "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}";
@@ -2938,6 +1728,7 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
             .steerable = true,
             .control = &ctrl,
         };
+        const tctx = opts.toTransportContext();
 
         try sess.submit("hello ws", null, 1000);
 
@@ -2945,11 +1736,11 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         const act1 = try stepUntilHttpOrDone(&sess, 1001);
         try std.testing.expect(act1 == .http_request);
         try std.testing.expect(act1.http_request.use_ws);
-        try executeWsRequest(
+        try transports.executeWsRequest(
             alloc,
             io,
             &pws,
-            opts,
+            tctx,
             &sess,
             &ctrl.socket_guard,
             act1.http_request.url,
@@ -2970,17 +1761,17 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         const alt_val = try alloc.dupe(u8, "Bearer tok_refreshed");
         defer alloc.free(alt_val);
         const alt_hdr = [_]pmod.Header{.{ .name = alt_name, .value = alt_val }};
-        try std.testing.expect(!pws.matches(pws.url, hashHeaders(&alt_hdr)));
+        try std.testing.expect(!pws.matches(pws.url, transports.hashHeaders(&alt_hdr)));
 
         // Turn 2 (same URL + headers -> reuses conn #1)
         const act2 = try stepUntilHttpOrDone(&sess, 1002);
         try std.testing.expect(act2 == .http_request);
         try std.testing.expect(act2.http_request.use_ws);
-        try executeWsRequest(
+        try transports.executeWsRequest(
             alloc,
             io,
             &pws,
-            opts,
+            tctx,
             &sess,
             &ctrl.socket_guard,
             act2.http_request.url,
@@ -3102,17 +1893,18 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
             .steerable = true,
             .control = &ctrl,
         };
+        const tctx = opts.toTransportContext();
 
         try sess.submit("hello reconnect", null, 2000);
 
         // Turn 1
         const act1 = try stepUntilHttpOrDone(&sess, 2001);
         try std.testing.expect(act1 == .http_request);
-        try executeWsRequest(
+        try transports.executeWsRequest(
             alloc,
             io,
             &pws,
-            opts,
+            tctx,
             &sess,
             &ctrl.socket_guard,
             act1.http_request.url,
@@ -3134,11 +1926,11 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         // Turn 2: transparently detects dead idle WS and reconnects ONCE.
         const act2 = try stepUntilHttpOrDone(&sess, 2002);
         try std.testing.expect(act2 == .http_request);
-        try executeWsRequest(
+        try transports.executeWsRequest(
             alloc,
             io,
             &pws,
-            opts,
+            tctx,
             &sess,
             &ctrl.socket_guard,
             act2.http_request.url,
@@ -3173,7 +1965,7 @@ test "persistSessionFiles skips redundant transcript.last_good.json writes when 
     defer alloc.free(tmp_dir);
     defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
 
-    var dirs = try ensureSessionDirs(alloc, io, tmp_dir);
+    var dirs = try config.ensureSessionDirs(alloc, io, tmp_dir);
     defer dirs.deinit(alloc);
 
     var sess = try harness.Session.init(alloc, .{
@@ -3193,7 +1985,7 @@ test "persistSessionFiles skips redundant transcript.last_good.json writes when 
     defer alloc.free(lg_path);
 
     // First clean persist writes transcript.last_good.json and records its SHA-256.
-    try persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, null);
+    try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, null);
     try std.testing.expect(persist_state.has_last_good_sha);
     const first_bytes = try store.readFileAllocAuto(alloc, io, lg_path, 1024 * 1024);
     defer alloc.free(first_bytes);
@@ -3201,14 +1993,14 @@ test "persistSessionFiles skips redundant transcript.last_good.json writes when 
 
     // Remove the file and call persistSessionFiles again with unchanged transcript: must skip write.
     try Io.Dir.deleteFileAbsolute(io, lg_path);
-    try persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, null);
+    try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, null);
     try std.testing.expectError(error.FileNotFound, store.readFileAllocAuto(alloc, io, lg_path, 1024 * 1024));
 
     // Modify transcript and persist again: SHA changed, so transcript.last_good.json IS rewritten.
     var p2 = try json_util.parse(alloc, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}");
     defer p2.deinit();
     try sess.transcript.appendClone(p2.value);
-    try persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, true, null);
+    try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, true, null);
     const second_bytes = try store.readFileAllocAuto(alloc, io, lg_path, 1024 * 1024);
     defer alloc.free(second_bytes);
     try std.testing.expect(std.mem.indexOf(u8, second_bytes, "second") != null);
@@ -3249,7 +2041,7 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
     defer alloc.free(tmp_dir);
     defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
 
-    var dirs = try ensureSessionDirs(alloc, io, tmp_dir);
+    var dirs = try config.ensureSessionDirs(alloc, io, tmp_dir);
     defer dirs.deinit(alloc);
 
     const tr_path = try std.fmt.allocPrint(alloc, "{s}/transcript.json", .{tmp_dir});
@@ -3268,7 +2060,7 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
 
     var persist_state = PersistState.initFromTranscript(&sess.transcript);
     var stat_cache: TranscriptStatCache = .{};
-    try persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, &stat_cache);
+    try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, &stat_cache);
     try std.testing.expect(stat_cache.last_stat != null);
     // Immediately after write (<10 ms racy-clean window), stat cache conservatively falls back to SHA-256.
     try std.testing.expect(!stat_cache.isUnchanged(io, tr_path));
@@ -3277,7 +2069,7 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
     try std.testing.expect(stat_cache.isUnchanged(io, tr_path));
 
     // Unchanged file hits stat cache and skips reading/hashing disk.
-    const hit1 = try checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
+    const hit1 = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
     try std.testing.expect(hit1);
     try std.testing.expectEqual(@as(u64, 0), sess.meta.transcript_edits);
 
@@ -3290,20 +2082,20 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
     try store.writeFileAtomicOpts(alloc, io, tr_path, edited_json, false, false);
     try std.testing.expect(!stat_cache.isUnchanged(io, tr_path));
 
-    const hit2 = try checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
+    const hit2 = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
     try std.testing.expect(!hit2);
     try std.testing.expectEqual(@as(u64, 1), sess.meta.transcript_edits);
     try std.testing.expectEqual(@as(usize, 2), sess.transcript.items.items.len);
 
     // Subsequent check past the racy-clean window hits the refreshed stat cache again.
     io.sleep(.fromMilliseconds(15), .awake) catch {};
-    const hit3 = try checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
+    const hit3 = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
     try std.testing.expect(hit3);
     try std.testing.expectEqual(@as(u64, 1), sess.meta.transcript_edits);
 
     // Ephemeral mode skips disk completely even if disk changes.
     try store.writeFileAtomicOpts(alloc, io, tr_path, "{\"items\":[]}\n", false, false);
-    const hit_ephem = try checkTranscriptEdit(alloc, io, tr_path, &sess, .ephemeral, &stat_cache);
+    const hit_ephem = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .ephemeral, &stat_cache);
     try std.testing.expect(hit_ephem);
     try std.testing.expectEqual(@as(usize, 2), sess.transcript.items.items.len);
 }
@@ -3796,6 +2588,7 @@ test "AF_UNIX System-1 hooks in runSession override model/effort, rewrite pre_ba
         post_turn_count: std.atomic.Value(usize) = .init(0),
         saw_post_bash_rewritten: std.atomic.Value(bool) = .init(false),
         saw_pre_turn_payload_fields: std.atomic.Value(bool) = .init(false),
+        saw_post_turn_paths: std.atomic.Value(bool) = .init(false),
 
         fn run(ctx: *@This()) !void {
             for (0..7) |_| {
@@ -3845,6 +2638,13 @@ test "AF_UNIX System-1 hooks in runSession override model/effort, rewrite pre_ba
                     );
                 } else if (std.mem.indexOf(u8, req.head, "POST /post_turn ") != null) {
                     const n = ctx.post_turn_count.fetchAdd(1, .acq_rel) + 1;
+                    if (std.mem.indexOf(u8, req.body, "\"session_dir\"") != null and
+                        std.mem.indexOf(u8, req.body, "\"journal_path\"") != null and
+                        std.mem.indexOf(u8, req.body, "\"outputs_dir\"") != null and
+                        std.mem.indexOf(u8, req.body, "/log/journal.jsonl") != null)
+                    {
+                        ctx.saw_post_turn_paths.store(true, .release);
+                    }
                     if (n == 1) {
                         try testWriteHttpJson(
                             &sw.interface,
@@ -3976,11 +2776,524 @@ test "AF_UNIX System-1 hooks in runSession override model/effort, rewrite pre_ba
     try std.testing.expectEqual(@as(u64, 3), outcome.meta.turn);
     try std.testing.expect(hctx.saw_pre_turn_payload_fields.load(.acquire));
     try std.testing.expect(hctx.saw_post_bash_rewritten.load(.acquire));
+    try std.testing.expect(hctx.saw_post_turn_paths.load(.acquire));
     try std.testing.expectEqual(@as(usize, 3), hctx.pre_turn_count.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), hctx.post_turn_count.load(.acquire));
     try std.testing.expect(lctx.turn1_wire_ok.load(.acquire));
     try std.testing.expect(lctx.turn2_wire_ok.load(.acquire));
     try std.testing.expect(lctx.turn3_wire_ok.load(.acquire));
+}
+
+test "on_session_start hook fires inside runSession with session paths and injects returned note" {
+    if (comptime !(build_options.enable_net and build_options.enable_responses)) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_root = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-start-{s}", .{&hex});
+    defer alloc.free(tmp_root);
+    defer Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    const session_dir = try std.fmt.allocPrint(alloc, "{s}/sess", .{tmp_root});
+    defer alloc.free(session_dir);
+    const home_dir = try std.fmt.allocPrint(alloc, "{s}/home", .{tmp_root});
+    defer alloc.free(home_dir);
+    const work_dir = try std.fmt.allocPrint(alloc, "{s}/work", .{tmp_root});
+    defer alloc.free(work_dir);
+    try store.ensureDir(io, session_dir);
+    try store.ensureDir(io, home_dir);
+    try store.ensureDir(io, work_dir);
+
+    const sock_path = try std.fmt.allocPrint(alloc, "/tmp/hz-shk-{s}.sock", .{&hex});
+    defer {
+        store.deleteFileAuto(io, sock_path);
+        alloc.free(sock_path);
+    }
+    store.deleteFileAuto(io, sock_path);
+
+    const ua = try Io.net.UnixAddress.init(sock_path);
+    var hook_srv = try ua.listen(io, .{});
+    defer hook_srv.deinit(io);
+
+    const home_cfg = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"on_session_start\":[{{\"url\":\"unix://{s}:/session_start\",\"timeout_ms\":5000}}]}}}}",
+        .{sock_path},
+    );
+    defer alloc.free(home_cfg);
+    const home_cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{home_dir});
+    defer alloc.free(home_cfg_path);
+    try store.writeFileAtomicOpts(alloc, io, home_cfg_path, home_cfg, false, false);
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var llm_srv = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer llm_srv.deinit(io);
+    const port = llm_srv.socket.address.getPort();
+
+    const sess_cfg = try std.fmt.allocPrint(
+        alloc,
+        "{{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\",\"stream\":false,\"ws_mode\":\"off\",\"shell_mode\":\"fast\",\"workdir\":\"{s}\"}}",
+        .{ port, work_dir },
+    );
+    defer alloc.free(sess_cfg);
+    const sess_cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{session_dir});
+    defer alloc.free(sess_cfg_path);
+    try store.writeFileAtomicOpts(alloc, io, sess_cfg_path, sess_cfg, false, false);
+
+    const expected_jpath = try std.fmt.allocPrint(alloc, "{s}/log/journal.jsonl", .{session_dir});
+    defer alloc.free(expected_jpath);
+    const expected_odir = try std.fmt.allocPrint(alloc, "{s}/log/outputs", .{session_dir});
+    defer alloc.free(expected_odir);
+
+    const HookCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        expect_sdir: []const u8,
+        expect_cwd: []const u8,
+        expect_jpath: []const u8,
+        expect_odir: []const u8,
+        saw_all_fields: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) !void {
+            const conn = try ctx.srv.accept(ctx.io);
+            defer conn.close(ctx.io);
+            var rbuf: [8192]u8 = undefined;
+            var wbuf: [8192]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+            const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+            defer ctx.alloc.free(req.head);
+            defer ctx.alloc.free(req.body);
+
+            var parsed = try json_util.parse(ctx.alloc, req.body);
+            defer parsed.deinit();
+            const got_session = json_util.getString(parsed.value, "session") orelse "";
+            const got_cwd = json_util.getString(parsed.value, "cwd") orelse "";
+            const got_sdir = json_util.getString(parsed.value, "session_dir") orelse "";
+            const got_jpath = json_util.getString(parsed.value, "journal_path") orelse "";
+            const got_odir = json_util.getString(parsed.value, "outputs_dir") orelse "";
+
+            if (std.mem.indexOf(u8, req.head, "POST /session_start ") != null and
+                std.mem.eql(u8, got_session, "sess") and
+                std.mem.eql(u8, got_cwd, ctx.expect_cwd) and
+                std.mem.eql(u8, got_sdir, ctx.expect_sdir) and
+                std.mem.eql(u8, got_jpath, ctx.expect_jpath) and
+                std.mem.eql(u8, got_odir, ctx.expect_odir))
+            {
+                ctx.saw_all_fields.store(true, .release);
+            }
+
+            try testWriteHttpJson(
+                &sw.interface,
+                "200 OK",
+                "{\"action\":\"allow\",\"note\":\"[session-start] startup policy 8842\"}",
+            );
+        }
+    };
+
+    const LlmCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        saw_note: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) !void {
+            const conn = try ctx.srv.accept(ctx.io);
+            defer conn.close(ctx.io);
+            var rbuf: [8192]u8 = undefined;
+            var wbuf: [8192]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+            const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+            defer ctx.alloc.free(req.head);
+            defer ctx.alloc.free(req.body);
+
+            if (std.mem.indexOf(u8, req.body, "[session-start] startup policy 8842") != null) {
+                ctx.saw_note.store(true, .release);
+            }
+
+            const resp =
+                "{\"id\":\"r_start\",\"status\":\"completed\"," ++
+                "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"session start ok\"}]}]," ++
+                "\"usage\":{\"input_tokens\":14,\"output_tokens\":4}}";
+            try testWriteHttpJson(&sw.interface, "200 OK", resp);
+        }
+    };
+
+    var hctx = HookCtx{
+        .srv = &hook_srv,
+        .io = io,
+        .alloc = alloc,
+        .expect_sdir = session_dir,
+        .expect_cwd = work_dir,
+        .expect_jpath = expected_jpath,
+        .expect_odir = expected_odir,
+    };
+    var hook_future = try io.concurrent(HookCtx.run, .{&hctx});
+
+    var lctx = LlmCtx{ .srv = &llm_srv, .io = io, .alloc = alloc };
+    var llm_future = try io.concurrent(LlmCtx.run, .{&lctx});
+
+    var outcome = try runSession(alloc, io, .{
+        .session_dir = session_dir,
+        .home_dir = home_dir,
+        .message = "check session start hook",
+        .persist_mode_override = .fast,
+        .ws_mode_override = .off,
+    });
+    defer outcome.deinit(alloc);
+
+    try llm_future.await(io);
+    try hook_future.await(io);
+
+    try std.testing.expectEqual(harness.SessionStatus.done, outcome.status);
+    try std.testing.expectEqualStrings("session start ok", outcome.summary);
+    try std.testing.expect(hctx.saw_all_fields.load(.acquire));
+    try std.testing.expect(lctx.saw_note.load(.acquire));
+}
+
+test "cross-provider resume converts transcript.json and updates config.json across openai-responses -> anthropic -> openai-chat" {
+    if (comptime !(build_options.enable_net and build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat)) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_root = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-xprov-{s}", .{&hex});
+    defer alloc.free(tmp_root);
+    defer Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    const session_dir = try std.fmt.allocPrint(alloc, "{s}/sess", .{tmp_root});
+    defer alloc.free(session_dir);
+    const home_dir = try std.fmt.allocPrint(alloc, "{s}/home", .{tmp_root});
+    defer alloc.free(home_dir);
+    const work_dir = try std.fmt.allocPrint(alloc, "{s}/work", .{tmp_root});
+    defer alloc.free(work_dir);
+    try store.ensureDir(io, session_dir);
+    try store.ensureDir(io, home_dir);
+    try store.ensureDir(io, work_dir);
+
+    const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{session_dir});
+    defer alloc.free(cfg_path);
+    const tr_path = try std.fmt.allocPrint(alloc, "{s}/transcript.json", .{session_dir});
+    defer alloc.free(tr_path);
+    const prompt_path = try std.fmt.allocPrint(alloc, "{s}/prompt.md", .{session_dir});
+    defer alloc.free(prompt_path);
+    const journal_path = try std.fmt.allocPrint(alloc, "{s}/log/journal.jsonl", .{session_dir});
+    defer alloc.free(journal_path);
+
+    // --- Turn 1: Initial session on openai-responses ---
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+
+        const init_cfg = try std.fmt.allocPrint(
+            alloc,
+            "{{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"api_key_env\":\"OPENAI_API_KEY\",\"auth\":\"none\",\"stream\":false,\"ws_mode\":\"off\",\"shell_mode\":\"fast\",\"workdir\":\"{s}\",\"custom_preserved_flag\":\"keep_me_42\",\"compaction\":{{\"mode\":\"auto\",\"model_overrides\":{{\"anthropic/claude-opus-5-5\":{{\"mode\":\"mask_only\",\"threshold_tokens\":77777}}}}}}}}",
+            .{ port, work_dir },
+        );
+        defer alloc.free(init_cfg);
+        try store.writeFileAtomicOpts(alloc, io, cfg_path, init_cfg, false, false);
+
+        const RespSrv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            saw_responses_path: std.atomic.Value(bool) = .init(false),
+
+            fn run(ctx: *@This()) !void {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                var rbuf: [8192]u8 = undefined;
+                var wbuf: [8192]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                var sw = conn.writer(ctx.io, &wbuf);
+                const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+                defer ctx.alloc.free(req.head);
+                defer ctx.alloc.free(req.body);
+
+                if (std.mem.indexOf(u8, req.head, "POST /v1/responses ") != null) {
+                    ctx.saw_responses_path.store(true, .release);
+                }
+
+                const resp =
+                    "{\"id\":\"resp_t1\",\"status\":\"completed\"," ++
+                    "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn1 from responses\"}]}]," ++
+                    "\"usage\":{\"input_tokens\":15,\"output_tokens\":6}}";
+                try testWriteHttpJson(&sw.interface, "200 OK", resp);
+            }
+        };
+
+        var sctx = RespSrv{ .srv = &srv, .io = io, .alloc = alloc };
+        var f = try io.concurrent(RespSrv.run, .{&sctx});
+
+        var out1 = try runSession(alloc, io, .{
+            .session_dir = session_dir,
+            .home_dir = home_dir,
+            .message = "hello turn 1",
+            .interactive = true,
+            .persist_mode_override = .fast,
+            .ws_mode_override = .off,
+        });
+        defer out1.deinit(alloc);
+        try f.await(io);
+
+        try std.testing.expectEqual(harness.SessionStatus.replied, out1.status);
+        try std.testing.expectEqualStrings("turn1 from responses", out1.summary);
+        try std.testing.expect(sctx.saw_responses_path.load(.acquire));
+    }
+
+    // --- Turn 2: Cross-provider resume openai-responses -> anthropic ---
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+        const ant_base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
+        defer alloc.free(ant_base);
+
+        const AntSrv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            wire_ok: std.atomic.Value(bool) = .init(false),
+
+            fn run(ctx: *@This()) !void {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                var rbuf: [8192]u8 = undefined;
+                var wbuf: [8192]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                var sw = conn.writer(ctx.io, &wbuf);
+                const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+                defer ctx.alloc.free(req.head);
+                defer ctx.alloc.free(req.body);
+
+                var p = try json_util.parse(ctx.alloc, req.body);
+                defer p.deinit();
+                const model = json_util.getString(p.value, "model") orelse "";
+                const max_tok = json_util.getInt(p.value, "max_tokens") orelse 0;
+                const stream = json_util.getBool(p.value, "stream") orelse true;
+                const hdr_val = testWsFindHeader(req.head, "X-Switch-Test") orelse "";
+
+                if (std.mem.indexOf(u8, req.head, "POST /v1/messages ") != null and
+                    std.mem.eql(u8, model, "claude-opus-5-5") and
+                    max_tok == 4096 and
+                    !stream and
+                    std.mem.eql(u8, hdr_val, "ant-ok") and
+                    std.mem.indexOf(u8, req.body, "hello turn 1") != null and
+                    std.mem.indexOf(u8, req.body, "turn1 from responses") != null and
+                    std.mem.indexOf(u8, req.body, "Anthropic Messages") != null and
+                    std.mem.indexOf(u8, req.body, "continue on anthropic") != null)
+                {
+                    ctx.wire_ok.store(true, .release);
+                }
+
+                const resp =
+                    "{\"id\":\"msg_t2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\"," ++
+                    "\"content\":[{\"type\":\"text\",\"text\":\"turn2 from anthropic\"}]," ++
+                    "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":30,\"output_tokens\":8}}";
+                try testWriteHttpJson(&sw.interface, "200 OK", resp);
+            }
+        };
+
+        var sctx = AntSrv{ .srv = &srv, .io = io, .alloc = alloc };
+        var f = try io.concurrent(AntSrv.run, .{&sctx});
+
+        const hname = try alloc.dupe(u8, "X-Switch-Test");
+        defer alloc.free(hname);
+        const hval = try alloc.dupe(u8, "ant-ok");
+        defer alloc.free(hval);
+        const hdrs = [_]pmod.Header{.{ .name = hname, .value = hval }};
+
+        var out2 = try runSession(alloc, io, .{
+            .session_dir = session_dir,
+            .home_dir = home_dir,
+            .message = "continue on anthropic",
+            .interactive = true,
+            .persist_mode_override = .fast,
+            .provider_override = .anthropic,
+            .model_override = "claude-opus-5-5",
+            .api_base_override = ant_base,
+            .api_key_env_override = "CUSTOM_ANT_KEY",
+            .auth_mode_override = .none,
+            .no_stream_override = true,
+            .max_output_tokens_override = 4096,
+            .extra_headers_override = &hdrs,
+        });
+        defer out2.deinit(alloc);
+        try f.await(io);
+
+        try std.testing.expectEqual(harness.SessionStatus.replied, out2.status);
+        try std.testing.expectEqualStrings("turn2 from anthropic", out2.summary);
+        try std.testing.expectEqualStrings("claude-opus-5-5", out2.model);
+        try std.testing.expect(sctx.wire_ok.load(.acquire));
+
+        // Verify persisted config.json updated provider/model/api_base/api_key_env/auth AND preserved unrelated keys!
+        const cfg_raw = try store.readFileAllocAuto(alloc, io, cfg_path, 1024 * 1024);
+        defer alloc.free(cfg_raw);
+        var cfg_p = try json_util.parse(alloc, cfg_raw);
+        defer cfg_p.deinit();
+        try std.testing.expectEqualStrings("anthropic", json_util.getString(cfg_p.value, "provider").?);
+        try std.testing.expectEqualStrings("claude-opus-5-5", json_util.getString(cfg_p.value, "model").?);
+        try std.testing.expectEqualStrings(ant_base, json_util.getString(cfg_p.value, "api_base").?);
+        try std.testing.expectEqualStrings("CUSTOM_ANT_KEY", json_util.getString(cfg_p.value, "api_key_env").?);
+        try std.testing.expectEqualStrings("none", json_util.getString(cfg_p.value, "auth").?);
+        try std.testing.expectEqualStrings("keep_me_42", json_util.getString(cfg_p.value, "custom_preserved_flag").?);
+
+        // Verify compaction & context_window resolve cleanly for the persisted Anthropic config.
+        var check_arena = std.heap.ArenaAllocator.init(alloc);
+        defer check_arena.deinit();
+        const reloaded = try config.loadSessionConfig(check_arena.allocator(), io, .{
+            .session_dir = session_dir,
+        });
+        try std.testing.expectEqual(pmod.ProviderKind.anthropic, reloaded.scfg.provider);
+        try std.testing.expectEqual(core.compaction.CompactionMode.mask_only, reloaded.scfg.compaction.mode);
+        try std.testing.expectEqual(@as(?u64, 77_777), reloaded.scfg.compaction.threshold_tokens);
+        try std.testing.expectEqual(@as(?u64, 1_000_000), reloaded.scfg.context_window);
+
+        // Verify transcript.json is valid JSON converted to Anthropic format and prompt.md + journal api_switch exist.
+        const tr_raw = try store.readFileAllocAuto(alloc, io, tr_path, 1024 * 1024);
+        defer alloc.free(tr_raw);
+        var tr_p = try json_util.parse(alloc, tr_raw);
+        defer tr_p.deinit();
+        const tr_items = json_util.getArray(tr_p.value, "items").?;
+        try std.testing.expect(tr_items.len >= 4);
+        var saw_ant_text_block = false;
+        for (tr_items) |item| {
+            if (json_util.getArray(item, "content")) |blocks| {
+                for (blocks) |blk| {
+                    if (std.mem.eql(u8, json_util.getString(blk, "type") orelse "", "text") and
+                        std.mem.eql(u8, json_util.getString(blk, "text") orelse "", "turn2 from anthropic"))
+                    {
+                        saw_ant_text_block = true;
+                    }
+                }
+            }
+        }
+        try std.testing.expect(saw_ant_text_block);
+        try std.testing.expect(std.mem.indexOf(u8, tr_raw, "\"output_text\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, tr_raw, "\"input_text\"") == null);
+
+        const prompt_raw = try store.readFileAllocAuto(alloc, io, prompt_path, 1024 * 1024);
+        defer alloc.free(prompt_raw);
+        try std.testing.expect(prompt_raw.len > 0);
+
+        const j_raw = try store.readFileAllocAuto(alloc, io, journal_path, 1024 * 1024);
+        defer alloc.free(j_raw);
+        try std.testing.expect(std.mem.indexOf(u8, j_raw, "\"kind\":\"api_switch\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, j_raw, "\"before\":\"openai-responses\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, j_raw, "\"after\":\"anthropic\"") != null);
+    }
+
+    // --- Turn 3: Cross-provider resume anthropic -> openai-chat ---
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+        const chat_base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{port});
+        defer alloc.free(chat_base);
+
+        const ChatSrv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            wire_ok: std.atomic.Value(bool) = .init(false),
+
+            fn run(ctx: *@This()) !void {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                var rbuf: [8192]u8 = undefined;
+                var wbuf: [8192]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                var sw = conn.writer(ctx.io, &wbuf);
+                const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+                defer ctx.alloc.free(req.head);
+                defer ctx.alloc.free(req.body);
+
+                var p = try json_util.parse(ctx.alloc, req.body);
+                defer p.deinit();
+                const model = json_util.getString(p.value, "model") orelse "";
+                const msgs = json_util.getArray(p.value, "messages") orelse &.{};
+                const first_role = if (msgs.len > 0) (json_util.getString(msgs[0], "role") orelse "") else "";
+
+                if (std.mem.indexOf(u8, req.head, "POST /v1/chat/completions ") != null and
+                    std.mem.eql(u8, model, "qwen-3.8-27b") and
+                    std.mem.eql(u8, first_role, "system") and
+                    std.mem.indexOf(u8, req.body, "hello turn 1") != null and
+                    std.mem.indexOf(u8, req.body, "turn2 from anthropic") != null and
+                    std.mem.indexOf(u8, req.body, "Chat Completions") != null and
+                    std.mem.indexOf(u8, req.body, "finish on chat") != null)
+                {
+                    ctx.wire_ok.store(true, .release);
+                }
+
+                const resp =
+                    "{\"id\":\"chatcmpl_t3\",\"object\":\"chat.completion\",\"model\":\"qwen-3.8-27b\"," ++
+                    "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"turn3 from chat\"},\"finish_reason\":\"stop\"}]," ++
+                    "\"usage\":{\"prompt_tokens\":45,\"completion_tokens\":7,\"total_tokens\":52}}";
+                try testWriteHttpJson(&sw.interface, "200 OK", resp);
+            }
+        };
+
+        var sctx = ChatSrv{ .srv = &srv, .io = io, .alloc = alloc };
+        var f = try io.concurrent(ChatSrv.run, .{&sctx});
+
+        var out3 = try runSession(alloc, io, .{
+            .session_dir = session_dir,
+            .home_dir = home_dir,
+            .message = "finish on chat",
+            .interactive = true,
+            .persist_mode_override = .fast,
+            .provider_override = .openai_chat,
+            .model_override = "qwen-3.8-27b",
+            .api_base_override = chat_base,
+            .auth_mode_override = .none,
+            .no_stream_override = true,
+        });
+        defer out3.deinit(alloc);
+        try f.await(io);
+
+        try std.testing.expectEqual(harness.SessionStatus.replied, out3.status);
+        try std.testing.expectEqualStrings("turn3 from chat", out3.summary);
+        try std.testing.expectEqualStrings("qwen-3.8-27b", out3.model);
+        try std.testing.expect(sctx.wire_ok.load(.acquire));
+
+        const cfg_raw = try store.readFileAllocAuto(alloc, io, cfg_path, 1024 * 1024);
+        defer alloc.free(cfg_raw);
+        var cfg_p = try json_util.parse(alloc, cfg_raw);
+        defer cfg_p.deinit();
+        try std.testing.expectEqualStrings("openai-chat", json_util.getString(cfg_p.value, "provider").?);
+        try std.testing.expectEqualStrings("qwen-3.8-27b", json_util.getString(cfg_p.value, "model").?);
+        try std.testing.expectEqualStrings(chat_base, json_util.getString(cfg_p.value, "api_base").?);
+        // `api_key_env_override` was omitted -> defaulted to openai-chat's default `OPENAI_API_KEY`.
+        try std.testing.expectEqualStrings("OPENAI_API_KEY", json_util.getString(cfg_p.value, "api_key_env").?);
+        try std.testing.expectEqualStrings("none", json_util.getString(cfg_p.value, "auth").?);
+        try std.testing.expectEqualStrings("keep_me_42", json_util.getString(cfg_p.value, "custom_preserved_flag").?);
+
+        const tr_raw = try store.readFileAllocAuto(alloc, io, tr_path, 1024 * 1024);
+        defer alloc.free(tr_raw);
+        var tr_p = try json_util.parse(alloc, tr_raw);
+        defer tr_p.deinit();
+        const tr_items = json_util.getArray(tr_p.value, "items").?;
+        try std.testing.expect(tr_items.len >= 4);
+        var saw_chat_reply = false;
+        for (tr_items) |item| {
+            if (std.mem.eql(u8, json_util.getString(item, "role") orelse "", "assistant") and
+                std.mem.eql(u8, json_util.getString(item, "content") orelse "", "turn3 from chat"))
+            {
+                saw_chat_reply = true;
+            }
+        }
+        try std.testing.expect(saw_chat_reply);
+    }
 }
 
 test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees result, and supports lock-free cancel" {
@@ -4213,17 +3526,258 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
         try store.writeFileAtomicOpts(alloc, io, cfg_path, "{\"persist_mode\":\"fast\"}\n", false, false);
         var ca = std.heap.ArenaAllocator.init(alloc);
         defer ca.deinit();
-        const loaded_default = try loadSessionConfig(ca.allocator(), io, .{
+        const loaded_default = try config.loadSessionConfig(ca.allocator(), io, .{
             .session_dir = tmp_dir,
-            .home_dir = tmp_dir,
         });
         try std.testing.expectEqual(store.PersistMode.fast, loaded_default.extra.persist_mode);
-        const loaded_durable = try loadSessionConfig(ca.allocator(), io, .{
+        const loaded_durable = try config.loadSessionConfig(ca.allocator(), io, .{
             .session_dir = tmp_dir,
-            .home_dir = tmp_dir,
             .persist_mode_override = .durable,
         });
         try std.testing.expectEqual(store.PersistMode.durable, loaded_durable.extra.persist_mode);
+    }
+}
+
+test "EnginePlugin zero-reparse reads BuiltRequest directly and surfaces GenerateResult token counts when usage is omitted or zero" {
+    if (comptime pmod.enabled_provider_count == 0) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Direct zero-reparse test: `body_json` is intentionally invalid JSON, proving `extractEngineParams`
+    //    reads `system_prompt`, `wire_items_json`, `tools_json`, and `trace_frame` directly from `BuiltRequest`.
+    {
+        var sess = try harness.Session.init(alloc, .{
+            .provider = pmod.defaultEnabledProvider(),
+            .model = "gpt-6-astra",
+            .max_output_tokens = 2048,
+        }, 1000);
+        defer sess.deinit();
+
+        var br_arena = std.heap.ArenaAllocator.init(alloc);
+        var frame_obj: json_util.ObjectMap = .empty;
+        try json_util.putInt(br_arena.allocator(), &frame_obj, "max_tokens", 1024);
+        try json_util.putFloat(br_arena.allocator(), &frame_obj, "temperature", 0.35);
+
+        const wire_items = [_][]const u8{
+            "{\"role\":\"user\",\"content\":\"hello\"}",
+            "{\"role\":\"assistant\",\"content\":\"hi\"}",
+        };
+        var br = pmod.BuiltRequest{
+            .arena = br_arena,
+            .url = "",
+            .headers = &.{},
+            .body_json = "<<<INVALID JSON MUST NOT BE PARSED ON HOT PATH>>>",
+            .trace_body = .null,
+            .trace_frame = .{ .object = frame_obj },
+            .wire_items_json = &wire_items,
+            .tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\"}}]",
+            .system_prompt = "direct-system-prompt-zero-reparse",
+            .trace_key = "messages",
+            .cache_points = &.{},
+            .wire_message_count = 2,
+            .stream = false,
+        };
+        defer br.deinit();
+
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const extracted = try transports.extractEngineParams(scratch.allocator(), &sess, &br, br.body_json);
+        try std.testing.expectEqualStrings("direct-system-prompt-zero-reparse", extracted.prompt);
+        try std.testing.expectEqualStrings(
+            "[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\"}]",
+            extracted.messages_json,
+        );
+        try std.testing.expectEqualStrings("[{\"type\":\"function\",\"function\":{\"name\":\"bash\"}}]", extracted.tools_json);
+        try std.testing.expectEqual(@as(u32, 1024), extracted.max_tokens);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.35), extracted.temperature, 1e-5);
+
+        // Fallback path when `wire_items_json` is empty parses `body_json`.
+        const fallback_body = "{\"instructions\":\"fb-sys\",\"input\":[{\"role\":\"user\",\"content\":\"fb\"}],\"tools\":[{\"name\":\"bash\"}],\"max_output_tokens\":512,\"temperature\":0.2}";
+        var br_fb = pmod.BuiltRequest{
+            .arena = std.heap.ArenaAllocator.init(alloc),
+            .url = "",
+            .headers = &.{},
+            .body_json = fallback_body,
+            .trace_body = .null,
+            .wire_items_json = &.{},
+            .tools_json = null,
+            .system_prompt = "",
+            .trace_key = "input",
+            .cache_points = &.{},
+            .wire_message_count = 1,
+            .stream = false,
+        };
+        defer br_fb.deinit();
+        const fb = try transports.extractEngineParams(scratch.allocator(), &sess, &br_fb, fallback_body);
+        try std.testing.expectEqualStrings("fb-sys", fb.prompt);
+        try std.testing.expectEqualStrings("[{\"role\":\"user\",\"content\":\"fb\"}]", fb.messages_json);
+        try std.testing.expectEqualStrings("[{\"name\":\"bash\"}]", fb.tools_json);
+        try std.testing.expectEqual(@as(u32, 512), fb.max_tokens);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.2), fb.temperature, 1e-5);
+    }
+
+    // 2. Patching Anthropic usage accounts for uncached input_tokens + cache_read_input_tokens accurately.
+    {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const raw_ant = "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\"}";
+        const patched_ant = try transports.patchEngineResponseUsage(scratch.allocator(), .anthropic, raw_ant, .{
+            .status = 0,
+            .prompt_tokens = 1000,
+            .cached_tokens = 400,
+            .output_tokens = 55,
+            .response_json_ptr = null,
+            .response_json_len = 0,
+        });
+        var parsed = try json_util.parse(alloc, patched_ant);
+        defer parsed.deinit();
+        const u = parsed.value.object.get("usage").?;
+        try std.testing.expectEqual(@as(?i64, 600), json_util.getInt(u, "input_tokens"));
+        try std.testing.expectEqual(@as(?i64, 400), json_util.getInt(u, "cache_read_input_tokens"));
+        try std.testing.expectEqual(@as(?i64, 55), json_util.getInt(u, "output_tokens"));
+    }
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_dir = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-eng-usage-{s}", .{&hex});
+    defer alloc.free(tmp_dir);
+    defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try store.ensureDir(io, tmp_dir);
+
+    // 3. End-to-end SharedEngine (Responses) omitting `"usage"` -> surfaces GenerateResult token counts.
+    if (comptime build_options.enable_responses) {
+        const NoUsageRespEngine = struct {
+            params_ok: std.atomic.Value(bool) = .init(false),
+
+            fn versionFn() callconv(.c) [*:0]const u8 {
+                return "no-usage-resp-1.0";
+            }
+            fn createFn(_: [*]const u8, _: usize) callconv(.c) ?engine_plugin.HzEngineHandle {
+                return null;
+            }
+            fn destroyFn(_: engine_plugin.HzEngineHandle) callconv(.c) void {}
+            fn generateFn(
+                h: engine_plugin.HzEngineHandle,
+                params: *const engine_plugin.GenerateParams,
+                out: *engine_plugin.GenerateResult,
+            ) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(h));
+                const prompt = params.prompt_ptr[0..params.prompt_len];
+                const msgs = params.messages_json_ptr[0..params.messages_json_len];
+                const tools = params.tools_json_ptr[0..params.tools_json_len];
+                if (std.mem.indexOf(u8, prompt, "coding agent") != null and
+                    msgs.len >= 2 and msgs[0] == '[' and msgs[msgs.len - 1] == ']' and
+                    std.mem.indexOf(u8, msgs, "measure responses tokens") != null and
+                    tools.len >= 2 and tools[0] == '[' and std.mem.indexOf(u8, tools, "bash") != null)
+                {
+                    self.params_ok.store(true, .release);
+                }
+                const resp =
+                    "{\"id\":\"eng_nou_1\",\"status\":\"completed\"," ++
+                    "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"responses tokens ok\"}]}]}";
+                out.status = 0;
+                out.prompt_tokens = 1234;
+                out.cached_tokens = 400;
+                out.output_tokens = 89;
+                out.response_json_ptr = resp.ptr;
+                out.response_json_len = resp.len;
+                return 0;
+            }
+        };
+
+        var st = NoUsageRespEngine{};
+        var shared = engine_plugin.SharedEngine{
+            .plugin = .{
+                .lib = undefined,
+                .version_fn = NoUsageRespEngine.versionFn,
+                .create_fn = NoUsageRespEngine.createFn,
+                .destroy_fn = NoUsageRespEngine.destroyFn,
+                .generate_fn = NoUsageRespEngine.generateFn,
+                .free_result_fn = null,
+                .cancel_fn = null,
+            },
+            .handle = @ptrCast(&st),
+        };
+
+        var outcome = try runSession(alloc, io, .{
+            .session_dir = tmp_dir,
+            .home_dir = tmp_dir,
+            .message = "measure responses tokens",
+            .provider_override = .openai_responses,
+            .persist_mode_override = .ephemeral,
+            .shared_engine = &shared,
+        });
+        defer outcome.deinit(alloc);
+
+        try std.testing.expectEqual(harness.SessionStatus.done, outcome.status);
+        try std.testing.expectEqualStrings("responses tokens ok", outcome.summary);
+        try std.testing.expect(st.params_ok.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 1234), outcome.meta.input_tokens);
+        try std.testing.expectEqual(@as(u64, 400), outcome.meta.cached_tokens);
+        try std.testing.expectEqual(@as(u64, 89), outcome.meta.output_tokens);
+        try std.testing.expectEqual(@as(u64, 1234), outcome.meta.last_context_tokens);
+    }
+
+    // 4. End-to-end SharedEngine (Chat) returning zero `"usage"` -> patches Chat usage shape from GenerateResult.
+    if (comptime build_options.enable_chat) {
+        const ZeroUsageChatEngine = struct {
+            fn versionFn() callconv(.c) [*:0]const u8 {
+                return "zero-usage-chat-1.0";
+            }
+            fn createFn(_: [*]const u8, _: usize) callconv(.c) ?engine_plugin.HzEngineHandle {
+                return null;
+            }
+            fn destroyFn(_: engine_plugin.HzEngineHandle) callconv(.c) void {}
+            fn generateFn(
+                _: engine_plugin.HzEngineHandle,
+                _: *const engine_plugin.GenerateParams,
+                out: *engine_plugin.GenerateResult,
+            ) callconv(.c) c_int {
+                const resp =
+                    "{\"id\":\"eng_chat_1\",\"object\":\"chat.completion\"," ++
+                    "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"chat tokens ok\"},\"finish_reason\":\"stop\"}]," ++
+                    "\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}";
+                out.status = 0;
+                out.prompt_tokens = 2500;
+                out.cached_tokens = 1500;
+                out.output_tokens = 120;
+                out.response_json_ptr = resp.ptr;
+                out.response_json_len = resp.len;
+                return 0;
+            }
+        };
+
+        var dummy: u8 = 0;
+        var shared = engine_plugin.SharedEngine{
+            .plugin = .{
+                .lib = undefined,
+                .version_fn = ZeroUsageChatEngine.versionFn,
+                .create_fn = ZeroUsageChatEngine.createFn,
+                .destroy_fn = ZeroUsageChatEngine.destroyFn,
+                .generate_fn = ZeroUsageChatEngine.generateFn,
+                .free_result_fn = null,
+                .cancel_fn = null,
+            },
+            .handle = @ptrCast(&dummy),
+        };
+
+        var outcome = try runSession(alloc, io, .{
+            .session_dir = tmp_dir,
+            .home_dir = tmp_dir,
+            .message = "measure chat tokens",
+            .provider_override = .openai_chat,
+            .persist_mode_override = .ephemeral,
+            .shared_engine = &shared,
+        });
+        defer outcome.deinit(alloc);
+
+        try std.testing.expectEqual(harness.SessionStatus.done, outcome.status);
+        try std.testing.expectEqualStrings("chat tokens ok", outcome.summary);
+        try std.testing.expectEqual(@as(u64, 2500), outcome.meta.input_tokens);
+        try std.testing.expectEqual(@as(u64, 1500), outcome.meta.cached_tokens);
+        try std.testing.expectEqual(@as(u64, 120), outcome.meta.output_tokens);
+        try std.testing.expectEqual(@as(u64, 2500), outcome.meta.last_context_tokens);
     }
 }
 
@@ -4248,15 +3802,14 @@ test "runSession enforces NetworkDisabled without EnginePlugin in no-net build" 
     }));
 }
 
-test "applyConfigFile clamps huge and negative integer config fields safely without @intCast panic" {
+test "applyConfigFile delegates core SessionConfig fields and safely bounds integer and float fields" {
     const alloc = std.testing.allocator;
-    const io = std.testing.io;
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. Huge i64 values clamp cleanly to u32 / u8 / usize bounds.
+    // 1. Huge i64 values clamp or reject out-of-range fields cleanly without @intCast panic.
     {
         var parsed = try json_util.parse(
             alloc,
@@ -4265,13 +3818,18 @@ test "applyConfigFile clamps huge and negative integer config fields safely with
         defer parsed.deinit();
 
         var cfg = harness.SessionConfig{};
+        const default_timeout = cfg.bash_timeout_s;
         var env_policy: ?core.prompt.EnvPolicy = null;
-        var extra = RunnerConfigExtra{};
-        try applyConfigFile(aa, io, &cfg, &env_policy, &extra, parsed.value);
+        var extra = config.RunnerConfigExtra{};
+        try config.applyConfigFile(aa, &cfg, &env_policy, &extra, parsed.value);
 
-        try std.testing.expectEqual(std.math.maxInt(u32), cfg.bash_timeout_s);
+        try std.testing.expectEqual(default_timeout, cfg.bash_timeout_s);
         try std.testing.expectEqual(MAX_PARALLEL_TOOLS, extra.parallel_tools);
-        try std.testing.expectEqual(@as(usize, @intCast(@min(@as(u64, std.math.maxInt(usize)), @as(u64, std.math.maxInt(i64))))), cfg.tool_output_max_chars);
+        const expected_max_chars: usize = if (@as(u64, std.math.maxInt(i64)) <= std.math.maxInt(usize))
+            @intCast(std.math.maxInt(i64))
+        else
+            (harness.SessionConfig{}).tool_output_max_chars;
+        try std.testing.expectEqual(expected_max_chars, cfg.tool_output_max_chars);
         try std.testing.expectEqual(std.math.maxInt(u32), cfg.request_max_retries);
         try std.testing.expectEqual(std.math.maxInt(u32), cfg.stream_max_retries);
     }
@@ -4290,13 +3848,210 @@ test "applyConfigFile clamps huge and negative integer config fields safely with
         const orig_req_retries = cfg.request_max_retries;
         const orig_stream_retries = cfg.stream_max_retries;
         var env_policy: ?core.prompt.EnvPolicy = null;
-        var extra = RunnerConfigExtra{};
-        try applyConfigFile(aa, io, &cfg, &env_policy, &extra, parsed.value);
+        var extra = config.RunnerConfigExtra{};
+        try config.applyConfigFile(aa, &cfg, &env_policy, &extra, parsed.value);
 
         try std.testing.expectEqual(orig_timeout, cfg.bash_timeout_s);
         try std.testing.expectEqual(@as(u8, 1), extra.parallel_tools);
         try std.testing.expectEqual(orig_max_chars, cfg.tool_output_max_chars);
         try std.testing.expectEqual(orig_req_retries, cfg.request_max_retries);
         try std.testing.expectEqual(orig_stream_retries, cfg.stream_max_retries);
+    }
+
+    // 3. max_cost_usd ignores zero/negative/non-finite values and accepts finite positive values.
+    {
+        var parsed_zero = try json_util.parse(alloc, "{\"max_cost_usd\":0.0}");
+        defer parsed_zero.deinit();
+        var cfg = harness.SessionConfig{};
+        var env_policy: ?core.prompt.EnvPolicy = null;
+        var extra = config.RunnerConfigExtra{};
+        try config.applyConfigFile(aa, &cfg, &env_policy, &extra, parsed_zero.value);
+        try std.testing.expect(cfg.max_cost_usd == null);
+
+        var parsed_neg = try json_util.parse(alloc, "{\"max_cost_usd\":-3.5}");
+        defer parsed_neg.deinit();
+        try config.applyConfigFile(aa, &cfg, &env_policy, &extra, parsed_neg.value);
+        try std.testing.expect(cfg.max_cost_usd == null);
+
+        var nan_obj: json_util.ObjectMap = .empty;
+        try json_util.putFloat(aa, &nan_obj, "max_cost_usd", std.math.nan(f64));
+        try config.applyConfigFile(aa, &cfg, &env_policy, &extra, .{ .object = nan_obj });
+        try std.testing.expect(cfg.max_cost_usd == null);
+
+        var inf_obj: json_util.ObjectMap = .empty;
+        try json_util.putFloat(aa, &inf_obj, "max_cost_usd", std.math.inf(f64));
+        try config.applyConfigFile(aa, &cfg, &env_policy, &extra, .{ .object = inf_obj });
+        try std.testing.expect(cfg.max_cost_usd == null);
+
+        var parsed_ok = try json_util.parse(alloc, "{\"max_cost_usd\":4.25}");
+        defer parsed_ok.deinit();
+        try config.applyConfigFile(aa, &cfg, &env_policy, &extra, parsed_ok.value);
+        try std.testing.expectApproxEqAbs(@as(f64, 4.25), cfg.max_cost_usd.?, 1e-9);
+    }
+
+    // 4. Delegated core fields: `"pricing"` (USD per 1M tokens) and boolean modes.
+    {
+        var parsed = try json_util.parse(
+            alloc,
+            "{\"pricing\":{\"input\":2.0,\"cached_input\":0.2,\"output\":10.0},\"send_reasoning\":false,\"mid_turn_steering\":true,\"ws_mode\":false,\"ephemeral\":true}",
+        );
+        defer parsed.deinit();
+        var cfg = harness.SessionConfig{};
+        var env_policy: ?core.prompt.EnvPolicy = null;
+        var extra = config.RunnerConfigExtra{};
+        try config.applyConfigFile(aa, &cfg, &env_policy, &extra, parsed.value);
+
+        try std.testing.expectEqual(pmod.SendReasoningMode.off, cfg.send_reasoning);
+        try std.testing.expectEqual(pmod.MidTurnSteering.on, cfg.mid_turn_steering);
+        try std.testing.expectEqual(harness.WsMode.off, cfg.ws_mode);
+        try std.testing.expectEqual(store.PersistMode.ephemeral, extra.persist_mode);
+        const pr = cfg.pricing_override.?;
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0e-6), pr.standard.input, 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.2e-6), pr.standard.cached_input, 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 10.0e-6), pr.standard.output, 1e-12);
+    }
+}
+
+test "loadSessionConfig resolves compaction.model_overrides after model_override, applies budget/runtime overrides, and rehydrates journal paths" {
+    if (comptime pmod.enabled_provider_count == 0) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_dir = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-cfg-order-{s}", .{&hex});
+    defer alloc.free(tmp_dir);
+    defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try store.ensureDir(io, tmp_dir);
+
+    const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{tmp_dir});
+    defer alloc.free(cfg_path);
+    try store.writeFileAtomicOpts(
+        alloc,
+        io,
+        cfg_path,
+        "{\"provider\":\"openai-chat\",\"api_base\":\"https://api.cerebras.ai/v1\",\"model\":\"model-a\",\"raw_output\":true," ++
+            "\"compaction\":{\"mode\":\"auto\",\"model_overrides\":{\"openai-chat/qwen-3.8-27b\":{\"mode\":\"mask_only\",\"threshold_tokens\":50000}}}}\n",
+        false,
+        false,
+    );
+
+    // 1. model_override changes effective model BEFORE compaction.model_overrides is resolved!
+    {
+        var ca = std.heap.ArenaAllocator.init(alloc);
+        defer ca.deinit();
+        const loaded = try config.loadSessionConfig(ca.allocator(), io, .{
+            .session_dir = tmp_dir,
+            .model_override = "qwen-3.8-27b",
+            .max_turns_override = 25,
+            .max_cost_override = 2.5,
+            .bash_timeout_override = 45,
+        });
+        try std.testing.expectEqual(core.compaction.CompactionMode.mask_only, loaded.scfg.compaction.mode);
+        try std.testing.expect(loaded.scfg.compaction.enabled);
+        try std.testing.expectEqual(@as(?u64, 50_000), loaded.scfg.compaction.threshold_tokens);
+        try std.testing.expectEqual(@as(?u64, 131_072), loaded.scfg.context_window);
+        try std.testing.expectEqual(@as(?u64, 25), loaded.scfg.max_turns);
+        try std.testing.expect(loaded.scfg.max_turns_explicit);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.5), loaded.scfg.max_cost_usd.?, 1e-9);
+        try std.testing.expectEqual(@as(u32, 45), loaded.scfg.bash_timeout_s);
+        try std.testing.expect(loaded.scfg.raw_output);
+        try std.testing.expect(!loaded.scfg.ephemeral);
+        try std.testing.expect(loaded.scfg.log_dir != null);
+        try std.testing.expect(std.mem.endsWith(u8, loaded.scfg.log_dir.?, "/log"));
+    }
+
+    // 2. CLI compaction/context/ephemeral/raw overrides take precedence over config.json & model_overrides.
+    {
+        var ca = std.heap.ArenaAllocator.init(alloc);
+        defer ca.deinit();
+        const loaded = try config.loadSessionConfig(ca.allocator(), io, .{
+            .session_dir = tmp_dir,
+            .model_override = "qwen-3.8-27b",
+            .compaction_mode_override = .off,
+            .compaction_threshold_override = 33_333,
+            .context_window_override = 65_536,
+            .persist_mode_override = .ephemeral,
+            .raw_output_override = false,
+        });
+        try std.testing.expectEqual(core.compaction.CompactionMode.off, loaded.scfg.compaction.mode);
+        try std.testing.expect(!loaded.scfg.compaction.enabled);
+        try std.testing.expectEqual(@as(?u64, 33_333), loaded.scfg.compaction.threshold_tokens);
+        try std.testing.expectEqual(@as(?u64, 65_536), loaded.scfg.context_window);
+        try std.testing.expect(loaded.scfg.ephemeral);
+        try std.testing.expect(loaded.scfg.log_dir == null);
+        try std.testing.expect(!loaded.scfg.raw_output);
+        try std.testing.expect(!loaded.scfg.max_turns_explicit);
+    }
+
+    // 3. resolveCurrentDepth parses HANDZ_DEPTH cleanly and fails closed on malformed/overflow values.
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try std.testing.expectEqual(@as(u32, 0), config.resolveCurrentDepth(&env));
+    try env.put("HANDZ_DEPTH", "2");
+    try std.testing.expectEqual(@as(u32, 2), config.resolveCurrentDepth(&env));
+    try env.put("HANDZ_DEPTH", "bad");
+    try std.testing.expectEqual(std.math.maxInt(u32), config.resolveCurrentDepth(&env));
+    try env.put("HANDZ_DEPTH", "99999999999999999999");
+    try std.testing.expectEqual(std.math.maxInt(u32), config.resolveCurrentDepth(&env));
+    try env.put("HANDZ_DEPTH", "-1");
+    try std.testing.expectEqual(std.math.maxInt(u32), config.resolveCurrentDepth(&env));
+
+    // 4. rehydrateToolOutputPaths streams log/journal.jsonl across chunk boundaries, skips >1MiB lines,
+    //    handles trailing lines without '\n', and ignores malformed lines safely.
+    const jpath = try std.fmt.allocPrint(alloc, "{s}/log/journal.jsonl", .{tmp_dir});
+    defer alloc.free(jpath);
+    var journal_buf: std.ArrayList(u8) = .empty;
+    defer journal_buf.deinit(alloc);
+    try journal_buf.appendSlice(alloc, "{not valid json}\n");
+    try journal_buf.appendSlice(alloc, "{\"ts\":1.0,\"turn\":1,\"kind\":\"user\",\"text\":\"hi\"}\n");
+    try journal_buf.appendSlice(alloc, "{\"ts\":2.0,\"turn\":1,\"kind\":\"tool_result\",\"call_id\":\"c_rehyd_1\",\"output\":\"/tmp/out1.txt\"}\n");
+    try journal_buf.appendSlice(alloc, "{\"ts\":3.0,\"turn\":1,\"kind\":\"tool_result\",\"output\":\"/tmp/no_cid.txt\"}\n");
+    // Padding > 16 KiB so the following valid entry spans chunk boundaries
+    try journal_buf.appendSlice(alloc, "{\"ts\":4.0,\"kind\":\"user\",\"text\":\"");
+    try journal_buf.appendNTimes(alloc, 'A', 20 * 1024);
+    try journal_buf.appendSlice(alloc, "\"}\n");
+    try journal_buf.appendSlice(alloc, "{\"ts\":5.0,\"turn\":2,\"kind\":\"tool_result\",\"call_id\":\"c_rehyd_2\",\"output\":\"/tmp/out2.txt\"}\n");
+    // Oversized > 1 MiB line must be skipped cleanly without aborting subsequent lines
+    try journal_buf.appendSlice(alloc, "{\"ts\":6.0,\"kind\":\"tool_result\",\"call_id\":\"c_too_big\",\"output\":\"/tmp/skip.txt\",\"blob\":\"");
+    try journal_buf.appendNTimes(alloc, 'B', config.REHYDRATE_MAX_LINE_BYTES + 128);
+    try journal_buf.appendSlice(alloc, "\"}\n");
+    // Final valid entry WITHOUT trailing newline
+    try journal_buf.appendSlice(alloc, "{\"ts\":7.0,\"turn\":3,\"kind\":\"tool_result\",\"call_id\":\"c_rehyd_3\",\"output\":\"/tmp/out3.txt\"}");
+    try store.writeFileAtomicOpts(alloc, io, jpath, journal_buf.items, false, false);
+
+    var sess = try harness.Session.init(alloc, .{
+        .provider = pmod.defaultEnabledProvider(),
+        .model = "gpt-6-astra",
+    }, 1000);
+    defer sess.deinit();
+    try config.rehydrateToolOutputPaths(alloc, io, tmp_dir, &sess);
+    try std.testing.expectEqualStrings("/tmp/out1.txt", sess.tool_output_paths.get("c_rehyd_1").?);
+    try std.testing.expectEqualStrings("/tmp/out2.txt", sess.tool_output_paths.get("c_rehyd_2").?);
+    try std.testing.expect(sess.tool_output_paths.get("c_too_big") == null);
+    try std.testing.expectEqualStrings("/tmp/out3.txt", sess.tool_output_paths.get("c_rehyd_3").?);
+
+    // 5. loadPriorState guards t0 against non-finite and out-of-i64-range float values.
+    {
+        var meta_arena = std.heap.ArenaAllocator.init(alloc);
+        defer meta_arena.deinit();
+        const ma = meta_arena.allocator();
+
+        var huge_meta: json_util.ObjectMap = .empty;
+        try json_util.putFloat(ma, &huge_meta, "t0", 1e30);
+        sess.meta.t0_ms = 12345;
+        _ = try config.loadPriorState(alloc, io, tmp_dir, .{ .object = huge_meta }, &sess, null);
+        try std.testing.expectEqual(@as(i64, 12345), sess.meta.t0_ms);
+
+        var nan_meta: json_util.ObjectMap = .empty;
+        try json_util.putFloat(ma, &nan_meta, "t0", std.math.nan(f64));
+        _ = try config.loadPriorState(alloc, io, tmp_dir, .{ .object = nan_meta }, &sess, null);
+        try std.testing.expectEqual(@as(i64, 12345), sess.meta.t0_ms);
+
+        var ok_meta: json_util.ObjectMap = .empty;
+        try json_util.putFloat(ma, &ok_meta, "t0", 1700000.5);
+        _ = try config.loadPriorState(alloc, io, tmp_dir, .{ .object = ok_meta }, &sess, null);
+        try std.testing.expectEqual(@as(i64, 1_700_000_500), sess.meta.t0_ms);
     }
 }

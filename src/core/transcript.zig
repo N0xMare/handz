@@ -5,7 +5,6 @@ const json_util = @import("json_util.zig");
 pub const Value = json_util.Value;
 
 pub const IMAGE_TOKENS_EST: u64 = 1500;
-pub const VIEW_LABEL_CHARS: usize = 400;
 pub const IMAGE_REMOVED = "[harness] an attached image was removed because the API rejected it as invalid image data]";
 pub const NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned";
 
@@ -75,7 +74,52 @@ pub const ImageDims = struct {
     h: ?u32 = null,
 };
 
-/// Parses image size (KB) and width/height from PNG, GIF, or JPEG headers inside base64 or `data:` URL.
+/// Parses image size (KB) and width/height directly from raw PNG, GIF, JPEG, or WebP bytes.
+pub fn imageDimsFromBytes(data: []const u8) ImageDims {
+    var dims = ImageDims{
+        .kb = data.len / 1024,
+    };
+
+    if (data.len >= 24 and std.mem.eql(u8, data[0..8], "\x89PNG\r\n\x1a\n")) {
+        dims.w = std.mem.readInt(u32, data[16..20], .big);
+        dims.h = std.mem.readInt(u32, data[20..24], .big);
+    } else if (data.len >= 10 and (std.mem.eql(u8, data[0..6], "GIF87a") or std.mem.eql(u8, data[0..6], "GIF89a"))) {
+        dims.w = std.mem.readInt(u16, data[6..8], .little);
+        dims.h = std.mem.readInt(u16, data[8..10], .little);
+    } else if (data.len >= 3 and data[0] == 0xFF and data[1] == 0xD8 and data[2] == 0xFF) {
+        var i: usize = 2;
+        while (i + 9 < data.len and data[i] == 0xFF) {
+            const marker = data[i + 1];
+            const length = std.mem.readInt(u16, data[i + 2 ..][0..2], .big);
+            if (marker >= 0xC0 and marker <= 0xCF and marker != 0xC4 and marker != 0xC8 and marker != 0xCC) {
+                dims.h = std.mem.readInt(u16, data[i + 5 ..][0..2], .big);
+                dims.w = std.mem.readInt(u16, data[i + 7 ..][0..2], .big);
+                break;
+            }
+            if (length < 2) break;
+            i += 2 + length;
+        }
+    } else if (data.len >= 25 and std.mem.eql(u8, data[0..4], "RIFF") and std.mem.eql(u8, data[8..12], "WEBP")) {
+        if (std.mem.eql(u8, data[12..16], "VP8X") and data.len >= 30) {
+            const w_m1 = @as(u32, data[24]) | (@as(u32, data[25]) << 8) | (@as(u32, data[26]) << 16);
+            const h_m1 = @as(u32, data[27]) | (@as(u32, data[28]) << 8) | (@as(u32, data[29]) << 16);
+            dims.w = w_m1 + 1;
+            dims.h = h_m1 + 1;
+        } else if (std.mem.eql(u8, data[12..16], "VP8 ") and data.len >= 30 and
+            data[23] == 0x9D and data[24] == 0x01 and data[25] == 0x2A)
+        {
+            dims.w = std.mem.readInt(u16, data[26..28], .little) & 0x3FFF;
+            dims.h = std.mem.readInt(u16, data[28..30], .little) & 0x3FFF;
+        } else if (std.mem.eql(u8, data[12..16], "VP8L") and data[20] == 0x2F) {
+            const bits = std.mem.readInt(u32, data[21..25], .little);
+            dims.w = (bits & 0x3FFF) + 1;
+            dims.h = ((bits >> 14) & 0x3FFF) + 1;
+        }
+    }
+    return dims;
+}
+
+/// Parses image size (KB) and width/height from PNG, GIF, JPEG, or WebP headers inside base64 or `data:` URL.
 pub fn imageSize(allocator: Allocator, payload: []const u8) !ImageDims {
     const b64 = if (std.mem.startsWith(u8, payload, "data:")) blk: {
         if (std.mem.indexOf(u8, payload, "base64,")) |idx| {
@@ -84,40 +128,19 @@ pub fn imageSize(allocator: Allocator, payload: []const u8) !ImageDims {
         break :blk payload;
     } else payload;
 
-    var dims = ImageDims{
-        .kb = (b64.len * 3 / 4) / 1024,
-    };
-
+    const total_kb = (b64.len * 3 / 4) / 1024;
     const max_b64 = @min(b64.len, 87_384);
     const aligned_len = (max_b64 / 4) * 4;
-    if (aligned_len == 0) return dims;
+    if (aligned_len == 0) return .{ .kb = total_kb };
 
     const slice = b64[0..aligned_len];
-    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(slice) catch return dims;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(slice) catch return .{ .kb = total_kb };
     const head = try allocator.alloc(u8, dec_len);
     defer allocator.free(head);
-    std.base64.standard.Decoder.decode(head, slice) catch return dims;
+    std.base64.standard.Decoder.decode(head, slice) catch return .{ .kb = total_kb };
 
-    if (head.len >= 24 and std.mem.eql(u8, head[0..8], "\x89PNG\r\n\x1a\n")) {
-        dims.w = std.mem.readInt(u32, head[16..20], .big);
-        dims.h = std.mem.readInt(u32, head[20..24], .big);
-    } else if (head.len >= 10 and (std.mem.eql(u8, head[0..6], "GIF87a") or std.mem.eql(u8, head[0..6], "GIF89a"))) {
-        dims.w = std.mem.readInt(u16, head[6..8], .little);
-        dims.h = std.mem.readInt(u16, head[8..10], .little);
-    } else if (head.len >= 3 and head[0] == 0xFF and head[1] == 0xD8 and head[2] == 0xFF) {
-        var i: usize = 2;
-        while (i + 9 < head.len and head[i] == 0xFF) {
-            const marker = head[i + 1];
-            const length = std.mem.readInt(u16, head[i + 2 ..][0..2], .big);
-            if (marker >= 0xC0 and marker <= 0xCF and marker != 0xC4 and marker != 0xC8 and marker != 0xCC) {
-                dims.h = std.mem.readInt(u16, head[i + 5 ..][0..2], .big);
-                dims.w = std.mem.readInt(u16, head[i + 7 ..][0..2], .big);
-                break;
-            }
-            if (length < 2) break;
-            i += 2 + length;
-        }
-    }
+    var dims = imageDimsFromBytes(head);
+    dims.kb = total_kb;
     return dims;
 }
 
@@ -126,7 +149,7 @@ pub const TextSize = struct {
     images: usize,
 };
 
-/// Returns `(json_chars_without_image_data, image_count)` matching FreeHand's `text_size()`.
+/// Returns `(json_chars_without_image_data, image_count)` for transcript token estimation.
 pub fn textSize(allocator: Allocator, items: []const Value) !TextSize {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -197,113 +220,7 @@ pub fn estimateTokens(allocator: Allocator, t0: u64, before: []const Value, afte
     };
 }
 
-const EditTokenKind = enum { text, image, user_meta, other };
-
-const EditToken = struct {
-    kind: EditTokenKind,
-    data: []const u8,
-
-    fn eql(a: EditToken, b: EditToken) bool {
-        return a.kind == b.kind and std.mem.eql(u8, a.data, b.data);
-    }
-};
-
-fn collectEditTokens(allocator: Allocator, val: Value, out: *std.ArrayList(EditToken)) Allocator.Error!void {
-    return collectEditTokensDepth(allocator, val, out, 0);
-}
-
-fn collectEditTokensDepth(allocator: Allocator, val: Value, out: *std.ArrayList(EditToken), depth: u16) Allocator.Error!void {
-    if (depth >= json_util.MAX_JSON_DEPTH) return;
-    switch (val) {
-        .string => |s| try out.append(allocator, .{ .kind = .text, .data = s }),
-        .array => |arr| {
-            for (arr.items) |v| try collectEditTokensDepth(allocator, v, out, depth + 1);
-        },
-        .object => |obj| {
-            const t = json_util.getString(val, "type");
-            if (isImagePartType(t)) {
-                try out.append(allocator, .{ .kind = .image, .data = imagePayload(val) });
-            } else if (isTextPartType(t) and json_util.getString(val, "text") != null and !obj.contains("content")) {
-                try out.append(allocator, .{ .kind = .text, .data = json_util.getString(val, "text").? });
-            } else {
-                var own: json_util.ObjectMap = .empty;
-                var it = obj.iterator();
-                while (it.next()) |entry| {
-                    if (!std.mem.eql(u8, entry.key_ptr.*, "content")) {
-                        try own.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
-                    }
-                }
-                const role = json_util.getString(val, "role");
-                const is_user_msg = (role != null and std.mem.eql(u8, role.?, "user")) and
-                    (t == null or std.mem.eql(u8, t.?, "message"));
-                const own_json = try json_util.stringifySorted(allocator, .{ .object = own });
-                try out.append(allocator, .{
-                    .kind = if (is_user_msg) .user_meta else .other,
-                    .data = own_json,
-                });
-                if (obj.get("content")) |content| {
-                    try collectEditTokensDepth(allocator, content, out, depth + 1);
-                }
-            }
-        },
-        .null => {},
-        else => {
-            const s = try json_util.stringify(allocator, val);
-            try out.append(allocator, .{ .kind = .other, .data = s });
-        },
-    }
-}
-
-/// Returns image dims when an edit ONLY adds images (plus optional user wrapper / <=400 char labels), else null.
-pub fn viewedImages(allocator: Allocator, before: []const Value, after: []const Value) !?[]ImageDims {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-
-    var a_all: std.ArrayList(EditToken) = .empty;
-    var b_all: std.ArrayList(EditToken) = .empty;
-    for (before) |it| try collectEditTokens(aa, it, &a_all);
-    for (after) |it| try collectEditTokens(aa, it, &b_all);
-
-    var had = std.StringHashMap(void).init(aa);
-    for (a_all.items) |tok| {
-        if (tok.kind == .image) try had.put(tok.data, {});
-    }
-    var added: std.ArrayList([]const u8) = .empty;
-    for (b_all.items) |tok| {
-        if (tok.kind == .image and !had.contains(tok.data)) {
-            try added.append(aa, tok.data);
-        }
-    }
-    if (added.items.len == 0) return null;
-
-    var a_non: std.ArrayList(EditToken) = .empty;
-    for (a_all.items) |tok| if (tok.kind != .image) try a_non.append(aa, tok);
-    var b_non: std.ArrayList(EditToken) = .empty;
-    for (b_all.items) |tok| if (tok.kind != .image) try b_non.append(aa, tok);
-
-    var i: usize = 0;
-    var label_len: usize = 0;
-    for (b_non.items) |tok| {
-        if (i < a_non.items.len and tok.eql(a_non.items[i])) {
-            i += 1;
-        } else if (tok.kind == .text) {
-            label_len += tok.data.len;
-        } else if (tok.kind != .user_meta) {
-            return null;
-        }
-    }
-    if (i < a_non.items.len or label_len > VIEW_LABEL_CHARS) return null;
-
-    const dims = try allocator.alloc(ImageDims, added.items.len);
-    errdefer allocator.free(dims);
-    for (added.items, 0..) |payload, idx| {
-        dims[idx] = try imageSize(allocator, payload);
-    }
-    return dims;
-}
-
-/// Validates tool call arguments matching FreeHand's `invalid_arguments()`.
+/// Validates tool call arguments and returns a human-readable rejection message if invalid.
 pub fn invalidArguments(allocator: Allocator, name: []const u8, args: Value) !?[]u8 {
     if (args != .object) {
         return try std.fmt.allocPrint(allocator, "{s}: arguments must be a JSON object; nothing was run", .{name});
@@ -351,35 +268,61 @@ pub fn resolveBashTimeout(allocator: Allocator, args: Value, default_timeout_s: 
     const tv = args.object.get("timeout_s") orelse return .{ .ok = default_timeout_s };
     if (tv == .null) return .{ .ok = default_timeout_s };
 
-    const parsed: ?i64 = switch (tv) {
-        .integer => |i| i,
-        .float => |f| if (std.math.isFinite(f)) @intFromFloat(f) else null,
+    const ParsedTimeout = union(enum) {
+        int: i64,
+        out_of_range_float: f64,
+        invalid,
+    };
+
+    const parsed: ParsedTimeout = switch (tv) {
+        .integer => |i| .{ .int = i },
+        .float => |f| if (!std.math.isFinite(f))
+            .invalid
+        else if (f < 1.0 or f > 86_400.0)
+            .{ .out_of_range_float = f }
+        else
+            .{ .int = @intFromFloat(f) },
         .string => |s| blk: {
             const trimmed = std.mem.trim(u8, s, " \t\r\n");
             if (std.fmt.parseFloat(f64, trimmed)) |f| {
-                break :blk if (std.math.isFinite(f)) @intFromFloat(f) else null;
-            } else |_| break :blk null;
+                if (!std.math.isFinite(f)) break :blk .invalid;
+                if (f < 1.0 or f > 86_400.0) break :blk .{ .out_of_range_float = f };
+                break :blk .{ .int = @intFromFloat(f) };
+            } else |_| break :blk .invalid;
         },
-        else => null,
+        else => .invalid,
     };
 
-    const val = parsed orelse {
-        const raw = try json_util.stringify(allocator, tv);
-        defer allocator.free(raw);
-        return .{ .err_msg = try std.fmt.allocPrint(
-            allocator,
-            "bash: timeout_s must be a number of seconds, got {s}; the command was not run",
-            .{raw[0..@min(raw.len, 200)]},
-        ) };
-    };
-    if (val < 1 or val > 86_400) {
-        return .{ .err_msg = try std.fmt.allocPrint(
-            allocator,
-            "bash: timeout_s must be between 1 and 86400 seconds, got {d}; the command was not run",
-            .{val},
-        ) };
+    switch (parsed) {
+        .invalid => {
+            const raw = try json_util.stringify(allocator, tv);
+            defer allocator.free(raw);
+            return .{ .err_msg = try std.fmt.allocPrint(
+                allocator,
+                "bash: timeout_s must be a number of seconds, got {s}; the command was not run",
+                .{raw[0..@min(raw.len, 200)]},
+            ) };
+        },
+        .out_of_range_float => |f| {
+            var num_buf: [48]u8 = undefined;
+            const num_s = json_util.formatCompactFloat(&num_buf, f);
+            return .{ .err_msg = try std.fmt.allocPrint(
+                allocator,
+                "bash: timeout_s must be between 1 and 86400 seconds, got {s}; the command was not run",
+                .{num_s},
+            ) };
+        },
+        .int => |val| {
+            if (val < 1 or val > 86_400) {
+                return .{ .err_msg = try std.fmt.allocPrint(
+                    allocator,
+                    "bash: timeout_s must be between 1 and 86400 seconds, got {d}; the command was not run",
+                    .{val},
+                ) };
+            }
+            return .{ .ok = @intCast(val) };
+        },
     }
-    return .{ .ok = @intCast(val) };
 }
 
 pub const EditOutcome = union(enum) {
@@ -495,14 +438,62 @@ pub const WireCache = struct {
     }
 };
 
+/// Counts estimated character weight of a single JSON transcript value (matches `compaction.estimateValue`).
+pub fn countItemChars(v: Value) u64 {
+    return countItemCharsDepth(v, 0);
+}
+
+fn countItemCharsDepth(v: Value, depth: u16) u64 {
+    if (depth >= json_util.MAX_JSON_DEPTH) return 0;
+    return switch (v) {
+        .string => |s| s.len,
+        .array => |arr| blk: {
+            var sum: u64 = 0;
+            for (arr.items) |x| sum += countItemCharsDepth(x, depth + 1);
+            break :blk sum;
+        },
+        .object => |obj| blk: {
+            const t = json_util.getString(v, "type") orelse "";
+            if (isImagePartType(t)) {
+                break :blk 4800;
+            }
+            var sum: u64 = 0;
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const k = entry.key_ptr.*;
+                if (std.mem.eql(u8, k, "id") or
+                    std.mem.eql(u8, k, "signature") or
+                    std.mem.eql(u8, k, "encrypted_content") or
+                    std.mem.eql(u8, k, "thought_signature"))
+                {
+                    continue;
+                }
+                sum += countItemCharsDepth(entry.value_ptr.*, depth + 1);
+            }
+            break :blk sum;
+        },
+        else => 0,
+    };
+}
+
+/// O(1) prefix stability stamp captured from `Transcript.stampPrefix()`.
+pub const PrefixStamp = struct {
+    prefix_generation: u64,
+    count: usize,
+};
+
 /// In-memory editable transcript DOM with SHA-256 edit detection, mid-turn tail merge, last_good rollback,
-/// and append-only per-item pre-serialized byte caches (for `transcript.json` and provider wire assembly).
+/// O(1) mutation/prefix generation tracking, and append-only per-item pre-serialized byte & token caches.
 pub const Transcript = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
     items: std.ArrayList(Value) = .empty,
     raw_items: std.ArrayListUnmanaged(?[]u8) = .empty,
+    item_chars: std.ArrayListUnmanaged(?u64) = .empty,
     wire_cache: WireCache,
+    generation: u64 = 0,
+    prefix_generation: u64 = 0,
+    append_only_count: usize = 0,
     saved_sha: [64]u8 = @splat(0),
     has_saved_sha: bool = false,
     saved_len: usize = 0,
@@ -521,6 +512,7 @@ pub const Transcript = struct {
     pub fn deinit(self: *Transcript) void {
         self.clearRawCache();
         self.raw_items.deinit(self.gpa);
+        self.item_chars.deinit(self.gpa);
         self.wire_cache.deinit();
         if (self.last_good_json) |lg| self.gpa.free(lg);
         self.arena.deinit();
@@ -535,6 +527,7 @@ pub const Transcript = struct {
             if (slot) |buf| self.gpa.free(buf);
         }
         self.raw_items.clearRetainingCapacity();
+        self.item_chars.clearRetainingCapacity();
     }
 
     fn syncRawCache(self: *Transcript) Allocator.Error!void {
@@ -551,13 +544,27 @@ pub const Transcript = struct {
         }
     }
 
-    /// Invalidates all cached raw and wire item bytes (must be called after bulk/in-place mutations).
+    fn syncItemChars(self: *Transcript) Allocator.Error!void {
+        const n = self.items.items.len;
+        if (self.item_chars.items.len > n) {
+            self.item_chars.shrinkRetainingCapacity(n);
+        } else if (self.item_chars.items.len < n) {
+            const old_len = self.item_chars.items.len;
+            try self.item_chars.resize(self.gpa, n);
+            @memset(self.item_chars.items[old_len..], null);
+        }
+    }
+
+    /// Invalidates all cached raw, token, and wire item bytes (must be called after bulk/in-place mutations).
     pub fn invalidateCache(self: *Transcript) void {
         self.clearRawCache();
         self.wire_cache.clear();
+        self.append_only_count = 0;
+        self.generation +%= 1;
+        self.prefix_generation +%= 1;
     }
 
-    /// Invalidates cached raw and wire item bytes from `start_idx` onward.
+    /// Invalidates cached raw, token, and wire item bytes from `start_idx` onward.
     pub fn invalidateFrom(self: *Transcript, start_idx: usize) void {
         if (start_idx < self.raw_items.items.len) {
             for (self.raw_items.items[start_idx..]) |slot| {
@@ -565,10 +572,15 @@ pub const Transcript = struct {
             }
             self.raw_items.shrinkRetainingCapacity(start_idx);
         }
+        if (start_idx < self.item_chars.items.len) {
+            self.item_chars.shrinkRetainingCapacity(start_idx);
+        }
         self.wire_cache.invalidateFrom(start_idx);
+        self.append_only_count = @min(self.append_only_count, @min(start_idx, self.items.items.len));
+        self.generation +%= 1;
     }
 
-    /// Invalidates cached raw and wire bytes for a single item index.
+    /// Invalidates cached raw, token, and wire bytes for a single item index.
     pub fn invalidateItem(self: *Transcript, idx: usize) void {
         if (idx < self.raw_items.items.len) {
             if (self.raw_items.items[idx]) |buf| {
@@ -576,40 +588,109 @@ pub const Transcript = struct {
                 self.raw_items.items[idx] = null;
             }
         }
+        if (idx < self.item_chars.items.len) {
+            self.item_chars.items[idx] = null;
+        }
         self.wire_cache.invalidateItem(idx);
+        self.append_only_count = @min(self.append_only_count, @min(idx, self.items.items.len));
+        self.generation +%= 1;
+    }
+
+    /// Captures an O(1) stamp of the current `[0..items.len]` prefix for fast stability checks.
+    pub fn stampPrefix(self: *Transcript) PrefixStamp {
+        const n = self.items.items.len;
+        if (self.append_only_count < n) {
+            self.prefix_generation +%= 1;
+            self.append_only_count = n;
+        }
+        return .{
+            .prefix_generation = self.prefix_generation,
+            .count = n,
+        };
+    }
+
+    /// O(1) check whether `[0..stamp.count]` is guaranteed unmodified since `stamp` was captured.
+    pub fn isPrefixUnchanged(self: *const Transcript, stamp: PrefixStamp) bool {
+        return self.prefix_generation == stamp.prefix_generation and
+            stamp.count <= self.append_only_count and
+            stamp.count <= self.items.items.len;
+    }
+
+    /// Estimates tokens (`ceil(chars / 4)`) for `items[start_idx..]` using the per-item char cache,
+    /// walking only newly appended or invalidated items (`O(delta)` on steady-state turns).
+    pub fn estimateItemsCached(self: *Transcript, start_idx: usize) Allocator.Error!u64 {
+        const n = self.items.items.len;
+        if (start_idx >= n) return 0;
+        try self.syncItemChars();
+        var total: u64 = 0;
+        for (start_idx..n) |i| {
+            const chars = self.item_chars.items[i] orelse blk: {
+                const c = countItemChars(self.items.items[i]);
+                self.item_chars.items[i] = c;
+                break :blk c;
+            };
+            total += chars;
+        }
+        return (total + 3) / 4;
+    }
+
+    fn assertHeaderInvariants(self: *const Transcript) void {
+        if (comptime std.debug.runtime_safety) {
+            std.debug.assert(self.items.items.len <= self.items.capacity);
+            std.debug.assert(self.raw_items.items.len <= self.items.items.len);
+            std.debug.assert(self.item_chars.items.len <= self.items.items.len);
+            std.debug.assert(self.wire_cache.entries.items.len <= self.items.items.len);
+            std.debug.assert(self.append_only_count <= self.items.items.len);
+            if (!self.has_saved_sha) {
+                std.debug.assert(self.saved_len == 0 and self.saved_bytes == 0);
+            } else {
+                for (self.saved_sha) |c| {
+                    std.debug.assert((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+                }
+            }
+            if (self.last_good_json) |lg| {
+                std.debug.assert(lg.len > 0);
+            }
+        }
     }
 
     pub fn assertValidItems(self: *const Transcript) void {
-        std.debug.assert(self.items.items.len <= self.items.capacity);
-        std.debug.assert(self.raw_items.items.len <= self.items.items.len);
-        std.debug.assert(self.wire_cache.entries.items.len <= self.items.items.len);
-        if (!self.has_saved_sha) {
-            std.debug.assert(self.saved_len == 0 and self.saved_bytes == 0);
-        } else {
-            for (self.saved_sha) |c| {
-                std.debug.assert((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+        if (comptime std.debug.runtime_safety) {
+            self.assertHeaderInvariants();
+            for (self.items.items) |it| {
+                std.debug.assert(!json_util.exceedsMaxDepth(it, json_util.MAX_JSON_DEPTH));
             }
-        }
-        if (self.last_good_json) |lg| {
-            std.debug.assert(lg.len > 0);
-        }
-        for (self.items.items) |it| {
-            std.debug.assert(!json_util.exceedsMaxDepth(it, json_util.MAX_JSON_DEPTH));
         }
     }
 
     /// Appends an item already allocated on `self.allocator()`, preserving all prior cache entries.
     pub fn appendOwned(self: *Transcript, item: Value) !void {
+        const old_len = self.items.items.len;
         const aa = self.arena.allocator();
         try self.items.append(aa, item);
-        self.assertValidItems();
+        if (self.append_only_count == old_len) {
+            self.append_only_count = self.items.items.len;
+        }
+        self.generation +%= 1;
+        if (comptime std.debug.runtime_safety) {
+            self.assertHeaderInvariants();
+            std.debug.assert(!json_util.exceedsMaxDepth(item, json_util.MAX_JSON_DEPTH));
+        }
     }
 
     pub fn appendClone(self: *Transcript, item: Value) !void {
+        const old_len = self.items.items.len;
         const aa = self.arena.allocator();
         const c = try json_util.clone(aa, item);
         try self.items.append(aa, c);
-        self.assertValidItems();
+        if (self.append_only_count == old_len) {
+            self.append_only_count = self.items.items.len;
+        }
+        self.generation +%= 1;
+        if (comptime std.debug.runtime_safety) {
+            self.assertHeaderInvariants();
+            std.debug.assert(!json_util.exceedsMaxDepth(c, json_util.MAX_JSON_DEPTH));
+        }
     }
 
     /// Shrinks the transcript to `new_len` items and invalidates truncated cache entries.
@@ -617,6 +698,7 @@ pub const Transcript = struct {
         const clamped = @min(new_len, self.items.items.len);
         self.items.shrinkRetainingCapacity(clamped);
         self.invalidateFrom(clamped);
+        self.prefix_generation +%= 1;
         self.assertValidItems();
     }
 
@@ -640,7 +722,16 @@ pub const Transcript = struct {
         self.arena.deinit();
         self.arena = next_arena;
         self.items = next_arr;
+        self.append_only_count = self.items.items.len;
         std.debug.assert(self.items.items.len == new_items.len);
+        self.assertValidItems();
+    }
+
+    /// Replaces transcript items with compacted history, advancing generation/prefix counters
+    /// and marking the edit pending until the next accepted model call.
+    pub fn markCompacted(self: *Transcript, new_items: []const Value) !void {
+        try self.replaceItemsClone(new_items);
+        self.edited_pending = true;
         self.assertValidItems();
     }
 
@@ -761,7 +852,7 @@ pub const Transcript = struct {
         const bytes_before = self.saved_bytes;
         const tail = self.items.items[before_len..];
 
-        // Snapshot old and edited items into scratch for trace/viewed_images/token estimation.
+        // Snapshot old and edited items into scratch for trace/token estimation.
         const old_snap = try scratch.alloc(Value, before_len);
         for (self.items.items[0..before_len], 0..) |it, idx| {
             old_snap[idx] = try json_util.clone(scratch, it);
@@ -787,6 +878,7 @@ pub const Transcript = struct {
         self.arena.deinit();
         self.arena = next_arena;
         self.items = next_arr;
+        self.append_only_count = self.items.items.len;
         self.saved_sha = disk_sha;
         self.has_saved_sha = true;
         self.edited_pending = true;
@@ -833,7 +925,7 @@ pub const Transcript = struct {
     }
 };
 
-test "transcript image sniff, PNG dimensions, viewedImages, tail merge, and rollback" {
+test "transcript image sniff, PNG dimensions, tail merge, and rollback" {
     const gpa = std.testing.allocator;
 
     // Minimal valid 24-byte PNG header (width=320, height=240)
@@ -884,18 +976,12 @@ test "transcript image sniff, PNG dimensions, viewedImages, tail merge, and roll
     try std.testing.expectEqual(@as(usize, 2), tr.items.items.len);
     try std.testing.expect(tr.edited_pending);
 
-    const viewed = try viewedImages(gpa, outcome.adopted.old_items, outcome.adopted.new_items);
-    try std.testing.expect(viewed != null);
-    defer gpa.free(viewed.?);
-    try std.testing.expectEqual(@as(usize, 1), viewed.?.len);
-    try std.testing.expectEqual(@as(?u32, 320), viewed.?[0].w);
-
     // Rollback restores original 1-item transcript
     try std.testing.expect(try tr.revertToLastGood());
     try std.testing.expectEqual(@as(usize, 1), tr.items.items.len);
     try std.testing.expect(!tr.edited_pending);
 
-    // Deep nested JSON tree (> MAX_JSON_DEPTH) is bounded safely in textSize & viewedImages
+    // Deep nested JSON tree (> MAX_JSON_DEPTH) is bounded safely in textSize
     var deep: Value = .{ .string = "leaf" };
     for (0..120) |_| {
         var wrap = json_util.Array.init(arena.allocator());
@@ -904,8 +990,6 @@ test "transcript image sniff, PNG dimensions, viewedImages, tail merge, and roll
     }
     const ts = try textSize(gpa, &.{deep});
     try std.testing.expect(ts.chars > 0);
-    const v_deep = try viewedImages(gpa, &.{deep}, &.{deep});
-    try std.testing.expect(v_deep == null);
 }
 
 test "transcript serialize byte cache matches uncached stringifyPretty and invalidates on all mutations" {
@@ -1013,4 +1097,144 @@ test "transcript serialize byte cache matches uncached stringifyPretty and inval
     tr.clear();
     try std.testing.expectEqual(@as(usize, 0), tr.items.items.len);
     try std.testing.expectEqual(@as(usize, 0), tr.raw_items.items.len);
+}
+
+test "transcript imageDimsFromBytes, generation/prefix stamps, item masking, and cached token estimates" {
+    const gpa = std.testing.allocator;
+
+    // Raw PNG, GIF, and WebP VP8X dimension detection without base64 decode
+    var png: [24]u8 = @splat(0);
+    @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
+    std.mem.writeInt(u32, png[16..20], 640, .big);
+    std.mem.writeInt(u32, png[20..24], 480, .big);
+    const png_dims = imageDimsFromBytes(&png);
+    try std.testing.expectEqual(@as(?u32, 640), png_dims.w);
+    try std.testing.expectEqual(@as(?u32, 480), png_dims.h);
+
+    var gif: [10]u8 = @splat(0);
+    @memcpy(gif[0..6], "GIF89a");
+    std.mem.writeInt(u16, gif[6..8], 128, .little);
+    std.mem.writeInt(u16, gif[8..10], 96, .little);
+    const gif_dims = imageDimsFromBytes(&gif);
+    try std.testing.expectEqual(@as(?u32, 128), gif_dims.w);
+    try std.testing.expectEqual(@as(?u32, 96), gif_dims.h);
+
+    var webp: [30]u8 = @splat(0);
+    @memcpy(webp[0..4], "RIFF");
+    @memcpy(webp[8..12], "WEBP");
+    @memcpy(webp[12..16], "VP8X");
+    // 800x600 encoded as (w-1), (h-1) little-endian 24-bit
+    webp[24] = @intCast(799 & 0xFF);
+    webp[25] = @intCast((799 >> 8) & 0xFF);
+    webp[26] = @intCast((799 >> 16) & 0xFF);
+    webp[27] = @intCast(599 & 0xFF);
+    webp[28] = @intCast((599 >> 8) & 0xFF);
+    webp[29] = @intCast((599 >> 16) & 0xFF);
+    const webp_dims = imageDimsFromBytes(&webp);
+    try std.testing.expectEqual(@as(?u32, 800), webp_dims.w);
+    try std.testing.expectEqual(@as(?u32, 600), webp_dims.h);
+
+    // Generation tracking, O(1) prefix stability, masking, and cached token estimates
+    var tr = Transcript.init(gpa);
+    defer tr.deinit();
+    try std.testing.expectEqual(@as(u64, 0), tr.generation);
+
+    var p_resp = try json_util.parse(gpa, "{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"0123456789abcdef0123456789abcdef\"}");
+    defer p_resp.deinit();
+    var p_chat = try json_util.parse(gpa, "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"chat tool output body\"}");
+    defer p_chat.deinit();
+    var p_anth = try json_util.parse(gpa, "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c3\",\"content\":\"anthropic tool output\"}]}");
+    defer p_anth.deinit();
+
+    try tr.appendClone(p_resp.value);
+    try tr.appendClone(p_chat.value);
+    try std.testing.expectEqual(@as(u64, 2), tr.generation);
+
+    const stamp = tr.stampPrefix();
+    try std.testing.expect(tr.isPrefixUnchanged(stamp));
+
+    // Appending preserves prefix stamp and advances generation
+    try tr.appendClone(p_anth.value);
+    try std.testing.expectEqual(@as(u64, 3), tr.generation);
+    try std.testing.expect(tr.isPrefixUnchanged(stamp));
+
+    // Tail-only invalidation (index 2 >= stamp.count 2) preserves earlier prefix stamp
+    tr.invalidateFrom(2);
+    try std.testing.expect(tr.isPrefixUnchanged(stamp));
+
+    // Estimate cached tokens matches direct countItemChars sum
+    const est_all = try tr.estimateItemsCached(0);
+    var direct_chars: u64 = 0;
+    for (tr.items.items) |it| direct_chars += countItemChars(it);
+    try std.testing.expectEqual((direct_chars + 3) / 4, est_all);
+
+    // Invalidating item 0 breaks the old prefix stamp (index 0 < stamp.count 2) and refreshes cached token estimate
+    tr.items.items[0].object.getPtr("output").?.* = .{ .string = "[omitted]" };
+    tr.invalidateItem(0);
+    try std.testing.expect(!tr.isPrefixUnchanged(stamp));
+    const est_masked = try tr.estimateItemsCached(0);
+    try std.testing.expect(est_masked < est_all);
+
+    // Truncate + re-append cannot fool a stamp via ABA length match
+    const stamp2 = tr.stampPrefix();
+    try std.testing.expect(tr.isPrefixUnchanged(stamp2));
+    tr.truncate(1);
+    try tr.appendClone(p_chat.value);
+    try tr.appendClone(p_anth.value);
+    try std.testing.expectEqual(@as(usize, 3), tr.items.items.len);
+    try std.testing.expect(!tr.isPrefixUnchanged(stamp2));
+
+    // markCompacted advances generation and sets edited_pending
+    const gen_before = tr.generation;
+    try tr.markCompacted(tr.items.items[0..1]);
+    try std.testing.expect(tr.generation != gen_before);
+    try std.testing.expect(tr.edited_pending);
+}
+
+test "resolveBashTimeout bounds huge, negative, zero, NaN, and Inf floats without panicking" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Huge positive & negative floats (both JSON float and string) return range error without @intFromFloat panic
+    const range_floats = [_]f64{ 1e30, -1e30, 0.0, -5.0, 99999.0 };
+    for (range_floats) |f| {
+        var obj: json_util.ObjectMap = .empty;
+        try json_util.putFloat(aa, &obj, "timeout_s", f);
+        const res = try resolveBashTimeout(gpa, .{ .object = obj }, 120);
+        try std.testing.expect(res == .err_msg);
+        defer gpa.free(res.err_msg);
+        try std.testing.expect(std.mem.indexOf(u8, res.err_msg, "between 1 and 86400 seconds") != null);
+    }
+
+    for ([_][]const u8{ "1e30", "-1e30", "0", "99999" }) |s| {
+        var obj: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &obj, "timeout_s", s);
+        const res = try resolveBashTimeout(gpa, .{ .object = obj }, 120);
+        try std.testing.expect(res == .err_msg);
+        defer gpa.free(res.err_msg);
+        try std.testing.expect(std.mem.indexOf(u8, res.err_msg, "between 1 and 86400 seconds") != null);
+    }
+
+    // NaN / Inf return invalid-number error cleanly
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |nf| {
+        var obj: json_util.ObjectMap = .empty;
+        try json_util.putFloat(aa, &obj, "timeout_s", nf);
+        const res = try resolveBashTimeout(gpa, .{ .object = obj }, 120);
+        try std.testing.expect(res == .err_msg);
+        defer gpa.free(res.err_msg);
+        try std.testing.expect(std.mem.indexOf(u8, res.err_msg, "must be a number of seconds") != null);
+    }
+
+    // Valid int, float, and string timeouts succeed
+    {
+        var o1: json_util.ObjectMap = .empty;
+        try json_util.putFloat(aa, &o1, "timeout_s", 45.0);
+        try std.testing.expectEqual(@as(u32, 45), (try resolveBashTimeout(gpa, .{ .object = o1 }, 120)).ok);
+
+        var o2: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &o2, "timeout_s", "86400");
+        try std.testing.expectEqual(@as(u32, 86_400), (try resolveBashTimeout(gpa, .{ .object = o2 }, 120)).ok);
+    }
 }
