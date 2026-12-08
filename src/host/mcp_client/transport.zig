@@ -403,6 +403,10 @@ pub const HttpTransport = struct {
     protocol_version: ?[]u8 = null,
     timeout_s: f64,
     socket_guard: ?*http_mod.SocketGuard = null,
+    /// Persistent thread-safe HTTP/1.1 keep-alive transport (owned when created via `init`,
+    /// or borrowed from `HttpMuxState` when created via `initSnapshot`).
+    shared_http: ?*http_mod.SharedSessionTransport = null,
+    owns_http: bool = false,
     inbox: std.ArrayList([]u8) = .empty,
     inbox_bytes: usize = 0,
     last_error: ?[]u8 = null,
@@ -431,6 +435,18 @@ pub const HttpTransport = struct {
             hdrs.appendAssumeCapacity(.{ .key = k, .value = v });
         }
 
+        const shared_http: ?*http_mod.SharedSessionTransport = if (comptime build_options.enable_net) blk: {
+            const tr = try allocator.create(http_mod.SharedSessionTransport);
+            tr.* = http_mod.SharedSessionTransport.init(allocator, io, environ_map);
+            break :blk tr;
+        } else null;
+        errdefer if (comptime build_options.enable_net) {
+            if (shared_http) |tr| {
+                tr.deinit();
+                allocator.destroy(tr);
+            }
+        };
+
         return .{
             .allocator = allocator,
             .io = io,
@@ -438,11 +454,14 @@ pub const HttpTransport = struct {
             .url = url,
             .headers = try hdrs.toOwnedSlice(allocator),
             .timeout_s = timeout_s,
+            .shared_http = shared_http,
+            .owns_http = shared_http != null,
         };
     }
 
-    /// Initializes a thread-local HTTP transport from already-expanded headers and
-    /// shared MCP session state (used by `DaemonMux` for parallel HTTP tool calls).
+    /// Initializes a thread-local HTTP transport from already-expanded headers,
+    /// shared MCP session state, and a borrowed thread-safe keep-alive `SharedSessionTransport`
+    /// (used by `DaemonMux` for parallel HTTP tool calls).
     pub fn initSnapshot(
         allocator: Allocator,
         io: Io,
@@ -452,6 +471,7 @@ pub const HttpTransport = struct {
         session_id: ?[]const u8,
         protocol_version: ?[]const u8,
         timeout_s: f64,
+        shared_http: ?*http_mod.SharedSessionTransport,
     ) !HttpTransport {
         const url_dup = try allocator.dupe(u8, url);
         errdefer allocator.free(url_dup);
@@ -484,10 +504,20 @@ pub const HttpTransport = struct {
             .session_id = sid_dup,
             .protocol_version = pv_dup,
             .timeout_s = timeout_s,
+            .shared_http = shared_http,
+            .owns_http = false,
         };
     }
 
     pub fn deinit(self: *HttpTransport) void {
+        if (comptime build_options.enable_net) {
+            if (self.owns_http) {
+                if (self.shared_http) |tr| {
+                    tr.deinit();
+                    self.allocator.destroy(tr);
+                }
+            }
+        }
         self.allocator.free(self.url);
         for (self.headers) |*kv| kv.deinit(self.allocator);
         if (self.headers.len > 0) self.allocator.free(self.headers);
@@ -774,8 +804,7 @@ pub const HttpTransport = struct {
         };
         defer sse_ctx.parser.deinit();
 
-        const transport = http_mod.Transport.init(self.allocator, self.io, self.environ_map);
-        var resp = transport.request(.POST, self.url, .{
+        const req_opts: http_mod.RequestOptions = .{
             .headers = raw_headers.items,
             .body = message_json,
             .expect_stream = false,
@@ -786,6 +815,14 @@ pub const HttpTransport = struct {
             },
             .max_body_bytes = config.MAX_HTTP_BODY_BYTES,
             .socket_timeout_ms = native.net_util.timeoutSecondsToMs(self.timeout_s),
+            .capture_headers = true,
+        };
+
+        var resp = (if (self.shared_http) |shared_tr|
+            shared_tr.requestRaw(.POST, self.url, req_opts)
+        else blk: {
+            const one_shot = http_mod.Transport.init(self.allocator, self.io, self.environ_map);
+            break :blk one_shot.request(.POST, self.url, req_opts);
         }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try self.checkAborted();
@@ -1058,8 +1095,9 @@ pub const McpClient = struct {
                 return error.Timeout;
             }
             const rem_s: f64 = @as(f64, @floatFromInt(timeout_ns - elapsed_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
-            var msg = try self.transportReceiveWithTimeout(self.allocator, @max(0.01, rem_s));
-            defer msg.deinit();
+            var msg = try self.transportReceiveWithTimeout(allocator, @max(0.01, rem_s));
+            var keep_msg = false;
+            defer if (!keep_msg) msg.deinit();
 
             if (msg.value == .object) {
                 // Server-initiated request or notification
@@ -1086,13 +1124,9 @@ pub const McpClient = struct {
                         }
 
                         const res_val = msg.value.object.get("result") orelse json_util.newObject();
-                        const encoded = if (res_val == .object)
-                            try json_util.stringify(self.allocator, res_val)
-                        else
-                            try self.allocator.dupe(u8, "{}");
-                        defer self.allocator.free(encoded);
-
-                        return json_util.parse(allocator, encoded);
+                        msg.value = if (res_val == .object) res_val else json_util.newObject();
+                        keep_msg = true;
+                        return msg;
                     }
                 }
             }
@@ -1108,12 +1142,20 @@ pub const McpClient = struct {
     /// Lists all tools exposed by the server, following `nextCursor` pagination up to 50 pages
     /// with a cycle guard. Returns a `Parsed(Value)` containing a JSON `.array` of tool objects.
     pub fn listTools(self: *McpClient, allocator: Allocator) !std.json.Parsed(Value) {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
+        const out_arena = try allocator.create(std.heap.ArenaAllocator);
+        out_arena.* = std.heap.ArenaAllocator.init(allocator);
+        errdefer {
+            out_arena.deinit();
+            allocator.destroy(out_arena);
+        }
+        const out_a = out_arena.allocator();
 
-        var all_tools = json_util.Array.init(aa);
-        var seen_cursors = std.StringHashMap(void).init(aa);
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+
+        var all_tools = json_util.Array.init(out_a);
+        var seen_cursors = std.StringHashMap(void).init(sa);
         var cursor: ?[]u8 = null;
 
         var page_idx: usize = 0;
@@ -1121,7 +1163,7 @@ pub const McpClient = struct {
             var params_val: ?Value = null;
             if (cursor) |c| {
                 var p: json_util.ObjectMap = .empty;
-                try json_util.putString(aa, &p, "cursor", c);
+                try json_util.putString(sa, &p, "cursor", c);
                 params_val = .{ .object = p };
             }
 
@@ -1133,15 +1175,16 @@ pub const McpClient = struct {
                     if (t != .object) continue;
                     const tname = json_util.getString(t, "name") orelse continue;
                     if (tname.len == 0) continue;
-                    try all_tools.append(try json_util.clone(aa, t));
+                    try all_tools.append(try json_util.clone(out_a, t));
                 }
             }
 
             const next_val = if (page.value == .object) page.value.object.get("nextCursor") else null;
             if (next_val == null or next_val.? == .null) {
-                const encoded = try json_util.stringify(self.allocator, Value{ .array = all_tools });
-                defer self.allocator.free(encoded);
-                return json_util.parse(allocator, encoded);
+                return .{
+                    .arena = out_arena,
+                    .value = .{ .array = all_tools },
+                };
             }
             if (next_val.? != .string) {
                 self.setError(try self.allocator.dupe(u8, "the server returned an invalid or repeated tools/list cursor"));
@@ -1149,15 +1192,16 @@ pub const McpClient = struct {
             }
             const next_cursor = next_val.?.string;
             if (next_cursor.len == 0) {
-                const encoded = try json_util.stringify(self.allocator, Value{ .array = all_tools });
-                defer self.allocator.free(encoded);
-                return json_util.parse(allocator, encoded);
+                return .{
+                    .arena = out_arena,
+                    .value = .{ .array = all_tools },
+                };
             }
             if (seen_cursors.contains(next_cursor)) {
                 self.setError(try self.allocator.dupe(u8, "the server returned an invalid or repeated tools/list cursor"));
                 return error.McpProtocolError;
             }
-            const owned_cursor = try aa.dupe(u8, next_cursor);
+            const owned_cursor = try sa.dupe(u8, next_cursor);
             try seen_cursors.put(owned_cursor, {});
             cursor = owned_cursor;
         }

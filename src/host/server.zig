@@ -20,11 +20,15 @@ pub const DEFAULT_HOST = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 7842;
 pub const MAX_SESSION_EVENTS: usize = 4096;
 pub const MAX_CONCURRENT_CONNS: usize = 64;
+pub const DEFAULT_WARM_IDLE_TTL_MS: u64 = 5 * 60 * 1000;
+pub const DEFAULT_MAX_IDLE_SESSIONS: usize = 256;
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SSE_WAIT_TIMEOUT_MS: i64 = 100;
 const SSE_KEEPALIVE_INTERVAL_MS: i64 = 15_000;
+const SWEEP_INTERVAL_MS: i64 = 1_000;
 const SOCKET_RECV_TIMEOUT_S: f64 = 30.0;
+const is_posix_server = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
 const SERVER_BUSY_BODY = "{\"error\":\"server_busy\"}\n";
 const SERVER_BUSY_HTTP_RESPONSE = std.fmt.comptimePrint(
     "HTTP/1.1 503 Service Unavailable\r\n" ++
@@ -151,11 +155,21 @@ pub const ManagedSession = struct {
     max_events: usize = MAX_SESSION_EVENTS,
     dropped_through_seq: u64 = 0,
     next_seq: u64 = 1,
+    next_seq_hint: std.atomic.Value(u64) = .init(1),
     turn_gen: u64 = 0,
     cancel_requested_gen: std.atomic.Value(u64) = .init(0),
     last_status: harness.SessionStatus = .idle,
     last_summary: []u8 = &.{},
     worker: ?std.Thread = null,
+    worker_finished: bool = false,
+    /// Persistent warm runner state (live `Session`, HTTP/WS keep-alive, persistent shell)
+    /// lazily initialized on first turn and evicted after `DaemonHub.warm_idle_ttl_ms`.
+    /// Heap-allocated so its address never moves after `init` and can be deinited outside locks.
+    warm: ?*runner.WarmSession = null,
+    /// Protected by `DaemonHub.mutex`. Counts active borrowers (HTTP handlers, SSE streams,
+    /// worker joiners) so idle session eviction never destroys a session while referenced.
+    active_refs: usize = 0,
+    last_access_seq: std.atomic.Value(u64) = .init(0),
 
     pub fn init(allocator: Allocator, io: Io, id: []const u8, dir: []const u8, cwd_opt: ?[]const u8) !*ManagedSession {
         const self = try allocator.create(ManagedSession);
@@ -199,6 +213,12 @@ pub const ManagedSession = struct {
         if (self.worker) |w| {
             w.join();
             self.worker = null;
+            self.worker_finished = false;
+        }
+        if (self.warm) |w| {
+            w.deinit();
+            self.allocator.destroy(w);
+            self.warm = null;
         }
         self.control.deinit();
         for (self.events.items) |*ev| ev.deinit(self.allocator);
@@ -207,6 +227,27 @@ pub const ManagedSession = struct {
         if (self.cwd.len > 0) self.allocator.free(self.cwd);
         self.allocator.free(self.id);
         self.allocator.free(self.dir);
+    }
+
+    /// Detaches a finished turn worker thread under `self.mutex` without blocking.
+    pub fn takeFinishedWorker(self: *ManagedSession) ?std.Thread {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.worker_finished and !self.running.load(.seq_cst)) {
+            if (self.worker) |w| {
+                self.worker = null;
+                self.worker_finished = false;
+                return w;
+            }
+        }
+        return null;
+    }
+
+    /// Reaps a completed turn worker thread outside `self.mutex` (no-op if still running or already reaped).
+    pub fn reapFinishedWorker(self: *ManagedSession) void {
+        if (self.takeFinishedWorker()) |w| {
+            w.join();
+        }
     }
 
     pub fn requestCancel(self: *ManagedSession) void {
@@ -260,34 +301,93 @@ pub const ManagedSession = struct {
         return null;
     }
 
+    fn formatEventJson(
+        allocator: Allocator,
+        seq: u64,
+        kind: []const u8,
+        write_fields_fn: anytype,
+        ctx: anytype,
+        suffix_offset_out: *usize,
+    ) ![]u8 {
+        var out: Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        try w.print("{{\"seq\":{d}", .{seq});
+        suffix_offset_out.* = out.written().len;
+        try w.writeAll(",\"type\":");
+        try std.json.Stringify.value(kind, .{}, w);
+        try write_fields_fn(allocator, w, ctx);
+        try w.writeByte('}');
+        return out.toOwnedSlice();
+    }
+
+    fn rewriteEventSeq(
+        allocator: Allocator,
+        seq: u64,
+        suffix: []const u8,
+        suffix_offset_out: *usize,
+    ) ![]u8 {
+        var out: Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        try w.print("{{\"seq\":{d}", .{seq});
+        suffix_offset_out.* = out.written().len;
+        try w.writeAll(suffix);
+        return out.toOwnedSlice();
+    }
+
     pub fn pushEvent(
         self: *ManagedSession,
         turn_gen: u64,
         kind: []const u8,
-        obj_fields_fn: anytype,
+        write_fields_fn: anytype,
         ctx: anytype,
         is_terminal: bool,
     ) void {
+        // Format JSON directly via `Io.Writer.Allocating` + `std.json.Stringify.value`
+        // completely OUTSIDE `self.mutex` (zero DOM / ArenaAllocator, zero mutex contention
+        // during serialization), acquiring `self.mutex` only for O(1) ring append + broadcast.
+        var expected_seq = self.next_seq_hint.load(.acquire);
+        var suffix_offset: usize = 0;
+        var data_json = formatEventJson(self.allocator, expected_seq, kind, write_fields_fn, ctx, &suffix_offset) catch return;
+        var data_owned = true;
+        defer if (data_owned) self.allocator.free(data_json);
+
+        const kind_dup = self.allocator.dupe(u8, kind) catch return;
+        var kind_owned = true;
+        defer if (kind_owned) self.allocator.free(kind_dup);
+
+        var evicted: ?RecordedEvent = null;
+        defer if (evicted) |*ev| ev.deinit(self.allocator);
+
         self.mutex.lockUncancelable(self.io);
+        var retries: u8 = 0;
+        while (self.next_seq != expected_seq and retries < 8) : (retries += 1) {
+            const actual_seq = self.next_seq;
+            self.mutex.unlock(self.io);
+
+            var new_offset: usize = 0;
+            const rebuilt = rewriteEventSeq(self.allocator, actual_seq, data_json[suffix_offset..], &new_offset) catch return;
+            self.allocator.free(data_json);
+            data_json = rebuilt;
+            suffix_offset = new_offset;
+            expected_seq = actual_seq;
+
+            self.mutex.lockUncancelable(self.io);
+        }
         defer self.mutex.unlock(self.io);
 
-        const seq = self.next_seq;
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var o: json_util.ObjectMap = .empty;
-        json_util.putInt(a, &o, "seq", @intCast(seq)) catch return;
-        json_util.putString(a, &o, "type", kind) catch return;
-        obj_fields_fn(a, &o, ctx) catch return;
-
-        const data_json = json_util.stringify(self.allocator, Value{ .object = o }) catch return;
-        errdefer self.allocator.free(data_json);
-        const kind_dup = self.allocator.dupe(u8, kind) catch {
+        if (self.next_seq != expected_seq) {
+            var new_offset: usize = 0;
+            const rebuilt = rewriteEventSeq(self.allocator, self.next_seq, data_json[suffix_offset..], &new_offset) catch return;
             self.allocator.free(data_json);
-            return;
-        };
+            data_json = rebuilt;
+            expected_seq = self.next_seq;
+        }
 
+        const seq = self.next_seq;
         const new_ev: RecordedEvent = .{
             .seq = seq,
             .turn_gen = turn_gen,
@@ -298,16 +398,12 @@ pub const ManagedSession = struct {
         const cap = @max(@as(usize, 1), self.max_events);
 
         if (self.events.items.len < cap and self.events_head == 0) {
-            self.events.append(self.allocator, new_ev) catch {
-                self.allocator.free(kind_dup);
-                self.allocator.free(data_json);
-                return;
-            };
+            self.events.append(self.allocator, new_ev) catch return;
         } else if (self.events.items.len == cap) {
-            // Steady-state O(1) ring eviction: free oldest slot in place and advance head.
-            var oldest = &self.events.items[self.events_head];
+            // Steady-state O(1) ring eviction: swap oldest slot out and free it OUTSIDE `self.mutex`.
+            const oldest = &self.events.items[self.events_head];
             self.dropped_through_seq = oldest.seq;
-            oldest.deinit(self.allocator);
+            evicted = oldest.*;
             oldest.* = new_ev;
             self.events_head = (self.events_head + 1) % cap;
         } else {
@@ -321,13 +417,12 @@ pub const ManagedSession = struct {
                 self.dropped_through_seq = oldest.seq;
                 oldest.deinit(self.allocator);
             }
-            self.events.append(self.allocator, new_ev) catch {
-                self.allocator.free(kind_dup);
-                self.allocator.free(data_json);
-                return;
-            };
+            self.events.append(self.allocator, new_ev) catch return;
         }
+        data_owned = false;
+        kind_owned = false;
         self.next_seq = seq + 1;
+        self.next_seq_hint.store(self.next_seq, .release);
         self.cond.broadcast(self.io);
     }
 
@@ -351,64 +446,85 @@ pub const ManagedSession = struct {
         };
 
         const Fill = struct {
-            fn fill(a: Allocator, o: *json_util.ObjectMap, e: *const harness.HarnessEvent) !void {
-                try json_util.putInt(a, o, "turn", @intCast(e.turn));
+            fn write(alloc: Allocator, w: *Io.Writer, e: *const harness.HarnessEvent) !void {
+                try w.print(",\"turn\":{d}", .{e.turn});
                 switch (e.kind) {
                     .stream_text_delta, .stream_reasoning_delta => {
-                        try json_util.putString(a, o, "delta", e.text);
+                        try w.writeAll(",\"delta\":");
+                        try std.json.Stringify.value(e.text, .{}, w);
                     },
                     .stream_reasoning_added, .stream_reasoning_done, .model_call => {},
                     .tool_start => {
-                        try json_util.putString(a, o, "name", e.tool_name);
-                        if (e.tool_call_id.len > 0) try json_util.putString(a, o, "call_id", e.tool_call_id);
-                        if (json_util.parseLeaky(a, e.tool_args_json)) |av| {
-                            try json_util.putValue(a, o, "args", av);
+                        try w.writeAll(",\"name\":");
+                        try std.json.Stringify.value(e.tool_name, .{}, w);
+                        if (e.tool_call_id.len > 0) {
+                            try w.writeAll(",\"call_id\":");
+                            try std.json.Stringify.value(e.tool_call_id, .{}, w);
+                        }
+                        try w.writeAll(",\"args\":");
+                        if (json_util.parse(alloc, e.tool_args_json)) |parsed_val| {
+                            var p = parsed_val;
+                            defer p.deinit();
+                            try json_util.writeJsonValue(w, p.value, false, 0, 0);
                         } else |_| {
-                            try json_util.putString(a, o, "args", e.tool_args_json);
+                            try std.json.Stringify.value(e.tool_args_json, .{}, w);
                         }
                     },
                     .tool_end => {
-                        try json_util.putString(a, o, "name", e.tool_name);
-                        if (e.tool_call_id.len > 0) try json_util.putString(a, o, "call_id", e.tool_call_id);
-                        try json_util.putString(a, o, "result", e.text);
+                        try w.writeAll(",\"name\":");
+                        try std.json.Stringify.value(e.tool_name, .{}, w);
+                        if (e.tool_call_id.len > 0) {
+                            try w.writeAll(",\"call_id\":");
+                            try std.json.Stringify.value(e.tool_call_id, .{}, w);
+                        }
+                        try w.writeAll(",\"result\":");
+                        try std.json.Stringify.value(e.text, .{}, w);
                     },
                     .transcript_edit => {
-                        try json_util.putString(a, o, "when", e.text);
-                        try json_util.putInt(a, o, "before", @intCast(e.items_before));
-                        try json_util.putInt(a, o, "after", @intCast(e.items_after));
+                        try w.writeAll(",\"when\":");
+                        try std.json.Stringify.value(e.text, .{}, w);
+                        try w.print(",\"before\":{d},\"after\":{d}", .{ e.items_before, e.items_after });
                     },
                     .retry => {
-                        try json_util.putString(a, o, "reason", e.text);
-                        try json_util.putInt(a, o, "attempt", e.attempt);
-                        try json_util.putInt(a, o, "wait_ms", @intCast(e.wait_ms));
-                        if (e.layer) |l| try json_util.putString(a, o, "layer", l.toString());
+                        try w.writeAll(",\"reason\":");
+                        try std.json.Stringify.value(e.text, .{}, w);
+                        try w.print(",\"attempt\":{d},\"wait_ms\":{d}", .{ e.attempt, e.wait_ms });
+                        if (e.layer) |l| {
+                            try w.writeAll(",\"layer\":");
+                            try std.json.Stringify.value(l.toString(), .{}, w);
+                        }
                     },
                     .transport_fallback => {
-                        try json_util.putString(a, o, "detail", e.text);
+                        try w.writeAll(",\"detail\":");
+                        try std.json.Stringify.value(e.text, .{}, w);
                     },
                     .compaction_start => {
-                        if (e.tokens_before) |tb| try json_util.putInt(a, o, "tokens_before", @intCast(tb));
-                        try json_util.putString(a, o, "reason", e.text);
+                        if (e.tokens_before) |tb| try w.print(",\"tokens_before\":{d}", .{tb});
+                        try w.writeAll(",\"reason\":");
+                        try std.json.Stringify.value(e.text, .{}, w);
                     },
                     .compaction => {
-                        if (e.tokens_before) |tb| try json_util.putInt(a, o, "tokens_before", @intCast(tb));
-                        if (e.tokens_after_est) |ta| try json_util.putInt(a, o, "estimated_tokens_after", @intCast(ta));
+                        if (e.tokens_before) |tb| try w.print(",\"tokens_before\":{d}", .{tb});
+                        if (e.tokens_after_est) |ta| try w.print(",\"estimated_tokens_after\":{d}", .{ta});
                     },
                     .compaction_failed => {
-                        try json_util.putString(a, o, "error", e.text);
+                        try w.writeAll(",\"error\":");
+                        try std.json.Stringify.value(e.text, .{}, w);
                     },
                     .delivered => {
-                        try json_util.putString(a, o, "text", e.text);
-                        try json_util.putBool(a, o, "steered", e.steered);
+                        try w.writeAll(",\"text\":");
+                        try std.json.Stringify.value(e.text, .{}, w);
+                        try w.writeAll(if (e.steered) ",\"steered\":true" else ",\"steered\":false");
                     },
                     .log => {
-                        try json_util.putString(a, o, "text", e.text);
+                        try w.writeAll(",\"text\":");
+                        try std.json.Stringify.value(e.text, .{}, w);
                     },
                 }
             }
         };
 
-        self.pushEvent(turn_gen, kind, Fill.fill, ev, false);
+        self.pushEvent(turn_gen, kind, Fill.write, ev, false);
     }
 
     pub fn recordTurnEnd(
@@ -439,28 +555,43 @@ pub const ManagedSession = struct {
             err_name: ?[]const u8,
         };
         const Fill = struct {
-            fn fill(a: Allocator, o: *json_util.ObjectMap, c: EndCtx) !void {
-                try json_util.putString(a, o, "session_id", c.session_id);
-                try json_util.putString(a, o, "status", c.status.toString());
-                try json_util.putString(a, o, "summary", c.summary);
-                if (c.model.len > 0) try json_util.putString(a, o, "model", c.model);
-                if (c.err_name) |en| try json_util.putString(a, o, "error", en);
-                var u: json_util.ObjectMap = .empty;
-                try json_util.putInt(a, &u, "turn", @intCast(c.meta.turn));
-                try json_util.putInt(a, &u, "model_calls", @intCast(c.meta.model_calls));
-                try json_util.putInt(a, &u, "tool_calls", @intCast(c.meta.tool_calls));
-                try json_util.putInt(a, &u, "bash_calls", @intCast(c.meta.bash_calls));
-                try json_util.putInt(a, &u, "input_tokens", @intCast(c.meta.input_tokens));
-                try json_util.putInt(a, &u, "cached_tokens", @intCast(c.meta.cached_tokens));
-                try json_util.putInt(a, &u, "cache_write_tokens", @intCast(c.meta.cache_write_tokens));
-                try json_util.putInt(a, &u, "output_tokens", @intCast(c.meta.output_tokens));
-                try json_util.putInt(a, &u, "reasoning_tokens", @intCast(c.meta.reasoning_tokens));
-                try json_util.putFloat(a, &u, "cost_usd", c.meta.cost_usd);
-                try json_util.putValue(a, o, "usage", .{ .object = u });
+            fn write(_: Allocator, w: *Io.Writer, c: EndCtx) !void {
+                try w.writeAll(",\"session_id\":");
+                try std.json.Stringify.value(c.session_id, .{}, w);
+                try w.writeAll(",\"status\":");
+                try std.json.Stringify.value(c.status.toString(), .{}, w);
+                try w.writeAll(",\"summary\":");
+                try std.json.Stringify.value(c.summary, .{}, w);
+                if (c.model.len > 0) {
+                    try w.writeAll(",\"model\":");
+                    try std.json.Stringify.value(c.model, .{}, w);
+                }
+                if (c.err_name) |en| {
+                    try w.writeAll(",\"error\":");
+                    try std.json.Stringify.value(en, .{}, w);
+                }
+                try w.print(
+                    ",\"usage\":{{\"turn\":{d},\"model_calls\":{d},\"tool_calls\":{d},\"bash_calls\":{d}," ++
+                        "\"input_tokens\":{d},\"cached_tokens\":{d},\"cache_write_tokens\":{d}," ++
+                        "\"output_tokens\":{d},\"reasoning_tokens\":{d},\"cost_usd\":",
+                    .{
+                        c.meta.turn,
+                        c.meta.model_calls,
+                        c.meta.tool_calls,
+                        c.meta.bash_calls,
+                        c.meta.input_tokens,
+                        c.meta.cached_tokens,
+                        c.meta.cache_write_tokens,
+                        c.meta.output_tokens,
+                        c.meta.reasoning_tokens,
+                    },
+                );
+                try json_util.writeCompactFloat(w, c.meta.cost_usd);
+                try w.writeByte('}');
             }
         };
 
-        self.pushEvent(turn_gen, "turn_end", Fill.fill, EndCtx{
+        self.pushEvent(turn_gen, "turn_end", Fill.write, EndCtx{
             .session_id = self.id,
             .status = status,
             .summary = summary,
@@ -486,6 +617,10 @@ pub const DaemonHub = struct {
     mutex: Io.Mutex = .init,
     sessions: std.StringHashMap(*ManagedSession),
     shutting_down: std.atomic.Value(bool) = .init(false),
+    warm_idle_ttl_ms: u64 = DEFAULT_WARM_IDLE_TTL_MS,
+    max_idle_sessions: usize = DEFAULT_MAX_IDLE_SESSIONS,
+    access_seq: std.atomic.Value(u64) = .init(0),
+    last_sweep_ms: std.atomic.Value(i64) = .init(0),
 
     pub fn init(
         allocator: Allocator,
@@ -576,6 +711,7 @@ pub const DaemonHub = struct {
                     if (s.worker) |w| {
                         next_worker = w;
                         s.worker = null;
+                        s.worker_finished = false;
                         s.mutex.unlock(self.io);
                         break;
                     }
@@ -604,20 +740,47 @@ pub const DaemonHub = struct {
         return std.crypto.timing_safe.eql([32]u8, h_expected, h_provided);
     }
 
+    fn touchSession(self: *DaemonHub, sess: *ManagedSession) void {
+        const seq = self.access_seq.fetchAdd(1, .monotonic) + 1;
+        sess.last_access_seq.store(seq, .release);
+    }
+
     pub fn getManagedSession(self: *DaemonHub, id: []const u8) ?*ManagedSession {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.sessions.get(id);
     }
 
+    /// Acquires a pinned reference to a managed session (`active_refs += 1` under `self.mutex`),
+    /// preventing idle session eviction while the caller uses it. Caller must call `releaseSession`.
+    fn acquireSession(self: *DaemonHub, id: []const u8) !?*ManagedSession {
+        return self.getOrLoadSessionInternal(id, true);
+    }
+
+    fn releaseSession(self: *DaemonHub, sess: *ManagedSession) void {
+        self.mutex.lockUncancelable(self.io);
+        std.debug.assert(sess.active_refs > 0);
+        sess.active_refs -= 1;
+        self.touchSession(sess);
+        self.mutex.unlock(self.io);
+    }
+
     /// Looks up a managed session in memory, or lazily attaches one from `<home>/sessions/<id>` if present on disk.
     pub fn getOrLoadSession(self: *DaemonHub, id: []const u8) !?*ManagedSession {
+        return self.getOrLoadSessionInternal(id, false);
+    }
+
+    fn getOrLoadSessionInternal(self: *DaemonHub, id: []const u8, pin: bool) !?*ManagedSession {
         if (!isValidSessionId(id)) return null;
 
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (self.sessions.get(id)) |s| return s;
+            if (self.sessions.get(id)) |s| {
+                if (pin) s.active_refs += 1;
+                self.touchSession(s);
+                return s;
+            }
         }
 
         const sroot = try store.sessionsDir(self.allocator, self.home);
@@ -628,19 +791,34 @@ pub const DaemonHub = struct {
         defer self.allocator.free(sjson);
         if (!store.fileExists(self.io, sjson)) return null;
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.sessions.get(id)) |s| return s;
+        var need_evict = false;
+        const result: *ManagedSession = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.sessions.get(id)) |s| {
+                if (pin) s.active_refs += 1;
+                self.touchSession(s);
+                break :blk s;
+            }
 
-        const managed = try ManagedSession.init(self.allocator, self.io, id, sdir, null);
-        errdefer {
-            managed.deinit();
-            self.allocator.destroy(managed);
+            const managed = try ManagedSession.init(self.allocator, self.io, id, sdir, null);
+            errdefer {
+                managed.deinit();
+                self.allocator.destroy(managed);
+            }
+            const key = try self.allocator.dupe(u8, id);
+            errdefer self.allocator.free(key);
+            if (pin) managed.active_refs = 1;
+            self.touchSession(managed);
+            try self.sessions.put(key, managed);
+            need_evict = self.sessions.count() > self.max_idle_sessions;
+            break :blk managed;
+        };
+
+        if (need_evict) {
+            self.sweepMaintenanceExcluding(result);
         }
-        const key = try self.allocator.dupe(u8, id);
-        errdefer self.allocator.free(key);
-        try self.sessions.put(key, managed);
-        return managed;
+        return result;
     }
 
     pub const CreatedSession = struct {
@@ -654,6 +832,16 @@ pub const DaemonHub = struct {
         cwd: []const u8,
         interactive: bool,
         overrides: cli.CliOverrides,
+    ) !CreatedSession {
+        return self.createSessionInternal(cwd, interactive, overrides, false);
+    }
+
+    fn createSessionInternal(
+        self: *DaemonHub,
+        cwd: []const u8,
+        interactive: bool,
+        overrides: cli.CliOverrides,
+        pin: bool,
     ) !CreatedSession {
         const cfg_json = try cli.buildSessionConfigJson(
             self.allocator,
@@ -675,17 +863,165 @@ pub const DaemonHub = struct {
             self.allocator.destroy(managed);
         }
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        const key = try self.allocator.dupe(u8, sid);
-        errdefer self.allocator.free(key);
-        try self.sessions.put(key, managed);
+        var need_evict = false;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const key = try self.allocator.dupe(u8, sid);
+            errdefer self.allocator.free(key);
+            if (pin) managed.active_refs = 1;
+            self.touchSession(managed);
+            try self.sessions.put(key, managed);
+            need_evict = self.sessions.count() > self.max_idle_sessions;
+        }
+
+        if (need_evict) {
+            self.sweepMaintenanceExcluding(managed);
+        }
 
         return .{
             .id = managed.id,
             .path = managed.dir,
             .session = managed,
         };
+    }
+
+    /// Rate-limited maintenance hook safe to invoke from `serveLoop` and HTTP handlers.
+    pub fn maybePeriodicSweep(self: *DaemonHub) void {
+        const now = store.nowMs(self.io);
+        const prev = self.last_sweep_ms.load(.monotonic);
+        if (now - prev < SWEEP_INTERVAL_MS) return;
+        if (self.last_sweep_ms.cmpxchgStrong(prev, now, .acq_rel, .monotonic) == null) {
+            self.sweepMaintenance();
+        }
+    }
+
+    /// Reaps finished turn worker threads, evicts idle-expired `WarmSession`s, and enforces
+    /// `max_idle_sessions` by evicting the least-recently-used unreferenced idle sessions.
+    /// Never holds `self.mutex` or `sess.mutex` across `Thread.join()`, `WarmSession.deinit()`,
+    /// or `ManagedSession.deinit()`.
+    pub fn sweepMaintenance(self: *DaemonHub) void {
+        self.sweepMaintenanceExcluding(null);
+    }
+
+    fn sweepMaintenanceExcluding(self: *DaemonHub, exclude: ?*const ManagedSession) void {
+        // 1. Reap completed turn worker threads outside locks (pinning `active_refs` during join).
+        const WorkerJoin = struct { sess: *ManagedSession, thread: std.Thread };
+        var pass: usize = 0;
+        while (pass < 64) : (pass += 1) {
+            var batch: [16]WorkerJoin = undefined;
+            var batch_len: usize = 0;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                var it = self.sessions.valueIterator();
+                while (it.next()) |s_ptr| {
+                    const s = s_ptr.*;
+                    s.mutex.lockUncancelable(self.io);
+                    if (s.worker_finished and !s.running.load(.seq_cst)) {
+                        if (s.worker) |w| {
+                            s.worker = null;
+                            s.worker_finished = false;
+                            s.active_refs += 1;
+                            batch[batch_len] = .{ .sess = s, .thread = w };
+                            batch_len += 1;
+                        }
+                    }
+                    s.mutex.unlock(self.io);
+                    if (batch_len == batch.len) break;
+                }
+            }
+            if (batch_len == 0) break;
+            for (batch[0..batch_len]) |item| {
+                item.thread.join();
+                self.releaseSession(item.sess);
+            }
+            if (batch_len < batch.len) break;
+        }
+
+        // 2. Evict idle-expired `WarmSession`s outside locks.
+        pass = 0;
+        while (pass < 64) : (pass += 1) {
+            var expired: [16]*runner.WarmSession = undefined;
+            var expired_len: usize = 0;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                var it = self.sessions.valueIterator();
+                while (it.next()) |s_ptr| {
+                    const s = s_ptr.*;
+                    s.mutex.lockUncancelable(self.io);
+                    if (!s.running.load(.seq_cst) and s.worker == null) {
+                        if (s.warm) |w| {
+                            if (w.isIdleExpired(self.io, self.warm_idle_ttl_ms)) {
+                                s.warm = null;
+                                expired[expired_len] = w;
+                                expired_len += 1;
+                            }
+                        }
+                    }
+                    s.mutex.unlock(self.io);
+                    if (expired_len == expired.len) break;
+                }
+            }
+            if (expired_len == 0) break;
+            for (expired[0..expired_len]) |w| {
+                w.deinit();
+                self.allocator.destroy(w);
+            }
+            if (expired_len < expired.len) break;
+        }
+
+        // 3. Evict least-recently-used unreferenced idle sessions beyond `max_idle_sessions`.
+        pass = 0;
+        while (pass < 64) : (pass += 1) {
+            var victims: [16]*ManagedSession = undefined;
+            var victims_len: usize = 0;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+
+                while (victims_len < victims.len) {
+                    var idle_count: usize = 0;
+                    var oldest_key: ?[]const u8 = null;
+                    var oldest_seq: u64 = std.math.maxInt(u64);
+
+                    var it = self.sessions.iterator();
+                    while (it.next()) |entry| {
+                        const s = entry.value_ptr.*;
+                        if (s.active_refs > 0) continue;
+                        s.mutex.lockUncancelable(self.io);
+                        const is_idle = !s.running.load(.seq_cst) and s.worker == null;
+                        s.mutex.unlock(self.io);
+                        if (!is_idle) continue;
+
+                        idle_count += 1;
+                        if (exclude != null and s == exclude.?) continue;
+                        const seq = s.last_access_seq.load(.acquire);
+                        if (oldest_key == null or seq < oldest_seq) {
+                            oldest_key = entry.key_ptr.*;
+                            oldest_seq = seq;
+                        }
+                    }
+
+                    if (idle_count <= self.max_idle_sessions) break;
+                    const vkey = oldest_key orelse break;
+                    if (self.sessions.fetchRemove(vkey)) |kv| {
+                        self.allocator.free(kv.key);
+                        victims[victims_len] = kv.value;
+                        victims_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (victims_len == 0) break;
+            for (victims[0..victims_len]) |s| {
+                s.deinit();
+                self.allocator.destroy(s);
+            }
+            if (victims_len < victims.len) break;
+        }
     }
 
     const TurnWorkerCtx = struct {
@@ -732,8 +1068,10 @@ pub const DaemonHub = struct {
 
         defer {
             wctx.deinit(hub.allocator);
+            hub.touchSession(sess);
             sess.mutex.lockUncancelable(hub.io);
             sess.running.store(false, .seq_cst);
+            sess.worker_finished = true;
             sess.cond.broadcast(hub.io);
             sess.mutex.unlock(hub.io);
         }
@@ -742,6 +1080,25 @@ pub const DaemonHub = struct {
             sess.recordTurnEnd(my_gen, .interrupted, "Interrupted.", "", .{}, null);
             return;
         }
+
+        // Lazily initialize `WarmSession` on first turn (exclusive ownership while `sess.running == true`).
+        const warm_ptr: ?*runner.WarmSession = blk: {
+            sess.mutex.lockUncancelable(hub.io);
+            const existing = sess.warm;
+            sess.mutex.unlock(hub.io);
+            if (existing) |w| break :blk w;
+
+            const w = hub.allocator.create(runner.WarmSession) catch break :blk null;
+            w.* = runner.WarmSession.init(hub.allocator, hub.io, hub.environ_map, sess.dir) catch {
+                hub.allocator.destroy(w);
+                break :blk null;
+            };
+            sess.mutex.lockUncancelable(hub.io);
+            sess.warm = w;
+            sess.mutex.unlock(hub.io);
+            break :blk w;
+        };
+        defer if (warm_ptr) |w| w.touch(hub.io);
 
         var bridge = SessionSinkBridge{
             .session = sess,
@@ -771,6 +1128,7 @@ pub const DaemonHub = struct {
             .speed_override = wctx.speed_override,
             .service_tier_override = wctx.service_tier_override,
             .shared_engine = hub.shared_engine,
+            .warm = warm_ptr,
         });
 
         if (res) |out_val| {
@@ -815,12 +1173,14 @@ pub const DaemonHub = struct {
             }
             prev_worker = sess.worker;
             sess.worker = null;
+            sess.worker_finished = false;
 
             sess.running.store(true, .seq_cst);
             sess.turn_gen += 1;
             new_gen = sess.turn_gen;
             sess.last_status = .running;
             sess.control.reset();
+            self.touchSession(sess);
             sess.cond.broadcast(self.io);
         }
 
@@ -877,6 +1237,7 @@ pub const DaemonHub = struct {
         const th = try std.Thread.spawn(.{}, turnWorkerMain, .{wctx});
         wctx_owned = false;
         sess.worker = th;
+        sess.worker_finished = false;
         return new_gen;
     }
 
@@ -890,6 +1251,8 @@ pub const DaemonHub = struct {
         req: *std.http.Server.Request,
         client_fd: ?std.posix.fd_t,
     ) void {
+        self.maybePeriodicSweep();
+
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -1114,7 +1477,7 @@ pub const DaemonHub = struct {
         }
         const interactive = json_util.getBool(parsed_val, "interactive") orelse true;
 
-        const created = self.createSession(cwd, interactive, overrides) catch |err| {
+        const created = self.createSessionInternal(cwd, interactive, overrides, true) catch |err| {
             if (err == error.UnknownProvider) {
                 http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"unknown provider\"}");
                 return;
@@ -1131,6 +1494,7 @@ pub const DaemonHub = struct {
             http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
             return;
         };
+        defer self.releaseSession(created.session);
 
         var o: json_util.ObjectMap = .empty;
         json_util.putString(aa, &o, "id", created.id) catch {
@@ -1174,17 +1538,20 @@ pub const DaemonHub = struct {
             try json_util.putFloat(aa, &item, "cost_usd", ds.cost_usd);
             try json_util.putInt(aa, &item, "updated_s", ds.updated_s);
 
-            if (self.getManagedSession(ds.id)) |ms| {
-                ms.mutex.lockUncancelable(self.io);
-                const is_run = ms.running.load(.seq_cst);
-                const st_str = if (is_run) "running" else ms.last_status.toString();
-                ms.mutex.unlock(self.io);
-                try json_util.putBool(aa, &item, "running", is_run);
-                try json_util.putString(aa, &item, "status", st_str);
-            } else {
-                try json_util.putBool(aa, &item, "running", false);
-                try json_util.putString(aa, &item, "status", "idle");
+            var is_run = false;
+            var st_str: []const u8 = "idle";
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.sessions.get(ds.id)) |ms| {
+                    ms.mutex.lockUncancelable(self.io);
+                    is_run = ms.running.load(.seq_cst);
+                    st_str = if (is_run) "running" else ms.last_status.toString();
+                    ms.mutex.unlock(self.io);
+                }
             }
+            try json_util.putBool(aa, &item, "running", is_run);
+            try json_util.putString(aa, &item, "status", st_str);
             try arr.append(.{ .object = item });
         }
 
@@ -1263,13 +1630,16 @@ pub const DaemonHub = struct {
         sid: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.getOrLoadSession(sid) catch {
+        const sess = (self.acquireSession(sid) catch {
             http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
             return;
         }) orelse {
             http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"session not found\"}");
             return;
         };
+        defer self.releaseSession(sess);
+
+        sess.reapFinishedWorker();
 
         sess.mutex.lockUncancelable(self.io);
         const is_run = sess.running.load(.seq_cst);
@@ -1337,13 +1707,14 @@ pub const DaemonHub = struct {
         body: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.getOrLoadSession(sid) catch {
+        const sess = (self.acquireSession(sid) catch {
             http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
             return;
         }) orelse {
             http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
             return;
         };
+        defer self.releaseSession(sess);
 
         const parsed = json_util.parseLeaky(aa, std.mem.trim(u8, body, " \t\r\n")) catch {
             http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
@@ -1445,13 +1816,14 @@ pub const DaemonHub = struct {
         body: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.getOrLoadSession(sid) catch {
+        const sess = (self.acquireSession(sid) catch {
             http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
             return;
         }) orelse {
             http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
             return;
         };
+        defer self.releaseSession(sess);
 
         const parsed = json_util.parseLeaky(aa, std.mem.trim(u8, body, " \t\r\n")) catch {
             http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
@@ -1494,13 +1866,14 @@ pub const DaemonHub = struct {
         sid: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.getOrLoadSession(sid) catch {
+        const sess = (self.acquireSession(sid) catch {
             http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
             return;
         }) orelse {
             http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
             return;
         };
+        defer self.releaseSession(sess);
 
         sess.requestCancel();
         http_server.respondJsonBestEffort(req, .ok, keep_alive, "{\"ok\":true}");
@@ -1541,13 +1914,17 @@ pub const DaemonHub = struct {
         last_event_id: ?[]const u8,
         client_fd: ?std.posix.fd_t,
     ) void {
-        const sess = (self.getOrLoadSession(sid) catch {
+        const sess = (self.acquireSession(sid) catch {
             http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
             return;
         }) orelse {
             http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"session not found\"}");
             return;
         };
+        defer {
+            sess.reapFinishedWorker();
+            self.releaseSession(sess);
+        }
 
         var since: u64 = 0;
         if (http_server.getQueryParam(query, "since")) |s_raw| {
@@ -1681,13 +2058,14 @@ pub const DaemonHub = struct {
         sid: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.getOrLoadSession(sid) catch {
+        const sess = (self.acquireSession(sid) catch {
             http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
             return;
         }) orelse {
             http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"session not found\"}");
             return;
         };
+        defer self.releaseSession(sess);
 
         const tr_path = std.fmt.allocPrint(aa, "{s}/transcript.json", .{sess.dir}) catch {
             respondOom(req);
@@ -1714,13 +2092,14 @@ pub const DaemonHub = struct {
         body: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.getOrLoadSession(sid) catch {
+        const sess = (self.acquireSession(sid) catch {
             http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
             return;
         }) orelse {
             http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
             return;
         };
+        defer self.releaseSession(sess);
 
         const parsed = json_util.parseLeaky(aa, std.mem.trim(u8, body, " \t\r\n")) catch {
             http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
@@ -1731,6 +2110,7 @@ pub const DaemonHub = struct {
             return;
         }
 
+        sess.reapFinishedWorker();
         sess.mutex.lockUncancelable(self.io);
         if (sess.running.load(.seq_cst)) {
             sess.mutex.unlock(self.io);
@@ -1738,6 +2118,11 @@ pub const DaemonHub = struct {
             return;
         }
         const updated_res = cli.patchSessionConfigFile(aa, self.io, sess.dir, parsed);
+        if (updated_res) |_| {
+            if (sess.warm) |w| {
+                w.resetForConfigChange();
+            }
+        } else |_| {}
         sess.mutex.unlock(self.io);
 
         const updated_json = updated_res catch |err| switch (err) {
@@ -1877,6 +2262,23 @@ pub const DaemonServer = struct {
     /// Runs the accept loop synchronously on the current thread until `stop()` is called.
     pub fn serveLoop(self: *DaemonServer) void {
         while (!self.stopping.load(.seq_cst)) {
+            if (comptime is_posix_server) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&pfd, 1_000) catch 0;
+                if (self.stopping.load(.seq_cst)) break;
+                if (ready == 0) {
+                    self.hub.maybePeriodicSweep();
+                    continue;
+                }
+                if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                    self.io.sleep(.fromMilliseconds(10), .awake) catch {};
+                    continue;
+                }
+            }
             const stream = self.listener.accept(self.io) catch |err| switch (err) {
                 error.ConnectionAborted => continue,
                 else => {
@@ -3457,4 +3859,122 @@ test "DaemonHub routes respond 500 with keep_alive=false on OOM instead of skipp
     try std.testing.expect(http_srv.reader.state == .closing);
     try std.testing.expect(std.mem.startsWith(u8, out_w.written(), "HTTP/1.1 500"));
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "out of memory") != null);
+}
+
+test "ManagedSession direct SSE event formatting emits valid single-line JSON and DaemonHub evicts oldest idle sessions" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-evict");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+    hub.max_idle_sessions = 2;
+
+    // 1. Direct JSON formatting for tool_start (pretty JSON + raw fallback), retry, compaction, delivered, turn_end.
+    const s1 = try hub.createSession(home, true, .{});
+    const sess = s1.session;
+
+    const ev_tool_pretty = harness.HarnessEvent{
+        .kind = .tool_start,
+        .turn = 2,
+        .tool_name = @constCast("bash"),
+        .tool_call_id = @constCast("call_1"),
+        .tool_args_json = @constCast("{\n  \"command\": \"echo hi\"\n}"),
+    };
+    sess.recordHarnessEvent(1, &ev_tool_pretty);
+
+    const ev_tool_bad = harness.HarnessEvent{
+        .kind = .tool_start,
+        .turn = 2,
+        .tool_name = @constCast("bash"),
+        .tool_args_json = @constCast("not-json\nline2"),
+    };
+    sess.recordHarnessEvent(1, &ev_tool_bad);
+
+    const ev_retry = harness.HarnessEvent{
+        .kind = .retry,
+        .turn = 2,
+        .text = @constCast("rate limited"),
+        .attempt = 2,
+        .wait_ms = 500,
+        .layer = .request,
+    };
+    sess.recordHarnessEvent(1, &ev_retry);
+
+    const ev_delivered = harness.HarnessEvent{
+        .kind = .delivered,
+        .turn = 2,
+        .text = @constCast("steer text"),
+        .steered = true,
+    };
+    sess.recordHarnessEvent(1, &ev_delivered);
+
+    sess.recordTurnEnd(1, .replied, "All done", "gpt-6-astra", .{
+        .turn = 2,
+        .model_calls = 1,
+        .tool_calls = 1,
+        .bash_calls = 1,
+        .input_tokens = 100,
+        .output_tokens = 25,
+        .cost_usd = 0.00125,
+    }, null);
+
+    try std.testing.expectEqual(@as(usize, 5), sess.retainedCount());
+    for (sess.events.items) |ev| {
+        // SSE data payloads must never contain raw newlines.
+        try std.testing.expect(std.mem.indexOfScalar(u8, ev.data_json, '\n') == null);
+        var parsed = try json_util.parse(gpa, ev.data_json);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, @intCast(ev.seq)), json_util.getInt(parsed.value, "seq").?);
+        try std.testing.expectEqualStrings(ev.kind, json_util.getString(parsed.value, "type").?);
+    }
+    {
+        var p0 = try json_util.parse(gpa, sess.events.items[0].data_json);
+        defer p0.deinit();
+        try std.testing.expectEqualStrings("echo hi", json_util.getString(p0.value.object.get("args").?, "command").?);
+        var p1 = try json_util.parse(gpa, sess.events.items[1].data_json);
+        defer p1.deinit();
+        try std.testing.expectEqualStrings("not-json\nline2", json_util.getString(p1.value, "args").?);
+        var p4 = try json_util.parse(gpa, sess.events.items[4].data_json);
+        defer p4.deinit();
+        try std.testing.expectEqualStrings("All done", json_util.getString(p4.value, "summary").?);
+        try std.testing.expectEqual(@as(i64, 100), json_util.getInt(p4.value.object.get("usage").?, "input_tokens").?);
+    }
+
+    // 2. Bounded idle session eviction respects `max_idle_sessions` and active ref pinning.
+    const s1_id = try gpa.dupe(u8, s1.id);
+    defer gpa.free(s1_id);
+    const pinned = (try hub.acquireSession(s1_id)).?;
+    var pinned_held = true;
+    defer if (pinned_held) hub.releaseSession(pinned);
+
+    const s2 = try hub.createSession(home, true, .{});
+    const s2_id = try gpa.dupe(u8, s2.id);
+    defer gpa.free(s2_id);
+    const s3 = try hub.createSession(home, true, .{});
+    const s3_id = try gpa.dupe(u8, s3.id);
+    defer gpa.free(s3_id);
+    const s4 = try hub.createSession(home, true, .{});
+    const s4_id = try gpa.dupe(u8, s4.id);
+    defer gpa.free(s4_id);
+
+    // s1 is pinned (`active_refs == 1`), s3 and s4 are the 2 newest idle sessions, so s2 must be evicted.
+    try std.testing.expect(hub.getManagedSession(s1_id) != null);
+    try std.testing.expect(hub.getManagedSession(s2_id) == null);
+    try std.testing.expect(hub.getManagedSession(s3_id) != null);
+    try std.testing.expect(hub.getManagedSession(s4_id) != null);
+
+    // After releasing s1, an explicit sweep enforces `max_idle_sessions == 2` cleanly.
+    hub.releaseSession(pinned);
+    pinned_held = false;
+    hub.sweepMaintenance();
+    try std.testing.expectEqual(@as(usize, 2), hub.sessionCount());
+    try std.testing.expect(hub.getManagedSession(s1_id) != null);
+    try std.testing.expect(hub.getManagedSession(s3_id) == null);
+    try std.testing.expect(hub.getManagedSession(s4_id) != null);
 }

@@ -46,96 +46,300 @@ fn flat(inp: f64, cached: f64, write: f64, out: f64) ModelPricing {
     return .{ .standard = perMillion(inp, cached, write, out) };
 }
 
-fn tiered(
-    inp: f64,
-    cached: f64,
-    write: f64,
-    out: f64,
-    l_inp: f64,
-    l_cached: f64,
-    l_write: f64,
-    l_out: f64,
-    above: u64,
-) ModelPricing {
+const NONE_IDX: u8 = 0xFF;
+
+const PackedRateTier = struct {
+    /// Lossless rate in microdollars per 1M tokens (`1 USD/1M = 1_000_000`; `0.003` -> `3_000`, `75.0` -> `75_000_000`).
+    input_u: u32,
+    cached_input_u: u32,
+    cache_write_u: u32,
+    output_u: u32,
+
+    fn eql(a: PackedRateTier, b: PackedRateTier) bool {
+        return a.input_u == b.input_u and
+            a.cached_input_u == b.cached_input_u and
+            a.cache_write_u == b.cache_write_u and
+            a.output_u == b.output_u;
+    }
+
+    fn toRateTier(self: PackedRateTier) RateTier {
+        return .{
+            .input = @as(f64, @floatFromInt(self.input_u)) / 1e12,
+            .cached_input = @as(f64, @floatFromInt(self.cached_input_u)) / 1e12,
+            .cache_write = @as(f64, @floatFromInt(self.cache_write_u)) / 1e12,
+            .output = @as(f64, @floatFromInt(self.output_u)) / 1e12,
+        };
+    }
+};
+
+const PackedLongTier = struct {
+    tier: PackedRateTier,
+    long_above: u32,
+
+    fn eql(a: PackedLongTier, b: PackedLongTier) bool {
+        return a.long_above == b.long_above and a.tier.eql(b.tier);
+    }
+};
+
+/// Compact 12-byte packed built-in model row with zero pointers/relocations.
+pub const PackedModelSpec = struct {
+    context_window: u32 = 0,
+    name_off: u16,
+    name_len: u8,
+    std_idx: u8 = NONE_IDX,
+    long_idx: u8 = NONE_IDX,
+
+    pub fn name(self: PackedModelSpec) []const u8 {
+        return BUILTIN_MODEL_NAMES[self.name_off .. self.name_off + self.name_len];
+    }
+
+    pub fn expand(self: PackedModelSpec) ModelSpec {
+        return .{
+            .model = self.name(),
+            .context_window = if (self.context_window > 0) self.context_window else null,
+            .pricing = if (self.std_idx == NONE_IDX)
+                null
+            else if (self.long_idx == NONE_IDX)
+                .{ .standard = BUILTIN_STD_TIERS[self.std_idx].toRateTier() }
+            else blk: {
+                const lt = BUILTIN_LONG_TIERS[self.long_idx];
+                break :blk .{
+                    .standard = BUILTIN_STD_TIERS[self.std_idx].toRateTier(),
+                    .long = lt.tier.toRateTier(),
+                    .long_above = lt.long_above,
+                };
+            },
+        };
+    }
+};
+
+const RawModelDef = struct {
+    model: []const u8,
+    context_window: u32 = 0,
+    std_tier: ?PackedRateTier = null,
+    long_tier: ?PackedLongTier = null,
+};
+
+fn usdToMicro(comptime usd_per_m: comptime_float) u32 {
+    const exact: f64 = @as(f64, usd_per_m) * 1_000_000.0;
+    const rounded: f64 = @round(exact);
+    std.debug.assert(rounded >= 0.0 and rounded <= @as(f64, @floatFromInt(std.math.maxInt(u32))));
+    std.debug.assert(@abs(rounded - exact) < 1e-6);
+    return @intFromFloat(rounded);
+}
+
+fn packedTier(
+    comptime inp: comptime_float,
+    comptime cached: comptime_float,
+    comptime write: comptime_float,
+    comptime out: comptime_float,
+) PackedRateTier {
     return .{
-        .standard = perMillion(inp, cached, write, out),
-        .long = perMillion(l_inp, l_cached, l_write, l_out),
-        .long_above = above,
+        .input_u = usdToMicro(inp),
+        .cached_input_u = usdToMicro(cached),
+        .cache_write_u = usdToMicro(write),
+        .output_u = usdToMicro(out),
     };
 }
 
-/// Unified built-in model metadata table (context windows + tiered/flat pricing).
-pub const BUILTIN_MODELS = [_]ModelSpec{
-    .{ .model = "gpt-6.2-astra", .context_window = 1_050_000, .pricing = tiered(8, 0.40, 10, 40, 16, 0.80, 20, 60, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-6.2-sol", .context_window = 1_050_000, .pricing = tiered(2, 0.10, 2.50, 10, 4, 0.20, 5, 15, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-6.1-sol", .context_window = 500_000, .pricing = tiered(2, 0.10, 2.50, 10, 4, 0.20, 5, 15, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-6.1-terra", .context_window = 1_050_000, .pricing = tiered(1, 0.05, 1.25, 5, 2, 0.10, 2.50, 7.50, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-6-astra", .context_window = 272_000, .pricing = tiered(10, 1, 12.50, 50, 20, 2, 25, 75, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-6-sol", .context_window = 272_000, .pricing = tiered(2, 0.20, 2.50, 10, 4, 0.40, 5, 15, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-6-luna", .context_window = 272_000, .pricing = tiered(0.10, 0.01, 0.125, 0.50, 0.20, 0.02, 0.25, 0.75, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-5.6-sol", .context_window = 272_000, .pricing = tiered(4, 0.40, 5, 20, 8, 0.80, 10, 30, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-5.6-terra", .context_window = 272_000, .pricing = tiered(2, 0.20, 2.50, 12, 4, 0.40, 5, 18, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-5.6-luna", .context_window = 272_000, .pricing = tiered(0.20, 0.02, 0.25, 1.20, 0.40, 0.04, 0.50, 1.80, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-5.4", .context_window = 1_050_000, .pricing = tiered(2.50, 0.25, 2.50, 15.00, 5.00, 0.50, 5.00, 22.50, LONG_CONTEXT_ABOVE) },
-    .{ .model = "gpt-5.2", .context_window = 400_000, .pricing = flat(1.75, 0.175, 1.75, 14.00) },
-    .{ .model = "gpt-5", .context_window = 400_000, .pricing = flat(1.25, 0.125, 1.25, 10.00) },
-    .{ .model = "gpt-5-mini", .context_window = 400_000, .pricing = flat(0.25, 0.025, 0.25, 2.00) },
-    .{ .model = "gpt-4.1", .context_window = 1_047_576, .pricing = flat(2.00, 0.50, 2.00, 8.00) },
-    .{ .model = "o3", .context_window = 200_000, .pricing = flat(2.00, 0.50, 2.00, 8.00) },
-    .{ .model = "o4-mini", .context_window = 200_000, .pricing = flat(1.10, 0.275, 1.10, 4.40) },
-    .{ .model = "claude-fable-5-2", .context_window = 1_000_000, .pricing = flat(8, 0.20, 10, 40) },
-    .{ .model = "claude-fable-5-1", .context_window = 1_000_000, .pricing = flat(10, 0.25, 12.50, 50) },
-    .{ .model = "claude-fable-5", .context_window = 1_000_000, .pricing = flat(10, 1, 12.50, 50) },
-    .{ .model = "claude-opus-5-5", .context_window = 1_000_000, .pricing = flat(4, 0.20, 5, 20) },
-    .{ .model = "claude-opus-5", .context_window = 1_000_000, .pricing = flat(5, 0.50, 6.25, 25) },
-    .{ .model = "claude-opus-4-8", .context_window = 1_000_000, .pricing = flat(5, 0.50, 6.25, 25) },
-    .{ .model = "claude-opus-4-7", .context_window = 1_000_000, .pricing = flat(5, 0.50, 6.25, 25) },
-    .{ .model = "claude-opus-4-6", .context_window = 1_000_000, .pricing = flat(5, 0.50, 6.25, 25) },
-    .{ .model = "claude-sonnet-4-6", .context_window = 1_000_000, .pricing = flat(3, 0.30, 3.75, 15) },
-    .{ .model = "claude-sonnet-5-5", .context_window = 1_000_000, .pricing = flat(2, 0.20, 2.50, 10) },
-    .{ .model = "claude-sonnet-5", .context_window = 1_000_000, .pricing = flat(2, 0.20, 2.50, 10) },
-    .{ .model = "claude-haiku-5-5", .context_window = 1_000_000, .pricing = tiered(0.10, 0.01, 0.125, 0.50, 0.50, 0.05, 0.625, 2.50, 100_000) },
-    .{ .model = "claude-haiku-4-5", .context_window = 200_000, .pricing = flat(1, 0.10, 1.25, 5) },
-    .{ .model = "claude-sonnet-4-5", .context_window = 200_000, .pricing = flat(3, 0.30, 3.75, 15) },
-    .{ .model = "claude-opus-4-5", .context_window = 200_000, .pricing = flat(5, 0.50, 6.25, 25) },
-    .{ .model = "gemini-4-neon", .context_window = 1_048_576, .pricing = flat(3.00, 0.15, 3.00, 15.00) },
-    .{ .model = "gemini-4-hydrogen", .context_window = 1_048_576, .pricing = flat(1.50, 0.075, 1.50, 7.50) },
-    .{ .model = "gemini-4-carbon", .context_window = 1_048_576, .pricing = flat(2.00, 0.10, 2.00, 10.00) },
-    .{ .model = "gemini-4-argon", .context_window = 1_048_576, .pricing = flat(2.00, 0.10, 2.00, 10.00) },
-    .{ .model = "gemini-3.8-flash", .context_window = 1_048_576 },
-    .{ .model = "gemini-3.1-pro-preview", .context_window = 1_048_576 },
-    .{ .model = "gemini-2.5-pro", .context_window = 1_048_576, .pricing = tiered(1.25, 0.125, 1.25, 10, 2.50, 0.25, 2.50, 15, 200_000) },
-    .{ .model = "gemini-2.5-flash", .context_window = 1_048_576, .pricing = flat(0.30, 0.03, 0.30, 2.50) },
-    .{ .model = "gemini-2.5-flash-lite", .pricing = flat(0.10, 0.01, 0.10, 0.40) },
-    .{ .model = "deepseek-v4-pro", .context_window = 1_048_576, .pricing = flat(0.66, 0.022, 0.66, 1.98) },
-    .{ .model = "deepseek-v4.1-flash", .context_window = 1_048_576, .pricing = flat(0.15, 0.003, 0.15, 0.60) },
-    .{ .model = "deepseek-v4-flash", .context_window = 1_048_576, .pricing = flat(0.15, 0.003, 0.15, 0.60) },
-    .{ .model = "deepseek-chat", .context_window = 128_000, .pricing = flat(0.28, 0.028, 0.28, 0.42) },
-    .{ .model = "deepseek-reasoner", .context_window = 128_000, .pricing = flat(0.28, 0.028, 0.28, 0.42) },
-    .{ .model = "kimi-k3.1-pro", .context_window = 1_048_576, .pricing = flat(2.00, 0.20, 2.00, 10.00) },
-    .{ .model = "kimi-k3", .context_window = 1_048_576, .pricing = flat(2.00, 0.20, 3.00, 10.00) },
-    .{ .model = "kimi-k2.7-code", .context_window = 262_144, .pricing = flat(0.60, 0.10, 0.60, 3.50) },
-    .{ .model = "kimi-k2.6", .context_window = 262_144, .pricing = flat(0.60, 0.10, 0.60, 3.00) },
-    .{ .model = "qwen4-max", .context_window = 1_000_000 },
-    .{ .model = "qwen4-35b-a3b", .context_window = 262_144 },
-    .{ .model = "qwen3.8-max", .context_window = 1_000_000, .pricing = flat(2.00, 0.25, 2.50, 6.00) },
-    .{ .model = "qwen3.8-flash", .context_window = 1_000_000, .pricing = flat(0.15, 0.016, 0.20, 0.47) },
-    .{ .model = "qwen-3.8-27b", .context_window = 262_144 },
-    .{ .model = "glm-5.3", .context_window = 1_048_576, .pricing = flat(1.40, 0.26, 1.40, 4.40) },
-    .{ .model = "glm-5.3-flash", .context_window = 1_048_576 },
-    .{ .model = "glm-5", .context_window = 200_000, .pricing = flat(1.00, 0.20, 1.00, 3.20) },
-    .{ .model = "glm-4.7", .context_window = 200_000, .pricing = flat(0.60, 0.11, 0.60, 2.20) },
-    .{ .model = "minimax-m3", .context_window = 1_000_000, .pricing = tiered(0.30, 0.06, 0.30, 1.20, 0.60, 0.12, 0.60, 2.40, 512_000) },
-    .{ .model = "minimax-m3.1-flash", .context_window = 1_048_576, .pricing = flat(0.15, 0.015, 0.15, 0.60) },
-    .{ .model = "mistral-large-4", .context_window = 1_048_576, .pricing = flat(0.70, 0.07, 0.70, 2.10) },
-    .{ .model = "mistral-large-4-0", .context_window = 1_048_576 },
-    .{ .model = "devstral-2512", .context_window = 262_144 },
-    .{ .model = "gpt-oss-120b", .context_window = 131_072, .pricing = flat(0.15, 0.075, 0.15, 0.60) },
-    .{ .model = "grok-4.7", .context_window = 500_000, .pricing = tiered(2.00, 0.50, 2.00, 6.00, 4.00, 1.00, 4.00, 12.00, 200_000) },
-    .{ .model = "grok-4.6", .context_window = 500_000 },
-    .{ .model = "grok-4.5", .context_window = 500_000 },
-    .{ .model = "grok-4", .context_window = 256_000, .pricing = flat(3.00, 0.75, 3.00, 15.00) },
+fn rawModel(comptime model: []const u8, comptime cw: u32) RawModelDef {
+    return .{ .model = model, .context_window = cw };
+}
+
+fn rawFlat(
+    comptime model: []const u8,
+    comptime cw: u32,
+    comptime inp: comptime_float,
+    comptime cached: comptime_float,
+    comptime write: comptime_float,
+    comptime out: comptime_float,
+) RawModelDef {
+    return .{
+        .model = model,
+        .context_window = cw,
+        .std_tier = packedTier(inp, cached, write, out),
+    };
+}
+
+fn rawTiered(
+    comptime model: []const u8,
+    comptime cw: u32,
+    comptime inp: comptime_float,
+    comptime cached: comptime_float,
+    comptime write: comptime_float,
+    comptime out: comptime_float,
+    comptime l_inp: comptime_float,
+    comptime l_cached: comptime_float,
+    comptime l_write: comptime_float,
+    comptime l_out: comptime_float,
+    comptime above: u64,
+) RawModelDef {
+    return .{
+        .model = model,
+        .context_window = cw,
+        .std_tier = packedTier(inp, cached, write, out),
+        .long_tier = .{
+            .tier = packedTier(l_inp, l_cached, l_write, l_out),
+            .long_above = @intCast(above),
+        },
+    };
+}
+
+const RAW_BUILTIN_MODELS = blk: {
+    @setEvalBranchQuota(50_000);
+    break :blk [_]RawModelDef{
+        rawTiered("gpt-6.2-astra", 1_050_000, 8, 0.40, 10, 40, 16, 0.80, 20, 60, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-6.2-sol", 1_050_000, 2, 0.10, 2.50, 10, 4, 0.20, 5, 15, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-6.1-sol", 500_000, 2, 0.10, 2.50, 10, 4, 0.20, 5, 15, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-6.1-terra", 1_050_000, 1, 0.05, 1.25, 5, 2, 0.10, 2.50, 7.50, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-6-astra", 272_000, 10, 1, 12.50, 50, 20, 2, 25, 75, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-6-sol", 272_000, 2, 0.20, 2.50, 10, 4, 0.40, 5, 15, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-6-luna", 272_000, 0.10, 0.01, 0.125, 0.50, 0.20, 0.02, 0.25, 0.75, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-5.6-sol", 272_000, 4, 0.40, 5, 20, 8, 0.80, 10, 30, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-5.6-terra", 272_000, 2, 0.20, 2.50, 12, 4, 0.40, 5, 18, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-5.6-luna", 272_000, 0.20, 0.02, 0.25, 1.20, 0.40, 0.04, 0.50, 1.80, LONG_CONTEXT_ABOVE),
+        rawTiered("gpt-5.4", 1_050_000, 2.50, 0.25, 2.50, 15.00, 5.00, 0.50, 5.00, 22.50, LONG_CONTEXT_ABOVE),
+        rawFlat("gpt-5.2", 400_000, 1.75, 0.175, 1.75, 14.00),
+        rawFlat("gpt-5", 400_000, 1.25, 0.125, 1.25, 10.00),
+        rawFlat("gpt-5-mini", 400_000, 0.25, 0.025, 0.25, 2.00),
+        rawFlat("gpt-4.1", 1_047_576, 2.00, 0.50, 2.00, 8.00),
+        rawFlat("o3", 200_000, 2.00, 0.50, 2.00, 8.00),
+        rawFlat("o4-mini", 200_000, 1.10, 0.275, 1.10, 4.40),
+        rawFlat("claude-fable-5-2", 1_000_000, 8, 0.20, 10, 40),
+        rawFlat("claude-fable-5-1", 1_000_000, 10, 0.25, 12.50, 50),
+        rawFlat("claude-fable-5", 1_000_000, 10, 1, 12.50, 50),
+        rawFlat("claude-opus-5-5", 1_000_000, 4, 0.20, 5, 20),
+        rawFlat("claude-opus-5", 1_000_000, 5, 0.50, 6.25, 25),
+        rawFlat("claude-opus-4-8", 1_000_000, 5, 0.50, 6.25, 25),
+        rawFlat("claude-opus-4-7", 1_000_000, 5, 0.50, 6.25, 25),
+        rawFlat("claude-opus-4-6", 1_000_000, 5, 0.50, 6.25, 25),
+        rawFlat("claude-sonnet-4-6", 1_000_000, 3, 0.30, 3.75, 15),
+        rawFlat("claude-sonnet-5-5", 1_000_000, 2, 0.20, 2.50, 10),
+        rawFlat("claude-sonnet-5", 1_000_000, 2, 0.20, 2.50, 10),
+        rawTiered("claude-haiku-5-5", 1_000_000, 0.10, 0.01, 0.125, 0.50, 0.50, 0.05, 0.625, 2.50, 100_000),
+        rawFlat("claude-haiku-4-5", 200_000, 1, 0.10, 1.25, 5),
+        rawFlat("claude-sonnet-4-5", 200_000, 3, 0.30, 3.75, 15),
+        rawFlat("claude-opus-4-5", 200_000, 5, 0.50, 6.25, 25),
+        rawFlat("gemini-4-neon", 1_048_576, 3.00, 0.15, 3.00, 15.00),
+        rawFlat("gemini-4-hydrogen", 1_048_576, 1.50, 0.075, 1.50, 7.50),
+        rawFlat("gemini-4-carbon", 1_048_576, 2.00, 0.10, 2.00, 10.00),
+        rawFlat("gemini-4-argon", 1_048_576, 2.00, 0.10, 2.00, 10.00),
+        rawModel("gemini-3.8-flash", 1_048_576),
+        rawModel("gemini-3.1-pro-preview", 1_048_576),
+        rawTiered("gemini-2.5-pro", 1_048_576, 1.25, 0.125, 1.25, 10, 2.50, 0.25, 2.50, 15, 200_000),
+        rawFlat("gemini-2.5-flash", 1_048_576, 0.30, 0.03, 0.30, 2.50),
+        rawFlat("gemini-2.5-flash-lite", 0, 0.10, 0.01, 0.10, 0.40),
+        rawFlat("deepseek-v4-pro", 1_048_576, 0.66, 0.022, 0.66, 1.98),
+        rawFlat("deepseek-v4.1-flash", 1_048_576, 0.15, 0.003, 0.15, 0.60),
+        rawFlat("deepseek-v4-flash", 1_048_576, 0.15, 0.003, 0.15, 0.60),
+        rawFlat("deepseek-chat", 128_000, 0.28, 0.028, 0.28, 0.42),
+        rawFlat("deepseek-reasoner", 128_000, 0.28, 0.028, 0.28, 0.42),
+        rawFlat("kimi-k3.1-pro", 1_048_576, 2.00, 0.20, 2.00, 10.00),
+        rawFlat("kimi-k3", 1_048_576, 2.00, 0.20, 3.00, 10.00),
+        rawFlat("kimi-k2.7-code", 262_144, 0.60, 0.10, 0.60, 3.50),
+        rawFlat("kimi-k2.6", 262_144, 0.60, 0.10, 0.60, 3.00),
+        rawModel("qwen4-max", 1_000_000),
+        rawModel("qwen4-35b-a3b", 262_144),
+        rawFlat("qwen3.8-max", 1_000_000, 2.00, 0.25, 2.50, 6.00),
+        rawFlat("qwen3.8-flash", 1_000_000, 0.15, 0.016, 0.20, 0.47),
+        rawModel("qwen-3.8-27b", 262_144),
+        rawFlat("glm-5.3", 1_048_576, 1.40, 0.26, 1.40, 4.40),
+        rawModel("glm-5.3-flash", 1_048_576),
+        rawFlat("glm-5", 200_000, 1.00, 0.20, 1.00, 3.20),
+        rawFlat("glm-4.7", 200_000, 0.60, 0.11, 0.60, 2.20),
+        rawTiered("minimax-m3", 1_000_000, 0.30, 0.06, 0.30, 1.20, 0.60, 0.12, 0.60, 2.40, 512_000),
+        rawFlat("minimax-m3.1-flash", 1_048_576, 0.15, 0.015, 0.15, 0.60),
+        rawFlat("mistral-large-4", 1_048_576, 0.70, 0.07, 0.70, 2.10),
+        rawModel("mistral-large-4-0", 1_048_576),
+        rawModel("devstral-2512", 262_144),
+        rawFlat("gpt-oss-120b", 131_072, 0.15, 0.075, 0.15, 0.60),
+        rawTiered("grok-4.7", 500_000, 2.00, 0.50, 2.00, 6.00, 4.00, 1.00, 4.00, 12.00, 200_000),
+        rawModel("grok-4.6", 500_000),
+        rawModel("grok-4.5", 500_000),
+        rawFlat("grok-4", 256_000, 3.00, 0.75, 3.00, 15.00),
+    };
 };
+
+const PackedRegistry = blk: {
+    @setEvalBranchQuota(50_000);
+    var names_len: usize = 0;
+    for (RAW_BUILTIN_MODELS) |m| names_len += m.model.len;
+
+    var names_buf: [names_len]u8 = undefined;
+    var std_tmp: [RAW_BUILTIN_MODELS.len]PackedRateTier = undefined;
+    var std_len: usize = 0;
+    var long_tmp: [RAW_BUILTIN_MODELS.len]PackedLongTier = undefined;
+    var long_len: usize = 0;
+    var rows: [RAW_BUILTIN_MODELS.len]PackedModelSpec = undefined;
+
+    var off: usize = 0;
+    for (RAW_BUILTIN_MODELS, 0..) |m, idx| {
+        @memcpy(names_buf[off .. off + m.model.len], m.model);
+        var std_idx: u8 = NONE_IDX;
+        if (m.std_tier) |st| {
+            var found: ?u8 = null;
+            for (std_tmp[0..std_len], 0..) |existing, j| {
+                if (existing.eql(st)) {
+                    found = @intCast(j);
+                    break;
+                }
+            }
+            if (found) |f| {
+                std_idx = f;
+            } else {
+                std.debug.assert(std_len < NONE_IDX);
+                std_idx = @intCast(std_len);
+                std_tmp[std_len] = st;
+                std_len += 1;
+            }
+        }
+        var long_idx: u8 = NONE_IDX;
+        if (m.long_tier) |lt| {
+            var found: ?u8 = null;
+            for (long_tmp[0..long_len], 0..) |existing, j| {
+                if (existing.eql(lt)) {
+                    found = @intCast(j);
+                    break;
+                }
+            }
+            if (found) |f| {
+                long_idx = f;
+            } else {
+                std.debug.assert(long_len < NONE_IDX);
+                long_idx = @intCast(long_len);
+                long_tmp[long_len] = lt;
+                long_len += 1;
+            }
+        }
+        rows[idx] = .{
+            .context_window = m.context_window,
+            .name_off = @intCast(off),
+            .name_len = @intCast(m.model.len),
+            .std_idx = std_idx,
+            .long_idx = long_idx,
+        };
+        off += m.model.len;
+    }
+
+    var final_std: [std_len]PackedRateTier = undefined;
+    for (0..std_len) |i| final_std[i] = std_tmp[i];
+    var final_long: [long_len]PackedLongTier = undefined;
+    for (0..long_len) |i| final_long[i] = long_tmp[i];
+
+    break :blk .{
+        .names = names_buf,
+        .rows = rows,
+        .std_tiers = final_std,
+        .long_tiers = final_long,
+    };
+};
+
+const BUILTIN_MODEL_NAMES = PackedRegistry.names;
+const BUILTIN_STD_TIERS = PackedRegistry.std_tiers;
+const BUILTIN_LONG_TIERS = PackedRegistry.long_tiers;
+
+/// Compact packed built-in model metadata table (context windows + deduplicated lossless microdollar tiers).
+pub const BUILTIN_MODELS = PackedRegistry.rows;
 
 /// Host-specific context window and pricing overrides for open-weight models served on
 /// heterogeneous silicon/stacks where the same model slug carries different limits or billing rules.
@@ -180,12 +384,13 @@ pub fn baseModel(model: []const u8) []const u8 {
 
     var best: ?[]const u8 = null;
     for (BUILTIN_MODELS) |entry| {
-        if (slug.len > entry.model.len + 1 and
-            slug[slug.len - entry.model.len - 1] == '-' and
-            std.ascii.eqlIgnoreCase(slug[slug.len - entry.model.len ..], entry.model))
+        const ename = entry.name();
+        if (slug.len > ename.len + 1 and
+            slug[slug.len - ename.len - 1] == '-' and
+            std.ascii.eqlIgnoreCase(slug[slug.len - ename.len ..], ename))
         {
-            if (best == null or entry.model.len > best.?.len) {
-                best = entry.model;
+            if (best == null or ename.len > best.?.len) {
+                best = ename;
             }
         }
     }
@@ -194,7 +399,7 @@ pub fn baseModel(model: []const u8) []const u8 {
 
 fn lookupModelExact(name: []const u8) ?ModelSpec {
     for (BUILTIN_MODELS) |entry| {
-        if (std.ascii.eqlIgnoreCase(entry.model, name)) return entry;
+        if (std.ascii.eqlIgnoreCase(entry.name(), name)) return entry.expand();
     }
     if (json_util.startsWithIgnoreCase(name, "claude-") and
         name.len <= 128 and
@@ -206,7 +411,7 @@ fn lookupModelExact(name: []const u8) ?ModelSpec {
         }
         const normalized = buf[0..name.len];
         for (BUILTIN_MODELS) |entry| {
-            if (std.ascii.eqlIgnoreCase(entry.model, normalized)) return entry;
+            if (std.ascii.eqlIgnoreCase(entry.name(), normalized)) return entry.expand();
         }
     }
     return null;
@@ -221,17 +426,20 @@ fn hostMatchesSuffix(host: []const u8, suffix: []const u8) bool {
 /// Resolves unified model metadata (`context_window` and `pricing`) combining `BUILTIN_MODELS`
 /// with any `(host, model)` override from `HOST_MODELS`.
 pub fn lookupModelForHost(api_base: []const u8, model: []const u8) ModelSpec {
-    const bm = baseModel(model);
-    var spec: ModelSpec = lookupModelExact(model) orelse
-        lookupModelExact(bm) orelse
-        .{ .model = bm };
+    var spec: ModelSpec = if (lookupModelExact(model)) |exact| exact else blk: {
+        const bm = baseModel(model);
+        if (!std.mem.eql(u8, bm, model)) {
+            if (lookupModelExact(bm)) |exact_bm| break :blk exact_bm;
+        }
+        break :blk .{ .model = bm };
+    };
 
     if (api_base.len > 0) {
         const host = errors.urlHost(api_base);
         if (host.len > 0) {
             for (HOST_MODELS) |entry| {
                 if (hostMatchesSuffix(host, entry.host_suffix) and
-                    (std.ascii.eqlIgnoreCase(entry.model, model) or std.ascii.eqlIgnoreCase(entry.model, bm)))
+                    (std.ascii.eqlIgnoreCase(entry.model, model) or std.ascii.eqlIgnoreCase(entry.model, spec.model)))
                 {
                     if (entry.context_window) |cw| spec.context_window = cw;
                     if (entry.pricing) |p| spec.pricing = p;
@@ -281,10 +489,9 @@ pub fn effectiveCompactionThreshold(
     );
 }
 
-/// Unified 3-rule compaction trigger derivation taking an optional configured `pricing_override`.
-pub fn effectiveCompactionThresholdWithPricing(
-    api_base: []const u8,
-    model: []const u8,
+/// Unified 3-rule compaction trigger derivation using an already-resolved `ModelSpec` (zero table scans).
+pub fn effectiveCompactionThresholdForSpec(
+    spec: ModelSpec,
     explicit_window: ?u64,
     explicit_threshold: ?u64,
     reserve_tokens: u64,
@@ -294,8 +501,8 @@ pub fn effectiveCompactionThresholdWithPricing(
         return @max(@as(u64, 1), et);
     }
 
-    const window = explicit_window orelse lookupContextWindowForHost(api_base, model);
-    const pricing = pricing_override orelse lookupPricingForHost(api_base, model);
+    const window = explicit_window orelse spec.context_window;
+    const pricing = pricing_override orelse spec.pricing;
 
     var ceiling: u64 = window orelse DEFAULT_SOFT_CAP_TOKENS;
 
@@ -308,8 +515,7 @@ pub fn effectiveCompactionThresholdWithPricing(
 
     // Rule 2: Mega-context soft cap when flat-priced
     if (pricing == null or pricing.?.long == null) {
-        const bm = baseModel(model);
-        if (json_util.startsWithIgnoreCase(bm, "claude-") or json_util.startsWithIgnoreCase(bm, "gemini-4")) {
+        if (json_util.startsWithIgnoreCase(spec.model, "claude-") or json_util.startsWithIgnoreCase(spec.model, "gemini-4")) {
             ceiling = @min(ceiling, MEGA_CONTEXT_SOFT_CAP_TOKENS);
         } else {
             ceiling = @min(ceiling, DEFAULT_SOFT_CAP_TOKENS);
@@ -319,6 +525,28 @@ pub fn effectiveCompactionThresholdWithPricing(
     // Rule 3: Headroom
     const headroom = @max(@min(reserve_tokens, ceiling / 4), ceiling / 10);
     return @max(@as(u64, 1), ceiling -| headroom);
+}
+
+/// Unified 3-rule compaction trigger derivation taking an optional configured `pricing_override`.
+pub fn effectiveCompactionThresholdWithPricing(
+    api_base: []const u8,
+    model: []const u8,
+    explicit_window: ?u64,
+    explicit_threshold: ?u64,
+    reserve_tokens: u64,
+    pricing_override: ?ModelPricing,
+) u64 {
+    if (explicit_threshold) |et| {
+        return @max(@as(u64, 1), et);
+    }
+    const spec = lookupModelForHost(api_base, model);
+    return effectiveCompactionThresholdForSpec(
+        spec,
+        explicit_window,
+        explicit_threshold,
+        reserve_tokens,
+        pricing_override,
+    );
 }
 
 /// Bounds retained recent-context token budget to at most one-third of the compaction trigger.
@@ -425,6 +653,22 @@ pub const Meta = struct {
         pricing_override: ?ModelPricing,
         latency_s: f64,
     ) ?f64 {
+        const default_pricing: ?ModelPricing = if (pricing_override == null and
+            (usage.reported_cost_usd == null or !std.math.isFinite(usage.reported_cost_usd.?) or usage.reported_cost_usd.? < 0.0))
+            lookupPricingForHost(api_base, model)
+        else
+            null;
+        return self.accountWithDefaultPricing(usage, default_pricing, pricing_override, latency_s);
+    }
+
+    /// Cost accounting using an already-resolved `default_pricing` (zero `BUILTIN_MODELS` table scans).
+    pub fn accountWithDefaultPricing(
+        self: *Meta,
+        usage: Usage,
+        default_pricing: ?ModelPricing,
+        pricing_override: ?ModelPricing,
+        latency_s: f64,
+    ) ?f64 {
         var cost: f64 = 0.0;
         var has_cost = false;
         if (pricing_override) |p| {
@@ -443,7 +687,7 @@ pub const Meta = struct {
             if (std.math.isFinite(rc) and rc >= 0.0) {
                 cost = rc;
                 has_cost = true;
-            } else if (lookupPricingForHost(api_base, model)) |p| {
+            } else if (default_pricing) |p| {
                 const c = computeTieredCost(usage, p);
                 if (std.math.isFinite(c) and c >= 0.0) {
                     cost = c;
@@ -454,7 +698,7 @@ pub const Meta = struct {
             } else {
                 self.cost_known = false;
             }
-        } else if (lookupPricingForHost(api_base, model)) |p| {
+        } else if (default_pricing) |p| {
             const c = computeTieredCost(usage, p);
             if (std.math.isFinite(c) and c >= 0.0) {
                 cost = c;
@@ -919,4 +1163,35 @@ test "meter rejects negative/NaN/Inf costs & pricing, saturates u64 tokens, and 
     const thr = effectiveCompactionThresholdWithPricing("", "custom-1m-model", 1_000_000, null, 16_384, custom_tiered);
     // ceiling = min(1_000_000, 100_000) = 100_000; headroom = max(min(16_384, 25_000), 10_000) = 16_384 -> 83_616
     try std.testing.expectEqual(@as(u64, 83_616), thr);
+}
+
+test "packed BUILTIN_MODELS stays compact and lossless across all 69 models and 15 tiered specs" {
+    try std.testing.expectEqual(@as(usize, 69), BUILTIN_MODELS.len);
+    try std.testing.expect(@sizeOf(PackedModelSpec) <= 12);
+
+    var tiered_count: usize = 0;
+    for (BUILTIN_MODELS) |row| {
+        if (row.long_idx != NONE_IDX) tiered_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 15), tiered_count);
+
+    // Extreme precision edges: smallest rate (0.003 $/1M), largest rate (75 $/1M), and 3-decimal rates
+    const ds_flash = lookupPricing("deepseek-v4-flash").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.15 / 1e6), ds_flash.standard.input, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.003 / 1e6), ds_flash.standard.cached_input, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.60 / 1e6), ds_flash.standard.output, 1e-18);
+
+    const astra = lookupPricing("gpt-6-astra").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 12.50 / 1e6), astra.standard.cache_write, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 75.0 / 1e6), astra.long.?.output, 1e-18);
+    try std.testing.expectEqual(@as(u64, LONG_CONTEXT_ABOVE), astra.long_above);
+
+    const qwen_flash = lookupPricing("qwen3.8-flash").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.016 / 1e6), qwen_flash.standard.cached_input, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.47 / 1e6), qwen_flash.standard.output, 1e-18);
+
+    const haiku = lookupPricing("claude-haiku-5-5").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.125 / 1e6), haiku.standard.cache_write, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.625 / 1e6), haiku.long.?.cache_write, 1e-18);
+    try std.testing.expectEqual(@as(u64, 100_000), haiku.long_above);
 }

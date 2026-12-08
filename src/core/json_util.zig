@@ -448,6 +448,19 @@ pub fn writeObjectWithRawArray(
     raw_key: []const u8,
     raw_items: []const []const u8,
 ) std.Io.Writer.Error!void {
+    return writeObjectWithRawArrayAndField(writer, obj, raw_key, raw_items, null, null);
+}
+
+/// Writes a minified JSON object preserving exact key order, substituting `raw_array_key`
+/// with `[raw_items...]` and optionally substituting `raw_field_key` with `raw_field_json`.
+pub fn writeObjectWithRawArrayAndField(
+    writer: *std.Io.Writer,
+    obj: ObjectMap,
+    raw_array_key: ?[]const u8,
+    raw_items: []const []const u8,
+    raw_field_key: ?[]const u8,
+    raw_field_json: ?[]const u8,
+) std.Io.Writer.Error!void {
     try writer.writeByte('{');
     var it = obj.iterator();
     var idx: usize = 0;
@@ -455,13 +468,15 @@ pub fn writeObjectWithRawArray(
         if (idx > 0) try writer.writeByte(',');
         try writeJsonString(writer, entry.key_ptr.*);
         try writer.writeByte(':');
-        if (std.mem.eql(u8, entry.key_ptr.*, raw_key)) {
+        if (raw_array_key != null and std.mem.eql(u8, entry.key_ptr.*, raw_array_key.?)) {
             try writer.writeByte('[');
             for (raw_items, 0..) |item_json, i| {
                 if (i > 0) try writer.writeByte(',');
                 try writer.writeAll(item_json);
             }
             try writer.writeByte(']');
+        } else if (raw_field_key != null and raw_field_json != null and std.mem.eql(u8, entry.key_ptr.*, raw_field_key.?)) {
+            try writer.writeAll(raw_field_json.?);
         } else {
             try writeJsonValue(writer, entry.value_ptr.*, false, 0, 1);
         }
@@ -476,14 +491,40 @@ pub fn stringifyObjectWithRawArray(
     raw_key: []const u8,
     raw_items: []const []const u8,
 ) Allocator.Error![]u8 {
+    return stringifyObjectWithRawArrayAndField(allocator, obj, raw_key, raw_items, null, null);
+}
+
+/// Allocates and serializes `obj` as minified JSON with `raw_array_key` replaced by `[raw_items...]`
+/// and optional `raw_field_key` replaced by pre-serialized `raw_field_json`.
+pub fn stringifyObjectWithRawArrayAndField(
+    allocator: Allocator,
+    obj: ObjectMap,
+    raw_array_key: ?[]const u8,
+    raw_items: []const []const u8,
+    raw_field_key: ?[]const u8,
+    raw_field_json: ?[]const u8,
+) Allocator.Error![]u8 {
     var est: usize = 512;
-    for (raw_items) |s| est += s.len + 1;
+    if (raw_array_key != null) {
+        for (raw_items) |s| est += s.len + 1;
+    }
+    if (raw_field_json) |rf| est += rf.len;
     var out = try std.Io.Writer.Allocating.initCapacity(allocator, est);
     errdefer out.deinit();
-    writeObjectWithRawArray(&out.writer, obj, raw_key, raw_items) catch |err| switch (err) {
+    writeObjectWithRawArrayAndField(&out.writer, obj, raw_array_key, raw_items, raw_field_key, raw_field_json) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
+}
+
+/// Allocates and serializes `obj` as minified JSON with `raw_field_key` replaced by `raw_field_json`.
+pub fn stringifyObjectWithRawField(
+    allocator: Allocator,
+    obj: ObjectMap,
+    raw_field_key: []const u8,
+    raw_field_json: []const u8,
+) Allocator.Error![]u8 {
+    return stringifyObjectWithRawArrayAndField(allocator, obj, null, &.{}, raw_field_key, raw_field_json);
 }
 
 /// Stack buffer size for zero-alloc `std.json.Scanner` BitStack (`init_capacity` is `cache_line`,

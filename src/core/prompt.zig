@@ -6,25 +6,25 @@ const output_mod = @import("output.zig");
 pub const utf8FloorBoundary = output_mod.utf8FloorBoundary;
 pub const utf8CeilBoundary = output_mod.utf8CeilBoundary;
 
-/// Durable system prompt (references editable `{transcript_path}`).
-pub const PROMPT_MD =
+const PROMPT_PREFIX =
     "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n" ++
     "\n" ++
     "Tool: bash.\n" ++
-    "\n" ++
-    "Your editable context is stored in {transcript_path}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Unchanged prefixes are cached across turns; editing an earlier item invalidates the cache from that point forward. To view an image, run `hz attach <path>` via bash; you will see it on the next turn.\n" ++
-    "\n" ++
-    "After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.\n";
+    "\n";
 
-/// Ephemeral system prompt (omits `{transcript_path}` editing instructions when no transcript file is persisted).
-pub const PROMPT_MD_EPHEMERAL =
-    "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n" ++
-    "\n" ++
-    "Tool: bash.\n" ++
-    "\n" ++
+const PROMPT_DURABLE_CONTEXT_NOTE =
+    "Your editable context is stored in {transcript_path}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Unchanged prefixes are cached across turns; editing an earlier item invalidates the cache from that point forward. ";
+
+const PROMPT_SUFFIX =
     "To view an image, run `hz attach <path>` via bash; you will see it on the next turn.\n" ++
     "\n" ++
     "After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.\n";
+
+/// Durable system prompt (references editable `{transcript_path}`).
+pub const PROMPT_MD = PROMPT_PREFIX ++ PROMPT_DURABLE_CONTEXT_NOTE ++ PROMPT_SUFFIX;
+
+/// Ephemeral system prompt (omits `{transcript_path}` editing instructions when no transcript file is persisted).
+pub const PROMPT_MD_EPHEMERAL = PROMPT_PREFIX ++ PROMPT_SUFFIX;
 
 pub const INTERACTIVE_NOTE =
     "\nThis is an interactive session with a person. A reply without a tool call ends your turn and is " ++
@@ -110,13 +110,24 @@ pub const RenderPromptOpts = struct {
 };
 
 pub fn renderPromptOpts(allocator: Allocator, opts: RenderPromptOpts) ![]u8 {
-    const tpl = if (opts.ephemeral and std.mem.eql(u8, opts.template, PROMPT_MD))
-        PROMPT_MD_EPHEMERAL
-    else
-        opts.template;
+    if (opts.ephemeral and std.mem.eql(u8, opts.template, PROMPT_MD)) {
+        // Slice `PROMPT_MD` directly so the duplicate `PROMPT_MD_EPHEMERAL` string is not linked into `.rodata`.
+        const suffix_start = PROMPT_PREFIX.len + PROMPT_DURABLE_CONTEXT_NOTE.len;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, PROMPT_MD[0..PROMPT_PREFIX.len]);
+        try out.appendSlice(allocator, PROMPT_MD[suffix_start..]);
+        if (opts.interactive) {
+            try out.appendSlice(allocator, INTERACTIVE_NOTE);
+        }
+        if (opts.progress_updates) {
+            try out.appendSlice(allocator, PROGRESS_PROMPT);
+        }
+        return out.toOwnedSlice(allocator);
+    }
     return renderPrompt(
         allocator,
-        tpl,
+        opts.template,
         opts.transcript_path,
         opts.interactive,
         opts.progress_updates,
@@ -543,6 +554,7 @@ test "prompt rendering, bash schema, frontmatter, truncateMiddle, and filterEnv"
 
     const eph = try renderPromptOpts(gpa, .{ .ephemeral = true, .transcript_path = "/tmp/unused.json" });
     defer gpa.free(eph);
+    try std.testing.expectEqualStrings(PROMPT_MD_EPHEMERAL, eph);
     try std.testing.expect(std.mem.indexOf(u8, eph, "transcript") == null);
     try std.testing.expect(std.mem.indexOf(u8, eph, "hz attach <path>") != null);
 

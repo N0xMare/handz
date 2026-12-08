@@ -545,11 +545,18 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     var include_arr = json_util.Array.init(aa);
     try include_arr.append(.{ .string = try aa.dupe(u8, "reasoning.encrypted_content") });
 
+    const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
+    const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
+
     var body_obj: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &body_obj, "model", dep);
     try json_util.putString(aa, &body_obj, "instructions", ctx.system_prompt);
     try json_util.putValue(aa, &body_obj, "input", input_val);
-    try json_util.putValue(aa, &body_obj, "tools", try json_util.clone(aa, ctx.tools_spec));
+    if (use_cached_tools) {
+        try json_util.putString(aa, &body_obj, "tools", "<tools>");
+    } else {
+        try json_util.putValue(aa, &body_obj, "tools", try json_util.clone(aa, ctx.tools_spec));
+    }
     try json_util.putBool(aa, &body_obj, "parallel_tool_calls", ctx.parallel_tool_calls);
     try json_util.putValue(aa, &body_obj, "reasoning", .{ .object = reasoning_obj });
     try json_util.putBool(aa, &body_obj, "store", false);
@@ -583,12 +590,24 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     const body_val: Value = .{ .object = body_obj };
     const effective_stream = json_util.getBool(body_val, "stream") orelse want_stream;
-    const tools_json: ?[]const u8 = if (body_obj.get("tools")) |tv| try json_util.stringify(aa, tv) else null;
+    const tools_json: ?[]const u8 = if (use_cached_tools)
+        try aa.dupe(u8, ctx.cached_tools_json.?)
+    else if (body_obj.get("tools")) |tv|
+        try json_util.stringify(aa, tv)
+    else
+        null;
     const wire_sys_prompt = json_util.getString(body_val, "instructions") orelse try aa.dupe(u8, ctx.system_prompt);
     const trace_body: Value = if (use_fast) .null else body_val;
     const trace_frame: Value = if (use_fast) body_val else .null;
     const body_json = if (use_fast)
-        try json_util.stringifyObjectWithRawArray(aa, body_obj, "input", wire_slices)
+        try json_util.stringifyObjectWithRawArrayAndField(
+            aa,
+            body_obj,
+            "input",
+            wire_slices,
+            if (tools_json != null) "tools" else null,
+            tools_json,
+        )
     else
         try json_util.stringify(aa, trace_body);
 
@@ -1358,7 +1377,20 @@ pub const WsChain = struct {
                 try obj.put(ta, k, entry.value_ptr.*);
             }
             try obj.put(ta, "type", .{ .string = "response.create" });
-            return json_util.stringifyObjectWithRawArray(allocator, obj, built_req.trace_key, built_req.wire_items_json);
+            const raw_tools_key: ?[]const u8 = if (built_req.tools_json != null and
+                obj.get("tools") != null and
+                obj.get("tools").? == .string)
+                "tools"
+            else
+                null;
+            return json_util.stringifyObjectWithRawArrayAndField(
+                allocator,
+                obj,
+                built_req.trace_key,
+                built_req.wire_items_json,
+                raw_tools_key,
+                built_req.tools_json,
+            );
         }
 
         const src_val: Value = if (built_req.trace_body == .object)

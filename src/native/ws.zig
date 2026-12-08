@@ -528,6 +528,22 @@ pub const WsClient = struct {
         idle_timeout_ms: u32,
         on_wakeup: ?WakeupCallback,
     ) ![]u8 {
+        var message: std.ArrayList(u8) = .empty;
+        errdefer message.deinit(allocator);
+        _ = try self.recvTextWakeableInto(allocator, &message, wakeup_fd, idle_timeout_ms, on_wakeup);
+        return message.toOwnedSlice(allocator);
+    }
+
+    /// Zero-per-frame-allocation variant of `recvTextWakeable` that reuses caller-owned `out_buf`
+    /// across frames and returns a borrowed slice (`out_buf.items`) valid until the next call.
+    pub fn recvTextWakeableInto(
+        self: *WsClient,
+        allocator: Allocator,
+        out_buf: *std.ArrayList(u8),
+        wakeup_fd: ?std.posix.fd_t,
+        idle_timeout_ms: u32,
+        on_wakeup: ?WakeupCallback,
+    ) ![]const u8 {
         const state = self.state;
         if (!state.acquireFd()) return error.Closed;
         defer state.releaseFd();
@@ -537,12 +553,12 @@ pub const WsClient = struct {
         else
             null;
         if (idle_timeout_ms > 0) {
-            state.deadline_io.reset(idle_timeout_ms);
+            state.deadline_io.setDeadlineNs(deadline_ns);
         }
-        defer if (idle_timeout_ms > 0) state.deadline_io.reset(0);
+        defer if (idle_timeout_ms > 0) state.deadline_io.setDeadlineNs(null);
 
-        var message: std.ArrayList(u8) = .empty;
-        errdefer message.deinit(allocator);
+        out_buf.clearRetainingCapacity();
+        errdefer out_buf.clearRetainingCapacity();
 
         var in_fragment = false;
         var msg_opcode: u4 = 0;
@@ -589,7 +605,6 @@ pub const WsClient = struct {
 
                 frame_count += 1;
                 if (frame_count > max_frames_per_message) return error.ProtocolError;
-                refreshDeadline(state, idle_timeout_ms, &deadline_ns);
 
                 switch (op) {
                     0x9 => {
@@ -630,17 +645,16 @@ pub const WsClient = struct {
             if (frame_count > max_frames_per_message) return error.ProtocolError;
 
             if (msg_opcode == 0x1) {
-                if (frame_len > max_message_bytes -| message.items.len) return error.FrameTooLarge;
-                const start = message.items.len;
-                try message.resize(allocator, start + frame_len);
-                const dest = message.items[start..];
+                if (frame_len > max_message_bytes -| out_buf.items.len) return error.FrameTooLarge;
+                const start = out_buf.items.len;
+                try out_buf.resize(allocator, start + frame_len);
+                const dest = out_buf.items[start..];
                 if (frame_len > 0) {
                     try self.readExactWakeable(dest, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
                     if (masked) unmaskInPlace(dest, mask_key);
                 }
-                refreshDeadline(state, idle_timeout_ms, &deadline_ns);
                 if (fin) {
-                    return message.toOwnedSlice(allocator);
+                    return out_buf.items;
                 }
             } else {
                 // Binary frame: discard payload and keep waiting for next text frame.
@@ -651,7 +665,6 @@ pub const WsClient = struct {
                     try self.readExactWakeable(discard_buf[0..n], wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
                     rem -= n;
                 }
-                refreshDeadline(state, idle_timeout_ms, &deadline_ns);
             }
         }
     }
@@ -659,8 +672,9 @@ pub const WsClient = struct {
     fn refreshDeadline(state: *State, idle_timeout_ms: u32, deadline_ns: *?i96) void {
         if (idle_timeout_ms == 0) return;
         const now_ns = Io.Clock.awake.now(state.io).nanoseconds;
-        deadline_ns.* = now_ns + @as(i96, idle_timeout_ms) * std.time.ns_per_ms;
-        state.deadline_io.reset(idle_timeout_ms);
+        const new_dl = now_ns + @as(i96, idle_timeout_ms) * std.time.ns_per_ms;
+        deadline_ns.* = new_dl;
+        state.deadline_io.setDeadlineNs(new_dl);
     }
 
     const PollWakeResult = enum { socket_ready, wakeup_ready, timed_out };
@@ -742,7 +756,6 @@ pub const WsClient = struct {
                 @memcpy(buf[off .. off + n], avail[0..n]);
                 r.toss(n);
                 off += n;
-                if (idle_timeout_ms > 0) refreshDeadline(state, idle_timeout_ms, deadline_ns);
                 continue;
             }
 
@@ -767,6 +780,7 @@ pub const WsClient = struct {
             // Perform a single underlying read / TLS record decrypt so post-handshake TLS
             // records (e.g. NewSessionTicket / KeyUpdate) return control cleanly to the poll loop.
             r.fillMore() catch |err| return mapReadError(state, err);
+            if (idle_timeout_ms > 0) refreshDeadline(state, idle_timeout_ms, deadline_ns);
         }
     }
 };
@@ -2452,4 +2466,66 @@ test "WS rejects CRLF headers, rejects non-zero RSV bits, decodes chunked handsh
         srv_stop.store(true, .release);
         try fut.await(io);
     }
+}
+
+test "recvTextWakeableInto reuses a single caller buffer across multiple frames" {
+    if (comptime !build_options.enable_net or !is_posix_sockets) return;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const loopback = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var srv = try loopback.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+
+    const Srv = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        fn run(ctx: @This()) !void {
+            const c = try ctx.srv.accept(ctx.io);
+            defer c.close(ctx.io);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = c.reader(ctx.io, &rbuf);
+            var sw = c.writer(ctx.io, &wbuf);
+            const req = try testServerHandshake(ctx.alloc, &sr.interface, &sw.interface);
+            ctx.alloc.free(req);
+
+            // Frame 1: 64-byte payload, followed by Ping, followed by fragmented Frame 2, then Close.
+            try testServerWriteFrame(&sw.interface, true, 0x1, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            try testServerWriteFrame(&sw.interface, true, 0x9, "hb");
+            var pong = try testServerReadFrame(ctx.alloc, &sr.interface);
+            defer pong.deinit(ctx.alloc);
+            try std.testing.expectEqual(@as(u4, 0xA), pong.opcode);
+            try std.testing.expectEqualStrings("hb", pong.payload);
+
+            try testServerWriteFrame(&sw.interface, false, 0x1, "part1-");
+            try testServerWriteFrame(&sw.interface, true, 0x0, "part2");
+            try testServerWriteFrame(&sw.interface, true, 0x8, "");
+        }
+    };
+    var fut = try io.concurrent(Srv.run, .{Srv{ .srv = &srv, .io = io, .alloc = allocator }});
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/reuse", .{port});
+    var ws = try WsClient.connect(allocator, io, url, .{});
+    defer ws.deinit();
+
+    var frame_buf: std.ArrayList(u8) = .empty;
+    defer frame_buf.deinit(allocator);
+    try frame_buf.ensureTotalCapacity(allocator, 128);
+    const initial_ptr = frame_buf.items.ptr;
+
+    const m1 = try ws.recvTextWakeableInto(allocator, &frame_buf, null, 2000, null);
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", m1);
+    try std.testing.expectEqual(initial_ptr, frame_buf.items.ptr);
+
+    const m2 = try ws.recvTextWakeableInto(allocator, &frame_buf, null, 2000, null);
+    try std.testing.expectEqualStrings("part1-part2", m2);
+    try std.testing.expectEqual(initial_ptr, frame_buf.items.ptr);
+
+    try std.testing.expectError(error.Closed, ws.recvTextWakeableInto(allocator, &frame_buf, null, 2000, null));
+    try std.testing.expectEqual(@as(usize, 0), frame_buf.items.len);
+    try fut.await(io);
 }

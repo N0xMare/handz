@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
@@ -20,10 +21,13 @@ pub const PROTOCOL_VERSION = "2025-06-18";
 pub const SERVER_NAME = "handz";
 pub const SERVER_VERSION = core.version;
 pub const MAX_RECENT_EVENTS: usize = 64;
+pub const MAX_RETAINED_FINISHED_JOBS: usize = 128;
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CONCURRENT_CONNS: usize = 64;
 
+const MAX_STREAM_PREVIEW_BYTES: usize = 512;
 const SOCKET_RECV_TIMEOUT_S: f64 = 30.0;
+const is_posix_mcp_serve = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
 const SERVER_BUSY_BODY = "{\"error\":\"server_busy\"}\n";
 const SERVER_BUSY_HTTP_RESPONSE = std.fmt.comptimePrint(
     "HTTP/1.1 503 Service Unavailable\r\n" ++
@@ -173,6 +177,10 @@ const AsyncJob = struct {
     control: runner.RunControl,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     worker: ?std.Thread = null,
+    worker_finished: std.atomic.Value(bool) = .init(false),
+    /// Protected by `JobManager.mutex`. Counts active borrowers so eviction never frees an in-use job.
+    active_refs: usize = 0,
+    finished_seq: u64 = 0,
 
     state_mutex: Io.Mutex = .init,
     status: []u8,
@@ -185,6 +193,10 @@ const AsyncJob = struct {
     cost_usd: f64 = 0.0,
     summary: []u8,
     recent_events: std.ArrayList(JobEvent) = .empty,
+    /// Fixed preview buffer for the active coalesced streaming delta burst (zero `allocPrint` churn).
+    stream_preview_buf: [MAX_STREAM_PREVIEW_BYTES]u8 = undefined,
+    stream_preview_len: usize = 0,
+    stream_preview_active: bool = false,
 
     fn deinit(self: *AsyncJob) void {
         const alloc = self.allocator;
@@ -198,41 +210,83 @@ const AsyncJob = struct {
         if (self.effort_override) |e| alloc.free(e);
         alloc.free(self.status);
         alloc.free(self.summary);
+        if (self.stream_preview_active and self.recent_events.items.len > 0) {
+            self.recent_events.items[self.recent_events.items.len - 1].detail = &.{};
+            self.stream_preview_active = false;
+            self.stream_preview_len = 0;
+        }
         for (self.recent_events.items) |*ev| ev.deinit(alloc);
         self.recent_events.deinit(alloc);
+    }
+
+    fn flushActivePreviewLocked(self: *AsyncJob) void {
+        if (!self.stream_preview_active) return;
+        self.stream_preview_active = false;
+        if (self.recent_events.items.len == 0) {
+            self.stream_preview_len = 0;
+            return;
+        }
+        const last = &self.recent_events.items[self.recent_events.items.len - 1];
+        last.detail = self.allocator.dupe(u8, self.stream_preview_buf[0..self.stream_preview_len]) catch &.{};
+        self.stream_preview_len = 0;
     }
 
     fn appendEventLocked(self: *AsyncJob, kind: []const u8, turn: u64, detail: []const u8) void {
         const alloc = self.allocator;
         const now = store.nowMs(self.io);
+        const is_stream_delta = std.mem.eql(u8, kind, "stream_text_delta") or
+            std.mem.eql(u8, kind, "stream_reasoning_delta");
 
-        // Coalesce consecutive streaming text/reasoning deltas so milestones stay visible.
-        if (std.mem.eql(u8, kind, "stream_text_delta") or std.mem.eql(u8, kind, "stream_reasoning_delta")) {
-            if (self.recent_events.items.len > 0) {
-                const last = &self.recent_events.items[self.recent_events.items.len - 1];
-                if (std.mem.eql(u8, last.event, kind) and last.turn == turn) {
-                    const max_preview: usize = 512;
-                    if (last.detail.len < max_preview and detail.len > 0) {
-                        const add_len = core.output.utf8FloorBoundary(detail, max_preview - last.detail.len);
-                        if (add_len > 0) {
-                            const merged = std.fmt.allocPrint(alloc, "{s}{s}", .{ last.detail, detail[0..add_len] }) catch return;
-                            alloc.free(last.detail);
-                            last.detail = merged;
-                        }
+        // Coalesce consecutive streaming text/reasoning deltas directly into `stream_preview_buf`
+        // (zero heap allocation per delta burst).
+        if (is_stream_delta and self.stream_preview_active and self.recent_events.items.len > 0) {
+            const last = &self.recent_events.items[self.recent_events.items.len - 1];
+            if (std.mem.eql(u8, last.event, kind) and last.turn == turn) {
+                if (self.stream_preview_len < MAX_STREAM_PREVIEW_BYTES and detail.len > 0) {
+                    const add_len = core.output.utf8FloorBoundary(detail, MAX_STREAM_PREVIEW_BYTES - self.stream_preview_len);
+                    if (add_len > 0) {
+                        @memcpy(
+                            self.stream_preview_buf[self.stream_preview_len .. self.stream_preview_len + add_len],
+                            detail[0..add_len],
+                        );
+                        self.stream_preview_len += add_len;
+                        last.detail = self.stream_preview_buf[0..self.stream_preview_len];
                     }
-                    last.timestamp_ms = now;
-                    return;
                 }
+                last.timestamp_ms = now;
+                return;
             }
         }
+
+        self.flushActivePreviewLocked();
 
         if (self.recent_events.items.len >= MAX_RECENT_EVENTS) {
             var oldest = self.recent_events.orderedRemove(0);
             oldest.deinit(alloc);
         }
 
-        const clipped = detail[0..core.output.utf8FloorBoundary(detail, 256)];
         const ev_name = alloc.dupe(u8, kind) catch return;
+        if (is_stream_delta) {
+            const init_len = core.output.utf8FloorBoundary(detail, MAX_STREAM_PREVIEW_BYTES);
+            if (init_len > 0) {
+                @memcpy(self.stream_preview_buf[0..init_len], detail[0..init_len]);
+            }
+            self.stream_preview_len = init_len;
+            self.recent_events.append(alloc, .{
+                .event = ev_name,
+                .turn = turn,
+                .detail = self.stream_preview_buf[0..init_len],
+                .timestamp_ms = now,
+            }) catch {
+                alloc.free(ev_name);
+                self.stream_preview_len = 0;
+                return;
+            };
+            self.stream_preview_active = true;
+            return;
+        }
+
+        const clipped = detail[0..core.output.utf8FloorBoundary(detail, 256)];
         const ev_detail = alloc.dupe(u8, clipped) catch {
             alloc.free(ev_name);
             return;
@@ -310,6 +364,9 @@ const JobSinkBridge = struct {
 };
 
 fn jobWorkerMain(job: *AsyncJob) void {
+    // Runs LAST (LIFO) after `job.done = true` and `job.state_mutex.unlock`, signaling safe thread reap.
+    defer job.worker_finished.store(true, .release);
+
     if (job.cancel_requested.load(.seq_cst)) {
         job.state_mutex.lockUncancelable(job.io);
         job.setStatusLocked("interrupted");
@@ -383,6 +440,8 @@ pub const JobManager = struct {
     jobs: std.StringHashMap(*AsyncJob),
     sync_controls: std.ArrayList(*runner.RunControl) = .empty,
     cancelling_all: std.atomic.Value(bool) = .init(false),
+    max_retained_finished_jobs: usize = MAX_RETAINED_FINISHED_JOBS,
+    finish_counter: u64 = 0,
 
     pub fn init(
         allocator: Allocator,
@@ -613,6 +672,8 @@ pub const JobManager = struct {
     }
 
     pub fn startJob(self: *JobManager, args: ToolRunArgs) !StartJobResult {
+        self.reapAndEvictFinishedJobs();
+
         var prep = try self.prepareSession(args, true);
         errdefer prep.deinit(self.allocator);
 
@@ -700,14 +761,114 @@ pub const JobManager = struct {
         };
     }
 
-    fn lookupJob(self: *JobManager, job_id: []const u8) !?*AsyncJob {
+    fn acquireJob(self: *JobManager, job_id: []const u8) !?*AsyncJob {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        return self.jobs.get(job_id);
+        const job = self.jobs.get(job_id) orelse return null;
+        job.active_refs += 1;
+        return job;
+    }
+
+    fn releaseJob(self: *JobManager, job: *AsyncJob) void {
+        self.mutex.lockUncancelable(self.io);
+        std.debug.assert(job.active_refs > 0);
+        job.active_refs -= 1;
+        self.mutex.unlock(self.io);
+    }
+
+    /// Joins completed `AsyncJob` worker threads outside `self.mutex` so finished threads never linger.
+    pub fn reapFinishedJobThreads(self: *JobManager) void {
+        const WorkerJoin = struct { job: *AsyncJob, thread: std.Thread };
+        var pass: usize = 0;
+        while (pass < 64) : (pass += 1) {
+            var batch: [16]WorkerJoin = undefined;
+            var batch_len: usize = 0;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                var it = self.jobs.valueIterator();
+                while (it.next()) |job_ptr| {
+                    const job = job_ptr.*;
+                    if (job.worker != null and job.worker_finished.load(.acquire)) {
+                        const th = job.worker.?;
+                        job.worker = null;
+                        job.active_refs += 1;
+                        if (job.finished_seq == 0) {
+                            self.finish_counter += 1;
+                            job.finished_seq = self.finish_counter;
+                        }
+                        batch[batch_len] = .{ .job = job, .thread = th };
+                        batch_len += 1;
+                        if (batch_len == batch.len) break;
+                    }
+                }
+            }
+            if (batch_len == 0) break;
+            for (batch[0..batch_len]) |item| {
+                item.thread.join();
+                self.releaseJob(item.job);
+            }
+            if (batch_len < batch.len) break;
+        }
+    }
+
+    /// Reaps finished job worker threads and evicts oldest unreferenced finished jobs beyond
+    /// `max_retained_finished_jobs` (default 128) so long-running `hz mcp-serve` stays bounded.
+    pub fn reapAndEvictFinishedJobs(self: *JobManager) void {
+        self.reapFinishedJobThreads();
+
+        var pass: usize = 0;
+        while (pass < 64) : (pass += 1) {
+            var victims: [16]*AsyncJob = undefined;
+            var victims_len: usize = 0;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+
+                while (victims_len < victims.len) {
+                    var finished_count: usize = 0;
+                    var oldest_key: ?[]const u8 = null;
+                    var oldest_seq: u64 = std.math.maxInt(u64);
+
+                    var it = self.jobs.iterator();
+                    while (it.next()) |entry| {
+                        const job = entry.value_ptr.*;
+                        if (job.worker != null or !job.worker_finished.load(.acquire)) continue;
+                        if (job.finished_seq == 0) {
+                            self.finish_counter += 1;
+                            job.finished_seq = self.finish_counter;
+                        }
+                        if (job.active_refs > 0) continue;
+                        finished_count += 1;
+                        if (oldest_key == null or job.finished_seq < oldest_seq) {
+                            oldest_key = entry.key_ptr.*;
+                            oldest_seq = job.finished_seq;
+                        }
+                    }
+
+                    if (finished_count <= self.max_retained_finished_jobs) break;
+                    const vkey = oldest_key orelse break;
+                    if (self.jobs.fetchRemove(vkey)) |kv| {
+                        self.allocator.free(kv.key);
+                        victims[victims_len] = kv.value;
+                        victims_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (victims_len == 0) break;
+            for (victims[0..victims_len]) |job| {
+                job.deinit();
+                self.allocator.destroy(job);
+            }
+            if (victims_len < victims.len) break;
+        }
     }
 
     pub fn steerJob(self: *JobManager, job_id: []const u8, text: []const u8) !void {
-        const job = (try self.lookupJob(job_id)) orelse return error.UnknownJob;
+        const job = (try self.acquireJob(job_id)) orelse return error.UnknownJob;
+        defer self.releaseJob(job);
 
         try job.state_mutex.lock(self.io);
         const is_done = job.done;
@@ -722,7 +883,9 @@ pub const JobManager = struct {
     }
 
     pub fn getStatus(self: *JobManager, allocator: Allocator, job_id: []const u8) !?JobStatusSnapshot {
-        const job = (try self.lookupJob(job_id)) orelse return null;
+        const job = (try self.acquireJob(job_id)) orelse return null;
+        defer self.reapFinishedJobThreads();
+        defer self.releaseJob(job);
 
         try job.state_mutex.lock(self.io);
         defer job.state_mutex.unlock(self.io);
@@ -772,7 +935,9 @@ pub const JobManager = struct {
     }
 
     pub fn cancelJob(self: *JobManager, allocator: Allocator, job_id: []const u8) !?CancelJobResult {
-        const job = (try self.lookupJob(job_id)) orelse return null;
+        const job = (try self.acquireJob(job_id)) orelse return null;
+        defer self.reapFinishedJobThreads();
+        defer self.releaseJob(job);
 
         try job.state_mutex.lock(self.io);
         const already_done = job.done;
@@ -1580,11 +1745,29 @@ pub const HttpMcpServer = struct {
                 i += 1;
             }
         }
+        self.mcp.jobs.reapAndEvictFinishedJobs();
     }
 
     /// Accept loop; returns once `shutdown()` is called.
     pub fn serve(self: *HttpMcpServer) void {
         while (!self.stop.load(.acquire)) {
+            if (comptime is_posix_mcp_serve) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.net_server.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&pfd, 1_000) catch 0;
+                if (self.stop.load(.acquire)) break;
+                if (ready == 0) {
+                    self.reapFinishedWorkers();
+                    continue;
+                }
+                if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                    self.io.sleep(Io.Duration.fromMilliseconds(10), .awake) catch {};
+                    continue;
+                }
+            }
             const conn = self.net_server.accept(self.io) catch |err| {
                 if (self.stop.load(.acquire)) break;
                 if (err == error.ConnectionAborted) continue;
@@ -3227,4 +3410,92 @@ test "mcp_serve: cancelAll cancels in-flight runSync controls registered on JobM
     mgr.cancelAll();
     try std.testing.expect(ctrl.isCancelled());
     try std.testing.expect(mgr.cancelling_all.load(.acquire));
+}
+
+test "mcp_serve: JobManager reaps finished worker threads and caps retained finished jobs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-reap-test-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mgr = try JobManager.init(gpa, io, home, null, .{});
+    defer mgr.deinit();
+    mgr.max_retained_finished_jobs = 2;
+
+    const NoopWorker = struct {
+        fn run(job: *AsyncJob) void {
+            defer job.worker_finished.store(true, .release);
+            job.state_mutex.lockUncancelable(job.io);
+            job.appendEventLocked("stream_text_delta", 1, "hello ");
+            job.appendEventLocked("stream_text_delta", 1, "world");
+            job.done = true;
+            job.state_mutex.unlock(job.io);
+        }
+    };
+
+    const ids = [_][]const u8{ "job-1", "job-2", "job-3", "job-4" };
+    for (ids, 0..) |jid, idx| {
+        const job = try gpa.create(AsyncJob);
+        job.* = .{
+            .allocator = gpa,
+            .io = io,
+            .job_id = try gpa.dupe(u8, jid),
+            .session_id = try gpa.dupe(u8, "sess"),
+            .session_dir = try gpa.dupe(u8, home),
+            .home_dir = try gpa.dupe(u8, home),
+            .environ_map = null,
+            .message = null,
+            .interactive = false,
+            .model_override = null,
+            .effort_override = null,
+            .steerable = false,
+            .control = runner.RunControl.init(gpa, io),
+            .status = try gpa.dupe(u8, "done"),
+            .summary = try gpa.dupe(u8, ""),
+        };
+        const key = try gpa.dupe(u8, jid);
+        try mgr.jobs.put(key, job);
+        if (idx == 0) {
+            job.worker = try std.Thread.spawn(.{}, NoopWorker.run, .{job});
+            while (!job.worker_finished.load(.acquire)) {
+                io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        } else {
+            job.done = true;
+            job.worker_finished.store(true, .release);
+            mgr.finish_counter += 1;
+            job.finished_seq = mgr.finish_counter;
+        }
+    }
+
+    // Reap worker thread on job-1 (also assigns it the newest finished_seq), then pin job-2.
+    mgr.reapFinishedJobThreads();
+    try std.testing.expect(mgr.jobs.get("job-1").?.worker == null);
+
+    const pinned = (try mgr.acquireJob("job-2")).?;
+    var pinned_held = true;
+    defer if (pinned_held) mgr.releaseJob(pinned);
+
+    mgr.reapAndEvictFinishedJobs();
+    // job-2 is pinned; job-3 is oldest unpinned so evicted; job-4 and job-1 survive (plus pinned job-2 = 3).
+    try std.testing.expect(mgr.jobs.get("job-2") != null);
+    try std.testing.expect(mgr.jobs.get("job-3") == null);
+    try std.testing.expect(mgr.jobs.get("job-4") != null);
+    try std.testing.expect(mgr.jobs.get("job-1") != null);
+
+    mgr.releaseJob(pinned);
+    pinned_held = false;
+    mgr.reapAndEvictFinishedJobs();
+    // Now job-2 (oldest unpinned) is evicted, leaving exactly 2 finished jobs (job-4 and job-1).
+    try std.testing.expectEqual(@as(usize, 2), mgr.jobs.count());
+    try std.testing.expect(mgr.jobs.get("job-2") == null);
+    try std.testing.expect(mgr.jobs.get("job-4") != null);
+    try std.testing.expect(mgr.jobs.get("job-1") != null);
 }

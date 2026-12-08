@@ -3144,3 +3144,142 @@ test "harness P0/P1 fixes: compaction vs 400 ladder no-loop, transient OAuth ret
         }
     }
 }
+
+test "harness StreamDeltaCallback zero-alloc borrowed deltas, CachedModelSpec, and cached provider_tools_json calltrace verify" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    const Sink = struct {
+        gpa: Allocator,
+        text_buf: std.ArrayList(u8) = .empty,
+        think_buf: std.ArrayList(u8) = .empty,
+        last_ptr: usize = 0,
+        calls: usize = 0,
+
+        fn onDelta(ctx: *anyopaque, kind: Session.StreamDeltaKind, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.last_ptr = @intFromPtr(text.ptr);
+            switch (kind) {
+                .text => self.text_buf.appendSlice(self.gpa, text) catch {},
+                .thinking => self.think_buf.appendSlice(self.gpa, text) catch {},
+            }
+        }
+
+        fn deinit(self: *@This()) void {
+            self.text_buf.deinit(self.gpa);
+            self.think_buf.deinit(self.gpa);
+        }
+    };
+
+    var sink = Sink{ .gpa = gpa };
+    defer sink.deinit();
+
+    var sess = try Session.init(gpa, .{
+        .provider = .openai_responses,
+        .model = "gpt-6-astra",
+        .stream = true,
+        .ws_mode = .off,
+    }, 1000);
+    defer sess.deinit();
+
+    // 1. Direct emitStreamDelta passes exact borrowed pointer with zero pending_events allocations
+    sess.setStreamDeltaCallback(.{
+        .ctx = @ptrCast(&sink),
+        .on_delta = Sink.onDelta,
+    });
+    const borrowed_txt = "hello borrowed";
+    try sess.emitStreamDelta(borrowed_txt, false);
+    try std.testing.expectEqual(@intFromPtr(borrowed_txt.ptr), sink.last_ptr);
+    try std.testing.expectEqualStrings("hello borrowed", sink.text_buf.items);
+    try std.testing.expectEqual(@as(usize, 0), sess.pending_events.items.len);
+
+    const borrowed_think = "thinking...";
+    try sess.emitStreamDelta(borrowed_think, true);
+    try std.testing.expectEqual(@intFromPtr(borrowed_think.ptr), sink.last_ptr);
+    try std.testing.expectEqualStrings("thinking...", sink.think_buf.items);
+    try std.testing.expectEqual(@as(usize, 0), sess.pending_events.items.len);
+
+    // 2. SSE streaming uses StreamDeltaCallback while preserving reasoning summaries & calltrace verify
+    sink.text_buf.clearRetainingCapacity();
+    sink.think_buf.clearRetainingCapacity();
+    try sess.submit("stream check", null, 1000);
+
+    var saw_done = false;
+    for (0..25) |_| {
+        const act = try sess.step(1100);
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+            .persist => {},
+            .http_request => {
+                sess.clearEvents();
+                const sse =
+                    "data: {\"type\":\"response.reasoning_summary_part.added\"}\n\n" ++
+                    "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan A\"}\n\n" ++
+                    "data: {\"type\":\"response.reasoning_summary_part.done\"}\n\n" ++
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ans \"}\n\n" ++
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"42\"}\n\n" ++
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ans 42\"}]}}\n\n" ++
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}}\n\n";
+                try sess.feedSseChunk(sse, 1150);
+                // Zero stream_text_delta / stream_reasoning_delta queued in pending_events
+                for (sess.pending_events.items) |ev| {
+                    try std.testing.expect(ev.kind != .stream_text_delta);
+                    try std.testing.expect(ev.kind != .stream_reasoning_delta);
+                }
+                try sess.feedSseEof(null, 1200);
+            },
+            .done => |d| {
+                try std.testing.expectEqualStrings("ans 42", d.summary);
+                saw_done = true;
+                break;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(saw_done);
+    try std.testing.expectEqualStrings("plan A", sink.think_buf.items);
+    try std.testing.expectEqualStrings("ans 42", sink.text_buf.items);
+
+    // Reasoning summary was still recorded to journal/calltrace!
+    var saw_reasoning_journal = false;
+    for (sess.pending_journal.items) |line| {
+        if (std.mem.indexOf(u8, line, "\"kind\":\"reasoning\"") != null and
+            std.mem.indexOf(u8, line, "plan A") != null)
+        {
+            saw_reasoning_journal = true;
+        }
+    }
+    try std.testing.expect(saw_reasoning_journal);
+
+    // Calltrace verifies bit-for-bit with cached provider_tools_json spliced via recordRequestFastWithRawTools
+    var blobs_buf: std.ArrayList(u8) = .empty;
+    defer blobs_buf.deinit(gpa);
+    for (sess.trace.pending_blobs.items) |b| try blobs_buf.appendSlice(gpa, b);
+    var reqs_buf: std.ArrayList(u8) = .empty;
+    defer reqs_buf.deinit(gpa);
+    for (sess.trace.pending_requests.items) |r| try reqs_buf.appendSlice(gpa, r);
+    var reader = try calltrace_mod.TraceReader.parse(gpa, blobs_buf.items, reqs_buf.items);
+    defer reader.deinit();
+    try std.testing.expect(try reader.verify(gpa, 1));
+
+    // 3. Clearing callback restores pending_events behavior
+    sess.setStreamDeltaCallback(null);
+    sess.clearEvents();
+    try sess.emitStreamDelta("fallback", false);
+    try std.testing.expectEqual(@as(usize, 1), sess.pending_events.items.len);
+    try std.testing.expectEqual(EventKind.stream_text_delta, sess.pending_events.items[0].kind);
+    try std.testing.expectEqualStrings("fallback", sess.pending_events.items[0].text);
+
+    // 4. CachedModelSpec tracks overrides and switchApi
+    try std.testing.expect(sess.cached_model_spec != null);
+    try std.testing.expectEqualStrings("gpt-6-astra", sess.cached_model_spec.?.model);
+    try sess.applyTurnOverrides("gpt-5.4", null, null, null);
+    try std.testing.expectEqualStrings("gpt-5.4", sess.cached_model_spec.?.model);
+    try std.testing.expectEqual(@as(?u64, 1_050_000), sess.cfg.context_window);
+    if (comptime build_options.enable_anthropic) {
+        try sess.switchApi("claude-opus-5-5", .anthropic, 1300);
+        try std.testing.expectEqualStrings("claude-opus-5-5", sess.cached_model_spec.?.model);
+        try std.testing.expectEqual(@as(?u64, 1_000_000), sess.cfg.context_window);
+    }
+}

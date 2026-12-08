@@ -85,6 +85,7 @@ pub const RunControl = struct {
     /// strictly single-threaded on the runner thread).
     wakeup_r: if (is_posix_pipes) std.posix.fd_t else i32 = -1,
     wakeup_w: if (is_posix_pipes) std.posix.fd_t else i32 = -1,
+    has_queued_steers: std.atomic.Value(bool) = .init(false),
     queued_steers: std.ArrayList([]u8) = .empty,
 
     pub fn init(allocator: Allocator, io: Io) RunControl {
@@ -114,6 +115,7 @@ pub const RunControl = struct {
         defer self.mutex.unlock(self.io);
         for (self.queued_steers.items) |s| self.allocator.free(s);
         self.queued_steers.clearRetainingCapacity();
+        self.has_queued_steers.store(false, .release);
         self.drainWakeupPipeLocked();
     }
 
@@ -205,11 +207,14 @@ pub const RunControl = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         try self.queued_steers.append(self.allocator, try self.allocator.dupe(u8, text));
+        self.has_queued_steers.store(true, .release);
         self.signalWakeupLocked();
     }
 
     /// Drains any queued steers into `sess` on the runner thread (sending WS frames if `ws_client` is active).
+    /// Lock-free fast exit when `has_queued_steers` is false (0 mutex locks per streaming frame/chunk).
     pub fn drainSteers(self: *RunControl, sess: *harness.Session, ws_client: NetWsClientPtr) !void {
+        if (!self.has_queued_steers.load(.acquire)) return;
         var batch: std.ArrayList([]u8) = .empty;
         defer {
             for (batch.items) |s| self.allocator.free(s);
@@ -218,6 +223,7 @@ pub const RunControl = struct {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
+            self.has_queued_steers.store(false, .release);
             if (self.queued_steers.items.len == 0) return;
             batch = self.queued_steers;
             self.queued_steers = .empty;
@@ -254,6 +260,246 @@ pub const RunControl = struct {
         return .{
             .base_environ = base_environ,
         };
+    }
+};
+
+fn hashEnvPolicy(policy_opt: ?core.prompt.EnvPolicy) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    const ep = policy_opt orelse {
+        hasher.update(&[_]u8{0});
+        return hasher.finalResult();
+    };
+    hasher.update(&[_]u8{ 1, @backingInt(ep.inherit), @intFromBool(ep.ignore_default_excludes) });
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, ep.exclude.len, .little);
+    hasher.update(&len_buf);
+    for (ep.exclude) |s| {
+        std.mem.writeInt(u64, &len_buf, s.len, .little);
+        hasher.update(&len_buf);
+        hasher.update(s);
+    }
+    std.mem.writeInt(u64, &len_buf, ep.include_only.len, .little);
+    hasher.update(&len_buf);
+    for (ep.include_only) |s| {
+        std.mem.writeInt(u64, &len_buf, s.len, .little);
+        hasher.update(&len_buf);
+        hasher.update(s);
+    }
+    std.mem.writeInt(u64, &len_buf, ep.set.len, .little);
+    hasher.update(&len_buf);
+    for (ep.set) |kv| {
+        std.mem.writeInt(u64, &len_buf, kv.key.len, .little);
+        hasher.update(&len_buf);
+        hasher.update(kv.key);
+        std.mem.writeInt(u64, &len_buf, kv.val.len, .little);
+        hasher.update(&len_buf);
+        hasher.update(kv.val);
+    }
+    return hasher.finalResult();
+}
+
+fn cloneEnvPolicy(aa: Allocator, ep: core.prompt.EnvPolicy) Allocator.Error!core.prompt.EnvPolicy {
+    var out: core.prompt.EnvPolicy = .{
+        .inherit = ep.inherit,
+        .ignore_default_excludes = ep.ignore_default_excludes,
+    };
+    if (ep.exclude.len > 0) {
+        const ex = try aa.alloc([]const u8, ep.exclude.len);
+        for (ep.exclude, 0..) |s, i| ex[i] = try aa.dupe(u8, s);
+        out.exclude = ex;
+    }
+    if (ep.include_only.len > 0) {
+        const inc = try aa.alloc([]const u8, ep.include_only.len);
+        for (ep.include_only, 0..) |s, i| inc[i] = try aa.dupe(u8, s);
+        out.include_only = inc;
+    }
+    if (ep.set.len > 0) {
+        const sets = try aa.alloc(core.prompt.EnvPair, ep.set.len);
+        for (ep.set, 0..) |kv, i| {
+            sets[i] = .{
+                .key = try aa.dupe(u8, kv.key),
+                .val = try aa.dupe(u8, kv.val),
+            };
+        }
+        out.set = sets;
+    }
+    return out;
+}
+
+/// Reusable warm runtime state persisted across user turns of a single durable session
+/// (attached to `ManagedSession` in `hz serve` via `RunOptions.warm`).
+///
+/// Reuses warm HTTP/1.1 keep-alive connections (`SessionTransport`), Responses WebSocket
+/// (`PersistentWs`), warm Bash co-process (`PersistentShell`), and append-only log handles
+/// (`SessionLogHandles`) while `runSession` still acquires/releases `SessionLock` and
+/// stat-checks `config.json` / `transcript.json` per turn so external `hz --resume`/edits work cleanly.
+pub const WarmSession = struct {
+    allocator: Allocator,
+    io: Io,
+    environ_map: ?*const std.process.Environ.Map = null,
+    session_dir: []u8,
+    transport: exec.HookTransport,
+    persistent_ws: PersistentWs,
+    persistent_shell: ?exec.PersistentShell = null,
+    /// Owned copies backing `persistent_shell` (`workdir`, `env_policy`) and last endpoint
+    /// so pointers remain valid across turns after `runSession`'s `cfg_arena` is freed.
+    shell_workdir: []u8 = &.{},
+    shell_env_sig: [32]u8 = @splat(0),
+    shell_handz_depth: u32 = 0,
+    shell_env_arena: ?std.heap.ArenaAllocator = null,
+    last_provider: ?pmod.ProviderKind = null,
+    last_api_base: []u8 = &.{},
+    log_handles: SessionLogHandles = .{},
+    last_used_ns: i96,
+
+    pub fn init(
+        allocator: Allocator,
+        io: Io,
+        environ_map: ?*const std.process.Environ.Map,
+        session_dir: []const u8,
+    ) !WarmSession {
+        const dir_dup = try allocator.dupe(u8, session_dir);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .environ_map = environ_map,
+            .session_dir = dir_dup,
+            .transport = if (comptime build_options.enable_net)
+                http.SessionTransport.init(allocator, io, environ_map)
+            else
+                .{},
+            .persistent_ws = PersistentWs.init(),
+            .last_used_ns = Io.Clock.awake.now(io).nanoseconds,
+        };
+    }
+
+    pub fn deinit(self: *WarmSession) void {
+        self.resetShell();
+        self.persistent_ws.deinit(self.allocator);
+        if (comptime build_options.enable_net) {
+            self.transport.deinit();
+        }
+        self.log_handles.close(self.io);
+        if (self.last_api_base.len > 0) {
+            self.allocator.free(self.last_api_base);
+            self.last_api_base = &.{};
+        }
+        if (self.session_dir.len > 0) {
+            self.allocator.free(self.session_dir);
+            self.session_dir = &.{};
+        }
+    }
+
+    pub fn touch(self: *WarmSession, io: Io) void {
+        self.last_used_ns = Io.Clock.awake.now(io).nanoseconds;
+    }
+
+    pub fn isIdleExpired(self: *const WarmSession, io: Io, ttl_ms: u64) bool {
+        const clamped_ms = @min(ttl_ms, @as(u64, std.math.maxInt(i64) / std.time.ns_per_ms));
+        const ttl_ns: i96 = @as(i96, @intCast(clamped_ms)) * std.time.ns_per_ms;
+        const elapsed = Io.Clock.awake.now(io).nanoseconds - self.last_used_ns;
+        return elapsed >= ttl_ns;
+    }
+
+    pub fn resetForConfigChange(self: *WarmSession) void {
+        self.persistent_ws.close(self.allocator);
+        resetNetConnections(&self.transport);
+        self.resetShell();
+        self.log_handles.close(self.io);
+        self.last_provider = null;
+        if (self.last_api_base.len > 0) {
+            self.allocator.free(self.last_api_base);
+            self.last_api_base = &.{};
+        }
+    }
+
+    fn matchesSessionDir(self: *const WarmSession, session_dir: []const u8) bool {
+        const clean_w = std.mem.trimEnd(u8, self.session_dir, "/");
+        const clean_s = std.mem.trimEnd(u8, session_dir, "/");
+        return std.mem.eql(u8, clean_w, clean_s);
+    }
+
+    fn resetShell(self: *WarmSession) void {
+        if (self.persistent_shell) |*ps| {
+            ps.deinit();
+            self.persistent_shell = null;
+        }
+        if (self.shell_workdir.len > 0) {
+            self.allocator.free(self.shell_workdir);
+            self.shell_workdir = &.{};
+        }
+        if (self.shell_env_arena) |*ea| {
+            ea.deinit();
+            self.shell_env_arena = null;
+        }
+        self.shell_env_sig = @splat(0);
+        self.shell_handz_depth = 0;
+    }
+
+    fn syncEndpoint(self: *WarmSession, provider: pmod.ProviderKind, api_base: []const u8) !void {
+        const changed = self.last_provider != null and
+            (self.last_provider.? != provider or !std.mem.eql(u8, self.last_api_base, api_base));
+        if (changed) {
+            self.persistent_ws.close(self.allocator);
+            resetNetConnections(&self.transport);
+        }
+        if (self.last_provider == null or !std.mem.eql(u8, self.last_api_base, api_base)) {
+            const dup = try self.allocator.dupe(u8, api_base);
+            if (self.last_api_base.len > 0) self.allocator.free(self.last_api_base);
+            self.last_api_base = dup;
+        }
+        self.last_provider = provider;
+    }
+
+    fn syncPersistentShell(
+        self: *WarmSession,
+        shell_mode: core.prompt.ShellMode,
+        workdir: []const u8,
+        env_policy: ?core.prompt.EnvPolicy,
+        handz_depth: u32,
+    ) !void {
+        if (shell_mode != .persistent) {
+            if (self.persistent_shell != null) self.resetShell();
+            return;
+        }
+        const env_sig = hashEnvPolicy(env_policy);
+        if (self.persistent_shell != null and
+            std.mem.eql(u8, self.shell_workdir, workdir) and
+            std.mem.eql(u8, &self.shell_env_sig, &env_sig) and
+            self.shell_handz_depth == handz_depth)
+        {
+            return;
+        }
+
+        self.resetShell();
+        const wd_dup: []u8 = if (workdir.len > 0) try self.allocator.dupe(u8, workdir) else &.{};
+        errdefer if (wd_dup.len > 0) self.allocator.free(wd_dup);
+
+        var cloned_arena: ?std.heap.ArenaAllocator = null;
+        var cloned_policy: ?core.prompt.EnvPolicy = null;
+        errdefer if (cloned_arena) |*ea| ea.deinit();
+        if (env_policy) |ep| {
+            var ea = std.heap.ArenaAllocator.init(self.allocator);
+            errdefer ea.deinit();
+            cloned_policy = try cloneEnvPolicy(ea.allocator(), ep);
+            cloned_arena = ea;
+        }
+
+        self.shell_workdir = wd_dup;
+        self.shell_env_arena = cloned_arena;
+        self.shell_env_sig = env_sig;
+        self.shell_handz_depth = handz_depth;
+
+        var ps = exec.PersistentShell.init(
+            self.allocator,
+            self.io,
+            self.shell_workdir,
+            self.session_dir,
+            cloned_policy,
+            self.environ_map,
+        );
+        ps.handz_depth = handz_depth;
+        self.persistent_shell = ps;
     }
 };
 
@@ -294,6 +540,8 @@ pub const RunOptions = struct {
     engine_plugin_path: ?[]const u8 = null,
     engine_config_json: ?[]const u8 = null,
     shared_engine: ?*engine_plugin.SharedEngine = null,
+    /// Optional warm runtime state reused across user turns of the same session (`hz serve`).
+    warm: ?*WarmSession = null,
 
     pub fn toConfigLoadOptions(self: RunOptions) config.ConfigLoadOptions {
         return .{
@@ -576,62 +824,34 @@ fn runPostTurnHook(
 }
 
 const ToolOutputPath = struct {
-    path: []u8,
-    ephem_dir: ?[]u8 = null,
+    path: ?[]u8 = null,
 
-    fn isEphemeral(self: ToolOutputPath) bool {
-        return self.ephem_dir != null;
-    }
-
-    fn cleanup(self: ToolOutputPath, allocator: Allocator, io: Io) void {
-        if (self.ephem_dir) |ed| {
-            store.deleteTreeAuto(io, ed);
-            allocator.free(ed);
-        }
-        allocator.free(self.path);
+    fn cleanup(self: ToolOutputPath, allocator: Allocator) void {
+        if (self.path) |p| allocator.free(p);
     }
 };
 
 fn allocToolOutputPath(
     allocator: Allocator,
-    io: Io,
     out_dir_opt: ?[]const u8,
     persist_mode: store.PersistMode,
     turn: u64,
     tool_index: u32,
 ) !ToolOutputPath {
     if (persist_mode == .ephemeral or out_dir_opt == null) {
-        var rand_bytes: [8]u8 = undefined;
-        io.random(&rand_bytes);
-        const hex = std.fmt.bytesToHex(rand_bytes, .lower);
-        const ephem_dir = try std.fmt.allocPrint(allocator, "/tmp/hz-ephem-{s}", .{&hex});
-        errdefer allocator.free(ephem_dir);
-
-        try Io.Dir.createDirAbsolute(io, ephem_dir, Io.File.Permissions.fromMode(0o700));
-        errdefer store.deleteTreeAuto(io, ephem_dir);
-
-        const path = try std.fmt.allocPrint(allocator, "{s}/out.txt", .{ephem_dir});
-        errdefer allocator.free(path);
-
-        const f = try store.createFileAuto(io, path, .{
-            .truncate = true,
-            .read = false,
-            .permissions = Io.File.Permissions.fromMode(0o600),
-        });
-        // Best-effort permission hardening (file was already created with 0o600;
-        // some filesystems do not support fchmod).
-        f.setPermissions(io, Io.File.Permissions.fromMode(0o600)) catch {};
-        f.close(io);
-
-        return .{
-            .path = path,
-            .ephem_dir = ephem_dir,
-        };
+        // Ephemeral mode captures directly in memory with ZERO `/tmp/hz-ephem-*` syscalls.
+        return .{ .path = null };
     }
     return .{
         .path = try std.fmt.allocPrint(allocator, "{s}/t{d:0>3}_c{d}.txt", .{ out_dir_opt.?, turn, tool_index }),
-        .ephem_dir = null,
     };
+}
+
+fn pwsAllocatorFor(opts: RunOptions, fallback: Allocator) Allocator {
+    if (opts.warm) |w| {
+        if (w.matchesSessionDir(opts.session_dir)) return w.allocator;
+    }
+    return fallback;
 }
 
 fn executeToolAction(
@@ -656,12 +876,14 @@ fn executeToolAction(
 ) !void {
     const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, opts.session_dir, "/"));
 
+    const pws_alloc = pwsAllocatorFor(opts, allocator);
+
     // Pre-bash structured hook (allow / block / rewrite / note)
     const hook_ctx = RunControl.toHookRunContext(opts.control, opts.environ_map);
     var pre_dec = try runPreBashHook(allocator, io, hook_cfg, sid_name, scfg.workdir, t.command, session_transport, hook_ctx);
     defer pre_dec.deinit(allocator);
     if (opts.control != null and opts.control.?.isCancelled()) {
-        pws.close(allocator);
+        pws.close(pws_alloc);
         resetNetConnections(session_transport);
         sess.cancel();
         return;
@@ -679,13 +901,13 @@ fn executeToolAction(
     }
     const exec_command: []const u8 = if (pre_dec.command) |cmd| cmd else t.command;
 
-    const out_info = try allocToolOutputPath(allocator, io, out_dir_opt, persist_mode, sess.meta.turn, t.tool_index);
-    defer out_info.cleanup(allocator, io);
+    const out_info = try allocToolOutputPath(allocator, out_dir_opt, persist_mode, sess.meta.turn, t.tool_index);
+    defer out_info.cleanup(allocator);
 
     aproc.reset();
     if (opts.control) |c| {
         if (c.isCancelled()) {
-            pws.close(allocator);
+            pws.close(pws_alloc);
             resetNetConnections(session_transport);
             sess.cancel();
             return;
@@ -713,14 +935,14 @@ fn executeToolAction(
         defer bres.deinit(allocator);
 
         if (bres.cancelled or (opts.control != null and opts.control.?.isCancelled())) {
-            pws.close(allocator);
+            pws.close(pws_alloc);
             resetNetConnections(session_transport);
             sess.cancel();
             return;
         }
 
         last_tool_exit.* = bres.exit_code;
-        const reported_out_file: ?[]const u8 = if (out_info.isEphemeral()) null else out_info.path;
+        const reported_out_file: ?[]const u8 = out_info.path;
 
         // Post-bash structured hook (replace output / inject note)
         var post_dec = runPostBashHook(
@@ -771,14 +993,14 @@ const ParallelSlot = struct {
     blocked_msg: ?[]u8 = null,
     timeout_s: u32 = 120,
     tool_index: u32 = 0,
-    out_info: ?ToolOutputPath = null,
+    out_info: ToolOutputPath = .{},
     bash_res: ?exec.BashResult = null,
     bash_err: ?anyerror = null,
 
-    fn deinit(self: *ParallelSlot, allocator: Allocator, io: Io) void {
+    fn deinit(self: *ParallelSlot, allocator: Allocator) void {
         if (self.owned_rewritten_cmd) |c| allocator.free(c);
         if (self.blocked_msg) |m| allocator.free(m);
-        if (self.out_info) |oi| oi.cleanup(allocator, io);
+        self.out_info.cleanup(allocator);
         if (self.bash_res) |*br| br.deinit(allocator);
         self.* = .{};
     }
@@ -797,14 +1019,10 @@ const ParallelWorkerCtx = struct {
     handz_depth: u32,
 
     fn run(ctx: *ParallelWorkerCtx) void {
-        const oi = ctx.slot.out_info orelse {
-            ctx.slot.bash_err = error.InvalidOutputPath;
-            return;
-        };
         if (exec.runBash(ctx.allocator, ctx.io, .{
             .command = ctx.slot.exec_command,
             .workdir = ctx.workdir,
-            .output_file_path = oi.path,
+            .output_file_path = ctx.slot.out_info.path,
             .session_dir = ctx.session_dir,
             .timeout_s = ctx.slot.timeout_s,
             .shell_mode = ctx.shell_mode,
@@ -839,6 +1057,7 @@ fn executeParallelBashBatch(
     batch_n: usize,
 ) !void {
     const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, opts.session_dir, "/"));
+    const pws_alloc = pwsAllocatorFor(opts, allocator);
     const base_idx = sess.next_call_idx;
     const capped_n = @min(batch_n, @as(usize, MAX_PARALLEL_TOOLS));
     const batch = try sess.beginParallelBashBatch(capped_n, store.nowMs(io));
@@ -848,7 +1067,7 @@ fn executeParallelBashBatch(
     try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
 
     var slots: [MAX_PARALLEL_TOOLS]ParallelSlot = @splat(.{});
-    defer for (slots[0..batch.len]) |*s| s.deinit(allocator, io);
+    defer for (slots[0..batch.len]) |*s| s.deinit(allocator);
 
     // 1. Run pre_bash hooks sequentially in deterministic original order.
     const hook_ctx = RunControl.toHookRunContext(opts.control, opts.environ_map);
@@ -864,7 +1083,7 @@ fn executeParallelBashBatch(
         var pre_dec = try runPreBashHook(allocator, io, hook_cfg, sid_name, scfg.workdir, call.command, session_transport, hook_ctx);
         defer pre_dec.deinit(allocator);
         if (opts.control != null and opts.control.?.isCancelled()) {
-            pws.close(allocator);
+            pws.close(pws_alloc);
             resetNetConnections(session_transport);
             sess.cancel();
             return;
@@ -882,7 +1101,7 @@ fn executeParallelBashBatch(
             pre_dec.command = null;
             slot.exec_command = slot.owned_rewritten_cmd.?;
         }
-        slot.out_info = try allocToolOutputPath(allocator, io, out_dir_opt, persist_mode, sess.meta.turn, slot.tool_index);
+        slot.out_info = try allocToolOutputPath(allocator, out_dir_opt, persist_mode, sess.meta.turn, slot.tool_index);
         if (first_runnable == null) first_runnable = i;
     }
 
@@ -897,7 +1116,7 @@ fn executeParallelBashBatch(
             }
             ctrl.mutex.unlock(io);
             if (cancelled) {
-                pws.close(allocator);
+                pws.close(pws_alloc);
                 resetNetConnections(session_transport);
                 sess.cancel();
                 return;
@@ -971,7 +1190,7 @@ fn executeParallelBashBatch(
         }
     }
     if (any_cancelled) {
-        pws.close(allocator);
+        pws.close(pws_alloc);
         resetNetConnections(session_transport);
         sess.cancel();
         return;
@@ -987,10 +1206,7 @@ fn executeParallelBashBatch(
             try sess.feedToolRawResult(slot.call_id, err_msg);
         } else if (slot.bash_res) |*bres| {
             last_tool_exit.* = bres.exit_code;
-            const reported_out_file: ?[]const u8 = if (slot.out_info) |oi|
-                (if (oi.isEphemeral()) null else oi.path)
-            else
-                null;
+            const reported_out_file: ?[]const u8 = slot.out_info.path;
 
             var post_dec = runPostBashHook(
                 allocator,
@@ -1120,8 +1336,39 @@ fn commitProviderSwitchFiles(
     try config.persistSwitchedSessionConfig(allocator, io, session_dir, &sess.cfg, persist_mode);
 }
 
+const StreamDeltaBridge = struct {
+    sess: *harness.Session,
+    sink: ?EventSink,
+
+    fn onDelta(ctx_ptr: *anyopaque, kind: harness.Session.StreamDeltaKind, text: []const u8) void {
+        const self: *StreamDeltaBridge = @ptrCast(@alignCast(ctx_ptr));
+        const sink = self.sink orelse return;
+        // Preserve strict chronological ordering if non-delta events (e.g. `stream_reasoning_added`)
+        // were queued earlier in the same SSE chunk or WS frame.
+        if (self.sess.pending_events.items.len > 0) {
+            for (self.sess.pending_events.items) |*pev| sink.emit(pev);
+            self.sess.clearEvents();
+        }
+        const ev = harness.HarnessEvent{
+            .kind = switch (kind) {
+                .text => .stream_text_delta,
+                .thinking => .stream_reasoning_delta,
+            },
+            .turn = self.sess.meta.turn,
+            .text = @constCast(text),
+        };
+        sink.emit(&ev);
+    }
+};
+
 /// Drives `core.harness.Session` against real disk, HTTP/TLS/`AF_UNIX`, WebSocket, EnginePlugin, `bash`, auth, and hooks.
 pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
+    const warm_opt: ?*WarmSession = if (opts.warm) |w|
+        (if (w.matchesSessionDir(opts.session_dir)) w else null)
+    else
+        null;
+    defer if (warm_opt) |w| w.touch(io);
+
     // 1. Arena holding config strings, prompt template, extra headers, accounts for the session's lifetime.
     //    Load config first so `.ephemeral` mode skips advisory locking and directory creation entirely.
     var cfg_arena = std.heap.ArenaAllocator.init(allocator);
@@ -1188,9 +1435,22 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     var sess = try harness.Session.init(allocator, scfg.*, store.nowMs(io));
     defer sess.deinit();
 
+    // Direct zero-alloc borrowed stream delta delivery to `opts.sink` (or no-op when `opts.sink == null`)
+    // across HTTP SSE, WebSocket, and EnginePlugin paths.
+    var stream_bridge = StreamDeltaBridge{
+        .sess = &sess,
+        .sink = opts.sink,
+    };
+    sess.setStreamDeltaCallback(.{
+        .ctx = @ptrCast(&stream_bridge),
+        .on_delta = StreamDeltaBridge.onDelta,
+    });
+    defer sess.setStreamDeltaCallback(null);
+
     var stat_cache: TranscriptStatCache = .{};
-    var log_handles: SessionLogHandles = .{};
-    defer log_handles.close(io);
+    var local_log_handles: SessionLogHandles = .{};
+    defer local_log_handles.close(io);
+    const log_handles: *SessionLogHandles = if (warm_opt) |w| &w.log_handles else &local_log_handles;
 
     const resumed = if (effective_persist_mode != .ephemeral)
         try config.loadPriorState(allocator, io, opts.session_dir, prior_meta, &sess, &stat_cache)
@@ -1200,6 +1460,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
         try config.rehydrateToolOutputPaths(allocator, io, opts.session_dir, &sess);
     }
     var persist_state = PersistState.initFromTranscript(&sess.transcript);
+    persist_state.last_seen_transcript_edits = sess.meta.transcript_edits;
     if (effective_persist_mode != .ephemeral and trace_dir.len > 0) {
         try config.loadExistingCalltrace(allocator, io, trace_dir, &sess);
     }
@@ -1306,22 +1567,39 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     }
 
     // Persistent session-scoped HTTP keep-alive pool, Responses WebSocket handle, and optional PersistentShell.
-    var session_transport: exec.HookTransport = if (comptime build_options.enable_net)
-        http.SessionTransport.init(allocator, io, opts.environ_map)
+    // When `opts.warm` matches `opts.session_dir`, reuse warm handles across user turns (re-opening cleanly
+    // if `shell_mode`, `workdir`, `env_policy`, `provider`, or `api_base` changed).
+    var local_transport: ?exec.HookTransport = if (warm_opt == null)
+        (if (comptime build_options.enable_net)
+            http.SessionTransport.init(allocator, io, opts.environ_map)
+        else
+            .{})
     else
-        .{};
-    defer if (comptime build_options.enable_net) session_transport.deinit();
-    var pws = PersistentWs.init();
-    defer pws.deinit(allocator);
+        null;
+    defer if (local_transport) |*lt| {
+        if (comptime build_options.enable_net) lt.deinit();
+    };
+    var local_pws = PersistentWs.init();
+    defer if (warm_opt == null) local_pws.deinit(allocator);
 
     const child_handz_depth: u32 = config.resolveCurrentDepth(opts.environ_map) +| 1;
 
-    var persistent_shell: ?exec.PersistentShell = if (scfg.shell_mode == .persistent) blk: {
+    var local_persistent_shell: ?exec.PersistentShell = if (warm_opt == null and scfg.shell_mode == .persistent) blk: {
         var ps = exec.PersistentShell.init(allocator, io, scfg.workdir, opts.session_dir, loaded.env_policy, opts.environ_map);
         ps.handz_depth = child_handz_depth;
         break :blk ps;
     } else null;
-    defer if (persistent_shell) |*ps| ps.deinit();
+    defer if (local_persistent_shell) |*ps| ps.deinit();
+
+    if (warm_opt) |w| {
+        try w.syncEndpoint(sess.cfg.provider, sess.cfg.effectiveApiBase());
+        try w.syncPersistentShell(scfg.shell_mode, scfg.workdir, loaded.env_policy, child_handz_depth);
+    }
+
+    const session_transport: *exec.HookTransport = if (warm_opt) |w| &w.transport else &local_transport.?;
+    const pws: *PersistentWs = if (warm_opt) |w| &w.persistent_ws else &local_pws;
+    const pws_alloc: Allocator = if (warm_opt) |w| w.allocator else allocator;
+    const persistent_shell: *?exec.PersistentShell = if (warm_opt) |w| &w.persistent_shell else &local_persistent_shell;
 
     // Load user lifecycle hooks strictly from `~/.handz/config.json` (never from a repository!).
     // Fail closed if `config.json` exists but is malformed/unreadable so security hooks are never silently dropped.
@@ -1331,7 +1609,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     };
     defer hook_cfg.deinit(allocator);
     const hook_ctx = RunControl.toHookRunContext(opts.control, opts.environ_map);
-    try runSessionStartHook(allocator, io, &hook_cfg, opts.session_dir, scfg.workdir, scfg.ephemeral, &session_transport, hook_ctx, &sess);
+    try runSessionStartHook(allocator, io, &hook_cfg, opts.session_dir, scfg.workdir, scfg.ephemeral, session_transport, hook_ctx, &sess);
 
     var local_guard = NetSocketGuard{};
     var local_proc = exec.ActiveProcess{};
@@ -1343,8 +1621,8 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     // so an early cancel() arriving immediately after spawn is never lost here.
     if (opts.control) |ctrl| {
         if (ctrl.isCancelled()) {
-            pws.close(allocator);
-            resetNetConnections(&session_transport);
+            pws.close(pws_alloc);
+            resetNetConnections(session_transport);
             sess.cancel();
         }
         try ctrl.drainSteers(&sess, null);
@@ -1383,12 +1661,15 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     var last_tool_exit: ?i32 = null;
     var last_pre_turn_fired: u64 = 0;
     var hook_continuations: u32 = 0;
+    // True strictly when transitioning directly from our own `persistSessionFiles` atomic write
+    // into `.before_call_check_edit` with no intervening tool, HTTP call, sleep, or hook execution.
+    var just_persisted_clean = false;
 
     while (true) {
         if (opts.control) |c| {
             if (c.isCancelled()) {
-                pws.close(allocator);
-                resetNetConnections(&session_transport);
+                pws.close(pws_alloc);
+                resetNetConnections(session_transport);
                 sess.cancel();
             }
             try c.drainSteers(&sess, null);
@@ -1406,6 +1687,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
             const upcoming_turn: u64 = sess.meta.turn + 1;
             if (upcoming_turn != last_pre_turn_fired) {
                 last_pre_turn_fired = upcoming_turn;
+                just_persisted_clean = false;
                 var dec = runPreTurnHook(
                     allocator,
                     io,
@@ -1415,7 +1697,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     &sess,
                     upcoming_turn,
                     last_tool_exit,
-                    &session_transport,
+                    session_transport,
                     hook_ctx,
                 ) catch |err| blk: {
                     config.warnRunner(io, "pre_turn hook failed", err);
@@ -1446,7 +1728,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                             &stat_cache,
                         );
                     }
-                    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
                     break;
                 }
 
@@ -1463,19 +1745,32 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
         }
 
         const act = try sess.step(store.nowMs(io));
-        try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+        try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
 
         switch (act) {
             .idle => break,
 
-            .check_transcript_edit => {
-                _ = try config.checkTranscriptEdit(allocator, io, scfg.transcript_path, &sess, effective_persist_mode, &stat_cache);
-                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+            .check_transcript_edit => |when| {
+                const trust_recent = just_persisted_clean and
+                    when == .before_call and
+                    sess.phase == .before_call_check_edit;
+                just_persisted_clean = false;
+                _ = try config.checkTranscriptEditWithTrust(
+                    allocator,
+                    io,
+                    scfg.transcript_path,
+                    &sess,
+                    effective_persist_mode,
+                    &stat_cache,
+                    trust_recent,
+                );
+                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
             },
 
             .need_auth_refresh => {
-                pws.close(allocator);
-                resetNetConnections(&session_transport);
+                just_persisted_clean = false;
+                pws.close(pws_alloc);
+                resetNetConnections(session_transport);
                 if (auth_store.accessToken(true)) |new_tok| {
                     if (creds.token) |old| allocator.free(old);
                     creds.token = new_tok;
@@ -1492,6 +1787,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
             },
 
             .persist => |p| {
+                just_persisted_clean = false;
                 if (pending_switch_commit) {
                     if (sess.meta.model_calls > prior_model_calls) {
                         try commitProviderSwitchFiles(
@@ -1521,18 +1817,22 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         false,
                         &stat_cache,
                     );
+                    if (p.save_transcript and stat_cache.last_stat != null) {
+                        just_persisted_clean = true;
+                    }
                 }
-                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
             },
 
             .sleep => |sl| {
+                just_persisted_clean = false;
                 // Interruptible sleep in 25ms slices so cancel() returns immediately
                 var remaining: u64 = sl.wait_ms;
                 while (remaining > 0) {
                     if (opts.control) |c| {
                         if (c.isCancelled()) {
-                            pws.close(allocator);
-                            resetNetConnections(&session_transport);
+                            pws.close(pws_alloc);
+                            resetNetConnections(session_transport);
                             sess.cancel();
                             break;
                         }
@@ -1548,6 +1848,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
             },
 
             .http_request => |req| {
+                just_persisted_clean = false;
                 if (active_eng) |eng| {
                     const built_req_ptr: ?*const pmod.BuiltRequest = if (sess.built_req) |*br| br else null;
                     try transports.executeEnginePluginRequest(
@@ -1560,15 +1861,15 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         req.body_json,
                         trace_dir,
                         effective_persist_mode,
-                        &log_handles,
+                        log_handles,
                     );
                 } else if (comptime !build_options.enable_net) {
                     return error.NetworkDisabled;
                 } else if (req.use_ws) {
                     try transports.executeWsRequest(
-                        allocator,
+                        pws_alloc,
                         io,
-                        &pws,
+                        pws,
                         transport_ctx,
                         &sess,
                         guard,
@@ -1578,13 +1879,13 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         clampIdleTimeoutMs(req.idle_timeout_ms),
                         trace_dir,
                         effective_persist_mode,
-                        &log_handles,
+                        log_handles,
                     );
                 } else {
                     try transports.executeHttpRequest(
                         allocator,
                         io,
-                        &session_transport,
+                        session_transport,
                         transport_ctx,
                         &sess,
                         guard,
@@ -1595,17 +1896,18 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         clampIdleTimeoutMs(req.idle_timeout_ms),
                         trace_dir,
                         effective_persist_mode,
-                        &log_handles,
+                        log_handles,
                     );
                 }
                 if (sess.cancelled or (opts.control != null and opts.control.?.isCancelled())) {
-                    pws.close(allocator);
-                    resetNetConnections(&session_transport);
+                    pws.close(pws_alloc);
+                    resetNetConnections(session_transport);
                 }
-                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
             },
 
             .tool_exec => |t| {
+                just_persisted_clean = false;
                 if (parallel_tools > 1 and scfg.shell_mode != .persistent) {
                     const batch_n = sess.peekExecutableBashCount(parallel_tools);
                     if (batch_n > 1) {
@@ -1619,10 +1921,10 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                             out_dir_opt,
                             trace_dir,
                             effective_persist_mode,
-                            &log_handles,
+                            log_handles,
                             &sess,
-                            &pws,
-                            &session_transport,
+                            pws,
+                            session_transport,
                             &last_tool_exit,
                             child_handz_depth,
                             batch_n,
@@ -1640,12 +1942,12 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     out_dir_opt,
                     trace_dir,
                     effective_persist_mode,
-                    &log_handles,
+                    log_handles,
                     &sess,
                     aproc,
-                    &persistent_shell,
-                    &pws,
-                    &session_transport,
+                    persistent_shell,
+                    pws,
+                    session_transport,
                     &last_tool_exit,
                     child_handz_depth,
                     t,
@@ -1653,6 +1955,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
             },
 
             .done => |d| {
+                just_persisted_clean = false;
                 if (pending_switch_commit and d.status != .@"error" and sess.meta.model_calls > prior_model_calls) {
                     try commitProviderSwitchFiles(
                         allocator,
@@ -1683,7 +1986,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                             &stat_cache,
                         );
                     }
-                    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
 
                     var post_dec = runPostTurnHook(
                         allocator,
@@ -1695,7 +1998,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         d.status,
                         sess.meta.turn,
                         d.summary,
-                        &session_transport,
+                        session_transport,
                         hook_ctx,
                     ) catch |err| blk: {
                         config.warnRunner(io, "post_turn hook failed", err);
@@ -1738,7 +2041,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         &stat_cache,
                     );
                 }
-                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
+                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
                 break;
             },
         }
@@ -3754,13 +4057,16 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
         // Must cancel immediately without looping into retries!
         try std.testing.expectEqual(@as(usize, 1), n2.calls.load(.acquire));
 
-        // Ephemeral tool output directory must be 0700 and out.txt must be 0600.
-        const ephem_info = try allocToolOutputPath(alloc, io, null, .ephemeral, 1, 1);
-        defer ephem_info.cleanup(alloc, io);
-        const dir_st = try Io.Dir.cwd().statFile(io, ephem_info.ephem_dir.?, .{});
-        try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(dir_st.permissions.toMode() & 0o777)));
-        const file_st = try Io.Dir.cwd().statFile(io, ephem_info.path, .{});
-        try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(file_st.permissions.toMode() & 0o777)));
+        // Ephemeral tool output must bypass /tmp completely (path == null -> pure in-memory capture).
+        const ephem_info = try allocToolOutputPath(alloc, null, .ephemeral, 1, 1);
+        defer ephem_info.cleanup(alloc);
+        try std.testing.expect(ephem_info.path == null);
+
+        // Durable mode still allocates a concrete per-turn output path under log/outputs.
+        const durable_info = try allocToolOutputPath(alloc, tmp_dir, .durable, 1, 1);
+        defer durable_info.cleanup(alloc);
+        try std.testing.expect(durable_info.path != null);
+        try std.testing.expect(std.mem.endsWith(u8, durable_info.path.?, "/t001_c1.txt"));
 
         // persist_mode_override = .durable overrides "fast" in config.json.
         const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{tmp_dir});
@@ -4296,4 +4602,235 @@ test "loadSessionConfig resolves compaction.model_overrides after model_override
         _ = try config.loadPriorState(alloc, io, tmp_dir, .{ .object = ok_meta }, &sess, null);
         try std.testing.expectEqual(@as(i64, 1_700_000_500), sess.meta.t0_ms);
     }
+}
+
+test "checkTranscriptEditWithTrust skips immediate post-persist read-back and still catches external edits" {
+    if (comptime pmod.enabled_provider_count == 0) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_dir = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-trust-{s}", .{&hex});
+    defer alloc.free(tmp_dir);
+    defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    var dirs = try config.ensureSessionDirs(alloc, io, tmp_dir);
+    defer dirs.deinit(alloc);
+    const tr_path = try std.fmt.allocPrint(alloc, "{s}/transcript.json", .{tmp_dir});
+    defer alloc.free(tr_path);
+    const lg_path = try std.fmt.allocPrint(alloc, "{s}/.state/transcript.last_good.json", .{tmp_dir});
+    defer alloc.free(lg_path);
+
+    var sess = try harness.Session.init(alloc, .{
+        .provider = pmod.defaultEnabledProvider(),
+        .model = "gpt-6-astra",
+        .transcript_path = tr_path,
+    }, 1000);
+    defer sess.deinit();
+
+    var p1 = try json_util.parse(alloc, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"turn1\"}]}");
+    defer p1.deinit();
+    try sess.transcript.appendClone(p1.value);
+
+    var persist_state = PersistState.initFromTranscript(&sess.transcript);
+    var stat_cache: TranscriptStatCache = .{};
+
+    // 1. Initial persist writes transcript.json + initial transcript.last_good.json.
+    try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, &stat_cache);
+    try std.testing.expect(store.fileExists(io, lg_path));
+
+    // 2. Immediately (<10ms) with trust_recent_write=true -> hits exact stat cache (0 read-back / 0 SHA-256).
+    sess.phase = .before_call_check_edit;
+    const hit_fast = try config.checkTranscriptEditWithTrust(alloc, io, tr_path, &sess, .durable, &stat_cache, true);
+    try std.testing.expect(hit_fast);
+    try std.testing.expectEqual(@as(u64, 0), sess.meta.transcript_edits);
+
+    // 3. Clean mid-turn append persist (`is_final = false`) skips redundant 2nd atomic write to last_good.json.
+    try Io.Dir.deleteFileAbsolute(io, lg_path);
+    var p2 = try json_util.parse(alloc, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"mid\"}]}");
+    defer p2.deinit();
+    try sess.transcript.appendClone(p2.value);
+    try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, &stat_cache);
+    try std.testing.expect(!store.fileExists(io, lg_path));
+
+    // 4. External atomic edit right after our write MUST still be detected even when trust_recent_write=true!
+    const edited = "{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"externally edited\"}]}]}\n";
+    try store.writeFileAtomicOpts(alloc, io, tr_path, edited, false, false);
+    sess.phase = .before_call_check_edit;
+    const hit_after_edit = try config.checkTranscriptEditWithTrust(alloc, io, tr_path, &sess, .durable, &stat_cache, true);
+    try std.testing.expect(!hit_after_edit);
+    try std.testing.expectEqual(@as(u64, 1), sess.meta.transcript_edits);
+    try std.testing.expectEqual(@as(usize, 1), sess.transcript.items.items.len);
+
+    // 5. Final persist flushes updated transcript.last_good.json once edit is cleared.
+    sess.transcript.edited_pending = false;
+    try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, true, &stat_cache);
+    try std.testing.expect(store.fileExists(io, lg_path));
+}
+
+test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log handles across 2 runSession turns" {
+    if (comptime !(build_options.enable_net and build_options.enable_responses)) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_root = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-warm-{s}", .{&hex});
+    defer alloc.free(tmp_root);
+    defer Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    const session_dir = try std.fmt.allocPrint(alloc, "{s}/sess", .{tmp_root});
+    defer alloc.free(session_dir);
+    const home_dir = try std.fmt.allocPrint(alloc, "{s}/home", .{tmp_root});
+    defer alloc.free(home_dir);
+    const work_dir = try std.fmt.allocPrint(alloc, "{s}/work", .{tmp_root});
+    defer alloc.free(work_dir);
+    try store.ensureDir(io, session_dir);
+    try store.ensureDir(io, home_dir);
+    try store.ensureDir(io, work_dir);
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const cfg_json = try std.fmt.allocPrint(
+        alloc,
+        "{{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\",\"stream\":false,\"ws_mode\":\"off\",\"shell_mode\":\"persistent\",\"workdir\":\"{s}\"}}",
+        .{ port, work_dir },
+    );
+    defer alloc.free(cfg_json);
+    const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{session_dir});
+    defer alloc.free(cfg_path);
+    try store.writeFileAtomicOpts(alloc, io, cfg_path, cfg_json, false, false);
+
+    // Keep-alive HTTP server serving 4 requests across 2 separate `runSession` turns on 1 TCP connection.
+    const SrvCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        accept_count: std.atomic.Value(usize) = .init(0),
+        saw_warm_var: std.atomic.Value(bool) = .init(false),
+
+        fn writeKeepAliveJson(w: *Io.Writer, body: []const u8) !void {
+            try w.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n{s}",
+                .{ body.len, body },
+            );
+            try w.flush();
+        }
+
+        fn run(ctx: *@This()) !void {
+            const conn = try ctx.srv.accept(ctx.io);
+            defer conn.close(ctx.io);
+            _ = ctx.accept_count.fetchAdd(1, .acq_rel);
+
+            var rbuf: [8192]u8 = undefined;
+            var wbuf: [8192]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+
+            // User Turn 1, Call 1 -> set non-exported shell variable in PersistentShell
+            {
+                const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+                defer ctx.alloc.free(req.head);
+                defer ctx.alloc.free(req.body);
+                const resp =
+                    "{\"id\":\"r1\",\"status\":\"completed\"," ++
+                    "\"output\":[{\"type\":\"function_call\",\"call_id\":\"w_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"WARM_SHELL_TOKEN=alive_across_turns\\\"}\"}]," ++
+                    "\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}";
+                try writeKeepAliveJson(&sw.interface, resp);
+            }
+            // User Turn 1, Call 2 -> reply
+            {
+                const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+                defer ctx.alloc.free(req.head);
+                defer ctx.alloc.free(req.body);
+                const resp =
+                    "{\"id\":\"r2\",\"status\":\"completed\"," ++
+                    "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn1_done\"}]}]," ++
+                    "\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}";
+                try writeKeepAliveJson(&sw.interface, resp);
+            }
+            // User Turn 2, Call 1 -> read shell variable back (proves same live bash process!)
+            {
+                const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+                defer ctx.alloc.free(req.head);
+                defer ctx.alloc.free(req.body);
+                const resp =
+                    "{\"id\":\"r3\",\"status\":\"completed\"," ++
+                    "\"output\":[{\"type\":\"function_call\",\"call_id\":\"w_2\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo GOT=$WARM_SHELL_TOKEN\\\"}\"}]," ++
+                    "\"usage\":{\"input_tokens\":14,\"output_tokens\":4}}";
+                try writeKeepAliveJson(&sw.interface, resp);
+            }
+            // User Turn 2, Call 2 -> verify GOT=alive_across_turns arrived and reply
+            {
+                const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+                defer ctx.alloc.free(req.head);
+                defer ctx.alloc.free(req.body);
+                if (std.mem.indexOf(u8, req.body, "GOT=alive_across_turns") != null) {
+                    ctx.saw_warm_var.store(true, .release);
+                }
+                const resp =
+                    "{\"id\":\"r4\",\"status\":\"completed\"," ++
+                    "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn2_done\"}]}]," ++
+                    "\"usage\":{\"input_tokens\":16,\"output_tokens\":4}}";
+                try writeKeepAliveJson(&sw.interface, resp);
+            }
+        }
+    };
+
+    var sctx = SrvCtx{ .srv = &server, .io = io, .alloc = alloc };
+    var srv_future = try io.concurrent(SrvCtx.run, .{&sctx});
+
+    var warm = try WarmSession.init(alloc, io, null, session_dir);
+    defer warm.deinit();
+
+    // User Turn 1
+    {
+        var out1 = try runSession(alloc, io, .{
+            .session_dir = session_dir,
+            .home_dir = home_dir,
+            .message = "first user turn",
+            .interactive = true,
+            .warm = &warm,
+        });
+        defer out1.deinit(alloc);
+        try std.testing.expectEqual(harness.SessionStatus.replied, out1.status);
+        try std.testing.expectEqualStrings("turn1_done", out1.summary);
+        try std.testing.expect(warm.persistent_shell != null);
+        try std.testing.expect(warm.persistent_shell.?.pid != null);
+        try std.testing.expect(warm.log_handles.journal.file != null);
+    }
+    const shell_pid_turn1 = warm.persistent_shell.?.pid.?;
+
+    // User Turn 2 using the SAME WarmSession: reuses HTTP keep-alive TCP socket, live Bash PID, and log handles!
+    {
+        var out2 = try runSession(alloc, io, .{
+            .session_dir = session_dir,
+            .home_dir = home_dir,
+            .message = "second user turn",
+            .interactive = true,
+            .warm = &warm,
+        });
+        defer out2.deinit(alloc);
+        try std.testing.expectEqual(harness.SessionStatus.replied, out2.status);
+        try std.testing.expectEqualStrings("turn2_done", out2.summary);
+        try std.testing.expectEqual(shell_pid_turn1, warm.persistent_shell.?.pid.?);
+    }
+
+    try srv_future.await(io);
+    try std.testing.expectEqual(@as(usize, 1), sctx.accept_count.load(.acquire));
+    try std.testing.expect(sctx.saw_warm_var.load(.acquire));
+
+    // Verify touch / isIdleExpired / resetForConfigChange lifecycle.
+    warm.touch(io);
+    try std.testing.expect(!warm.isIdleExpired(io, 60_000));
+    try std.testing.expect(warm.isIdleExpired(io, 0));
+    warm.resetForConfigChange();
+    try std.testing.expect(warm.persistent_shell == null);
+    try std.testing.expect(warm.log_handles.journal.file == null);
 }

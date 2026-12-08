@@ -82,7 +82,7 @@ pub const PersistentShell = struct {
         self: *PersistentShell,
         allocator: Allocator,
         command: []const u8,
-        output_file_path: []const u8,
+        output_file_path: ?[]const u8,
         timeout_s: u32,
         active_proc: ?*ActiveProcess,
     ) !BashResult {
@@ -98,14 +98,15 @@ pub const PersistentShell = struct {
             }
         }
 
+        const raw_out_path: []const u8 = output_file_path orelse "";
         if (std.mem.indexOfScalar(u8, command, 0) != null or
-            std.mem.indexOfScalar(u8, output_file_path, 0) != null)
+            std.mem.indexOfScalar(u8, raw_out_path, 0) != null)
         {
             return error.InvalidCommand;
         }
 
-        const persist_out: ?[]const u8 = if (output_file_path.len > 0 and !process.isEphemeralOutputPath(output_file_path))
-            output_file_path
+        const persist_out: ?[]const u8 = if (raw_out_path.len > 0 and !process.isEphemeralOutputPath(raw_out_path))
+            raw_out_path
         else
             null;
 

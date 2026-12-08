@@ -398,6 +398,10 @@ pub fn maskOldToolOutputs(
         }
     }
 
+    if (result.masked_count > 0) {
+        try tr.compactArena();
+    }
+
     result.tokens_after_est = prompt_and_tools_tokens + try tr.estimateItemsCached(0);
     return result;
 }

@@ -38,11 +38,31 @@ fn containsIdx(points: []const usize, idx: usize) bool {
     return false;
 }
 
+fn hexNibble(c: u8) ?u4 {
+    return switch (c) {
+        '0'...'9' => @intCast(c - '0'),
+        'a'...'f' => @intCast(c - 'a' + 10),
+        'A'...'F' => @intCast(c - 'A' + 10),
+        else => null,
+    };
+}
+
+fn hexToDigest(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    for (0..32) |i| {
+        const hi = hexNibble(hex[i * 2]) orelse return null;
+        const lo = hexNibble(hex[i * 2 + 1]) orelse return null;
+        out[i] = (@as(u8, hi) << 4) | @as(u8, lo);
+    }
+    return out;
+}
+
 /// Sans-IO content-addressed calltrace encoder (`blobs.jsonl` + `requests.jsonl`).
 pub const TraceEncoder = struct {
     gpa: Allocator,
     enabled: bool = true,
-    seen: std.StringHashMap(void),
+    seen: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     n: u64 = 0,
     last: std.ArrayList([64]u8) = .empty,
     pending_blobs: std.ArrayList([]u8) = .empty,
@@ -51,14 +71,11 @@ pub const TraceEncoder = struct {
     pub fn init(gpa: Allocator) TraceEncoder {
         return .{
             .gpa = gpa,
-            .seen = std.StringHashMap(void).init(gpa),
         };
     }
 
     pub fn deinit(self: *TraceEncoder) void {
-        var it = self.seen.keyIterator();
-        while (it.next()) |k| self.gpa.free(k.*);
-        self.seen.deinit();
+        self.seen.deinit(self.gpa);
         self.last.deinit(self.gpa);
         self.clearPending();
         self.pending_blobs.deinit(self.gpa);
@@ -78,10 +95,8 @@ pub const TraceEncoder = struct {
         while (b_lines.next()) |line| {
             if (line.len >= 70 and std.mem.startsWith(u8, line, "{\"h\":\"")) {
                 const h = line[6..70];
-                if (!self.seen.contains(h)) {
-                    const key = try self.gpa.dupe(u8, h);
-                    errdefer self.gpa.free(key);
-                    try self.seen.put(key, {});
+                if (hexToDigest(h)) |digest| {
+                    try self.seen.put(self.gpa, digest, {});
                 }
             }
         }
@@ -115,24 +130,34 @@ pub const TraceEncoder = struct {
         }
     }
 
-    pub fn putRaw(self: *TraceEncoder, raw_json: []const u8, h: [64]u8) !void {
+    fn putRawDigest(self: *TraceEncoder, raw_json: []const u8, h: [64]u8, digest: [32]u8) !void {
         if (!self.enabled) return;
-        if (!self.seen.contains(&h)) {
+        const gop = try self.seen.getOrPut(self.gpa, digest);
+        if (!gop.found_existing) {
+            errdefer _ = self.seen.remove(digest);
             const line = try std.fmt.allocPrint(self.gpa, "{{\"h\":\"{s}\",\"v\":{s}}}\n", .{ &h, raw_json });
             errdefer self.gpa.free(line);
             try self.pending_blobs.append(self.gpa, line);
-            errdefer _ = self.pending_blobs.pop();
-            const key = try self.gpa.dupe(u8, &h);
-            errdefer self.gpa.free(key);
-            try self.seen.put(key, {});
         }
+    }
+
+    pub fn putRaw(self: *TraceEncoder, raw_json: []const u8, h: [64]u8) !void {
+        if (!self.enabled) return;
+        const digest = hexToDigest(&h) orelse blk: {
+            var d: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(raw_json, &d, .{});
+            break :blk d;
+        };
+        try self.putRawDigest(raw_json, h, digest);
     }
 
     pub fn put(self: *TraceEncoder, val: Value) ![64]u8 {
         const text = try json_util.stringify(self.gpa, val);
         defer self.gpa.free(text);
-        const h = json_util.sha256Hex(text);
-        try self.putRaw(text, h);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+        const h = std.fmt.bytesToHex(digest, .lower);
+        try self.putRawDigest(text, h, digest);
         return h;
     }
 
@@ -176,13 +201,41 @@ pub const TraceEncoder = struct {
     }
 
     /// Records a request using pre-serialized wire item JSON slices and cached SHA-256 hashes
-    /// (bit-for-bit identical to `recordRequest`, avoiding O(N) re-stringification and re-hashing).
+    /// (bit-for-bit identical to `recordRequest`, avoiding O(N) re-stringification, re-hashing,
+    /// and redundant hashmap lookups on the unchanged prefix).
     pub fn recordRequestFast(
         self: *TraceEncoder,
         trace_frame: Value,
         key: []const u8,
         wire_items_json: []const []const u8,
         wire_item_hashes: []const [64]u8,
+        turn: u64,
+        ts_s: f64,
+        cache_points: []const usize,
+        wire_bytes: []const u8,
+    ) !u64 {
+        return self.recordRequestFastWithRawTools(
+            trace_frame,
+            key,
+            wire_items_json,
+            wire_item_hashes,
+            null,
+            turn,
+            ts_s,
+            cache_points,
+            wire_bytes,
+        );
+    }
+
+    /// Variant of `recordRequestFast` that splices pre-serialized `raw_tools_json` into `"tools"`
+    /// when `trace_frame` holds a placeholder string for `"tools"`.
+    pub fn recordRequestFastWithRawTools(
+        self: *TraceEncoder,
+        trace_frame: Value,
+        key: []const u8,
+        wire_items_json: []const []const u8,
+        wire_item_hashes: []const [64]u8,
+        raw_tools_json: ?[]const u8,
         turn: u64,
         ts_s: f64,
         cache_points: []const usize,
@@ -197,11 +250,30 @@ pub const TraceEncoder = struct {
         defer arena.deinit();
         const aa = arena.allocator();
 
-        for (wire_items_json, wire_item_hashes) |raw_item, h| {
+        // Compute shared prefix FIRST so unchanged items [0..keep) skip hashmap lookups.
+        var keep: usize = 0;
+        const max_keep = @min(wire_item_hashes.len, self.last.items.len);
+        while (keep < max_keep and std.mem.eql(u8, &wire_item_hashes[keep], &self.last.items[keep])) : (keep += 1) {}
+
+        const put_start: usize = if (self.seen.count() == 0) 0 else keep;
+        for (wire_items_json[put_start..], wire_item_hashes[put_start..]) |raw_item, h| {
             try self.putRaw(raw_item, h);
         }
-        const frame_hash = try self.put(trace_frame);
-        return self.emitRequestRecord(aa, frame_hash, key, turn, ts_s, wire_item_hashes, cache_points, wire_bytes);
+
+        const frame_hash: [64]u8 = if (raw_tools_json != null and
+            trace_frame == .object and
+            trace_frame.object.get("tools") != null)
+        blk: {
+            const text = try json_util.stringifyObjectWithRawField(self.gpa, trace_frame.object, "tools", raw_tools_json.?);
+            defer self.gpa.free(text);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+            const fh = std.fmt.bytesToHex(digest, .lower);
+            try self.putRawDigest(text, fh, digest);
+            break :blk fh;
+        } else try self.put(trace_frame);
+
+        return self.emitRequestRecordWithKeep(aa, frame_hash, key, turn, ts_s, wire_item_hashes, keep, cache_points, wire_bytes);
     }
 
     fn emitRequestRecord(
@@ -218,7 +290,21 @@ pub const TraceEncoder = struct {
         var keep: usize = 0;
         const max_keep = @min(hs.len, self.last.items.len);
         while (keep < max_keep and std.mem.eql(u8, &hs[keep], &self.last.items[keep])) : (keep += 1) {}
+        return self.emitRequestRecordWithKeep(aa, frame_hash, key, turn, ts_s, hs, keep, cache_points, wire_bytes);
+    }
 
+    fn emitRequestRecordWithKeep(
+        self: *TraceEncoder,
+        aa: Allocator,
+        frame_hash: [64]u8,
+        key: []const u8,
+        turn: u64,
+        ts_s: f64,
+        hs: []const [64]u8,
+        keep: usize,
+        cache_points: []const usize,
+        wire_bytes: []const u8,
+    ) !u64 {
         const wire_sha = json_util.sha256Hex(wire_bytes);
         self.n +|= 1;
 
@@ -650,4 +736,55 @@ test "calltrace safely bounds untrusted >u32 integers without wasm32 @intCast pa
     var reader = try TraceReader.parse(gpa, "", huge_reqs);
     defer reader.deinit();
     try std.testing.expect(reader.requests.get(1) != null);
+}
+
+test "calltrace prefix-first recordRequestFastWithRawTools and loadExisting [32]u8 dedup" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const tools_raw = "[{\"type\":\"function\",\"name\":\"bash\"}]";
+    const frame = try json_util.parseLeaky(aa, "{\"model\":\"gpt-6-astra\",\"input\":\"<items>\",\"tools\":\"<tools>\"}");
+    const item0 = "{\"role\":\"user\",\"content\":\"turn1\"}";
+    const item1 = "{\"role\":\"assistant\",\"content\":\"reply1\"}";
+    const item2 = "{\"role\":\"user\",\"content\":\"turn2\"}";
+    const h0 = json_util.sha256Hex(item0);
+    const h1 = json_util.sha256Hex(item1);
+    const h2 = json_util.sha256Hex(item2);
+
+    const wire1 = try json_util.stringifyObjectWithRawArrayAndField(aa, frame.object, "input", &.{item0}, "tools", tools_raw);
+    const wire2 = try json_util.stringifyObjectWithRawArrayAndField(aa, frame.object, "input", &.{ item0, item1 }, "tools", tools_raw);
+    const wire3 = try json_util.stringifyObjectWithRawArrayAndField(aa, frame.object, "input", &.{ item0, item1, item2 }, "tools", tools_raw);
+
+    var enc = TraceEncoder.init(gpa);
+    defer enc.deinit();
+    _ = try enc.recordRequestFastWithRawTools(frame, "input", &.{item0}, &.{h0}, tools_raw, 1, 10.0, &.{}, wire1);
+    try std.testing.expectEqual(@as(usize, 2), enc.seen.count()); // item0 + frame
+    _ = try enc.recordRequestFastWithRawTools(frame, "input", &.{ item0, item1 }, &.{ h0, h1 }, tools_raw, 2, 11.0, &.{}, wire2);
+    try std.testing.expectEqual(@as(usize, 3), enc.seen.count()); // item0 + frame + item1
+
+    var blobs_buf: std.ArrayList(u8) = .empty;
+    defer blobs_buf.deinit(gpa);
+    for (enc.pending_blobs.items) |l| try blobs_buf.appendSlice(gpa, l);
+    var reqs_buf: std.ArrayList(u8) = .empty;
+    defer reqs_buf.deinit(gpa);
+    for (enc.pending_requests.items) |l| try reqs_buf.appendSlice(gpa, l);
+
+    // Rehydrate a fresh encoder from blobs + requests and verify [32]u8 dedup skips existing blobs
+    var enc2 = TraceEncoder.init(gpa);
+    defer enc2.deinit();
+    try enc2.loadExisting(blobs_buf.items, reqs_buf.items);
+    try std.testing.expectEqual(@as(usize, 3), enc2.seen.count());
+    _ = try enc2.recordRequestFastWithRawTools(frame, "input", &.{ item0, item1, item2 }, &.{ h0, h1, h2 }, tools_raw, 3, 12.0, &.{}, wire3);
+    try std.testing.expectEqual(@as(usize, 1), enc2.pending_blobs.items.len); // only item2 emitted!
+
+    for (enc2.pending_blobs.items) |l| try blobs_buf.appendSlice(gpa, l);
+    for (enc2.pending_requests.items) |l| try reqs_buf.appendSlice(gpa, l);
+
+    var reader = try TraceReader.parse(gpa, blobs_buf.items, reqs_buf.items);
+    defer reader.deinit();
+    try std.testing.expect(try reader.verify(gpa, 1));
+    try std.testing.expect(try reader.verify(gpa, 2));
+    try std.testing.expect(try reader.verify(gpa, 3));
 }

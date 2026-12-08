@@ -90,7 +90,9 @@ pub const ActiveProcess = struct {
 pub const BashOptions = struct {
     command: []const u8,
     workdir: []const u8,
-    output_file_path: []const u8,
+    /// Persistent log file path (`log/outputs/tNNN_cK.txt`), or `null` in `.ephemeral` mode
+    /// for zero-`/tmp` in-memory capture across NOFORK, direct spawn, and Bash.
+    output_file_path: ?[]const u8 = null,
     session_dir: []const u8,
     timeout_s: u32 = 120,
     shell_mode: core.prompt.ShellMode = .login,
@@ -144,6 +146,11 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
         try ensureDir(io, opts.workdir);
     }
 
+    const persist_out: ?[]const u8 = if (opts.output_file_path) |p|
+        (if (p.len > 0 and !isEphemeralOutputPath(p)) p else null)
+    else
+        null;
+
     // Tier 1: Ultra-strict read-only Zig NOFORK builtins (strictly `.fast` non-login mode
     // when no custom `env_policy` overrides PATH or environment).
     if (opts.shell_mode == .fast and opts.env_policy == null) {
@@ -151,7 +158,7 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
             .command = opts.command,
             .cwd = opts.workdir,
             .cwd_is_logical = false,
-            .output_file_path = if (opts.output_file_path.len > 0) opts.output_file_path else null,
+            .output_file_path = persist_out,
             .max_output_bytes = MAX_OUTPUT_READ_BYTES,
             .half_output_bytes = HALF_OUTPUT_READ_BYTES,
         })) |nf| {
@@ -165,26 +172,45 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
         }
     }
 
-    if (std.fs.path.dirname(opts.output_file_path)) |parent| {
-        if (parent.len > 0) {
-            try ensureDir(io, parent);
-        }
-    }
-
     var env_map = try buildFilteredEnvMap(allocator, io, opts.base_environ, opts.env_policy, opts.session_dir, opts.handz_depth);
     defer env_map.deinit();
 
-    const prefix = try std.fmt.allocPrint(allocator, "$ {s}\n", .{opts.command});
-    defer allocator.free(prefix);
+    // Ephemeral mode on POSIX captures stdout+stderr via an in-memory pipe with ZERO `/tmp` syscalls.
+    const use_mem_pipe = (persist_out == null) and (comptime isPosixPlatform());
 
-    const out_file = try createFileAuto(io, opts.output_file_path, .{
-        .truncate = true,
-        .read = false,
-    });
-    var out_file_closed = false;
-    defer if (!out_file_closed) out_file.close(io);
+    var prefix: []u8 = &.{};
+    defer if (prefix.len > 0) allocator.free(prefix);
 
-    try out_file.writeStreamingAll(io, prefix);
+    var out_file: Io.File = undefined;
+    var out_file_open = false;
+    defer if (out_file_open) out_file.close(io);
+
+    var out_pipe_rd: ?std.posix.fd_t = null;
+    var out_pipe_wr: ?std.posix.fd_t = null;
+    defer closeOptFd(&out_pipe_rd);
+    defer closeOptFd(&out_pipe_wr);
+
+    if (use_mem_pipe) {
+        const opipe = try createPipe(true, false);
+        out_pipe_rd = opipe[0];
+        out_pipe_wr = opipe[1];
+        try setNonBlocking(opipe[0]);
+        out_file = .{ .handle = opipe[1], .flags = .{ .nonblocking = false } };
+    } else {
+        const disk_out = persist_out orelse (opts.output_file_path orelse return error.InvalidOutputPath);
+        if (std.fs.path.dirname(disk_out)) |parent| {
+            if (parent.len > 0) {
+                try ensureDir(io, parent);
+            }
+        }
+        prefix = try std.fmt.allocPrint(allocator, "$ {s}\n", .{opts.command});
+        out_file = try createFileAuto(io, disk_out, .{
+            .truncate = true,
+            .read = false,
+        });
+        out_file_open = true;
+        try out_file.writeStreamingAll(io, prefix);
+    }
 
     const spawn_cwd: std.process.Child.Cwd = if (opts.workdir.len > 0)
         .{ .path = opts.workdir }
@@ -249,6 +275,11 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
         };
     };
 
+    // Close parent's copy of the pipe write end immediately after spawn so EOF fires when child exits.
+    if (use_mem_pipe) {
+        closeOptFd(&out_pipe_wr);
+    }
+
     const child_pid: i32 = @intCast(child.id.?);
 
     if (opts.active_proc) |ap| {
@@ -268,13 +299,21 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
     const timeout_ns: ?i96 = if (opts.timeout_s > 0) @as(i96, opts.timeout_s) * std.time.ns_per_s else null;
     const cancel_rd: ?std.posix.fd_t = if (cancel_pipe) |cp| cp[0] else null;
 
-    const wait_res = waitChildWithTimeout(
+    var mem_cap: CappedMemCapture = .{};
+    defer mem_cap.deinit(allocator);
+    var pipe_cap: PipeCapture = if (use_mem_pipe)
+        .{ .allocator = allocator, .rd_fd = out_pipe_rd.?, .buf = &mem_cap }
+    else
+        undefined;
+
+    const wait_res = waitChildInternal(
         io,
         &child,
         start_ts,
         timeout_ns,
         cancel_rd,
         opts.active_proc,
+        if (use_mem_pipe) &pipe_cap else null,
     ) catch |err| {
         if (opts.active_proc) |ap| {
             ap.clearPid();
@@ -296,22 +335,30 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
     else
         0.0;
 
-    out_file.close(io);
-    out_file_closed = true;
+    if (out_file_open) {
+        out_file.close(io);
+        out_file_open = false;
+    }
+    if (use_mem_pipe) {
+        closeOptFd(&out_pipe_rd);
+    }
 
     const was_cancelled = wait_res.cancelled or
         (if (opts.active_proc) |ap| ap.cancelled.load(.seq_cst) else false);
     const timed_out = !was_cancelled and wait_res.timed_out;
     const exit_code = termToExitCode(wait_res.term);
 
-    const output = try readOutputCapped(
-        allocator,
-        io,
-        opts.output_file_path,
-        prefix,
-        MAX_OUTPUT_READ_BYTES,
-        HALF_OUTPUT_READ_BYTES,
-    );
+    const output = if (use_mem_pipe)
+        try mem_cap.finish(allocator, "(ephemeral)")
+    else
+        try readOutputCapped(
+            allocator,
+            io,
+            persist_out orelse opts.output_file_path.?,
+            prefix,
+            MAX_OUTPUT_READ_BYTES,
+            HALF_OUTPUT_READ_BYTES,
+        );
 
     return .{
         .output = output,
@@ -988,6 +1035,138 @@ pub fn isKqueuePlatform() bool {
         builtin.os.tag == .dragonfly;
 }
 
+/// Bounded head+tail in-memory output accumulator (4 MB cap: first 2 MB + rolling last 2 MB)
+/// used for zero-`/tmp` ephemeral pipe capture.
+pub const CappedMemCapture = struct {
+    max_bytes: usize = MAX_OUTPUT_READ_BYTES,
+    half_bytes: usize = HALF_OUTPUT_READ_BYTES,
+    total_bytes: u64 = 0,
+    head: std.ArrayList(u8) = .empty,
+    tail: []u8 = &.{},
+    tail_pos: usize = 0,
+    tail_filled: usize = 0,
+
+    pub fn deinit(self: *CappedMemCapture, allocator: Allocator) void {
+        self.head.deinit(allocator);
+        if (self.tail.len > 0) allocator.free(self.tail);
+        self.* = .{};
+    }
+
+    fn writeTail(self: *CappedMemCapture, data: []const u8) void {
+        const half = self.tail.len;
+        if (half == 0 or data.len == 0) return;
+        if (data.len >= half) {
+            @memcpy(self.tail, data[data.len - half ..]);
+            self.tail_pos = 0;
+            self.tail_filled = half;
+            return;
+        }
+        const first = @min(data.len, half - self.tail_pos);
+        @memcpy(self.tail[self.tail_pos .. self.tail_pos + first], data[0..first]);
+        const rem = data.len - first;
+        if (rem > 0) {
+            @memcpy(self.tail[0..rem], data[first..]);
+            self.tail_pos = rem;
+        } else {
+            self.tail_pos = (self.tail_pos + first) % half;
+        }
+        self.tail_filled = @min(half, self.tail_filled + data.len);
+    }
+
+    pub fn append(self: *CappedMemCapture, allocator: Allocator, chunk: []const u8) Allocator.Error!void {
+        if (chunk.len == 0) return;
+        if (self.tail.len == 0 and self.total_bytes +| chunk.len <= self.max_bytes) {
+            try self.head.appendSlice(allocator, chunk);
+            self.total_bytes +|= chunk.len;
+            return;
+        }
+        const half = @min(self.half_bytes, self.max_bytes / 2);
+        if (self.tail.len == 0) {
+            if (half > 0) {
+                self.tail = try allocator.alloc(u8, half);
+                const prev_tail_len = @min(self.head.items.len, half);
+                const prev_tail_start = self.head.items.len - prev_tail_len;
+                self.writeTail(self.head.items[prev_tail_start..]);
+            }
+            if (self.head.items.len > half) {
+                self.head.shrinkRetainingCapacity(half);
+            }
+        }
+        if (self.head.items.len < half) {
+            const take_head = @min(half - self.head.items.len, chunk.len);
+            try self.head.appendSlice(allocator, chunk[0..take_head]);
+        }
+        self.writeTail(chunk);
+        self.total_bytes +|= chunk.len;
+    }
+
+    pub fn finish(self: *const CappedMemCapture, allocator: Allocator, label_path: []const u8) ![]u8 {
+        if (self.total_bytes <= self.max_bytes) {
+            return sanitizeUtf8Lossy(allocator, self.head.items);
+        }
+        const omitted: u64 = self.total_bytes - @as(u64, self.max_bytes);
+        const marker = try std.fmt.allocPrint(
+            allocator,
+            "\n\xe2\x80\xa6[{d} bytes omitted here; full output: {s}]\xe2\x80\xa6\n",
+            .{ omitted, label_path },
+        );
+        defer allocator.free(marker);
+
+        const half = self.tail.len;
+        const tail_len = self.tail_filled;
+        const combined = try allocator.alloc(u8, self.head.items.len + marker.len + tail_len);
+        defer allocator.free(combined);
+        var pos: usize = 0;
+        @memcpy(combined[pos .. pos + self.head.items.len], self.head.items);
+        pos += self.head.items.len;
+        @memcpy(combined[pos .. pos + marker.len], marker);
+        pos += marker.len;
+        if (tail_len > 0) {
+            if (tail_len < half) {
+                @memcpy(combined[pos .. pos + tail_len], self.tail[0..tail_len]);
+            } else {
+                const first_part = half - self.tail_pos;
+                @memcpy(combined[pos .. pos + first_part], self.tail[self.tail_pos..half]);
+                if (self.tail_pos > 0) {
+                    @memcpy(combined[pos + first_part .. pos + half], self.tail[0..self.tail_pos]);
+                }
+            }
+        }
+        return sanitizeUtf8Lossy(allocator, combined);
+    }
+};
+
+const PipeCapture = struct {
+    allocator: Allocator,
+    rd_fd: std.posix.fd_t,
+    buf: *CappedMemCapture,
+    eof: bool = false,
+
+    fn drainNonBlocking(self: *PipeCapture) Allocator.Error!void {
+        if (self.eof) return;
+        var tmp: [16384]u8 = undefined;
+        while (true) {
+            const rc = std.posix.system.read(self.rd_fd, &tmp, tmp.len);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rc);
+                    if (n == 0) {
+                        self.eof = true;
+                        return;
+                    }
+                    try self.buf.append(self.allocator, tmp[0..n]);
+                },
+                .INTR => continue,
+                .AGAIN => return,
+                else => {
+                    self.eof = true;
+                    return;
+                },
+            }
+        }
+    }
+};
+
 pub fn waitChildWithTimeout(
     io: Io,
     child: *std.process.Child,
@@ -996,24 +1175,37 @@ pub fn waitChildWithTimeout(
     cancel_rd_fd: ?std.posix.fd_t,
     active_proc: ?*ActiveProcess,
 ) !ChildWaitOutcome {
+    return waitChildInternal(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, null);
+}
+
+fn waitChildInternal(
+    io: Io,
+    child: *std.process.Child,
+    start_ts: Io.Timestamp,
+    timeout_ns: ?i96,
+    cancel_rd_fd: ?std.posix.fd_t,
+    active_proc: ?*ActiveProcess,
+    pipe_cap_opt: ?*PipeCapture,
+) !ChildWaitOutcome {
     if (active_proc) |ap| {
         if (ap.cancelled.load(.seq_cst)) {
             const term = try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS);
+            if (pipe_cap_opt) |pc| pc.drainNonBlocking() catch {};
             return .{ .term = term, .timed_out = false, .cancelled = true };
         }
     }
 
-    if (timeout_ns == null and cancel_rd_fd == null and active_proc == null) {
+    if (timeout_ns == null and cancel_rd_fd == null and active_proc == null and pipe_cap_opt == null) {
         const term = try child.wait(io);
         return .{ .term = term, .timed_out = false, .cancelled = false };
     }
 
     if (comptime isKqueuePlatform()) {
-        return waitChildKqueue(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
+        return waitChildKqueue(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
     } else if (comptime builtin.os.tag == .linux) {
-        return waitChildLinux(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
+        return waitChildLinux(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
     } else {
-        return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
+        return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
     }
 }
 
@@ -1024,6 +1216,7 @@ fn waitChildKqueue(
     timeout_ns: ?i96,
     cancel_rd_fd: ?std.posix.fd_t,
     active_proc: ?*ActiveProcess,
+    pipe_cap_opt: ?*PipeCapture,
 ) !ChildWaitOutcome {
     const child_pid = child.id.?;
 
@@ -1035,11 +1228,11 @@ fn waitChildKqueue(
         break :blk fd;
     };
     if (kq < 0) {
-        return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
+        return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
     }
     defer closeFd(kq);
 
-    var changes: [2]std.c.Kevent = undefined;
+    var changes: [3]std.c.Kevent = undefined;
     changes[0] = .{
         .ident = @intCast(child_pid),
         .filter = std.c.EVFILT.PROC,
@@ -1050,18 +1243,33 @@ fn waitChildKqueue(
     };
     var nchanges: c_int = 1;
     if (cancel_rd_fd) |cfd| {
-        changes[1] = .{
+        changes[@intCast(nchanges)] = .{
             .ident = @intCast(cfd),
             .filter = std.c.EVFILT.READ,
             .flags = std.c.EV.ADD | std.c.EV.ENABLE,
             .fflags = 0,
             .data = 0,
-            .udata = 0,
+            .udata = 1,
         };
-        nchanges = 2;
+        nchanges += 1;
+    }
+    var pipe_registered = false;
+    if (pipe_cap_opt) |pc| {
+        if (!pc.eof) {
+            changes[@intCast(nchanges)] = .{
+                .ident = @intCast(pc.rd_fd),
+                .filter = std.c.EVFILT.READ,
+                .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+                .fflags = 0,
+                .data = 0,
+                .udata = 2,
+            };
+            nchanges += 1;
+            pipe_registered = true;
+        }
     }
 
-    var events: [2]std.c.Kevent = undefined;
+    var events: [3]std.c.Kevent = undefined;
     const ts_zero: std.c.timespec = .{ .sec = 0, .nsec = 0 };
 
     // Step 1: Register filters non-blockingly so EINTR never leaves registration ambiguous and
@@ -1074,12 +1282,19 @@ fn waitChildKqueue(
         const reg_rc = std.c.kevent(kq, &changes, nchanges, &events, events.len, &ts_zero);
         if (reg_rc < 0) {
             if (std.posix.errno(reg_rc) == .INTR) continue;
-            return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
+            return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
         }
         const count: usize = @intCast(reg_rc);
         for (events[0..count]) |ev| {
             if (ev.filter == std.c.EVFILT.READ) {
-                if ((ev.flags & std.c.EV.ERROR) == 0) {
+                if (ev.udata == 2) {
+                    if (pipe_cap_opt) |pc| {
+                        try pc.drainNonBlocking();
+                        if (pc.eof or (ev.flags & (std.c.EV.EOF | std.c.EV.ERROR)) != 0) {
+                            pc.eof = true;
+                        }
+                    }
+                } else if ((ev.flags & std.c.EV.ERROR) == 0) {
                     was_cancelled = true;
                 }
             } else if (ev.filter == std.c.EVFILT.PROC) {
@@ -1087,7 +1302,7 @@ fn waitChildKqueue(
                     if (ev.data == @backingInt(std.posix.E.SRCH)) {
                         exited = true;
                     } else {
-                        return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
+                        return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
                     }
                 } else {
                     exited = true;
@@ -1100,6 +1315,22 @@ fn waitChildKqueue(
     // Step 2: Block in kevent with exact remaining timespec until child exits, cancel fires, or timeout expires.
     const empty_changes: [1]std.c.Kevent = undefined;
     while (!exited and !was_cancelled and !timed_out) {
+        if (pipe_registered) {
+            if (pipe_cap_opt) |pc| {
+                if (pc.eof) {
+                    var del_ev = [_]std.c.Kevent{.{
+                        .ident = @intCast(pc.rd_fd),
+                        .filter = std.c.EVFILT.READ,
+                        .flags = std.c.EV.DELETE,
+                        .fflags = 0,
+                        .data = 0,
+                        .udata = 2,
+                    }};
+                    _ = std.c.kevent(kq, &del_ev, 1, &events, 0, &ts_zero);
+                    pipe_registered = false;
+                }
+            }
+        }
         if (active_proc != null and active_proc.?.cancelled.load(.seq_cst)) {
             was_cancelled = true;
             break;
@@ -1125,7 +1356,7 @@ fn waitChildKqueue(
         const rc = std.c.kevent(kq, &empty_changes, 0, &events, events.len, ts_ptr);
         if (rc < 0) {
             if (std.posix.errno(rc) == .INTR) continue;
-            return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
+            return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
         }
         if (rc == 0) {
             if (active_proc != null and active_proc.?.cancelled.load(.seq_cst)) {
@@ -1144,7 +1375,14 @@ fn waitChildKqueue(
         const count: usize = @intCast(rc);
         for (events[0..count]) |ev| {
             if (ev.filter == std.c.EVFILT.READ) {
-                if ((ev.flags & std.c.EV.ERROR) == 0) {
+                if (ev.udata == 2) {
+                    if (pipe_cap_opt) |pc| {
+                        try pc.drainNonBlocking();
+                        if (pc.eof or (ev.flags & (std.c.EV.EOF | std.c.EV.ERROR)) != 0) {
+                            pc.eof = true;
+                        }
+                    }
+                } else if ((ev.flags & std.c.EV.ERROR) == 0) {
                     was_cancelled = true;
                 }
             } else if (ev.filter == std.c.EVFILT.PROC) {
@@ -1161,6 +1399,10 @@ fn waitChildKqueue(
         }
         break :blk try child.wait(io);
     };
+    // Final non-blocking drain after child exit (never blocks on orphaned background jobs holding stdout).
+    if (pipe_cap_opt) |pc| {
+        try pc.drainNonBlocking();
+    }
     return .{
         .term = term,
         .timed_out = timed_out,
@@ -1175,6 +1417,7 @@ fn waitChildLinux(
     timeout_ns: ?i96,
     cancel_rd_fd: ?std.posix.fd_t,
     active_proc: ?*ActiveProcess,
+    pipe_cap_opt: ?*PipeCapture,
 ) !ChildWaitOutcome {
     const child_pid = child.id.?;
 
@@ -1189,6 +1432,9 @@ fn waitChildLinux(
             var timed_out = false;
 
             while (!exited and !was_cancelled and !timed_out) {
+                if (pipe_cap_opt) |pc| {
+                    if (!pc.eof) try pc.drainNonBlocking();
+                }
                 if (active_proc != null and active_proc.?.cancelled.load(.seq_cst)) {
                     was_cancelled = true;
                     break;
@@ -1207,22 +1453,44 @@ fn waitChildLinux(
 
                 if (timed_out) break;
 
-                var pfds: [2]std.posix.pollfd = undefined;
+                var pfds: [3]std.posix.pollfd = undefined;
                 pfds[0] = .{ .fd = pidfd, .events = std.posix.POLL.IN, .revents = 0 };
                 var nfds: usize = 1;
+                var cancel_idx: ?usize = null;
                 if (cancel_rd_fd) |cfd| {
-                    pfds[1] = .{ .fd = cfd, .events = std.posix.POLL.IN, .revents = 0 };
-                    nfds = 2;
+                    cancel_idx = nfds;
+                    pfds[nfds] = .{ .fd = cfd, .events = std.posix.POLL.IN, .revents = 0 };
+                    nfds += 1;
+                }
+                var pipe_idx: ?usize = null;
+                if (pipe_cap_opt) |pc| {
+                    if (!pc.eof) {
+                        pipe_idx = nfds;
+                        pfds[nfds] = .{ .fd = pc.rd_fd, .events = std.posix.POLL.IN, .revents = 0 };
+                        nfds += 1;
+                    }
                 }
 
                 const ready = std.posix.poll(pfds[0..nfds], poll_ms) catch 0;
+                if (pipe_idx) |pi| {
+                    if ((pfds[pi].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                        if (pipe_cap_opt) |pc| {
+                            try pc.drainNonBlocking();
+                            if ((pfds[pi].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                                pc.eof = true;
+                            }
+                        }
+                    }
+                }
                 if (active_proc != null and active_proc.?.cancelled.load(.seq_cst)) {
                     was_cancelled = true;
                     break;
                 }
-                if (nfds == 2 and (pfds[1].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                    was_cancelled = true;
-                    break;
+                if (cancel_idx) |ci| {
+                    if ((pfds[ci].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                        was_cancelled = true;
+                        break;
+                    }
                 }
                 if (ready == 0) {
                     if (timeout_ns) |limit| {
@@ -1247,6 +1515,9 @@ fn waitChildLinux(
                 }
                 break :blk try child.wait(io);
             };
+            if (pipe_cap_opt) |pc| {
+                try pc.drainNonBlocking();
+            }
             return .{
                 .term = term,
                 .timed_out = timed_out,
@@ -1258,11 +1529,14 @@ fn waitChildLinux(
                 ap.clearPid();
             }
             const term = try child.wait(io);
+            if (pipe_cap_opt) |pc| {
+                try pc.drainNonBlocking();
+            }
             return .{ .term = term, .timed_out = false, .cancelled = false };
         },
         else => {
             // ENOSYS on pre-5.3 kernels or restricted seccomp: fall back to waitpid(WNOHANG) + poll(5ms).
-            return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
+            return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
         },
     }
 }
@@ -1274,10 +1548,14 @@ fn waitChildPollFallback(
     timeout_ns: ?i96,
     cancel_rd_fd: ?std.posix.fd_t,
     active_proc: ?*ActiveProcess,
+    pipe_cap_opt: ?*PipeCapture,
 ) !ChildWaitOutcome {
     const child_pid = child.id.?;
 
     while (true) {
+        if (pipe_cap_opt) |pc| {
+            if (!pc.eof) try pc.drainNonBlocking();
+        }
         const reaped_term: ?std.process.Child.Term = if (active_proc) |ap| blk: {
             ap.lockFd();
             defer ap.unlockFd();
@@ -1289,6 +1567,9 @@ fn waitChildPollFallback(
         if (reaped_term) |term| {
             // Reaped directly; clear child.id so child.kill()/wait() is never called twice.
             child.id = null;
+            if (pipe_cap_opt) |pc| {
+                try pc.drainNonBlocking();
+            }
             return .{
                 .term = term,
                 .timed_out = false,
@@ -1298,6 +1579,7 @@ fn waitChildPollFallback(
 
         if (active_proc != null and active_proc.?.cancelled.load(.seq_cst)) {
             const term = try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS);
+            if (pipe_cap_opt) |pc| pc.drainNonBlocking() catch {};
             return .{ .term = term, .timed_out = false, .cancelled = true };
         }
 
@@ -1306,15 +1588,27 @@ fn waitChildPollFallback(
             const elapsed = start_ts.untilNow(io, .awake).nanoseconds;
             if (elapsed >= limit) {
                 const term = try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS);
+                if (pipe_cap_opt) |pc| pc.drainNonBlocking() catch {};
                 return .{ .term = term, .timed_out = true, .cancelled = false };
             }
             const rem_ms = @divFloor((limit - elapsed) + std.time.ns_per_ms - 1, std.time.ns_per_ms);
             step_ms = @intCast(@min(rem_ms, 5));
         }
 
+        var pfds: [2]std.posix.pollfd = undefined;
+        var nfds: usize = 0;
         if (cancel_rd_fd) |cfd| {
-            var pfd = [_]std.posix.pollfd{.{ .fd = cfd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.posix.poll(&pfd, step_ms) catch {};
+            pfds[nfds] = .{ .fd = cfd, .events = std.posix.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
+        if (pipe_cap_opt) |pc| {
+            if (!pc.eof) {
+                pfds[nfds] = .{ .fd = pc.rd_fd, .events = std.posix.POLL.IN, .revents = 0 };
+                nfds += 1;
+            }
+        }
+        if (nfds > 0) {
+            _ = std.posix.poll(pfds[0..nfds], step_ms) catch {};
         } else {
             io.sleep(Io.Duration.fromMilliseconds(step_ms), .awake) catch {};
         }
@@ -2874,4 +3168,97 @@ test "runBash resets SIGPIPE to SIG_DFL in Tier-2 and Tier-3 children even when 
     defer gpa.free(capped);
     try std.testing.expect(std.mem.indexOf(u8, capped, "full output: (ephemeral)") != null);
     try std.testing.expect(std.mem.indexOf(u8, capped, "/tmp/hz-ephem-") == null);
+}
+
+test "runBash with output_file_path=null captures in memory with zero /tmp files, handles >64KB pipes, head+tail cap, and bg jobs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. CappedMemCapture head+tail exactness across chunk boundaries
+    {
+        var cap: CappedMemCapture = .{ .max_bytes = 200, .half_bytes = 100 };
+        defer cap.deinit(gpa);
+        var a150: [150]u8 = undefined;
+        @memset(a150[0..100], 'A');
+        @memset(a150[100..150], 'M');
+        try cap.append(gpa, &a150);
+        var b100: [100]u8 = undefined;
+        @memset(&b100, 'Z');
+        try cap.append(gpa, &b100);
+        const out = try cap.finish(gpa, "(ephemeral)");
+        defer gpa.free(out);
+        try std.testing.expect(std.mem.startsWith(u8, out, "AAAA"));
+        try std.testing.expect(std.mem.endsWith(u8, out, "ZZZZ"));
+        try std.testing.expect(std.mem.indexOf(u8, out, "50 bytes omitted here; full output: (ephemeral)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "MMMM") == null);
+    }
+
+    const tmp_root = try makeTestDir(gpa, io, "ephem-pipe");
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+    const sample = try std.fmt.allocPrint(gpa, "{s}/hello.txt", .{tmp_root});
+    defer gpa.free(sample);
+    {
+        const f = try createFileAuto(io, sample, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "nofork_mem_ok\n");
+    }
+
+    var base_env = try std.testing.environ.createMap(gpa);
+    defer base_env.deinit();
+
+    // 2. Tier-1 NOFORK with output_file_path = null
+    {
+        var r = try runBash(gpa, io, .{
+            .command = "cat hello.txt",
+            .workdir = tmp_root,
+            .output_file_path = null,
+            .session_dir = tmp_root,
+            .timeout_s = 5,
+            .shell_mode = .fast,
+            .base_environ = &base_env,
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+        try std.testing.expectEqualStrings("nofork_mem_ok\n", r.output);
+    }
+
+    // 3. Tier-3 Bash emitting >128 KiB stdout+stderr (exceeds 64 KiB pipe buffer -> must not deadlock)
+    {
+        var r = try runBash(gpa, io, .{
+            .command = "dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'X'; echo END_PIPE >&2",
+            .workdir = tmp_root,
+            .output_file_path = null,
+            .session_dir = tmp_root,
+            .timeout_s = 10,
+            .shell_mode = .fast,
+            .base_environ = &base_env,
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+        try std.testing.expect(r.output.len >= 160 * 1024);
+        try std.testing.expect(std.mem.endsWith(u8, r.output, "END_PIPE\n"));
+    }
+
+    // 4. Backgrounded child holding stdout open must NOT hang pipe capture
+    {
+        const bg_start = Io.Clock.awake.now(io);
+        var r = try runBash(gpa, io, .{
+            .command = "(sleep 10 &); echo BG_PIPE_OK",
+            .workdir = tmp_root,
+            .output_file_path = null,
+            .session_dir = tmp_root,
+            .timeout_s = 5,
+            .shell_mode = .fast,
+            .base_environ = &base_env,
+        });
+        defer r.deinit(gpa);
+        const bg_ms = bg_start.untilNow(io, .awake).toMilliseconds();
+        try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+        try std.testing.expect(!r.timed_out);
+        try std.testing.expect(bg_ms < 1000);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "BG_PIPE_OK") != null);
+    }
 }

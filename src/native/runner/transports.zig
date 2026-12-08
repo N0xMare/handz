@@ -102,16 +102,22 @@ const SseStreamBridge = struct {
             try c.drainSteers(self.sess, null);
         }
         try self.sess.feedSseChunk(chunk, store.nowMs(self.io));
-        try config.flushEventsAndLogs(
-            self.allocator,
-            self.io,
-            self.session_dir,
-            self.trace_dir,
-            self.sess,
-            self.sink,
-            self.persist_mode,
-            self.log_handles,
-        );
+        if (self.sess.pending_events.items.len > 0 or
+            self.sess.pending_journal.items.len > 0 or
+            self.sess.trace.pending_blobs.items.len > 0 or
+            self.sess.trace.pending_requests.items.len > 0)
+        {
+            try config.flushEventsAndLogs(
+                self.allocator,
+                self.io,
+                self.session_dir,
+                self.trace_dir,
+                self.sess,
+                self.sink,
+                self.persist_mode,
+                self.log_handles,
+            );
+        }
     }
 };
 
@@ -502,18 +508,20 @@ const EngineTokenCtx = struct {
         ctx.sess.emitStreamDelta(ptr[0..text_len], is_reasoning != 0) catch |err| {
             config.warnRunner(ctx.io, "failed to emit engine stream delta", err);
         };
-        config.flushEventsAndLogs(
-            ctx.allocator,
-            ctx.io,
-            ctx.session_dir,
-            ctx.trace_dir,
-            ctx.sess,
-            ctx.sink,
-            ctx.persist_mode,
-            ctx.log_handles,
-        ) catch |err| {
-            config.warnRunner(ctx.io, "failed to flush events/logs during engine streaming", err);
-        };
+        if (ctx.sess.pending_events.items.len > 0 or ctx.sess.pending_journal.items.len > 0) {
+            config.flushEventsAndLogs(
+                ctx.allocator,
+                ctx.io,
+                ctx.session_dir,
+                ctx.trace_dir,
+                ctx.sess,
+                ctx.sink,
+                ctx.persist_mode,
+                ctx.log_handles,
+            ) catch |err| {
+                config.warnRunner(ctx.io, "failed to flush events/logs during engine streaming", err);
+            };
+        }
         if (ctx.control) |ctrl| {
             if (ctrl.isCancelled()) {
                 ctx.cancelled = true;
@@ -893,6 +901,15 @@ pub fn executeWsRequest(
     } else null;
 
     var saw_server_event = false;
+    var frame_buf: std.ArrayList(u8) = .empty;
+    defer frame_buf.deinit(allocator);
+
+    if (tctx.control) |ctrl| {
+        ctrl.mutex.lockUncancelable(io);
+        ctrl.ws_in_recv = true;
+        ctrl.mutex.unlock(io);
+    }
+
     while (sess.phase == .awaiting_http) {
         if (tctx.control) |ctrl| {
             if (ctrl.isCancelled()) {
@@ -900,17 +917,8 @@ pub fn executeWsRequest(
                 return;
             }
             try ctrl.drainSteers(sess, &pws.client.?);
-            ctrl.mutex.lockUncancelable(io);
-            ctrl.ws_in_recv = true;
-            ctrl.mutex.unlock(io);
         }
-        const recv_res = pws.client.?.recvTextWakeable(allocator, wakeup_fd, idle_timeout_ms, wake_cb);
-        if (tctx.control) |ctrl| {
-            ctrl.mutex.lockUncancelable(io);
-            ctrl.ws_in_recv = false;
-            ctrl.mutex.unlock(io);
-        }
-        const frame = recv_res catch |err| {
+        const frame = pws.client.?.recvTextWakeableInto(allocator, &frame_buf, wakeup_fd, idle_timeout_ms, wake_cb) catch |err| {
             if (err == error.Cancelled or isWsCancelled(tctx.control, guard)) {
                 sess.cancel();
                 return;
@@ -931,13 +939,17 @@ pub fn executeWsRequest(
                     try sess.feedNetworkError(http.classifyNetworkError(send_err), @errorName(send_err), store.nowMs(io));
                     return;
                 };
+                if (tctx.control) |ctrl| {
+                    ctrl.mutex.lockUncancelable(io);
+                    ctrl.ws_in_recv = true;
+                    ctrl.mutex.unlock(io);
+                }
                 continue;
             }
             try sess.feedNetworkError(http.classifyNetworkError(err), @errorName(err), store.nowMs(io));
             return;
         };
         saw_server_event = true;
-        defer allocator.free(frame);
 
         // `feedWsTextFrame` routes malformed JSON (`InvalidJson`) into `handleStreamParseError`
         // and returns `null` after transitioning `sess.phase` out of `.awaiting_http`.
@@ -958,7 +970,13 @@ pub fn executeWsRequest(
                 };
             }
         }
-        try config.flushEventsAndLogs(allocator, io, tctx.session_dir, trace_dir, sess, tctx.sink, persist_mode, log_handles);
+        if (sess.pending_events.items.len > 0 or
+            sess.pending_journal.items.len > 0 or
+            sess.trace.pending_blobs.items.len > 0 or
+            sess.trace.pending_requests.items.len > 0)
+        {
+            try config.flushEventsAndLogs(allocator, io, tctx.session_dir, trace_dir, sess, tctx.sink, persist_mode, log_handles);
+        }
     }
 
     // Detach control handle & fd guard BEFORE checking cancel so a late concurrent `cancel()`

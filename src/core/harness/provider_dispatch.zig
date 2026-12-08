@@ -140,6 +140,34 @@ pub fn buildRequest(provider: pmod.ProviderKind, gpa: Allocator, req_ctx: pmod.R
     };
 }
 
+/// Converts and stringifies `tools_spec` into the provider's wire JSON representation
+/// (allocated on `out_alloc`; temporary conversion DOM freed via `scratch_gpa`).
+pub fn serializeTools(
+    provider: pmod.ProviderKind,
+    scratch_gpa: Allocator,
+    out_alloc: Allocator,
+    tools_spec: Value,
+) ![]u8 {
+    return switch (provider) {
+        .openai_responses => if (comptime build_options.enable_responses)
+            try json_util.stringify(out_alloc, tools_spec)
+        else
+            return error.ProviderDisabled,
+        .anthropic => if (comptime build_options.enable_anthropic) blk: {
+            var tmp = std.heap.ArenaAllocator.init(scratch_gpa);
+            defer tmp.deinit();
+            const converted = try anthropic.convertTools(tmp.allocator(), tools_spec);
+            break :blk try json_util.stringify(out_alloc, converted);
+        } else return error.ProviderDisabled,
+        .openai_chat => if (comptime build_options.enable_chat) blk: {
+            var tmp = std.heap.ArenaAllocator.init(scratch_gpa);
+            defer tmp.deinit();
+            const converted = try chat.convertTools(tmp.allocator(), tools_spec);
+            break :blk try json_util.stringify(out_alloc, Value{ .array = converted });
+        } else return error.ProviderDisabled,
+    };
+}
+
 pub const ParseStreamError = pmod.StreamError || error{ProviderDisabled};
 
 pub fn parseNonStreamJson(
@@ -241,7 +269,10 @@ pub fn stripImages(provider: pmod.ProviderKind, tr: *transcript_mod.Transcript) 
         else
             return error.ProviderDisabled,
     };
-    if (removed > 0) tr.invalidateCache();
+    if (removed > 0) {
+        tr.invalidateCache();
+        try tr.compactArena();
+    }
     tr.assertValidItems();
     return removed;
 }
@@ -262,7 +293,10 @@ pub fn stripReasoning(provider: pmod.ProviderKind, tr: *transcript_mod.Transcrip
         else
             return error.ProviderDisabled,
     };
-    if (removed > 0) tr.invalidateCache();
+    if (removed > 0) {
+        tr.invalidateCache();
+        tr.compactArena() catch {};
+    }
     tr.assertValidItems();
     return removed;
 }

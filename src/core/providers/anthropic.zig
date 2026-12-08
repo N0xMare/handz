@@ -802,17 +802,17 @@ fn cachePointsFromMeta(
 }
 
 /// Serializes an Anthropic message object directly to minified JSON while skipping non-sendable
-/// content blocks (avoiding intermediate DOM clones).
-fn stringifySendableMessage(allocator: Allocator, m: Value) Allocator.Error![]u8 {
+/// content blocks and optionally rewriting `"role"` to `"user"` (avoiding intermediate DOM clones).
+fn stringifySendableMessage(allocator: Allocator, m: Value, force_user_role: bool) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    writeSendableMessage(&out.writer, m) catch |err| switch (err) {
+    writeSendableMessage(&out.writer, m, force_user_role) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
 }
 
-fn writeSendableMessage(writer: *std.Io.Writer, m: Value) std.Io.Writer.Error!void {
+fn writeSendableMessage(writer: *std.Io.Writer, m: Value, force_user_role: bool) std.Io.Writer.Error!void {
     try writer.writeByte('{');
     var it = m.object.iterator();
     var idx: usize = 0;
@@ -820,7 +820,9 @@ fn writeSendableMessage(writer: *std.Io.Writer, m: Value) std.Io.Writer.Error!vo
         if (idx > 0) try writer.writeByte(',');
         try json_util.writeJsonString(writer, entry.key_ptr.*);
         try writer.writeByte(':');
-        if (std.mem.eql(u8, entry.key_ptr.*, "content") and entry.value_ptr.* == .array) {
+        if (force_user_role and std.mem.eql(u8, entry.key_ptr.*, "role")) {
+            try json_util.writeJsonString(writer, "user");
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "content") and entry.value_ptr.* == .array) {
             try writer.writeByte('[');
             var b_idx: usize = 0;
             for (entry.value_ptr.*.array.items) |b| {
@@ -940,7 +942,8 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     if (use_fast) {
         const wc = ctx.wire_cache.?;
-        try wc.prepare(.anthropic_plain, ctx.items.len);
+        const wire_tag: transcript.WireCacheTag = if (system) .anthropic_system else .anthropic_plain;
+        try wc.prepare(wire_tag, ctx.items.len);
 
         var sent: std.ArrayList(SentMeta) = .empty;
         try sent.ensureTotalCapacity(aa, ctx.items.len);
@@ -1005,9 +1008,19 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         for (sent.items, 0..) |meta, msg_idx| {
             const orig_idx = meta.orig_idx;
             const is_cp = points.len > 0 and isCachePoint(points, msg_idx);
+            const force_user = meta.is_system and !keepSystemAt(sent.items, msg_idx, system, ctx.items);
+            const expected_variant: u8 = if (force_user) 1 else 0;
+            // Cache non-final `role: "system"` items (wire role is fixed once another message follows);
+            // keep only a trailing `role: "system"` item dynamic so appending a later message cannot read stale role.
+            const can_cache_item = !meta.is_system or (msg_idx + 1 < sent.items.len);
 
-            if (!meta.is_system) {
-                if (wc.entries.items[orig_idx]) |cached| {
+            if (can_cache_item) {
+                const cached_match: ?transcript.WireEntry = if (wc.entries.items[orig_idx]) |c|
+                    (if (c.variant == expected_variant) c else null)
+                else
+                    null;
+
+                if (cached_match) |cached| {
                     unm_slices_buf[msg_idx] = cached.bytes;
                     unm_hashes_buf[msg_idx] = cached.sha256;
                     if (marked_buf) |mb| {
@@ -1015,7 +1028,7 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
                             if (meta.needs_image_materialization) {
                                 mb[msg_idx] = try addCacheControlToWireJson(gpa, aa, cached.bytes);
                             } else {
-                                const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, false, false, true);
+                                const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, false, true);
                                 mb[msg_idx] = res.marked.?;
                             }
                         } else {
@@ -1023,9 +1036,9 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
                         }
                     }
                 } else if (meta.needs_image_materialization) {
-                    const res = try serializeDynamicWireMessage(gpa, wc.gpa, aa, ctx.items[orig_idx], ctx, false, true, is_cp);
+                    const res = try serializeDynamicWireMessage(gpa, wc.gpa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
                     if (res.all_blobs_immutable) {
-                        const entry = wc.put(orig_idx, res.unmarked);
+                        const entry = wc.putVariant(orig_idx, res.unmarked, expected_variant);
                         unm_slices_buf[msg_idx] = entry.bytes;
                         unm_hashes_buf[msg_idx] = entry.sha256;
                         if (marked_buf) |mb| {
@@ -1033,6 +1046,7 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
                         }
                     } else {
                         defer wc.gpa.free(res.unmarked);
+                        wc.invalidateItem(orig_idx);
                         const unm_aa = try aa.dupe(u8, res.unmarked);
                         unm_slices_buf[msg_idx] = unm_aa;
                         unm_hashes_buf[msg_idx] = json_util.sha256Hex(unm_aa);
@@ -1041,16 +1055,16 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
                         }
                     }
                 } else {
-                    const raw_bytes = if (meta.all_blocks_sendable)
+                    const raw_bytes = if (!force_user and meta.all_blocks_sendable)
                         try json_util.stringify(wc.gpa, ctx.items[orig_idx])
                     else
-                        try stringifySendableMessage(wc.gpa, ctx.items[orig_idx]);
-                    const entry = wc.put(orig_idx, raw_bytes);
+                        try stringifySendableMessage(wc.gpa, ctx.items[orig_idx], force_user);
+                    const entry = wc.putVariant(orig_idx, raw_bytes, expected_variant);
                     unm_slices_buf[msg_idx] = entry.bytes;
                     unm_hashes_buf[msg_idx] = entry.sha256;
                     if (marked_buf) |mb| {
                         if (is_cp) {
-                            const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, false, false, true);
+                            const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, false, true);
                             mb[msg_idx] = res.marked.?;
                         } else {
                             mb[msg_idx] = entry.bytes;
@@ -1058,7 +1072,6 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
                     }
                 }
             } else {
-                const force_user = meta.is_system and !keepSystemAt(sent.items, msg_idx, system, ctx.items);
                 const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
                 unm_slices_buf[msg_idx] = res.unmarked;
                 unm_hashes_buf[msg_idx] = json_util.sha256Hex(res.unmarked);
@@ -1094,7 +1107,8 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     }
 
     const dep = try meter.deployment(aa, ctx.model, ctx.accounts);
-    const tools = try convertTools(aa, ctx.tools_spec);
+    const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
+    const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
 
     var cc_top: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &cc_top, "type", "ephemeral");
@@ -1104,7 +1118,12 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     try json_util.putInt(aa, &params, "max_tokens", @intCast(@min(max_tokens, @as(u64, std.math.maxInt(i64)))));
     try json_util.putString(aa, &params, "system", ctx.system_prompt);
     try json_util.putValue(aa, &params, "messages", messages_val);
-    try json_util.putValue(aa, &params, "tools", tools);
+    if (use_cached_tools) {
+        try json_util.putString(aa, &params, "tools", "<tools>");
+    } else {
+        const tools = try convertTools(aa, ctx.tools_spec);
+        try json_util.putValue(aa, &params, "tools", tools);
+    }
     try json_util.putValue(aa, &params, "cache_control", .{ .object = cc_top });
     try json_util.putBool(aa, &params, "stream", ctx.stream);
 
@@ -1146,7 +1165,9 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     const effective_stream = json_util.getBool(.{ .object = params }, "stream") orelse ctx.stream;
     const effective_system = json_util.getString(.{ .object = params }, "system") orelse try aa.dupe(u8, ctx.system_prompt);
-    const tools_json: ?[]const u8 = if (params.get("tools")) |tv|
+    const tools_json: ?[]const u8 = if (use_cached_tools)
+        try aa.dupe(u8, ctx.cached_tools_json.?)
+    else if (params.get("tools")) |tv|
         try json_util.stringify(aa, tv)
     else
         null;
@@ -1155,7 +1176,14 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     const trace_frame: Value = if (use_fast) Value{ .object = params } else .null;
 
     const body_json = if (use_fast)
-        try json_util.stringifyObjectWithRawArray(aa, params, "messages", wire_slices)
+        try json_util.stringifyObjectWithRawArrayAndField(
+            aa,
+            params,
+            "messages",
+            wire_slices,
+            if (tools_json != null) "tools" else null,
+            tools_json,
+        )
     else if (points.len > 0 and !extra_overrides_messages) blk: {
         const marked = try calltrace.markCachePoints(aa, dom_messages.items, points);
         // Preserve exact field order of `params` so `calltrace.TraceReader.verify` matches wire SHA bit-for-bit.
@@ -2770,16 +2798,18 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     try std.testing.expectEqualSlices(usize, uncached.cache_points, cached.cache_points);
     try std.testing.expectEqual(uncached.wire_message_count, cached.wire_message_count);
 
-    // Item 0 (plain user) & Item 1 (filtered assistant) are cached; Item 2/4 (system) and Item 3 (local path image) are dynamic!
+    // Item 0 (plain user), Item 1 (filtered assistant), and Item 2 (non-final system) are cached;
+    // Item 3 (mutable local path image) and Item 4 (trailing system) stay dynamic!
     try std.testing.expect(tr.wire_cache.entries.items[0] != null);
     try std.testing.expect(tr.wire_cache.entries.items[1] != null);
-    try std.testing.expect(tr.wire_cache.entries.items[2] == null);
+    try std.testing.expect(tr.wire_cache.entries.items[2] != null);
     try std.testing.expect(tr.wire_cache.entries.items[3] == null);
     try std.testing.expect(tr.wire_cache.entries.items[4] == null);
 
-    // Next turn: append a user message -> old tail system (index 4) flips from "system" to "user" on wire,
-    // while index 0 & 1 reuse exact cached pointers!
+    // Next turn: append a user message -> old tail system (index 4) flips from "system" to "user" on wire
+    // and is now cached, while index 0 & 2 reuse exact cached pointers!
     const ptr0 = tr.wire_cache.entries.items[0].?.bytes.ptr;
+    const ptr2 = tr.wire_cache.entries.items[2].?.bytes.ptr;
     const next_u = try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"turn 2\"}]}");
     try tr.appendClone(next_u);
     var ctx2 = base_ctx;
@@ -2800,6 +2830,37 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     try std.testing.expectEqualStrings(uncached2.body_json, cached2.body_json);
     try std.testing.expectEqualSlices(usize, uncached2.cache_points, cached2.cache_points);
     try std.testing.expectEqual(ptr0, tr.wire_cache.entries.items[0].?.bytes.ptr);
+    try std.testing.expectEqual(ptr2, tr.wire_cache.entries.items[2].?.bytes.ptr);
+    try std.testing.expect(tr.wire_cache.entries.items[4] != null);
+
+    // Truncate back to index 5 (making index 4 trailing again) then append an assistant message:
+    // index 4 flips from cached "user" (variant 1) to "system" (variant 0) with exact uncached byte parity!
+    tr.truncate(5);
+    const next_asst = try json_util.parseLeaky(aa, "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}");
+    try tr.appendClone(next_asst);
+    var ctx3 = base_ctx;
+    ctx3.items = tr.items.items;
+    ctx3.request_ends = &.{ 2, 4, 5 };
+    var uncached3 = try buildRequest(gpa, ctx3);
+    defer uncached3.deinit();
+    ctx3.wire_cache = &tr.wire_cache;
+    var cached3 = try buildRequest(gpa, ctx3);
+    defer cached3.deinit();
+    try std.testing.expectEqualStrings(uncached3.body_json, cached3.body_json);
+    try std.testing.expectEqual(@as(u8, 0), tr.wire_cache.entries.items[4].?.variant);
+
+    // Switching from takesSystem model (claude-opus-5-5) to non-takesSystem model (claude-haiku-4-5)
+    // switches WireCacheTag and matches uncached build byte-for-byte!
+    var ctx_old = ctx3;
+    ctx_old.model = "claude-haiku-4-5";
+    ctx_old.wire_cache = null;
+    var uncached_old = try buildRequest(gpa, ctx_old);
+    defer uncached_old.deinit();
+    ctx_old.wire_cache = &tr.wire_cache;
+    var cached_old = try buildRequest(gpa, ctx_old);
+    defer cached_old.deinit();
+    try std.testing.expectEqualStrings(uncached_old.body_json, cached_old.body_json);
+    try std.testing.expectEqual(transcript.WireCacheTag.anthropic_plain, tr.wire_cache.tag);
 
     // Dynamic-image block as the LAST content block of a cache-breakpoint message:
     // image_loader_fn called ONCE, wire carries cache_control on the materialized image, unmarked trace has none.

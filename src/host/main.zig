@@ -12,6 +12,12 @@ pub const panic = if (!builtin.is_test and builtin.mode != .debug)
 else
     std.debug.FullPanic(std.debug.defaultPanic);
 
+// Disable Zig's default 256 KiB per-thread TLS signal stack (`__thread_bss` / `.tbss`):
+// `signal_guard.zig` does not use `SA_ONSTACK`, saving ~16+ MiB in `hz serve` at 64 conns.
+pub const std_options: std.Options = .{
+    .signal_stack_size = null,
+};
+
 fn disabledSurface(io: std.Io, cmd: []const u8) !u8 {
     var buf: [256]u8 = undefined;
     var w: std.Io.File.Writer = .init(.stderr(), io, &buf);

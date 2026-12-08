@@ -409,13 +409,10 @@ pub fn tryRunNoFork(allocator: Allocator, io: Io, opts: NoForkOptions) !?NoForkR
     defer allocator.free(raw);
 
     // If caller requested persistent output file logging, write "$ <cmd>\n" + full raw output.
-    // Skip creating ephemeral `/tmp/hz-ephem-*` files and display "(ephemeral)" in any omission marker.
-    const is_ephemeral = if (opts.output_file_path) |p|
-        (p.len > 0 and process.isEphemeralOutputPath(p))
-    else
-        false;
+    // Skip creating ephemeral files (null, empty, or `/tmp/hz-ephem-*`) and display "(ephemeral)"
+    // in any omission marker.
     const persist_out: ?[]const u8 = if (opts.output_file_path) |p|
-        (if (p.len > 0 and !is_ephemeral) p else null)
+        (if (p.len > 0 and !process.isEphemeralOutputPath(p)) p else null)
     else
         null;
 
@@ -423,7 +420,7 @@ pub fn tryRunNoFork(allocator: Allocator, io: Io, opts: NoForkOptions) !?NoForkR
         try writeOutputLogFile(allocator, io, out_path, opts.command, raw);
     }
 
-    const label_path: ?[]const u8 = persist_out orelse (if (is_ephemeral) "(ephemeral)" else null);
+    const label_path: ?[]const u8 = persist_out orelse "(ephemeral)";
     const capped = try process.capAndSanitize(
         allocator,
         raw,

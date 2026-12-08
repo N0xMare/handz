@@ -193,9 +193,13 @@ pub fn statFromFile(io: Io, f: Io.File) ?FileStatSig {
 }
 
 pub fn statFileSig(io: Io, path: []const u8) ?FileStatSig {
-    const f = openFileAuto(io, path, .{ .mode = .read_only }) catch return null;
-    defer f.close(io);
-    return statFromFile(io, f);
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    return .{
+        .inode = @intCast(st.inode),
+        .size = st.size,
+        .mtime_ns = st.mtime.nanoseconds,
+        .ctime_ns = st.ctime.nanoseconds,
+    };
 }
 
 pub const FileBytesWithStat = struct {

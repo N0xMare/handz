@@ -364,13 +364,38 @@ pub fn parseJsonRpcResult(allocator: Allocator, raw_json: []const u8, err_detail
         setErrDetail(allocator, err_detail, "invalid JSON-RPC response from server");
         return error.McpProtocolError;
     };
-    defer msg.deinit();
+    errdefer msg.deinit();
 
     if (msg.value != .object) {
         setErrDetail(allocator, err_detail, "JSON-RPC response was not an object");
         return error.McpProtocolError;
     }
-    return extractJsonRpcResult(allocator, msg.value, err_detail);
+    return unwrapJsonRpcResult(allocator, &msg, err_detail);
+}
+
+/// Extracts `result` from an already-parsed JSON-RPC response object in-place without
+/// stringifying and re-parsing. Transfers ownership of `msg.*` on success; on error the
+/// caller still owns and must `deinit` `msg`.
+pub fn unwrapJsonRpcResult(
+    allocator: Allocator,
+    msg: *std.json.Parsed(Value),
+    err_detail: ?*?[]u8,
+) !std.json.Parsed(Value) {
+    if (msg.value.object.get("error")) |err_val| {
+        if (err_val != .null) {
+            const err_msg = if (err_val == .object and json_util.getString(err_val, "message") != null)
+                try allocator.dupe(u8, json_util.getString(err_val, "message").?)
+            else
+                try json_util.stringify(allocator, err_val);
+            setErrDetailOwned(allocator, err_detail, err_msg);
+            return error.McpServerError;
+        }
+    }
+
+    const res_val = msg.value.object.get("result") orelse json_util.newObject();
+    var out = msg.*;
+    out.value = if (res_val == .object) res_val else json_util.newObject();
+    return out;
 }
 
 pub fn extractJsonRpcResult(allocator: Allocator, msg_val: Value, err_detail: ?*?[]u8) !std.json.Parsed(Value) {
@@ -385,14 +410,21 @@ pub fn extractJsonRpcResult(allocator: Allocator, msg_val: Value, err_detail: ?*
         }
     }
 
+    const out_arena = try allocator.create(std.heap.ArenaAllocator);
+    out_arena.* = std.heap.ArenaAllocator.init(allocator);
+    errdefer {
+        out_arena.deinit();
+        allocator.destroy(out_arena);
+    }
     const res_val = msg_val.object.get("result") orelse json_util.newObject();
-    const encoded = if (res_val == .object)
-        try json_util.stringify(allocator, res_val)
+    const cloned = if (res_val == .object)
+        try json_util.clone(out_arena.allocator(), res_val)
     else
-        try allocator.dupe(u8, "{}");
-    defer allocator.free(encoded);
-
-    return json_util.parse(allocator, encoded);
+        json_util.newObject();
+    return .{
+        .arena = out_arena,
+        .value = cloned,
+    };
 }
 
 // =============================================================================

@@ -306,64 +306,105 @@ pub export fn hz_stop_with(
     return 0;
 }
 
-fn encodeActionJson(a: Allocator, act: harness.Action) Allocator.Error![]u8 {
-    var obj: json_util.ObjectMap = .empty;
+fn writeStrField(w: *std.Io.Writer, key: []const u8, val: []const u8) std.Io.Writer.Error!void {
+    try w.writeAll(",\"");
+    try w.writeAll(key);
+    try w.writeAll("\":");
+    try json_util.writeJsonString(w, val);
+}
+
+fn writeIntField(w: *std.Io.Writer, key: []const u8, val: i64) std.Io.Writer.Error!void {
+    try w.writeAll(",\"");
+    try w.writeAll(key);
+    try w.writeAll("\":");
+    try w.print("{d}", .{val});
+}
+
+fn writeBoolField(w: *std.Io.Writer, key: []const u8, val: bool) std.Io.Writer.Error!void {
+    try w.writeAll(",\"");
+    try w.writeAll(key);
+    try w.writeAll(if (val) "\":true" else "\":false");
+}
+
+fn writeActionJson(w: *std.Io.Writer, act: harness.Action) std.Io.Writer.Error!void {
     switch (act) {
-        .idle => try json_util.putString(a, &obj, "action", "idle"),
+        .idle => try w.writeAll("{\"action\":\"idle\"}"),
         .check_transcript_edit => |when| {
-            try json_util.putString(a, &obj, "action", "check_transcript_edit");
-            try json_util.putString(a, &obj, "when", when.label());
+            try w.writeAll("{\"action\":\"check_transcript_edit\"");
+            try writeStrField(w, "when", when.label());
+            try w.writeByte('}');
         },
-        .need_auth_refresh => try json_util.putString(a, &obj, "action", "need_auth_refresh"),
+        .need_auth_refresh => try w.writeAll("{\"action\":\"need_auth_refresh\"}"),
         .http_request => |req| {
-            try json_util.putString(a, &obj, "action", "http_request");
-            try json_util.putString(a, &obj, "url", req.url);
-            try json_util.putString(a, &obj, "body", req.body_json);
-            try json_util.putBool(a, &obj, "stream", req.is_stream);
-            try json_util.putBool(a, &obj, "use_ws", req.use_ws);
+            try w.writeAll("{\"action\":\"http_request\"");
+            try writeStrField(w, "url", req.url);
+            try writeStrField(w, "body", req.body_json);
+            try writeBoolField(w, "stream", req.is_stream);
+            try writeBoolField(w, "use_ws", req.use_ws);
             if (req.ws_create_frame) |f| {
-                try json_util.putString(a, &obj, "ws_create_frame", f);
+                try writeStrField(w, "ws_create_frame", f);
             }
-            try json_util.putInt(a, &obj, "idle_timeout_ms", clampI64(req.idle_timeout_ms));
-            try json_util.putInt(a, &obj, "request_num", clampI64(req.request_num));
-            try json_util.putBool(a, &obj, "is_compaction", req.is_compaction);
-            var hdrs: json_util.ObjectMap = .empty;
-            for (req.headers) |hdr| {
-                try json_util.putString(a, &hdrs, hdr.name, hdr.value);
+            try writeIntField(w, "idle_timeout_ms", clampI64(req.idle_timeout_ms));
+            try writeIntField(w, "request_num", clampI64(req.request_num));
+            try writeBoolField(w, "is_compaction", req.is_compaction);
+            try w.writeAll(",\"headers\":{");
+            for (req.headers, 0..) |hdr, i| {
+                if (i > 0) try w.writeByte(',');
+                try json_util.writeJsonString(w, hdr.name);
+                try w.writeByte(':');
+                try json_util.writeJsonString(w, hdr.value);
             }
-            try json_util.putValue(a, &obj, "headers", .{ .object = hdrs });
+            try w.writeAll("}}");
         },
         .tool_exec => |t| {
-            try json_util.putString(a, &obj, "action", "tool_exec");
-            try json_util.putString(a, &obj, "call_id", t.call_id);
-            try json_util.putInt(a, &obj, "tool_index", t.tool_index);
-            try json_util.putString(a, &obj, "name", t.name);
-            try json_util.putString(a, &obj, "command", t.command);
-            if (t.description) |d| try json_util.putString(a, &obj, "description", d);
-            try json_util.putInt(a, &obj, "timeout_s", t.timeout_s);
-            try json_util.putString(a, &obj, "args_json", t.args_json);
+            try w.writeAll("{\"action\":\"tool_exec\"");
+            try writeStrField(w, "call_id", t.call_id);
+            try writeIntField(w, "tool_index", t.tool_index);
+            try writeStrField(w, "name", t.name);
+            try writeStrField(w, "command", t.command);
+            if (t.description) |d| try writeStrField(w, "description", d);
+            try writeIntField(w, "timeout_s", t.timeout_s);
+            try writeStrField(w, "args_json", t.args_json);
+            try w.writeByte('}');
         },
         .sleep => |sl| {
-            try json_util.putString(a, &obj, "action", "sleep");
-            try json_util.putInt(a, &obj, "wait_ms", clampI64(sl.wait_ms));
-            try json_util.putString(a, &obj, "reason", sl.reason);
-            try json_util.putString(a, &obj, "layer", sl.layer.toString());
-            try json_util.putInt(a, &obj, "attempt", sl.attempt);
-            if (sl.max_retries) |mr| try json_util.putInt(a, &obj, "max_retries", mr);
+            try w.writeAll("{\"action\":\"sleep\"");
+            try writeIntField(w, "wait_ms", clampI64(sl.wait_ms));
+            try writeStrField(w, "reason", sl.reason);
+            try writeStrField(w, "layer", sl.layer.toString());
+            try writeIntField(w, "attempt", sl.attempt);
+            if (sl.max_retries) |mr| try writeIntField(w, "max_retries", mr);
+            try w.writeByte('}');
         },
         .persist => |p| {
-            try json_util.putString(a, &obj, "action", "persist");
-            try json_util.putBool(a, &obj, "save_transcript", p.save_transcript);
-            try json_util.putBool(a, &obj, "save_last_good", p.save_last_good);
-            try json_util.putBool(a, &obj, "save_meta", p.save_meta);
+            try w.writeAll("{\"action\":\"persist\"");
+            try writeBoolField(w, "save_transcript", p.save_transcript);
+            try writeBoolField(w, "save_last_good", p.save_last_good);
+            try writeBoolField(w, "save_meta", p.save_meta);
+            try w.writeByte('}');
         },
         .done => |d| {
-            try json_util.putString(a, &obj, "action", "done");
-            try json_util.putString(a, &obj, "status", d.status.toString());
-            try json_util.putString(a, &obj, "summary", d.summary);
+            try w.writeAll("{\"action\":\"done\"");
+            try writeStrField(w, "status", d.status.toString());
+            try writeStrField(w, "summary", d.summary);
+            try w.writeByte('}');
         },
     }
-    return json_util.stringify(a, json_util.Value{ .object = obj });
+}
+
+fn encodeActionJson(allocator: Allocator, act: harness.Action) Allocator.Error![]u8 {
+    const est: usize = switch (act) {
+        .http_request => |req| req.body_json.len +| 256,
+        .tool_exec => |t| t.command.len +| t.args_json.len +| 160,
+        .done => |d| d.summary.len +| 96,
+        else => 128,
+    };
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, est);
+    errdefer out.deinit();
+    writeActionJson(&out.writer, act) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
 }
 
 pub export fn hz_step(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: usize) i32 {
@@ -386,25 +427,23 @@ pub export fn hz_step(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: usize) i3
     // after each step so long-running sessions never accumulate unbounded trace RAM.
     h.session.trace.clearPending();
 
-    var aa = std.heap.ArenaAllocator.init(h.allocator);
-    defer aa.deinit();
-    const encoded = encodeActionJson(aa.allocator(), act) catch {
+    const encoded = encodeActionJson(h.allocator, act) catch {
         h.session.restoreUnemittedAction(act);
         return -3;
     };
     if (encoded.len > @as(usize, std.math.maxInt(i32))) {
+        h.allocator.free(encoded);
         h.session.restoreUnemittedAction(act);
         return -3;
     }
     if (out_ptr == null or out_cap < encoded.len) {
-        h.pending_step_json = h.allocator.dupe(u8, encoded) catch {
-            h.session.restoreUnemittedAction(act);
-            return -3;
-        };
+        h.pending_step_json = encoded;
         return -@as(i32, @intCast(encoded.len));
     }
     @memcpy(out_ptr.?[0..encoded.len], encoded);
-    return @intCast(encoded.len);
+    const written: i32 = @intCast(encoded.len);
+    h.allocator.free(encoded);
+    return written;
 }
 
 pub export fn hz_feed_transcript_disk(sess_ptr: ?*anyopaque, data_ptr: ?[*]const u8, data_len: usize) i32 {
@@ -649,6 +688,48 @@ pub export fn hz_feed_tool_result(
     return 0;
 }
 
+fn writeEventsJson(w: *std.Io.Writer, pending: []const harness.HarnessEvent) std.Io.Writer.Error!void {
+    try w.writeByte('[');
+    for (pending, 0..) |ev, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"kind\":");
+        try json_util.writeJsonString(w, @tagName(ev.kind));
+        try writeIntField(w, "turn", clampI64(ev.turn));
+        if (ev.text.len > 0) try writeStrField(w, "text", ev.text);
+        if (ev.tool_name.len > 0) try writeStrField(w, "tool_name", ev.tool_name);
+        if (ev.tool_args_json.len > 0) try writeStrField(w, "tool_args_json", ev.tool_args_json);
+        if (ev.tool_call_id.len > 0) try writeStrField(w, "call_id", ev.tool_call_id);
+        if (ev.tool_index > 0) try writeIntField(w, "tool_index", ev.tool_index);
+        if (ev.wait_ms > 0) try writeIntField(w, "wait_ms", clampI64(ev.wait_ms));
+        if (ev.attempt > 0) try writeIntField(w, "attempt", ev.attempt);
+        if (ev.max_retries) |mr| try writeIntField(w, "max_retries", mr);
+        if (ev.status_code) |sc| try writeIntField(w, "status_code", sc);
+        if (ev.layer) |l| try writeStrField(w, "layer", l.toString());
+        if (ev.items_before > 0 or ev.items_after > 0) {
+            try writeIntField(w, "items_before", clampI64(@intCast(ev.items_before)));
+            try writeIntField(w, "items_after", clampI64(@intCast(ev.items_after)));
+        }
+        if (ev.tokens_before) |tb| try writeIntField(w, "tokens_before", clampI64(tb));
+        if (ev.tokens_after_est) |ta| try writeIntField(w, "tokens_after_est", clampI64(ta));
+        if (ev.steered or ev.kind == .delivered) try writeBoolField(w, "steered", ev.steered);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
+
+fn encodeEventsJson(allocator: Allocator, pending: []const harness.HarnessEvent) Allocator.Error![]u8 {
+    var est: usize = 2 +| (pending.len *| 48);
+    for (pending) |ev| {
+        est = est +| ev.text.len +| ev.tool_args_json.len;
+    }
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, est);
+    errdefer out.deinit();
+    writeEventsJson(&out.writer, pending) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
 pub export fn hz_drain_events(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: usize) i32 {
     const ptr = sess_ptr orelse return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
@@ -668,46 +749,21 @@ pub export fn hz_drain_events(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: u
     const pending = h.session.pending_events.items;
     if (pending.len == 0) return 0;
 
-    var aa = std.heap.ArenaAllocator.init(h.allocator);
-    defer aa.deinit();
-    const a = aa.allocator();
-
-    var arr = json_util.Array.init(a);
-    arr.ensureTotalCapacity(pending.len) catch return -3;
-    for (pending) |ev| {
-        var obj: json_util.ObjectMap = .empty;
-        json_util.putString(a, &obj, "kind", @tagName(ev.kind)) catch return -3;
-        json_util.putInt(a, &obj, "turn", clampI64(ev.turn)) catch return -3;
-        if (ev.text.len > 0) json_util.putString(a, &obj, "text", ev.text) catch return -3;
-        if (ev.tool_name.len > 0) json_util.putString(a, &obj, "tool_name", ev.tool_name) catch return -3;
-        if (ev.tool_args_json.len > 0) json_util.putString(a, &obj, "tool_args_json", ev.tool_args_json) catch return -3;
-        if (ev.tool_call_id.len > 0) json_util.putString(a, &obj, "call_id", ev.tool_call_id) catch return -3;
-        if (ev.tool_index > 0) json_util.putInt(a, &obj, "tool_index", ev.tool_index) catch return -3;
-        if (ev.wait_ms > 0) json_util.putInt(a, &obj, "wait_ms", clampI64(ev.wait_ms)) catch return -3;
-        if (ev.attempt > 0) json_util.putInt(a, &obj, "attempt", ev.attempt) catch return -3;
-        if (ev.max_retries) |mr| json_util.putInt(a, &obj, "max_retries", mr) catch return -3;
-        if (ev.status_code) |sc| json_util.putInt(a, &obj, "status_code", sc) catch return -3;
-        if (ev.layer) |l| json_util.putString(a, &obj, "layer", l.toString()) catch return -3;
-        if (ev.items_before > 0 or ev.items_after > 0) {
-            json_util.putInt(a, &obj, "items_before", clampI64(@intCast(ev.items_before))) catch return -3;
-            json_util.putInt(a, &obj, "items_after", clampI64(@intCast(ev.items_after))) catch return -3;
-        }
-        if (ev.tokens_before) |tb| json_util.putInt(a, &obj, "tokens_before", clampI64(tb)) catch return -3;
-        if (ev.tokens_after_est) |ta| json_util.putInt(a, &obj, "tokens_after_est", clampI64(ta)) catch return -3;
-        if (ev.steered or ev.kind == .delivered) json_util.putBool(a, &obj, "steered", ev.steered) catch return -3;
-        arr.appendAssumeCapacity(.{ .object = obj });
+    const encoded = encodeEventsJson(h.allocator, pending) catch return -3;
+    if (encoded.len > @as(usize, std.math.maxInt(i32))) {
+        h.allocator.free(encoded);
+        return -3;
     }
-
-    const encoded = json_util.stringify(a, json_util.Value{ .array = arr }) catch return -3;
-    if (encoded.len > @as(usize, std.math.maxInt(i32))) return -3;
     if (out_ptr == null or out_cap < encoded.len) {
-        h.pending_events_json = h.allocator.dupe(u8, encoded) catch return -3;
+        h.pending_events_json = encoded;
         h.session.clearEvents();
         return -@as(i32, @intCast(encoded.len));
     }
     @memcpy(out_ptr.?[0..encoded.len], encoded);
+    const written: i32 = @intCast(encoded.len);
+    h.allocator.free(encoded);
     h.session.clearEvents();
-    return @intCast(encoded.len);
+    return written;
 }
 
 pub export fn hz_drain_journal(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: usize) i32 {

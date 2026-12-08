@@ -223,6 +223,9 @@ pub const RequestContext = struct {
     /// Optional append-only per-item wire JSON cache owned by `Transcript`.
     /// When non-null, providers assemble `body_json` via linear memcpy without cloning historical DOM items.
     wire_cache: ?*transcript.WireCache = null,
+    /// Optional pre-serialized provider-native `tools` JSON array (e.g. from `Session`'s `CachedToolsStats`),
+    /// avoiding per-turn `convertTools` and double JSON stringification when `request_extra` does not override `tools`.
+    cached_tools_json: ?[]const u8 = null,
 };
 
 pub const ImageLoadResult = union(enum) {

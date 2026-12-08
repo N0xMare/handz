@@ -349,6 +349,7 @@ pub const WireCacheTag = enum(u8) {
     chat_reasoning = 4,
     chat_reasoning_fill_empty = 5,
     chat_reasoning_key_reasoning = 6,
+    anthropic_system = 7,
 };
 
 pub const WireEntry = struct {
@@ -358,6 +359,9 @@ pub const WireEntry = struct {
     bytes: []u8 = &.{},
     /// Lowercase hex SHA-256 of `bytes` (valid whenever `bytes.len > 0`).
     sha256: [64]u8 = @splat(0),
+    /// Provider-specific variant tag (e.g. Anthropic mid-conversation `system` wire role:
+    /// `0` = kept as `"system"` / default, `1` = rewritten to `"user"`).
+    variant: u8 = 0,
 };
 
 /// Append-only per-item wire JSON + SHA-256 cache owned by `Transcript`.
@@ -421,6 +425,11 @@ pub const WireCache = struct {
 
     /// Takes ownership of `owned_bytes` (allocated with `self.gpa`), caches its SHA-256, and returns the entry.
     pub fn put(self: *WireCache, idx: usize, owned_bytes: []u8) WireEntry {
+        return self.putVariant(idx, owned_bytes, 0);
+    }
+
+    /// Takes ownership of `owned_bytes` with a provider-specific `variant` tag, caches its SHA-256, and returns the entry.
+    pub fn putVariant(self: *WireCache, idx: usize, owned_bytes: []u8, variant: u8) WireEntry {
         std.debug.assert(idx < self.entries.items.len);
         if (self.entries.items[idx]) |old| {
             if (old.bytes.len > 0) self.gpa.free(old.bytes);
@@ -428,6 +437,7 @@ pub const WireCache = struct {
         const entry = WireEntry{
             .bytes = owned_bytes,
             .sha256 = if (owned_bytes.len > 0) json_util.sha256Hex(owned_bytes) else @splat(0),
+            .variant = variant,
         };
         self.entries.items[idx] = entry;
         return entry;
@@ -701,6 +711,10 @@ pub const Transcript = struct {
 
     /// Shrinks the transcript to `new_len` items and invalidates truncated cache entries.
     pub fn truncate(self: *Transcript, new_len: usize) void {
+        if (new_len == 0) {
+            self.clear();
+            return;
+        }
         const clamped = @min(new_len, self.items.items.len);
         self.items.shrinkRetainingCapacity(clamped);
         self.invalidateFrom(clamped);
@@ -708,10 +722,35 @@ pub const Transcript = struct {
         self.assertValidItems();
     }
 
-    /// Removes all transcript items and clears all cached bytes.
+    /// Removes all transcript items, clears all cached bytes, and releases arena memory.
     pub fn clear(self: *Transcript) void {
-        self.items.clearRetainingCapacity();
+        self.items = .empty;
+        _ = self.arena.reset(.free_all);
         self.invalidateCache();
+        self.assertValidItems();
+    }
+
+    /// Re-clones all surviving `items` into a fresh `ArenaAllocator` and frees the old arena,
+    /// releasing RSS pinned by evicted tool outputs, stripped images/reasoning, or truncated items.
+    /// Preserves `raw_items`, `item_chars`, `wire_cache`, generation stamps, and `last_good_json`.
+    pub fn compactArena(self: *Transcript) Allocator.Error!void {
+        if (self.items.items.len == 0) {
+            self.items = .empty;
+            _ = self.arena.reset(.free_all);
+            self.assertValidItems();
+            return;
+        }
+        var next_arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer next_arena.deinit();
+        const aa = next_arena.allocator();
+        var next_arr: std.ArrayList(Value) = .empty;
+        try next_arr.ensureTotalCapacity(aa, self.items.items.len);
+        for (self.items.items) |it| {
+            try next_arr.append(aa, try json_util.clone(aa, it));
+        }
+        self.arena.deinit();
+        self.arena = next_arena;
+        self.items = next_arr;
         self.assertValidItems();
     }
 
@@ -1340,4 +1379,61 @@ test "invalidArguments and resolveBashTimeout preserve valid UTF-8 when truncati
     try std.testing.expect(to_res == .err_msg);
     defer gpa.free(to_res.err_msg);
     try std.testing.expect(std.unicode.utf8ValidateSlice(to_res.err_msg));
+}
+
+test "Transcript.compactArena and clear release pinned arena RSS while preserving items and caches" {
+    const gpa = std.testing.allocator;
+    var tr = Transcript.init(gpa);
+    defer tr.deinit();
+
+    // Allocate a large 256 KiB tool output inside Transcript.arena
+    const big = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(big);
+    @memset(big, 'A');
+
+    {
+        var tmp = std.heap.ArenaAllocator.init(gpa);
+        defer tmp.deinit();
+        const ta = tmp.allocator();
+        var m0: json_util.ObjectMap = .empty;
+        try json_util.putString(ta, &m0, "type", "message");
+        try json_util.putString(ta, &m0, "role", "user");
+        try json_util.putString(ta, &m0, "content", "keep me");
+        try tr.appendClone(.{ .object = m0 });
+
+        var m1: json_util.ObjectMap = .empty;
+        try json_util.putString(ta, &m1, "type", "function_call_output");
+        try json_util.putString(ta, &m1, "call_id", "c1");
+        try json_util.putString(ta, &m1, "output", big);
+        try tr.appendClone(.{ .object = m1 });
+    }
+
+    // Warm raw_items & wire_cache for item 0
+    const s_before = try tr.serialize(gpa);
+    defer gpa.free(s_before);
+    try tr.wire_cache.prepare(.responses, 2);
+    _ = tr.wire_cache.put(0, try gpa.dupe(u8, "{\"k\":0}"));
+    const ptr0_raw = tr.raw_items.items[0].?.ptr;
+    const ptr0_wire = tr.wire_cache.entries.items[0].?.bytes.ptr;
+    const cap_before = tr.arena.queryCapacity();
+    try std.testing.expect(cap_before >= 256 * 1024);
+
+    // Simulate in-place eviction of item 1's huge payload + compactArena
+    tr.items.items[1].object.getPtr("output").?.* = .{ .string = "[evicted]" };
+    tr.invalidateItem(1);
+    try tr.compactArena();
+
+    const cap_after = tr.arena.queryCapacity();
+    try std.testing.expect(cap_after < 32 * 1024);
+    try std.testing.expectEqual(@as(usize, 2), tr.items.items.len);
+    try std.testing.expectEqualStrings("keep me", json_util.getString(tr.items.items[0], "content").?);
+    try std.testing.expectEqualStrings("[evicted]", json_util.getString(tr.items.items[1], "output").?);
+    // Unmodified item 0's raw & wire caches stayed warm (exact same pointers!)
+    try std.testing.expectEqual(ptr0_raw, tr.raw_items.items[0].?.ptr);
+    try std.testing.expectEqual(ptr0_wire, tr.wire_cache.entries.items[0].?.bytes.ptr);
+
+    // clear() releases all arena pages
+    tr.clear();
+    try std.testing.expectEqual(@as(usize, 0), tr.items.items.len);
+    try std.testing.expectEqual(@as(usize, 0), tr.arena.queryCapacity());
 }

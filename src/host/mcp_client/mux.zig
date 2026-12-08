@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
 const config = @import("config.zig");
@@ -32,6 +33,9 @@ const HttpMuxState = struct {
     url: []u8,
     headers: []KV,
     environ_map: ?*const std.process.Environ.Map,
+    /// Persistent thread-safe HTTP/1.1 keep-alive transport shared across all concurrent
+    /// requests to this upstream MCP server (avoids cold TCP+TLS handshakes per tool call).
+    shared_http: ?*http_mod.SharedSessionTransport = null,
     state_mutex: Io.Mutex = .init,
     session_id: ?[]u8 = null,
     protocol_version: ?[]u8 = null,
@@ -40,6 +44,7 @@ const HttpMuxState = struct {
 
     fn init(
         allocator: Allocator,
+        io: Io,
         spec: *const ServerSpec,
         environ_map: ?*const std.process.Environ.Map,
     ) !HttpMuxState {
@@ -60,14 +65,34 @@ const HttpMuxState = struct {
             hdrs.appendAssumeCapacity(.{ .key = k, .value = v });
         }
 
+        const shared_http: ?*http_mod.SharedSessionTransport = if (comptime build_options.enable_net) blk: {
+            const tr = try allocator.create(http_mod.SharedSessionTransport);
+            tr.* = http_mod.SharedSessionTransport.init(allocator, io, environ_map);
+            break :blk tr;
+        } else null;
+        errdefer if (comptime build_options.enable_net) {
+            if (shared_http) |tr| {
+                tr.deinit();
+                allocator.destroy(tr);
+            }
+        };
+
         return .{
             .url = url,
             .headers = try hdrs.toOwnedSlice(allocator),
             .environ_map = environ_map,
+            .shared_http = shared_http,
         };
     }
 
     fn deinit(self: *HttpMuxState, allocator: Allocator) void {
+        if (comptime build_options.enable_net) {
+            if (self.shared_http) |tr| {
+                tr.deinit();
+                allocator.destroy(tr);
+                self.shared_http = null;
+            }
+        }
         self.active_guards.deinit(allocator);
         allocator.free(self.url);
         for (self.headers) |*kv| kv.deinit(allocator);
@@ -157,6 +182,7 @@ const HttpMuxState = struct {
             sid_copy,
             pv_copy,
             timeout_s,
+            self.shared_http,
         );
     }
 };
@@ -211,7 +237,7 @@ pub const DaemonMux = struct {
         errdefer if (!transferred_to_destroy) allocator.free(owned_name);
 
         const upstream: Upstream = if (spec.url != null)
-            .{ .http = try HttpMuxState.init(allocator, spec, environ_map) }
+            .{ .http = try HttpMuxState.init(allocator, io, spec, environ_map) }
         else
             .{
                 .stdio = StdioTransport.init(allocator, io, spec, environ_map) catch |err| {
@@ -379,12 +405,20 @@ pub const DaemonMux = struct {
         timeout_s: f64,
         err_detail: ?*?[]u8,
     ) !std.json.Parsed(Value) {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
+        const out_arena = try allocator.create(std.heap.ArenaAllocator);
+        out_arena.* = std.heap.ArenaAllocator.init(allocator);
+        errdefer {
+            out_arena.deinit();
+            allocator.destroy(out_arena);
+        }
+        const out_a = out_arena.allocator();
 
-        var all_tools = json_util.Array.init(aa);
-        var seen_cursors = std.StringHashMap(void).init(aa);
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+
+        var all_tools = json_util.Array.init(out_a);
+        var seen_cursors = std.StringHashMap(void).init(sa);
         var cursor: ?[]u8 = null;
 
         var page_idx: usize = 0;
@@ -392,7 +426,7 @@ pub const DaemonMux = struct {
             var params_val: ?Value = null;
             if (cursor) |c| {
                 var p: json_util.ObjectMap = .empty;
-                try json_util.putString(aa, &p, "cursor", c);
+                try json_util.putString(sa, &p, "cursor", c);
                 params_val = .{ .object = p };
             }
 
@@ -404,15 +438,16 @@ pub const DaemonMux = struct {
                     if (t != .object) continue;
                     const tname = json_util.getString(t, "name") orelse continue;
                     if (tname.len == 0) continue;
-                    try all_tools.append(try json_util.clone(aa, t));
+                    try all_tools.append(try json_util.clone(out_a, t));
                 }
             }
 
             const next_val = if (page.value == .object) page.value.object.get("nextCursor") else null;
             if (next_val == null or next_val.? == .null) {
-                const encoded = try json_util.stringify(allocator, Value{ .array = all_tools });
-                defer allocator.free(encoded);
-                return json_util.parse(allocator, encoded);
+                return .{
+                    .arena = out_arena,
+                    .value = .{ .array = all_tools },
+                };
             }
             if (next_val.? != .string) {
                 config.setErrDetail(allocator, err_detail, "the server returned an invalid or repeated tools/list cursor");
@@ -420,15 +455,16 @@ pub const DaemonMux = struct {
             }
             const next_cursor = next_val.?.string;
             if (next_cursor.len == 0) {
-                const encoded = try json_util.stringify(allocator, Value{ .array = all_tools });
-                defer allocator.free(encoded);
-                return json_util.parse(allocator, encoded);
+                return .{
+                    .arena = out_arena,
+                    .value = .{ .array = all_tools },
+                };
             }
             if (seen_cursors.contains(next_cursor)) {
                 config.setErrDetail(allocator, err_detail, "the server returned an invalid or repeated tools/list cursor");
                 return error.McpProtocolError;
             }
-            const owned_cursor = try aa.dupe(u8, next_cursor);
+            const owned_cursor = try sa.dupe(u8, next_cursor);
             try seen_cursors.put(owned_cursor, {});
             cursor = owned_cursor;
         }
@@ -832,7 +868,8 @@ pub const DaemonMux = struct {
                 if (ht.last_error) |e| config.setErrDetail(allocator, err_detail, e);
                 return err;
             };
-            defer msg.deinit();
+            var keep_msg = false;
+            defer if (!keep_msg) msg.deinit();
 
             if (msg.value == .object) {
                 if (msg.value.object.get("method")) |mval| {
@@ -852,7 +889,9 @@ pub const DaemonMux = struct {
                     }
                 } else if (msg.value.object.get("id")) |id_val| {
                     if (id_val == .integer and id_val.integer == wanted_id) {
-                        return config.extractJsonRpcResult(allocator, msg.value, err_detail);
+                        const out = try config.unwrapJsonRpcResult(allocator, &msg, err_detail);
+                        keep_msg = true;
+                        return out;
                     }
                 }
             }

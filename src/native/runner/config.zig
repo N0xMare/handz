@@ -36,13 +36,20 @@ pub const EventSink = struct {
 };
 
 pub const PersistState = struct {
-    last_good_sha: [32]u8 = @splat(0),
+    last_good_sha: [64]u8 = @splat(0),
     has_last_good_sha: bool = false,
+    /// Set when an external edit, compaction, or rollback occurred since the last on-disk
+    /// `.state/transcript.last_good.json` write so the next clean persist flushes it promptly.
+    needs_last_good_flush: bool = false,
+    last_seen_transcript_edits: u64 = 0,
+    last_seen_prefix_gen: u64 = 0,
 
     pub fn initFromTranscript(tr: *const core.transcript.Transcript) PersistState {
-        var ps: PersistState = .{};
+        var ps: PersistState = .{
+            .last_seen_prefix_gen = tr.prefix_generation,
+        };
         if (tr.last_good_json) |lg| {
-            std.crypto.hash.sha2.Sha256.hash(lg, &ps.last_good_sha, .{});
+            ps.last_good_sha = json_util.sha256Hex(lg);
             ps.has_last_good_sha = true;
         }
         return ps;
@@ -61,6 +68,14 @@ pub const TranscriptStatCache = struct {
 
     pub fn updateSig(self: *TranscriptStatCache, sig: ?store.FileStatSig) void {
         self.last_stat = sig;
+    }
+
+    /// Exact stat-signature match WITHOUT the racy-clean window. Strictly safe ONLY when
+    /// transitioning directly from our own `persistSessionFiles` atomic rename with no
+    /// intervening tool execution, network wait, sleep, or hook execution.
+    pub fn sigMatchesExact(self: *const TranscriptStatCache, cur: store.FileStatSig) bool {
+        const prev = self.last_stat orelse return false;
+        return prev.eql(cur);
     }
 
     pub fn sigIsUnchanged(self: *const TranscriptStatCache, io: Io, cur: store.FileStatSig) bool {
@@ -753,6 +768,22 @@ pub fn checkTranscriptEdit(
     persist_mode: store.PersistMode,
     stat_cache: *TranscriptStatCache,
 ) !bool {
+    return checkTranscriptEditWithTrust(allocator, io, tr_path, sess, persist_mode, stat_cache, false);
+}
+
+/// Checks whether `transcript.json` changed on disk. When `trust_recent_write` is `true`
+/// (transitioning directly from our own atomic `persistSessionFiles` write into `.before_call`
+/// with no intervening tool execution or idle wait), an exact `statFileSig` match skips reading
+/// `transcript.json` back and recomputing SHA-256 even within `RACY_CLEAN_WINDOW_NS`.
+pub fn checkTranscriptEditWithTrust(
+    allocator: Allocator,
+    io: Io,
+    tr_path: []const u8,
+    sess: *harness.Session,
+    persist_mode: store.PersistMode,
+    stat_cache: *TranscriptStatCache,
+    trust_recent_write: bool,
+) !bool {
     const now = store.nowMs(io);
     if (persist_mode == .ephemeral) {
         try sess.feedTranscriptUnchanged(now);
@@ -760,7 +791,11 @@ pub fn checkTranscriptEdit(
     }
     if (stat_cache.last_stat != null) {
         if (store.statFileSig(io, tr_path)) |c| {
-            if (stat_cache.sigIsUnchanged(io, c)) {
+            const unchanged = if (trust_recent_write)
+                stat_cache.sigMatchesExact(c)
+            else
+                stat_cache.sigIsUnchanged(io, c);
+            if (unchanged) {
                 try sess.feedTranscriptUnchanged(now);
                 return true;
             }
@@ -801,15 +836,31 @@ pub fn persistSessionFiles(
         const written_sig = try store.writeFileAtomicWithStat(allocator, io, tr_path, raw, false, do_fsync);
         if (stat_cache) |sc| sc.updateSig(written_sig);
         try sess.transcript.markSaved(raw, save_last_good);
-        if (save_last_good and !sess.transcript.edited_pending) {
-            var sha: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(raw, &sha, .{});
-            if (!persist_state.has_last_good_sha or !std.mem.eql(u8, &persist_state.last_good_sha, &sha)) {
+
+        if (sess.meta.transcript_edits != persist_state.last_seen_transcript_edits or
+            sess.transcript.hasPendingEdit() or
+            sess.transcript.prefix_generation != persist_state.last_seen_prefix_gen)
+        {
+            persist_state.needs_last_good_flush = true;
+            persist_state.last_seen_transcript_edits = sess.meta.transcript_edits;
+            persist_state.last_seen_prefix_gen = sess.transcript.prefix_generation;
+        }
+
+        // Reuse `sess.transcript.saved_sha` (zero redundant SHA-256) and write
+        // `.state/transcript.last_good.json` lazily (initial persist, after edit/compaction/rollback,
+        // or final persist) to eliminate the 2nd atomic disk write on clean mid-turn persists.
+        if (save_last_good and !sess.transcript.hasPendingEdit()) {
+            const sha = sess.transcript.saved_sha;
+            const sha_changed = !persist_state.has_last_good_sha or !std.mem.eql(u8, &persist_state.last_good_sha, &sha);
+            if (!sha_changed) {
+                persist_state.needs_last_good_flush = false;
+            } else if (!persist_state.has_last_good_sha or is_final or persist_state.needs_last_good_flush) {
                 const lg_path = try std.fmt.allocPrint(allocator, "{s}/.state/transcript.last_good.json", .{session_dir});
                 defer allocator.free(lg_path);
                 try store.writeFileAtomicOpts(allocator, io, lg_path, raw, false, do_fsync);
                 persist_state.last_good_sha = sha;
                 persist_state.has_last_good_sha = true;
+                persist_state.needs_last_good_flush = false;
             }
         }
     }

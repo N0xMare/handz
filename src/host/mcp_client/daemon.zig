@@ -815,21 +815,19 @@ pub const PersistentClient = struct {
         defer self.allocator.free(payload);
 
         var err_msg: ?[]u8 = null;
-        defer if (err_msg) |e| self.allocator.free(e);
+        defer if (err_msg) |e| allocator.free(e);
 
-        var resp = sockCall(self.allocator, self.io, self.sock_path, payload, self.timeout_s + 2.0, &err_msg) catch |err| {
+        var resp = sockCall(allocator, self.io, self.sock_path, payload, self.timeout_s + 2.0, &err_msg) catch |err| {
             if (err_msg) |e| self.setError(try self.allocator.dupe(u8, e));
             return err;
         };
-        defer resp.deinit();
 
         const tools_opt: ?Value = if (resp.value == .object) resp.value.object.get("tools") else null;
-        const encoded = if (tools_opt != null and tools_opt.? == .array)
-            try json_util.stringify(self.allocator, tools_opt.?)
+        resp.value = if (tools_opt != null and tools_opt.? == .array)
+            tools_opt.?
         else
-            try self.allocator.dupe(u8, "[]");
-        defer self.allocator.free(encoded);
-        return json_util.parse(allocator, encoded);
+            .{ .array = json_util.Array.init(resp.arena.allocator()) };
+        return resp;
     }
 
     pub fn callTool(
@@ -847,21 +845,19 @@ pub const PersistentClient = struct {
         try payload_buf.writer.print(",\"timeout\":{d}}}", .{self.timeout_s});
 
         var err_msg: ?[]u8 = null;
-        defer if (err_msg) |e| self.allocator.free(e);
+        defer if (err_msg) |e| allocator.free(e);
 
-        var resp = sockCall(self.allocator, self.io, self.sock_path, payload_buf.written(), self.timeout_s + 2.0, &err_msg) catch |err| {
+        var resp = sockCall(allocator, self.io, self.sock_path, payload_buf.written(), self.timeout_s + 2.0, &err_msg) catch |err| {
             if (err_msg) |e| self.setError(try self.allocator.dupe(u8, e));
             return err;
         };
-        defer resp.deinit();
 
         const res_opt: ?Value = if (resp.value == .object) resp.value.object.get("result") else null;
-        const encoded = if (res_opt != null and res_opt.? == .object)
-            try json_util.stringify(self.allocator, res_opt.?)
+        resp.value = if (res_opt != null and res_opt.? == .object)
+            res_opt.?
         else
-            try self.allocator.dupe(u8, "{}");
-        defer self.allocator.free(encoded);
-        return json_util.parse(allocator, encoded);
+            json_util.newObject();
+        return resp;
     }
 };
 

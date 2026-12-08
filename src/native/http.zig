@@ -146,6 +146,10 @@ pub const RequestOptions = struct {
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
     /// Optional per-request socket I/O timeout in milliseconds (0 = none).
     socket_timeout_ms: u32 = 0,
+    /// When `false` (default), skips heap-duping 30-60 response headers on inference requests
+    /// (still parsing `Content-Type`, `Retry-After`, rate-limit reset headers, and `Location`
+    /// on 3xx redirects). Set `true` when callers read custom headers like `Mcp-Session-Id`.
+    capture_headers: bool = false,
 };
 
 fn freeRawHeaders(allocator: Allocator, headers: []RawHeader) void {
@@ -797,8 +801,8 @@ pub const SessionTransport = struct {
     io: Io,
     environ_map: ?*const std.process.Environ.Map = null,
     direct_client: if (build_options.enable_tls) std.http.Client else void = if (build_options.enable_tls) undefined else {},
-    proxied_client: if (build_options.enable_tls) std.http.Client else void = if (build_options.enable_tls) undefined else {},
-    proxy_arena: if (build_options.enable_tls) std.heap.ArenaAllocator else void = if (build_options.enable_tls) undefined else {},
+    proxied_client: if (build_options.enable_tls) ?std.http.Client else void = if (build_options.enable_tls) null else {},
+    proxy_arena: if (build_options.enable_tls) ?std.heap.ArenaAllocator else void = if (build_options.enable_tls) null else {},
     proxies_initialized: bool = false,
     has_proxies: bool = false,
     plain_pool: if (build_options.enable_tls) void else PlainConnPool = if (build_options.enable_tls) {} else .{},
@@ -811,8 +815,8 @@ pub const SessionTransport = struct {
                 .io = io,
                 .environ_map = environ_map,
                 .direct_client = .{ .allocator = allocator, .io = io },
-                .proxied_client = .{ .allocator = allocator, .io = io },
-                .proxy_arena = std.heap.ArenaAllocator.init(allocator),
+                .proxied_client = null,
+                .proxy_arena = null,
             };
         } else {
             return .{
@@ -826,8 +830,14 @@ pub const SessionTransport = struct {
     pub fn deinit(self: *SessionTransport) void {
         if (comptime build_options.enable_tls) {
             self.direct_client.deinit();
-            self.proxied_client.deinit();
-            self.proxy_arena.deinit();
+            if (self.proxied_client) |*pc| {
+                pc.deinit();
+                self.proxied_client = null;
+            }
+            if (self.proxy_arena) |*pa| {
+                pa.deinit();
+                self.proxy_arena = null;
+            }
         } else {
             self.plain_pool.close(self.io);
         }
@@ -837,7 +847,7 @@ pub const SessionTransport = struct {
     pub fn resetConnections(self: *SessionTransport) void {
         if (comptime build_options.enable_tls) {
             closeIdleConnections(&self.direct_client);
-            closeIdleConnections(&self.proxied_client);
+            if (self.proxied_client) |*pc| closeIdleConnections(pc);
         } else {
             self.plain_pool.close(self.io);
         }
@@ -956,14 +966,28 @@ pub const SessionTransport = struct {
             return &self.direct_client;
         }
         if (!self.proxies_initialized) {
-            self.proxied_client.initDefaultProxies(self.proxy_arena.allocator(), em) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            var pc: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
+            pc.initDefaultProxies(arena.allocator(), em) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    pc.deinit();
+                    arena.deinit();
+                    return error.OutOfMemory;
+                },
                 else => {},
             };
-            self.has_proxies = (self.proxied_client.http_proxy != null or self.proxied_client.https_proxy != null);
+            if (pc.http_proxy != null or pc.https_proxy != null) {
+                self.proxied_client = pc;
+                self.proxy_arena = arena;
+                self.has_proxies = true;
+            } else {
+                pc.deinit();
+                arena.deinit();
+                self.has_proxies = false;
+            }
             self.proxies_initialized = true;
         }
-        return if (self.has_proxies) &self.proxied_client else &self.direct_client;
+        return if (self.has_proxies) &self.proxied_client.? else &self.direct_client;
     }
 
     fn requestHttp(
@@ -1024,6 +1048,112 @@ pub const SessionTransport = struct {
     }
 };
 
+/// Thread-safe persistent HTTP/1.1 keep-alive transport wrapping a bounded checkout pool of
+/// `SessionTransport` instances (protected by `Io.Mutex`).
+/// Safe for concurrent calls across worker threads (e.g., `mcp_client/mux.zig`), eliminating
+/// `client.io` / proxy-init / `PlainConnPool` races while preserving warm TCP/TLS/`AF_UNIX`
+/// keep-alive connections without head-of-line blocking or re-entrant callback deadlocks.
+pub const SharedSessionTransport = struct {
+    allocator: Allocator,
+    io: Io,
+    environ_map: ?*const std.process.Environ.Map = null,
+    mutex: Io.Mutex = .init,
+    idle: [MAX_POOLED_TRANSPORTS]?*SessionTransport = @splat(null),
+    idle_len: usize = 0,
+
+    const MAX_POOLED_TRANSPORTS: usize = 4;
+
+    pub fn init(allocator: Allocator, io: Io, environ_map: ?*const std.process.Environ.Map) SharedSessionTransport {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .environ_map = environ_map,
+        };
+    }
+
+    pub fn deinit(self: *SharedSessionTransport) void {
+        self.mutex.lockUncancelable(self.io);
+        var to_free: [MAX_POOLED_TRANSPORTS]?*SessionTransport = @splat(null);
+        const count = self.idle_len;
+        for (0..count) |i| {
+            to_free[i] = self.idle[i];
+            self.idle[i] = null;
+        }
+        self.idle_len = 0;
+        self.mutex.unlock(self.io);
+
+        for (to_free[0..count]) |slot| {
+            if (slot) |st| {
+                st.deinit();
+                self.allocator.destroy(st);
+            }
+        }
+    }
+
+    pub fn resetConnections(self: *SharedSessionTransport) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.idle[0..self.idle_len]) |slot| {
+            if (slot) |st| st.resetConnections();
+        }
+    }
+
+    fn checkout(self: *SharedSessionTransport) Allocator.Error!*SessionTransport {
+        self.mutex.lockUncancelable(self.io);
+        if (self.idle_len > 0) {
+            self.idle_len -= 1;
+            const st = self.idle[self.idle_len].?;
+            self.idle[self.idle_len] = null;
+            self.mutex.unlock(self.io);
+            return st;
+        }
+        self.mutex.unlock(self.io);
+
+        const st = try self.allocator.create(SessionTransport);
+        st.* = SessionTransport.init(self.allocator, self.io, self.environ_map);
+        return st;
+    }
+
+    fn checkin(self: *SharedSessionTransport, st: *SessionTransport, reset_first: bool) void {
+        if (reset_first) st.resetConnections();
+        self.mutex.lockUncancelable(self.io);
+        if (self.idle_len < MAX_POOLED_TRANSPORTS) {
+            self.idle[self.idle_len] = st;
+            self.idle_len += 1;
+            self.mutex.unlock(self.io);
+            return;
+        }
+        self.mutex.unlock(self.io);
+        st.deinit();
+        self.allocator.destroy(st);
+    }
+
+    pub fn requestRaw(
+        self: *SharedSessionTransport,
+        method: std.http.Method,
+        url: []const u8,
+        opts: RequestOptions,
+    ) !HttpResponse {
+        const st = try self.checkout();
+        const res = st.request(method, url, opts);
+        const reset_first = if (res) |_|
+            false
+        else |err|
+            (err == error.Cancelled or (opts.guard != null and opts.guard.?.isAborted()));
+        self.checkin(st, reset_first);
+        return res;
+    }
+
+    pub fn request(
+        self: *SharedSessionTransport,
+        method: std.http.Method,
+        url: []const u8,
+        opts: RequestOptions,
+    ) !HttpResponse {
+        return self.requestRaw(method, url, opts);
+    }
+};
+
 fn isRedirectStatus(status: u16) bool {
     return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
 }
@@ -1079,8 +1209,14 @@ fn executeHttpWithRedirects(
     opts: RequestOptions,
 ) !HttpResponse {
     const allow_redirects = (method == .GET and opts.body == null);
-    var cur_url = try self.allocator.dupe(u8, url);
-    defer self.allocator.free(cur_url);
+    if (!allow_redirects) {
+        const uri = try parseHttpUri(url);
+        return self.requestHttpSingleHop(method, uri, opts);
+    }
+
+    var cur_url: []const u8 = url;
+    var owned_url: ?[]u8 = null;
+    defer if (owned_url) |u| self.allocator.free(u);
 
     var filtered_headers: std.ArrayList(RawHeader) = .empty;
     defer filtered_headers.deinit(self.allocator);
@@ -1090,7 +1226,7 @@ fn executeHttpWithRedirects(
     while (true) {
         const uri = try parseHttpUri(cur_url);
         var resp = try self.requestHttpSingleHop(method, uri, cur_opts);
-        if (!allow_redirects or hops >= 3 or !isRedirectStatus(resp.status)) {
+        if (hops >= 3 or !isRedirectStatus(resp.status)) {
             return resp;
         }
         const loc = resp.getHeader("location") orelse return resp;
@@ -1121,7 +1257,8 @@ fn executeHttpWithRedirects(
             cur_opts.headers = filtered_headers.items;
         }
         resp.deinit(self.allocator);
-        self.allocator.free(cur_url);
+        if (owned_url) |old| self.allocator.free(old);
+        owned_url = next_url;
         cur_url = next_url;
         hops += 1;
     }
@@ -1245,12 +1382,14 @@ const HeaderAccumulator = struct {
         raw_name: []const u8,
         raw_value: []const u8,
         parse_framing: bool,
+        capture_headers: bool,
+        capture_location: bool,
     ) !void {
         const name = std.mem.trim(u8, raw_name, " \t");
         if (name.len == 0) return;
         const value = std.mem.trim(u8, raw_value, " \t");
 
-        {
+        if (capture_headers or (capture_location and std.ascii.eqlIgnoreCase(name, "location"))) {
             const name_dup = try allocator.dupe(u8, name);
             errdefer allocator.free(name_dup);
             const val_dup: []const u8 = if (value.len > 0) try allocator.dupe(u8, value) else "";
@@ -1322,13 +1461,16 @@ const HeaderAccumulator = struct {
 };
 
 /// Copy head strings BEFORE calling `readerDecompressing()`, which invalidates `response.head` strings.
-fn extractResponseMeta(allocator: Allocator, head: *const std.http.Client.Response.Head) !ResponseMeta {
+fn extractResponseMeta(allocator: Allocator, head: *const std.http.Client.Response.Head, capture_headers: bool) !ResponseMeta {
     var acc: HeaderAccumulator = .{};
     errdefer acc.deinit(allocator);
 
+    const status_u16: u16 = @backingInt(head.status);
+    const capture_location = !capture_headers and isRedirectStatus(status_u16);
+
     var it = head.iterateHeaders();
     while (it.next()) |h| {
-        try acc.feed(allocator, h.name, h.value, false);
+        try acc.feed(allocator, h.name, h.value, false, capture_headers, capture_location);
     }
 
     if (acc.content_type.len == 0) {
@@ -1340,7 +1482,7 @@ fn extractResponseMeta(allocator: Allocator, head: *const std.http.Client.Respon
 
     const res = try acc.finish(allocator);
     return .{
-        .status = @backingInt(head.status),
+        .status = status_u16,
         .content_encoding = head.content_encoding,
         .content_type = res.content_type,
         .retry_after = res.retry_after,
@@ -1635,7 +1777,7 @@ fn executeHttpAttempt(
             continue;
         }
         response_started = true;
-        meta = try extractResponseMeta(allocator, &response.head);
+        meta = try extractResponseMeta(allocator, &response.head, opts.capture_headers);
         break;
     }
     errdefer meta.deinit(allocator);
@@ -2163,7 +2305,7 @@ fn executeHttp1OverStream(
             deadline_io.reset(opts.socket_timeout_ms);
         }
 
-        var p = try parseHttpHead(allocator, head_buf.items);
+        var p = try parseHttpHead(allocator, head_buf.items, opts.capture_headers);
         if (p.status >= 100 and p.status < 200 and p.status != 101) {
             p.deinit(allocator);
             interim_count += 1;
@@ -2387,7 +2529,7 @@ const ParsedHead = struct {
     }
 };
 
-fn parseHttpHead(allocator: Allocator, head_bytes: []const u8) !ParsedHead {
+fn parseHttpHead(allocator: Allocator, head_bytes: []const u8, capture_headers: bool) !ParsedHead {
     var lines = std.mem.splitScalar(u8, head_bytes, '\n');
     const raw_status_line = lines.first();
     const status_line = std.mem.trimEnd(u8, raw_status_line, "\r");
@@ -2401,12 +2543,13 @@ fn parseHttpHead(allocator: Allocator, head_bytes: []const u8) !ParsedHead {
 
     var acc: HeaderAccumulator = .{};
     errdefer acc.deinit(allocator);
+    const capture_location = !capture_headers and isRedirectStatus(status);
 
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0) break;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        try acc.feed(allocator, line[0..colon], line[colon + 1 ..], true);
+        try acc.feed(allocator, line[0..colon], line[colon + 1 ..], true, capture_headers, capture_location);
     }
 
     const res = try acc.finish(allocator);
@@ -3785,11 +3928,18 @@ test "parseHttpHead falls back to x-ratelimit-reset-* headers when Retry-After i
         "x-ratelimit-reset-tokens-minute: 12.5\r\n" ++
         "x-ratelimit-reset-requests-minute: 48.2\r\n" ++
         "Content-Length: 2\r\n\r\n";
-    var h1 = try parseHttpHead(alloc, raw1);
+    var h1 = try parseHttpHead(alloc, raw1, true);
     defer h1.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 429), h1.status);
     try std.testing.expectEqualStrings("48.2", h1.retry_after.?);
     try std.testing.expectEqual(@as(usize, 5), h1.response_headers.len);
+
+    // 1b. With capture_headers = false, response_headers is empty while Retry-After/Content-Type still parse.
+    var h1_no_cap = try parseHttpHead(alloc, raw1, false);
+    defer h1_no_cap.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), h1_no_cap.response_headers.len);
+    try std.testing.expectEqualStrings("48.2", h1_no_cap.retry_after.?);
+    try std.testing.expectEqualStrings("application/json", h1_no_cap.content_type);
 
     // 2. Explicit Retry-After takes precedence over x-ratelimit-reset-*
     const raw2 =
@@ -3797,7 +3947,7 @@ test "parseHttpHead falls back to x-ratelimit-reset-* headers when Retry-After i
         "x-ratelimit-reset-requests-minute: 60\r\n" ++
         "Retry-After: 9\r\n" ++
         "Content-Length: 2\r\n\r\n";
-    var h2 = try parseHttpHead(alloc, raw2);
+    var h2 = try parseHttpHead(alloc, raw2, false);
     defer h2.deinit(alloc);
     try std.testing.expectEqualStrings("9", h2.retry_after.?);
 }
@@ -3896,11 +4046,12 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
             .{ .name = "MCP-Protocol-Version", .value = "2025-03-26" },
         };
 
-        // Case 1: POST JSON + response header lookup
+        // Case 1: POST JSON + response header lookup (explicit capture_headers = true)
         var r1 = try st.request(.POST, url, .{
             .headers = &req_hdrs,
             .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
             .socket_timeout_ms = 5000,
+            .capture_headers = true,
         });
         defer r1.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), r1.status);
@@ -3914,7 +4065,10 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
         const del_hdrs = [_]RawHeader{
             .{ .name = "Mcp-Session-Id", .value = "mcp-sess-42" },
         };
-        var r2 = try st.requestRaw(.DELETE, url, &del_hdrs, null, false, null, null, DEFAULT_MAX_BODY_BYTES);
+        var r2 = try st.request(.DELETE, url, .{
+            .headers = &del_hdrs,
+            .capture_headers = true,
+        });
         defer r2.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 204), r2.status);
         try std.testing.expectEqual(@as(usize, 0), r2.body.len);
@@ -3938,16 +4092,12 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
         var stopper = Stopper{ .allocator = alloc };
         defer stopper.deinit();
 
-        var r3 = try st.requestRaw(
-            .POST,
-            url,
-            &req_hdrs,
-            "{\"id\":99}",
-            false,
-            null,
-            .{ .ctx = &stopper, .func = Stopper.onChunk },
-            DEFAULT_MAX_BODY_BYTES,
-        );
+        var r3 = try st.request(.POST, url, .{
+            .headers = &req_hdrs,
+            .body = "{\"id\":99}",
+            .on_chunk = .{ .ctx = &stopper, .func = Stopper.onChunk },
+            .capture_headers = true,
+        });
         defer r3.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), r3.status);
         try std.testing.expect(r3.streamed);
@@ -4024,7 +4174,12 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
         defer alloc.free(root_url);
         var col = TestChunkCollector{ .allocator = alloc };
         defer col.deinit();
-        var ur1 = try transport.requestRaw(.POST, root_url, &.{}, "{}", true, null, col.callback(), DEFAULT_MAX_BODY_BYTES);
+        var ur1 = try transport.request(.POST, root_url, .{
+            .body = "{}",
+            .expect_stream = true,
+            .on_chunk = col.callback(),
+            .capture_headers = true,
+        });
         defer ur1.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), ur1.status);
         try std.testing.expect(ur1.streamed);
@@ -4051,7 +4206,7 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
 test "HeaderAccumulator deinit has no wrong-size free or double-free on parseHttpHead error" {
     const alloc = std.testing.allocator;
     const bad = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nX-Custom: abc\r\nContent-Length: not-a-number\r\n\r\n";
-    try std.testing.expectError(error.InvalidContentLength, parseHttpHead(alloc, bad));
+    try std.testing.expectError(error.InvalidContentLength, parseHttpHead(alloc, bad, true));
 }
 
 test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale close, rejects EOF pooling, and times out cleanly" {
@@ -4396,9 +4551,9 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
     // 1. Conflicting duplicate Content-Length is rejected.
     {
         const bad_cl = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n";
-        try std.testing.expectError(error.InvalidContentLength, parseHttpHead(alloc, bad_cl));
+        try std.testing.expectError(error.InvalidContentLength, parseHttpHead(alloc, bad_cl, false));
         // Identical duplicate Content-Length is allowed.
-        var ok_cl = try parseHttpHead(alloc, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n");
+        var ok_cl = try parseHttpHead(alloc, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", false);
         defer ok_cl.deinit(alloc);
         try std.testing.expectEqual(@as(?u64, 5), ok_cl.content_length);
     }
@@ -4493,4 +4648,180 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
     try fut.await(io);
     defer if (sctx.bodiless_post_req) |b| alloc.free(b);
     try std.testing.expect(core.errors.containsIgnoreCase(sctx.bodiless_post_req.?, "content-length: 0"));
+}
+
+test "SharedSessionTransport safely pools keep-alive connections across sequential and concurrent callers" {
+    if (comptime !build_options.enable_net) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    var accept_count = std.atomic.Value(usize).init(0);
+    var total_reqs = std.atomic.Value(usize).init(0);
+    const expected_reqs: usize = 6; // 2 sequential + 4 concurrent (2 threads x 2 reqs)
+
+    const SrvCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        accept_count: *std.atomic.Value(usize),
+        total_reqs: *std.atomic.Value(usize),
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn handleConn(conn: Io.net.Stream, c_io: Io, c_alloc: Allocator, total: *std.atomic.Value(usize)) void {
+            defer conn.close(c_io);
+            var rbuf: [4096]u8 = undefined;
+            var sr = conn.reader(c_io, &rbuf);
+            const r = &sr.interface;
+            while (true) {
+                var req_buf: std.ArrayList(u8) = .empty;
+                defer req_buf.deinit(c_alloc);
+                var hp: std.http.HeadParser = .{};
+                while (hp.state != .finished) {
+                    const avail = r.peekGreedy(1) catch return;
+                    const consumed = hp.feed(avail);
+                    req_buf.appendSlice(c_alloc, avail[0..consumed]) catch return;
+                    r.toss(consumed);
+                }
+                var cl: usize = 0;
+                var lines = std.mem.splitScalar(u8, req_buf.items, '\n');
+                _ = lines.first();
+                while (lines.next()) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                    const name = std.mem.trim(u8, line[0..colon], " \t");
+                    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                    if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                        cl = std.fmt.parseInt(usize, val, 10) catch 0;
+                    }
+                }
+                var rem = cl;
+                while (rem > 0) {
+                    const avail = r.peekGreedy(1) catch return;
+                    const take = @min(avail.len, rem);
+                    r.toss(take);
+                    rem -= take;
+                }
+                _ = total.fetchAdd(1, .acq_rel);
+                writeAllStream(
+                    c_io,
+                    conn,
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: application/json\r\n" ++
+                        "Mcp-Session-Id: shared-42\r\n" ++
+                        "Content-Length: 2\r\n" ++
+                        "Connection: keep-alive\r\n\r\n{}",
+                ) catch return;
+            }
+        }
+
+        fn run(ctx: *@This()) void {
+            var threads: [8]?std.Thread = @splat(null);
+            var t_count: usize = 0;
+            defer for (threads[0..t_count]) |th| if (th) |t| t.join();
+
+            while (!ctx.stop.load(.acquire)) {
+                if (comptime is_posix_sockets) {
+                    var pfd = [_]std.posix.pollfd{.{ .fd = ctx.srv.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                    const rc = std.posix.poll(&pfd, 25) catch 0;
+                    if (rc == 0) continue;
+                }
+                const conn = ctx.srv.accept(ctx.io) catch break;
+                _ = ctx.accept_count.fetchAdd(1, .acq_rel);
+                if (t_count < threads.len) {
+                    threads[t_count] = std.Thread.spawn(.{}, handleConn, .{ conn, ctx.io, ctx.alloc, ctx.total_reqs }) catch {
+                        conn.close(ctx.io);
+                        continue;
+                    };
+                    t_count += 1;
+                } else {
+                    conn.close(ctx.io);
+                }
+            }
+        }
+    };
+
+    var sctx = SrvCtx{
+        .srv = &server,
+        .io = io,
+        .alloc = alloc,
+        .accept_count = &accept_count,
+        .total_reqs = &total_reqs,
+    };
+    const srv_th = try std.Thread.spawn(.{}, SrvCtx.run, .{&sctx});
+
+    var shared = SharedSessionTransport.init(alloc, io, null);
+    defer {
+        shared.deinit();
+        sctx.stop.store(true, .release);
+        srv_th.join();
+    }
+
+    const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/mcp", .{port});
+    defer alloc.free(url);
+
+    // 1. Sequential requests: verify capture_headers default=false vs true, and 1 TCP connection reused!
+    {
+        var r1 = try shared.requestRaw(.POST, url, .{ .body = "{}" });
+        defer r1.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 200), r1.status);
+        try std.testing.expectEqual(@as(usize, 0), r1.response_headers.len);
+        try std.testing.expect(r1.getHeader("Mcp-Session-Id") == null);
+
+        var r2 = try shared.requestRaw(.POST, url, .{ .body = "{}", .capture_headers = true });
+        defer r2.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 200), r2.status);
+        try std.testing.expectEqualStrings("shared-42", r2.getHeader("Mcp-Session-Id").?);
+        try std.testing.expectEqual(@as(usize, 1), accept_count.load(.acquire));
+    }
+
+    // 2. Concurrent requests across 2 worker threads using the same SharedSessionTransport.
+    const WorkerCtx = struct {
+        shared: *SharedSessionTransport,
+        alloc: Allocator,
+        url: []const u8,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(w: *@This()) void {
+            for (0..2) |_| {
+                var r = w.shared.requestRaw(.POST, w.url, .{
+                    .body = "{}",
+                    .capture_headers = true,
+                    .socket_timeout_ms = 5000,
+                }) catch {
+                    w.failed.store(true, .release);
+                    return;
+                };
+                defer r.deinit(w.alloc);
+                if (r.status != 200) {
+                    w.failed.store(true, .release);
+                    return;
+                }
+                const sid = r.getHeader("mcp-session-id") orelse {
+                    w.failed.store(true, .release);
+                    return;
+                };
+                if (!std.mem.eql(u8, sid, "shared-42")) {
+                    w.failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    var wctx = WorkerCtx{ .shared = &shared, .alloc = alloc, .url = url };
+    const t1 = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
+    const t2 = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
+    t1.join();
+    t2.join();
+
+    try std.testing.expect(!wctx.failed.load(.acquire));
+    try std.testing.expectEqual(expected_reqs, total_reqs.load(.acquire));
+    // Reused pooled keep-alive sockets (at most 2 connections for 6 requests across 2 concurrent threads).
+    try std.testing.expect(accept_count.load(.acquire) <= 2);
 }

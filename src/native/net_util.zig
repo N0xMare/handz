@@ -526,6 +526,12 @@ pub const DeadlineIo = struct {
         self.deadline_ns = now_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
     }
 
+    /// Sets an already-computed monotonic deadline (nanoseconds) without an extra `clock_gettime`.
+    pub fn setDeadlineNs(self: *DeadlineIo, deadline_ns: ?i96) void {
+        self.timed_out = false;
+        self.deadline_ns = deadline_ns;
+    }
+
     pub fn io(self: *const DeadlineIo) Io {
         return .{
             .userdata = @ptrCast(@constCast(self)),
@@ -869,11 +875,85 @@ pub const DeadlineIo = struct {
         self.orig_io.vtable.netClose(self.orig_io.userdata, sockets);
     }
 
+    fn isAgainErrno(e: std.posix.E) bool {
+        if (e == .AGAIN) return true;
+        if (comptime @hasField(std.posix.E, "WOULDBLOCK")) {
+            if (e == .WOULDBLOCK) return true;
+        }
+        return false;
+    }
+
+    /// Non-blocking `MSG.DONTWAIT` fast path for `.net_read`: when bytes are already queued
+    /// in the kernel socket buffer, completes the read in 1 syscall (skipping `clock_gettime` +
+    /// `poll` + blocking `recvmsg`). On `EAGAIN`/`EWOULDBLOCK`, returns `null` so `operate`
+    /// falls through to `waitReady` + `orig_io.vtable.operate` without ever exposing `EAGAIN`
+    /// to `std.Io.Threaded` or mutating `O_NONBLOCK` on shared keep-alive sockets.
+    fn tryFastNetRead(
+        self: *DeadlineIo,
+        fd: Io.net.Socket.Handle,
+        data: [][]u8,
+        control: []u8,
+    ) Io.Cancelable!?Io.Operation.NetRead.Result {
+        if (comptime !is_posix_sockets or !@hasDecl(std.posix.MSG, "DONTWAIT")) return null;
+        if (control.len > 0) return null;
+
+        var iovecs_buf: [8]std.posix.iovec = undefined;
+        var iov_len: usize = 0;
+        for (data) |buf| {
+            if (buf.len == 0) continue;
+            if (iov_len < iovecs_buf.len) {
+                iovecs_buf[iov_len] = .{ .base = buf.ptr, .len = buf.len };
+                iov_len += 1;
+            } else {
+                break;
+            }
+        }
+        if (iov_len == 0) return null;
+
+        const flags: u32 = std.posix.MSG.DONTWAIT;
+        while (true) {
+            if (self.isAborted()) return error.Canceled;
+            const rc = if (iov_len == 1)
+                std.posix.system.recvfrom(fd, @ptrCast(iovecs_buf[0].base), iovecs_buf[0].len, flags, null, null)
+            else blk: {
+                var msg: std.posix.msghdr = .{
+                    .name = null,
+                    .namelen = 0,
+                    .iov = &iovecs_buf,
+                    .iovlen = @intCast(iov_len),
+                    .control = null,
+                    .controllen = 0,
+                    .flags = 0,
+                };
+                break :blk std.posix.system.recvmsg(fd, &msg, flags);
+            };
+            const e = std.posix.errno(rc);
+            switch (e) {
+                .SUCCESS => return @as(Io.Operation.NetRead.Result, .{ .data_len = @intCast(rc) }),
+                .INTR => continue,
+                .CONNRESET => return if (self.isAborted()) error.Canceled else @as(Io.Operation.NetRead.Result, error.ConnectionResetByPeer),
+                .NOTCONN, .PIPE => return if (self.isAborted()) error.Canceled else @as(Io.Operation.NetRead.Result, error.SocketUnconnected),
+                .TIMEDOUT => return if (self.isAborted()) error.Canceled else @as(Io.Operation.NetRead.Result, error.ConnectionTimedOut),
+                .NETDOWN => return if (self.isAborted()) error.Canceled else @as(Io.Operation.NetRead.Result, error.NetworkDown),
+                .NOBUFS, .NOMEM => return if (self.isAborted()) error.Canceled else @as(Io.Operation.NetRead.Result, error.SystemResources),
+                .ACCES => return if (self.isAborted()) error.Canceled else @as(Io.Operation.NetRead.Result, error.AccessDenied),
+                else => {
+                    if (self.isAborted()) return error.Canceled;
+                    if (isAgainErrno(e)) return null;
+                    return null;
+                },
+            }
+        }
+    }
+
     fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
         const self: *DeadlineIo = @ptrCast(@alignCast(userdata.?));
         if (comptime is_posix_sockets) {
             switch (op) {
                 .net_read => |o| {
+                    if (try self.tryFastNetRead(o.socket_handle, o.data, o.control)) |fast_res| {
+                        return .{ .net_read = fast_res };
+                    }
                     switch (waitReady(self.orig_io, o.socket_handle, std.posix.POLL.IN, self.deadline_ns, self.hooks, 250)) {
                         .ready => {},
                         .cancelled => return error.Canceled,
@@ -1024,4 +1104,55 @@ test "DeadlineIo safely forwards non-operate vtable slots and times out blocked 
     const res = sr.interface.takeByte();
     try std.testing.expectError(error.ReadFailed, res);
     try std.testing.expectEqual(error.ConnectionTimedOut, sr.err.?);
+}
+
+test "DeadlineIo MSG_DONTWAIT fast-path reads buffered data cleanly, times out on empty socket, and handles EOF" {
+    if (comptime !is_posix_sockets) return;
+    const io = std.testing.io;
+
+    const loopback = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var srv = try loopback.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+
+    var client = try (Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable).connect(io, .{
+        .mode = .stream,
+        .protocol = .tcp,
+    });
+    defer client.close(io);
+    var accepted = try srv.accept(io);
+    var accepted_open = true;
+    defer if (accepted_open) accepted.close(io);
+
+    // Pre-buffer payload in the kernel recv buffer before reading through DeadlineIo.
+    var wbuf: [64]u8 = undefined;
+    var sw = accepted.writer(io, &wbuf);
+    try sw.interface.writeAll("hello-fast-path!");
+    try sw.interface.flush();
+    io.sleep(.fromMilliseconds(5), .awake) catch {};
+
+    var dl = DeadlineIo.init(io, 500);
+    var rbuf: [8]u8 = undefined;
+    var sr = client.reader(dl.io(), &rbuf);
+
+    // 1. Fast-path read (both single-iovec and multi-iovec readSliceAll) succeeds without timeout.
+    var got: [16]u8 = undefined;
+    try sr.interface.readSliceAll(&got);
+    try std.testing.expectEqualStrings("hello-fast-path!", &got);
+    try std.testing.expect(!dl.timed_out);
+
+    // 2. Socket is now empty -> MSG_DONTWAIT gets EAGAIN -> falls through to waitReady and times out cleanly.
+    dl.reset(45);
+    try std.testing.expectError(error.ReadFailed, sr.interface.takeByte());
+    try std.testing.expectEqual(error.ConnectionTimedOut, sr.err.?);
+    try std.testing.expect(dl.timed_out);
+
+    // 3. Peer closes -> fast-path recv returns 0 -> clean EndOfStream without timeout.
+    accepted.close(io);
+    accepted_open = false;
+    io.sleep(.fromMilliseconds(5), .awake) catch {};
+    dl.reset(500);
+    sr = client.reader(dl.io(), &rbuf);
+    try std.testing.expectError(error.EndOfStream, sr.interface.takeByte());
+    try std.testing.expect(!dl.timed_out);
 }

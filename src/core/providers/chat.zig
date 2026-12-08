@@ -155,27 +155,26 @@ pub fn chatSendsReasoning(
     slug: []const u8,
     items: []const Value,
 ) ReasoningPolicy {
-    var has_details = false;
-    for (items) |it| {
-        if (it == .object and isTruthy(it.object.get("reasoning_details"))) {
-            has_details = true;
-            break;
-        }
+    if (setting == .off) {
+        return .{ .send = false, .fill_empty = false };
     }
-    const interleaved = hostMatchesAnySuffix(host, &INTERLEAVED_HOSTS) or
-        matchesInterleavedSlug(slug) or
-        has_details;
     const fill_empty = hostMatchesAnySuffix(host, &FILL_EMPTY_HOSTS) or
         matchesFillEmptySlug(slug);
-
-    return switch (setting) {
-        .on => .{ .send = true, .fill_empty = fill_empty },
-        .off => .{ .send = false, .fill_empty = false },
-        .auto => .{
-            .send = interleaved or hostMatchesSuffix(host, "openrouter.ai"),
-            .fill_empty = fill_empty,
-        },
-    };
+    if (setting == .on) {
+        return .{ .send = true, .fill_empty = fill_empty };
+    }
+    if (hostMatchesSuffix(host, "openrouter.ai") or
+        hostMatchesAnySuffix(host, &INTERLEAVED_HOSTS) or
+        matchesInterleavedSlug(slug))
+    {
+        return .{ .send = true, .fill_empty = fill_empty };
+    }
+    for (items) |it| {
+        if (it == .object and isTruthy(it.object.get("reasoning_details"))) {
+            return .{ .send = true, .fill_empty = fill_empty };
+        }
+    }
+    return .{ .send = false, .fill_empty = fill_empty };
 }
 
 /// Maps `reasoning_effort` to vendor-native Chat Completions request fields.
@@ -1216,12 +1215,18 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
     }
 
     const deployed_model = try meter.deployment(aa, ctx.model, ctx.accounts);
-    const wire_tools = try convertTools(aa, ctx.tools_spec);
+    const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
+    const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
 
     var body: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &body, "model", deployed_model);
     try json_util.putValue(aa, &body, "messages", messages_val);
-    try json_util.putValue(aa, &body, "tools", .{ .array = wire_tools });
+    if (use_cached_tools) {
+        try json_util.putString(aa, &body, "tools", "<tools>");
+    } else {
+        const wire_tools = try convertTools(aa, ctx.tools_spec);
+        try json_util.putValue(aa, &body, "tools", .{ .array = wire_tools });
+    }
     try json_util.putBool(aa, &body, "stream", ctx.stream);
 
     if (ctx.stream and !ctx.no_stream_options) {
@@ -1250,7 +1255,9 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
 
     const body_val: Value = .{ .object = body };
     const effective_stream = json_util.getBool(body_val, "stream") orelse ctx.stream;
-    const tools_json: ?[]const u8 = if (body.get("tools")) |tv|
+    const tools_json: ?[]const u8 = if (use_cached_tools)
+        try aa.dupe(u8, ctx.cached_tools_json.?)
+    else if (body.get("tools")) |tv|
         try json_util.stringify(aa, tv)
     else
         null;
@@ -1258,7 +1265,14 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
     const trace_body: Value = if (use_fast) .null else body_val;
     const trace_frame: Value = if (use_fast) body_val else .null;
     const body_json = if (use_fast)
-        try json_util.stringifyObjectWithRawArray(aa, body, "messages", wire_slices)
+        try json_util.stringifyObjectWithRawArrayAndField(
+            aa,
+            body,
+            "messages",
+            wire_slices,
+            if (tools_json != null) "tools" else null,
+            tools_json,
+        )
     else
         try json_util.stringify(aa, body_val);
 
@@ -1713,21 +1727,33 @@ fn mergeJsonObjectBounded(
     }
 }
 
+const FastToolCallDelta = struct {
+    index: i64,
+    id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    arguments: ?[]const u8 = null,
+};
+
 const FastChatDelta = struct {
     model: ?[]const u8 = null,
     content: ?[]const u8 = null,
     reasoning_content: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
+    tool_call: ?FastToolCallDelta = null,
 };
 
-/// Zero-allocation `std.json.Scanner` fast path for plain text/reasoning Chat Completions SSE chunks.
-/// Falls back cleanly to full `json_util.parse` whenever `tool_calls`, `usage`, `finish_reason`,
-/// `refusal`, `reasoning_details`, `thought_signature`, `error`, multiple choices, or oversized escapes appear.
+/// Zero-allocation `std.json.Scanner` fast path for text, reasoning, and single tool-call
+/// argument-delta Chat Completions SSE chunks (skipping vendor metadata such as OpenRouter
+/// `native_finish_reason` and vLLM/SGLang `stop_reason`/`matched_stop`).
+/// Falls back cleanly to full `json_util.parse` whenever `usage`, `finish_reason`, `refusal`,
+/// `reasoning_details`, `error`, multiple choices/tool calls, extra tool-call fields (e.g.
+/// Gemini `extra_content.google.thought_signature`), or oversized escapes appear.
 fn tryScanFastChatDelta(
     raw: []const u8,
     content_buf: []u8,
     rc_buf: []u8,
     r_buf: []u8,
+    args_buf: []u8,
 ) ?FastChatDelta {
     var fba_buf: [json_util.SCANNER_STACK_BYTES]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
@@ -1824,15 +1850,7 @@ fn tryScanFastChatDelta(
                             } else {
                                 return null;
                             }
-                        } else if (std.mem.eql(u8, dkey, "role")) {
-                            const vp = scanner.peekNextTokenType() catch return null;
-                            if (vp == .string or vp == .null) {
-                                scanner.skipValue() catch return null;
-                            } else {
-                                return null;
-                            }
-                        } else if (std.mem.eql(u8, dkey, "tool_calls") or
-                            std.mem.eql(u8, dkey, "refusal") or
+                        } else if (std.mem.eql(u8, dkey, "refusal") or
                             std.mem.eql(u8, dkey, "reasoning_details"))
                         {
                             const vp = scanner.peekNextTokenType() catch return null;
@@ -1841,14 +1859,113 @@ fn tryScanFastChatDelta(
                             } else {
                                 return null;
                             }
+                        } else if (std.mem.eql(u8, dkey, "tool_calls")) {
+                            const vp = scanner.peekNextTokenType() catch return null;
+                            if (vp == .null) {
+                                _ = scanner.next() catch return null;
+                            } else if (vp == .array_begin) {
+                                if (out.tool_call != null) return null;
+                                _ = scanner.next() catch return null; // .array_begin
+                                const tc_peek = scanner.peekNextTokenType() catch return null;
+                                if (tc_peek == .array_end) {
+                                    _ = scanner.next() catch return null;
+                                } else if (tc_peek == .object_begin) {
+                                    _ = scanner.next() catch return null; // .object_begin
+                                    var tc_idx: ?i64 = null;
+                                    var tc_id: ?[]const u8 = null;
+                                    var tc_name: ?[]const u8 = null;
+                                    var tc_args: ?[]const u8 = null;
+                                    var saw_fn = false;
+
+                                    while (true) {
+                                        const tp = scanner.peekNextTokenType() catch return null;
+                                        if (tp == .object_end) {
+                                            _ = scanner.next() catch return null;
+                                            break;
+                                        }
+                                        const tkey = json_util.scanSimpleKey(&scanner) orelse return null;
+                                        if (std.mem.eql(u8, tkey, "index")) {
+                                            tc_idx = json_util.scanInt(&scanner) orelse return null;
+                                        } else if (std.mem.eql(u8, tkey, "type")) {
+                                            const tvp = scanner.peekNextTokenType() catch return null;
+                                            if (tvp == .string or tvp == .null) {
+                                                scanner.skipValue() catch return null;
+                                            } else {
+                                                return null;
+                                            }
+                                        } else if (std.mem.eql(u8, tkey, "id")) {
+                                            const tvp = scanner.peekNextTokenType() catch return null;
+                                            if (tvp == .string) {
+                                                tc_id = json_util.scanSimpleKey(&scanner) orelse return null;
+                                            } else if (tvp == .null) {
+                                                _ = scanner.next() catch return null;
+                                            } else {
+                                                return null;
+                                            }
+                                        } else if (std.mem.eql(u8, tkey, "function")) {
+                                            const fn_open = scanner.next() catch return null;
+                                            if (fn_open != .object_begin) return null;
+                                            saw_fn = true;
+                                            while (true) {
+                                                const fp = scanner.peekNextTokenType() catch return null;
+                                                if (fp == .object_end) {
+                                                    _ = scanner.next() catch return null;
+                                                    break;
+                                                }
+                                                const fkey = json_util.scanSimpleKey(&scanner) orelse return null;
+                                                if (std.mem.eql(u8, fkey, "arguments")) {
+                                                    const fvp = scanner.peekNextTokenType() catch return null;
+                                                    if (fvp == .string) {
+                                                        tc_args = json_util.scanStringInto(&scanner, args_buf) orelse return null;
+                                                    } else if (fvp == .null) {
+                                                        _ = scanner.next() catch return null;
+                                                        tc_args = null;
+                                                    } else {
+                                                        return null;
+                                                    }
+                                                } else if (std.mem.eql(u8, fkey, "name")) {
+                                                    const fvp = scanner.peekNextTokenType() catch return null;
+                                                    if (fvp == .string) {
+                                                        tc_name = json_util.scanSimpleKey(&scanner) orelse return null;
+                                                    } else if (fvp == .null) {
+                                                        _ = scanner.next() catch return null;
+                                                        tc_name = null;
+                                                    } else {
+                                                        return null;
+                                                    }
+                                                } else {
+                                                    return null;
+                                                }
+                                            }
+                                        } else {
+                                            // Unknown tool-call field (e.g. `extra_content`) -> DOM fallback to preserve `slot.extra`.
+                                            return null;
+                                        }
+                                    }
+
+                                    const tc_arr_end = scanner.next() catch return null;
+                                    if (tc_arr_end != .array_end) return null; // >1 tool call -> DOM fallback
+                                    if (tc_idx == null or !saw_fn) return null;
+                                    out.tool_call = .{
+                                        .index = tc_idx.?,
+                                        .id = tc_id,
+                                        .name = tc_name,
+                                        .arguments = tc_args,
+                                    };
+                                } else {
+                                    return null;
+                                }
+                            } else {
+                                return null;
+                            }
                         } else {
-                            return null;
+                            // Unknown delta keys (e.g. `role`, vendor annotations) are ignored by the DOM path too.
+                            scanner.skipValue() catch return null;
                         }
                     }
-                } else if (std.mem.eql(u8, ckey, "index") or std.mem.eql(u8, ckey, "logprobs")) {
-                    scanner.skipValue() catch return null;
                 } else {
-                    return null;
+                    // Unknown choice keys (e.g. `index`, `logprobs`, OpenRouter `native_finish_reason`, vLLM `stop_reason`/`matched_stop`).
+                    scanner.skipValue() catch return null;
                 }
             }
 
@@ -1874,6 +1991,11 @@ pub const StreamAssembler = struct {
         name: std.ArrayList(u8) = .empty,
         arguments: std.ArrayList(u8) = .empty,
         extra: json_util.ObjectMap = .empty,
+
+        fn deinit(self: *CallSlot, gpa: Allocator) void {
+            self.name.deinit(gpa);
+            self.arguments.deinit(gpa);
+        }
     };
 
     gpa: Allocator,
@@ -1914,6 +2036,8 @@ pub const StreamAssembler = struct {
         self.reasoning.deinit(self.gpa);
         for (self.reasoning_details.items) |*slot| slot.deinit(self.gpa);
         self.reasoning_details.deinit(self.gpa);
+        for (self.calls.items) |*slot| slot.deinit(self.gpa);
+        self.calls.deinit(self.gpa);
         self.arena.deinit();
     }
 
@@ -2054,8 +2178,7 @@ pub const StreamAssembler = struct {
         for (self.calls.items) |*slot| {
             if (slot.index == idx) return slot;
         }
-        const aa = self.arena.allocator();
-        try self.calls.append(aa, .{ .index = idx });
+        try self.calls.append(self.gpa, .{ .index = idx });
         return &self.calls.items[self.calls.items.len - 1];
     }
 
@@ -2069,11 +2192,12 @@ pub const StreamAssembler = struct {
             return;
         }
 
-        // Zero-alloc `std.json.Scanner` fast path for plain text/reasoning delta chunks.
+        // Zero-alloc `std.json.Scanner` fast path for text, reasoning, and single tool-call deltas.
         var content_buf: [1024]u8 = undefined;
         var rc_buf: [1024]u8 = undefined;
         var r_buf: [1024]u8 = undefined;
-        if (tryScanFastChatDelta(ev.data, &content_buf, &rc_buf, &r_buf)) |fast| {
+        var args_buf: [1024]u8 = undefined;
+        if (tryScanFastChatDelta(ev.data, &content_buf, &rc_buf, &r_buf, &args_buf)) |fast| {
             if (fast.model) |m| {
                 if (m.len > 0 and (self.model == null or !std.mem.eql(u8, self.model.?, m))) {
                     self.model = try self.arena.allocator().dupe(u8, m);
@@ -2102,6 +2226,20 @@ pub const StreamAssembler = struct {
                         .kind = "response.output_text.delta",
                         .delta = piece,
                     });
+                }
+            }
+            if (fast.tool_call) |tc| {
+                const slot = try self.findOrAddSlot(tc.index);
+                if (tc.id) |id_str| {
+                    if (id_str.len > 0 and (slot.id == null or !std.mem.eql(u8, slot.id.?, id_str))) {
+                        slot.id = try self.arena.allocator().dupe(u8, id_str);
+                    }
+                }
+                if (tc.name) |n| {
+                    if (n.len > 0) try slot.name.appendSlice(self.gpa, n);
+                }
+                if (tc.arguments) |a| {
+                    if (a.len > 0) try slot.arguments.appendSlice(self.gpa, a);
                 }
             }
             return;
@@ -2194,7 +2332,7 @@ pub const StreamAssembler = struct {
                             const slot = try self.findOrAddSlot(idx);
 
                             if (json_util.getString(tc, "id")) |id_str| {
-                                if (id_str.len > 0) {
+                                if (id_str.len > 0 and (slot.id == null or !std.mem.eql(u8, slot.id.?, id_str))) {
                                     slot.id = try aa.dupe(u8, id_str);
                                 }
                             }
@@ -2202,10 +2340,10 @@ pub const StreamAssembler = struct {
                             if (tc.object.get("function")) |fn_val| {
                                 if (fn_val == .object) {
                                     if (json_util.getString(fn_val, "name")) |n| {
-                                        if (n.len > 0) try slot.name.appendSlice(aa, n);
+                                        if (n.len > 0) try slot.name.appendSlice(self.gpa, n);
                                     }
                                     if (json_util.getString(fn_val, "arguments")) |a| {
-                                        if (a.len > 0) try slot.arguments.appendSlice(aa, a);
+                                        if (a.len > 0) try slot.arguments.appendSlice(self.gpa, a);
                                     }
                                 }
                             }
@@ -3040,25 +3178,75 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     var cbuf: [1024]u8 = undefined;
     var rcbuf: [1024]u8 = undefined;
     var rbuf: [1024]u8 = undefined;
+    var abuf: [1024]u8 = undefined;
 
     const cd1 = tryScanFastChatDelta(
         "{\"id\":\"chatcmpl-1\",\"model\":\"deepseek-v4-pro\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\\n\\\"ok\\\"\",\"reasoning_content\":\"step 1\",\"tool_calls\":null,\"refusal\":null},\"finish_reason\":null}],\"usage\":null}",
         &cbuf,
         &rcbuf,
         &rbuf,
+        &abuf,
     ).?;
     try std.testing.expectEqualStrings("deepseek-v4-pro", cd1.model.?);
     try std.testing.expectEqualStrings("hi\n\"ok\"", cd1.content.?);
     try std.testing.expectEqualStrings("step 1", cd1.reasoning_content.?);
+    try std.testing.expect(cd1.tool_call == null);
 
-    // Non-null tool_calls, usage, finish_reason, refusal, reasoning_details, thought_signature, error -> null (fallback)
-    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}", &cbuf, &rcbuf, &rbuf) == null);
-    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}", &cbuf, &rcbuf, &rbuf) == null);
-    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"content\":\"x\"}}],\"usage\":{\"prompt_tokens\":10}}", &cbuf, &rcbuf, &rbuf) == null);
-    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"index\":0}]}}]}", &cbuf, &rcbuf, &rbuf) == null);
-    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"thought_signature\":\"sig\"}}]}", &cbuf, &rcbuf, &rbuf) == null);
-    try std.testing.expect(tryScanFastChatDelta("{\"error\":{\"message\":\"boom\"}}", &cbuf, &rcbuf, &rbuf) == null);
-    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[]}", &cbuf, &rcbuf, &rbuf) == null);
+    // OpenRouter `native_finish_reason` and vLLM/SGLang `stop_reason`/`matched_stop` + unknown delta keys hit fast path!
+    const cd_or = tryScanFastChatDelta(
+        "{\"id\":\"gen-1\",\"model\":\"qwen/qwen3.8-max\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"fast\",\"annotations\":[]},\"finish_reason\":null,\"native_finish_reason\":null,\"stop_reason\":null,\"matched_stop\":null}]}",
+        &cbuf,
+        &rcbuf,
+        &rbuf,
+        &abuf,
+    ).?;
+    try std.testing.expectEqualStrings("fast", cd_or.content.?);
+
+    // Simple single tool_calls[0].function.arguments delta hits fast path (including escapes & OpenRouter null metadata)!
+    const cd_tc = tryScanFastChatDelta(
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":\"function\",\"function\":{\"name\":null,\"arguments\":\"echo \\\"hi\\\"\\n\"}}]},\"finish_reason\":null,\"native_finish_reason\":null}]}",
+        &cbuf,
+        &rcbuf,
+        &rbuf,
+        &abuf,
+    ).?;
+    try std.testing.expect(cd_tc.tool_call != null);
+    try std.testing.expectEqual(@as(i64, 0), cd_tc.tool_call.?.index);
+    try std.testing.expectEqualStrings("echo \"hi\"\n", cd_tc.tool_call.?.arguments.?);
+
+    // Incomplete/multi tool_calls, extra vendor tool_call fields, usage, finish_reason, refusal, reasoning_details, error -> null (fallback)
+    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
+    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"a\"}},{\"index\":1,\"function\":{\"arguments\":\"b\"}}]}}]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
+    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"a\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig\"}}}]}}]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
+    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
+    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"content\":\"x\"}}],\"usage\":{\"prompt_tokens\":10}}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
+    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"index\":0}]}}]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
+    try std.testing.expect(tryScanFastChatDelta("{\"error\":{\"message\":\"boom\"}}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
+    try std.testing.expect(tryScanFastChatDelta("{\"choices\":[]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
+
+    // 4. End-to-end StreamAssembler with streamed tool_calls deltas (including large arguments on gpa, zero arena blowup!)
+    {
+        var sa = StreamAssembler.init(gpa, null);
+        defer sa.deinit();
+        try sa.feed("data: {\"model\":\"qwen3.8-max\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_fast_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"\"}}]},\"finish_reason\":null,\"native_finish_reason\":null,\"stop_reason\":null}]}\n\n");
+        for (0..400) |_| {
+            try sa.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"abcdefghij\"}}]},\"finish_reason\":null,\"matched_stop\":null}]}\n\n");
+        }
+        try sa.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]},\"finish_reason\":null}]}\n\n");
+        try sa.feed("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n");
+        try sa.feed("data: [DONE]\n\n");
+
+        // CallSlot.arguments grew on gpa (not arena!), so arena stayed tiny even across 400 streamed chunks
+        try std.testing.expect(sa.arena.queryCapacity() < 8192);
+        var resp = try sa.finish();
+        defer resp.deinit();
+        const tcs = json_util.getArray(resp.output, "tool_calls").?;
+        try std.testing.expectEqual(@as(usize, 1), tcs.len);
+        try std.testing.expectEqualStrings("call_fast_1", json_util.getString(tcs[0], "id").?);
+        const fn_obj = tcs[0].object.get("function").?;
+        try std.testing.expectEqualStrings("bash", json_util.getString(fn_obj, "name").?);
+        try std.testing.expectEqual(@as(usize, 4000 + "{\"command\":\"\"}".len), json_util.getString(fn_obj, "arguments").?.len);
+    }
 }
 
 test "cerebras wire parity: effort mapping, reasoning key remap, max_completion_tokens, WireCache parity" {

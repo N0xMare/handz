@@ -205,6 +205,7 @@ const CachedToolsStats = struct {
     rendered_prompt_ptr: [*]const u8,
     rendered_prompt_len: usize,
     tools_spec: Value,
+    provider_tools_json: []const u8,
     request_sha: [64]u8,
     prompt_tools_tokens: u64,
 
@@ -224,14 +225,33 @@ const CachedToolsStats = struct {
     }
 };
 
+const CachedModelSpec = struct {
+    model: []u8,
+    api_base: []u8,
+    spec: meter.ModelSpec,
+
+    fn deinit(self: *CachedModelSpec, gpa: Allocator) void {
+        gpa.free(self.model);
+        gpa.free(self.api_base);
+    }
+};
+
 /// 100% Sans-IO handz core coding-agent state machine.
 pub const Session = struct {
+    pub const StreamDeltaKind = enum { text, thinking };
+    pub const StreamDeltaCallback = struct {
+        ctx: *anyopaque,
+        on_delta: *const fn (ctx: *anyopaque, kind: StreamDeltaKind, text: []const u8) void,
+    };
+
     gpa: Allocator,
     cfg: SessionConfig,
     rendered_prompt: []u8,
     prompt_generation: u64 = 0,
     tools_stats_cache: ?CachedToolsStats = null,
     tools_stats_rebuilds: u64 = 0,
+    cached_model_spec: ?CachedModelSpec = null,
+    stream_delta_cb: ?StreamDeltaCallback = null,
     transcript: transcript_mod.Transcript,
     trace: calltrace_mod.TraceEncoder,
     meta: meter.Meta = .{},
@@ -323,7 +343,6 @@ pub const Session = struct {
             .progress_updates = cfg.progress_updates,
             .ephemeral = cfg.ephemeral,
         });
-        errdefer gpa.free(rendered);
 
         var s = Session{
             .gpa = gpa,
@@ -334,14 +353,16 @@ pub const Session = struct {
             .meta = .{ .t0_ms = now_ms },
             .prng = std.Random.DefaultPrng.init(@bitCast(now_ms ^ 0x517cc1b727220a95)),
         };
+        errdefer s.deinit();
         if (s.cfg.context_window == null) {
-            s.cfg.context_window = meter.lookupContextWindowForHost(s.cfg.effectiveApiBase(), s.cfg.model);
+            s.cfg.context_window = (try s.resolveModelSpec()).context_window;
         }
         return s;
     }
 
     pub fn deinit(self: *Session) void {
         self.invalidateToolsStatsCache();
+        if (self.cached_model_spec) |*c| c.deinit(self.gpa);
         self.gpa.free(self.rendered_prompt);
         self.transcript.deinit();
         self.trace.deinit();
@@ -664,7 +685,7 @@ pub const Session = struct {
         self.override_model = owned_model.?;
         self.cfg.model = owned_model.?;
         owned_model = null;
-        self.cfg.context_window = meter.lookupContextWindowForHost(self.cfg.effectiveApiBase(), self.cfg.model);
+        self.cfg.context_window = (try self.resolveModelSpec()).context_window;
         try self.rerenderPrompt();
         self.request_ends_len = 0;
         self.transcript.edited_pending = false;
@@ -1155,7 +1176,7 @@ pub const Session = struct {
                 self.override_model = dup;
                 self.cfg.model = dup;
                 if (model_changed or self.cfg.context_window == null) {
-                    self.cfg.context_window = meter.lookupContextWindowForHost(self.cfg.effectiveApiBase(), dup);
+                    self.cfg.context_window = (try self.resolveModelSpec()).context_window;
                 }
             }
         }
@@ -1209,7 +1230,7 @@ pub const Session = struct {
         if (self.compaction.active) return false;
         try self.flushNotes();
         const opts = self.cfg.compaction;
-        const eff_api_base = self.cfg.effectiveApiBase();
+        const spec = try self.resolveModelSpec();
         const stats = try self.computePromptAndToolsStats();
         const before = try compaction_mod.contextTokensFast(
             &self.transcript,
@@ -1217,11 +1238,11 @@ pub const Session = struct {
             stats.sha,
             stats.tokens,
         );
-        const trigger = compaction_mod.effectiveThresholdWithPricing(
-            eff_api_base,
-            self.cfg.model,
+        const trigger = meter.effectiveCompactionThresholdForSpec(
+            spec,
             self.cfg.context_window,
-            opts,
+            opts.threshold_tokens,
+            opts.reserve_tokens,
             self.cfg.pricing_override,
         );
         const eff_keep = meter.effectiveKeepRecent(opts.keep_recent_tokens, trigger);
@@ -1234,9 +1255,21 @@ pub const Session = struct {
         return started;
     }
 
-    /// Emits a text or reasoning stream delta event directly into `pending_events` (e.g. for EnginePlugin token callbacks).
+    /// Installs or clears a zero-allocation borrowed-slice callback for streamed text and thinking deltas.
+    /// When set, `emitStreamDelta` and SSE/WS delta events invoke `cb.on_delta` directly instead of
+    /// heap-duplicating and appending `.stream_text_delta` / `.stream_reasoning_delta` to `pending_events`.
+    pub fn setStreamDeltaCallback(self: *Session, cb: ?StreamDeltaCallback) void {
+        self.stream_delta_cb = cb;
+    }
+
+    /// Emits a text or reasoning stream delta event (e.g. for EnginePlugin token callbacks).
+    /// When `stream_delta_cb` is attached, forwards a borrowed slice directly with zero heap allocations.
     pub fn emitStreamDelta(self: *Session, text: []const u8, is_reasoning: bool) !void {
         if (text.len == 0) return;
+        if (self.stream_delta_cb) |cb| {
+            cb.on_delta(cb.ctx, if (is_reasoning) .thinking else .text, text);
+            return;
+        }
         try self.emitEvent(.{
             .kind = if (is_reasoning) .stream_reasoning_delta else .stream_text_delta,
             .turn = self.meta.turn,
@@ -1643,22 +1676,30 @@ pub const Session = struct {
 
         if (std.mem.eql(u8, ev.kind, "response.output_text.delta")) {
             if (ev.delta) |d| {
-                try self.emitEvent(.{
-                    .kind = .stream_text_delta,
-                    .turn = self.meta.turn,
-                    .text = try self.gpa.dupe(u8, d),
-                });
+                if (self.stream_delta_cb) |cb| {
+                    if (d.len > 0) cb.on_delta(cb.ctx, .text, d);
+                } else {
+                    try self.emitEvent(.{
+                        .kind = .stream_text_delta,
+                        .turn = self.meta.turn,
+                        .text = try self.gpa.dupe(u8, d),
+                    });
+                }
             }
         } else if (std.mem.eql(u8, ev.kind, "response.reasoning_summary_part.added")) {
             try self.emitEvent(.{ .kind = .stream_reasoning_added, .turn = self.meta.turn });
         } else if (std.mem.eql(u8, ev.kind, "response.reasoning_summary_text.delta")) {
             if (ev.delta) |d| {
                 try self.active_summary_buf.appendSlice(self.gpa, d);
-                try self.emitEvent(.{
-                    .kind = .stream_reasoning_delta,
-                    .turn = self.meta.turn,
-                    .text = try self.gpa.dupe(u8, d),
-                });
+                if (self.stream_delta_cb) |cb| {
+                    if (d.len > 0) cb.on_delta(cb.ctx, .thinking, d);
+                } else {
+                    try self.emitEvent(.{
+                        .kind = .stream_reasoning_delta,
+                        .turn = self.meta.turn,
+                        .text = try self.gpa.dupe(u8, d),
+                    });
+                }
             }
         } else if (std.mem.eql(u8, ev.kind, "response.reasoning_summary_part.done")) {
             if (self.active_summary_buf.items.len > 0) {
@@ -1680,10 +1721,11 @@ pub const Session = struct {
         defer scratch.deinit();
         const aa = scratch.allocator();
 
-        const tools_spec = if (self.compaction.active)
-            json_util.newArray(aa)
+        const tools_cache: ?*const CachedToolsStats = if (self.compaction.active)
+            null
         else
-            (try self.ensureToolsStatsCache()).tools_spec;
+            try self.ensureToolsStatsCache();
+        const tools_spec = if (tools_cache) |c| c.tools_spec else json_util.newArray(aa);
 
         var req_ctx = pmod.RequestContext{
             .provider = self.cfg.provider,
@@ -1691,6 +1733,7 @@ pub const Session = struct {
             .api_base = self.cfg.effectiveApiBase(),
             .system_prompt = self.rendered_prompt,
             .tools_spec = tools_spec,
+            .cached_tools_json = if (tools_cache) |c| c.provider_tools_json else null,
             .items = self.transcript.items.items,
             .session_id = self.cfg.session_id,
             .stream = self.cfg.stream,
@@ -1785,11 +1828,12 @@ pub const Session = struct {
                 br.body_json,
             )
         else
-            try self.trace.recordRequestFast(
+            try self.trace.recordRequestFastWithRawTools(
                 br.trace_frame,
                 br.trace_key,
                 br.wire_items_json,
                 br.wire_item_hashes,
+                br.tools_json,
                 self.meta.turn,
                 ts_s,
                 br.cache_points,
@@ -2253,11 +2297,11 @@ pub const Session = struct {
         try self.recordModelResponseTrace(resp, latency_s, now_ms);
         self.clearActiveRequest();
 
-        const eff_api_base = self.cfg.effectiveApiBase();
+        const spec = try self.resolveModelSpec();
         for (earlier_usages) |eu| {
-            _ = self.meta.accountForHost(eu, eff_api_base, self.cfg.model, self.cfg.pricing_override, 0.0);
+            _ = self.meta.accountWithDefaultPricing(eu, spec.pricing, self.cfg.pricing_override, 0.0);
         }
-        const cost_opt = self.meta.accountForHost(resp.usage, eff_api_base, self.cfg.model, self.cfg.pricing_override, latency_s);
+        const cost_opt = self.meta.accountWithDefaultPricing(resp.usage, spec.pricing, self.cfg.pricing_override, latency_s);
         self.context_est = null;
         try self.journalModelCall(resp, cost_opt, latency_s, now_ms);
 
@@ -2594,6 +2638,28 @@ pub const Session = struct {
         started_summary,
     };
 
+    fn resolveModelSpec(self: *Session) Allocator.Error!meter.ModelSpec {
+        const api_base = self.cfg.effectiveApiBase();
+        const model = self.cfg.model;
+        if (self.cached_model_spec) |c| {
+            if (std.mem.eql(u8, c.model, model) and std.mem.eql(u8, c.api_base, api_base)) {
+                return c.spec;
+            }
+        }
+        const model_copy = try self.gpa.dupe(u8, model);
+        errdefer self.gpa.free(model_copy);
+        const base_copy = try self.gpa.dupe(u8, api_base);
+        errdefer self.gpa.free(base_copy);
+        const spec = meter.lookupModelForHost(base_copy, model_copy);
+        if (self.cached_model_spec) |*old| old.deinit(self.gpa);
+        self.cached_model_spec = .{
+            .model = model_copy,
+            .api_base = base_copy,
+            .spec = spec,
+        };
+        return spec;
+    }
+
     fn invalidateToolsStatsCache(self: *Session) void {
         if (self.tools_stats_cache) |*c| {
             c.deinit();
@@ -2615,6 +2681,12 @@ pub const Session = struct {
             self.cfg.user_name,
             self.cfg.shell_mode,
             self.cfg.bash_timeout_s,
+        );
+        const provider_tools_json = try provider_dispatch.serializeTools(
+            self.cfg.provider,
+            self.gpa,
+            aa,
+            tools,
         );
         var sha_scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer sha_scratch.deinit();
@@ -2641,6 +2713,7 @@ pub const Session = struct {
             .rendered_prompt_ptr = self.rendered_prompt.ptr,
             .rendered_prompt_len = self.rendered_prompt.len,
             .tools_spec = tools,
+            .provider_tools_json = provider_tools_json,
             .request_sha = sha,
             .prompt_tools_tokens = tokens,
         };
@@ -2669,13 +2742,13 @@ pub const Session = struct {
         const opts = self.cfg.compaction;
         if (!opts.isEnabled()) return .none;
 
-        const eff_api_base = self.cfg.effectiveApiBase();
+        const spec = try self.resolveModelSpec();
         const stats = try self.computePromptAndToolsStats();
-        const trigger = compaction_mod.effectiveThresholdWithPricing(
-            eff_api_base,
-            self.cfg.model,
+        const trigger = meter.effectiveCompactionThresholdForSpec(
+            spec,
             self.cfg.context_window,
-            opts,
+            opts.threshold_tokens,
+            opts.reserve_tokens,
             self.cfg.pricing_override,
         );
         const before = try compaction_mod.contextTokensFast(

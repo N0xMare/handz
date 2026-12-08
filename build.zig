@@ -53,12 +53,29 @@ pub fn build(b: *std.Build) void {
 
     // -------------------------------------------------------------------------
     // Layer 1: 100% Sans-IO core Zig library (compiles to native + wasm32)
+    // Exported for downstream Zig users with default unwind tables intact.
     // -------------------------------------------------------------------------
     const core_mod = b.addModule("handz", .{
         .root_source_file = b.path("src/core/root.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+
+    // Private executable modules omit unwind tables in non-Debug builds (`hz` uses
+    // `simple_panic`), while C ABI libraries (`libhandz.{dylib,a}`) and the exported
+    // `handz` Zig module keep unwind tables & frame pointers intact for FFI/profiling.
+    const exe_unwind_tables: ?std.builtin.UnwindTables = if (optimize != .debug) .none else null;
+
+    const exe_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .unwind_tables = exe_unwind_tables,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
         },
@@ -72,9 +89,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .unwind_tables = exe_unwind_tables,
         .link_libc = if (link_libc) true else null,
         .imports = &.{
-            .{ .name = "core", .module = core_mod },
+            .{ .name = "core", .module = exe_core_mod },
             .{ .name = "build_options", .module = build_options_mod },
         },
     });
@@ -87,9 +105,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .unwind_tables = exe_unwind_tables,
         .link_libc = if (link_libc) true else null,
         .imports = &.{
-            .{ .name = "core", .module = core_mod },
+            .{ .name = "core", .module = exe_core_mod },
             .{ .name = "native", .module = native_mod },
             .{ .name = "build_options", .module = build_options_mod },
         },
@@ -505,11 +524,13 @@ fn addHzExecutable(
     link_libc: bool,
     build_options_mod: *std.Build.Module,
 ) *std.Build.Step.Compile {
+    const unwind_tables: ?std.builtin.UnwindTables = if (optimize != .debug) .none else null;
     const c_mod = b.createModule(.{
         .root_source_file = b.path("src/core/root.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .unwind_tables = unwind_tables,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
         },
@@ -519,6 +540,7 @@ fn addHzExecutable(
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = if (link_libc) true else null,
         .imports = &.{
             .{ .name = "core", .module = c_mod },
@@ -530,6 +552,7 @@ fn addHzExecutable(
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .unwind_tables = unwind_tables,
         .link_libc = if (link_libc) true else null,
         .imports = &.{
             .{ .name = "core", .module = c_mod },

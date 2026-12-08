@@ -144,6 +144,13 @@ jobs:
           zig version
           zig build all -Doptimize=ReleaseSmall
           zig build macos-x86_64 -Doptimize=ReleaseSmall
+          # Strip local LLVM `_OUTLINED_FUNCTION_*` symbols from macOS `hz` binaries
+          # and immediately re-sign ad-hoc (macOS arm64 SIGKILLs unsigned stripped binaries).
+          for bin in zig-out/bin/hz zig-out/macos-x86_64/hz; do
+            strip -x "$bin"
+            codesign -f -s - "$bin"
+            codesign --verify --strict "$bin"
+          done
           BIN_VER="$(./zig-out/bin/hz --version)"
           echo "$BIN_VER"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
