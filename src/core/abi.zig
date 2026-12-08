@@ -8,8 +8,13 @@ const pmod = core.providers.mod;
 
 const Allocator = std.mem.Allocator;
 
+var test_allocator_override: ?Allocator = null;
+
 fn abiAllocator() Allocator {
-    if (builtin.is_test) return std.testing.allocator;
+    if (builtin.is_test) {
+        if (test_allocator_override) |a| return a;
+        return std.testing.allocator;
+    }
     if (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64) {
         return std.heap.wasm_allocator;
     }
@@ -181,6 +186,7 @@ pub export fn hz_submit(sess_ptr: ?*anyopaque, text_ptr: ?[*]const u8, text_len:
     if (text_ptr == null and text_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingWsFrames();
     const text = if (text_ptr) |p| p[0..text_len] else "";
     h.session.submit(text, null, h.now_ms) catch return -2;
     return 0;
@@ -194,6 +200,7 @@ pub export fn hz_steer(sess_ptr: ?*anyopaque, text_ptr: ?[*]const u8, text_len: 
     const maybe_frame = h.session.queueSteer(text, null) catch return -2;
     if (maybe_frame) |f| {
         h.pending_ws_frames.append(h.allocator, f) catch {
+            h.session.cancelLastPendingSteer();
             h.allocator.free(f);
             return -2;
         };
@@ -205,6 +212,7 @@ pub export fn hz_cancel(sess_ptr: ?*anyopaque) void {
     const ptr = sess_ptr orelse return;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingWsFrames();
     h.session.cancel();
 }
 
@@ -266,7 +274,10 @@ pub export fn hz_trigger_compaction(sess_ptr: ?*anyopaque, force: i32) i32 {
     const h: *Handle = @ptrCast(@alignCast(ptr));
     if (force == 0 and !h.session.cfg.compaction.isEnabled()) return 0;
     const started = h.session.triggerProactiveCompaction(h.now_ms) catch return -2;
-    if (started) h.clearPendingStep();
+    if (started) {
+        h.clearPendingStep();
+        h.clearPendingWsFrames();
+    }
     return if (started) 1 else 0;
 }
 
@@ -290,8 +301,69 @@ pub export fn hz_stop_with(
         raw_summary;
 
     h.clearPendingStep();
+    h.clearPendingWsFrames();
     h.session.stopWith(st, summary, h.now_ms) catch return -2;
     return 0;
+}
+
+fn encodeActionJson(a: Allocator, act: harness.Action) Allocator.Error![]u8 {
+    var obj: json_util.ObjectMap = .empty;
+    switch (act) {
+        .idle => try json_util.putString(a, &obj, "action", "idle"),
+        .check_transcript_edit => |when| {
+            try json_util.putString(a, &obj, "action", "check_transcript_edit");
+            try json_util.putString(a, &obj, "when", when.label());
+        },
+        .need_auth_refresh => try json_util.putString(a, &obj, "action", "need_auth_refresh"),
+        .http_request => |req| {
+            try json_util.putString(a, &obj, "action", "http_request");
+            try json_util.putString(a, &obj, "url", req.url);
+            try json_util.putString(a, &obj, "body", req.body_json);
+            try json_util.putBool(a, &obj, "stream", req.is_stream);
+            try json_util.putBool(a, &obj, "use_ws", req.use_ws);
+            if (req.ws_create_frame) |f| {
+                try json_util.putString(a, &obj, "ws_create_frame", f);
+            }
+            try json_util.putInt(a, &obj, "idle_timeout_ms", clampI64(req.idle_timeout_ms));
+            try json_util.putInt(a, &obj, "request_num", clampI64(req.request_num));
+            try json_util.putBool(a, &obj, "is_compaction", req.is_compaction);
+            var hdrs: json_util.ObjectMap = .empty;
+            for (req.headers) |hdr| {
+                try json_util.putString(a, &hdrs, hdr.name, hdr.value);
+            }
+            try json_util.putValue(a, &obj, "headers", .{ .object = hdrs });
+        },
+        .tool_exec => |t| {
+            try json_util.putString(a, &obj, "action", "tool_exec");
+            try json_util.putString(a, &obj, "call_id", t.call_id);
+            try json_util.putInt(a, &obj, "tool_index", t.tool_index);
+            try json_util.putString(a, &obj, "name", t.name);
+            try json_util.putString(a, &obj, "command", t.command);
+            if (t.description) |d| try json_util.putString(a, &obj, "description", d);
+            try json_util.putInt(a, &obj, "timeout_s", t.timeout_s);
+            try json_util.putString(a, &obj, "args_json", t.args_json);
+        },
+        .sleep => |sl| {
+            try json_util.putString(a, &obj, "action", "sleep");
+            try json_util.putInt(a, &obj, "wait_ms", clampI64(sl.wait_ms));
+            try json_util.putString(a, &obj, "reason", sl.reason);
+            try json_util.putString(a, &obj, "layer", sl.layer.toString());
+            try json_util.putInt(a, &obj, "attempt", sl.attempt);
+            if (sl.max_retries) |mr| try json_util.putInt(a, &obj, "max_retries", mr);
+        },
+        .persist => |p| {
+            try json_util.putString(a, &obj, "action", "persist");
+            try json_util.putBool(a, &obj, "save_transcript", p.save_transcript);
+            try json_util.putBool(a, &obj, "save_last_good", p.save_last_good);
+            try json_util.putBool(a, &obj, "save_meta", p.save_meta);
+        },
+        .done => |d| {
+            try json_util.putString(a, &obj, "action", "done");
+            try json_util.putString(a, &obj, "status", d.status.toString());
+            try json_util.putString(a, &obj, "summary", d.summary);
+        },
+    }
+    return json_util.stringify(a, json_util.Value{ .object = obj });
 }
 
 pub export fn hz_step(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: usize) i32 {
@@ -316,69 +388,19 @@ pub export fn hz_step(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: usize) i3
 
     var aa = std.heap.ArenaAllocator.init(h.allocator);
     defer aa.deinit();
-    const a = aa.allocator();
-
-    var obj: json_util.ObjectMap = .empty;
-    switch (act) {
-        .idle => json_util.putString(a, &obj, "action", "idle") catch return -3,
-        .check_transcript_edit => |when| {
-            json_util.putString(a, &obj, "action", "check_transcript_edit") catch return -3;
-            json_util.putString(a, &obj, "when", when.label()) catch return -3;
-        },
-        .need_auth_refresh => json_util.putString(a, &obj, "action", "need_auth_refresh") catch return -3,
-        .http_request => |req| {
-            json_util.putString(a, &obj, "action", "http_request") catch return -3;
-            json_util.putString(a, &obj, "url", req.url) catch return -3;
-            json_util.putString(a, &obj, "body", req.body_json) catch return -3;
-            json_util.putBool(a, &obj, "stream", req.is_stream) catch return -3;
-            json_util.putBool(a, &obj, "use_ws", req.use_ws) catch return -3;
-            if (req.ws_create_frame) |f| {
-                json_util.putString(a, &obj, "ws_create_frame", f) catch return -3;
-            }
-            json_util.putInt(a, &obj, "idle_timeout_ms", clampI64(req.idle_timeout_ms)) catch return -3;
-            json_util.putInt(a, &obj, "request_num", clampI64(req.request_num)) catch return -3;
-            json_util.putBool(a, &obj, "is_compaction", req.is_compaction) catch return -3;
-            var hdrs: json_util.ObjectMap = .empty;
-            for (req.headers) |hdr| {
-                json_util.putString(a, &hdrs, hdr.name, hdr.value) catch return -3;
-            }
-            json_util.putValue(a, &obj, "headers", .{ .object = hdrs }) catch return -3;
-        },
-        .tool_exec => |t| {
-            json_util.putString(a, &obj, "action", "tool_exec") catch return -3;
-            json_util.putString(a, &obj, "call_id", t.call_id) catch return -3;
-            json_util.putInt(a, &obj, "tool_index", t.tool_index) catch return -3;
-            json_util.putString(a, &obj, "name", t.name) catch return -3;
-            json_util.putString(a, &obj, "command", t.command) catch return -3;
-            if (t.description) |d| json_util.putString(a, &obj, "description", d) catch return -3;
-            json_util.putInt(a, &obj, "timeout_s", t.timeout_s) catch return -3;
-            json_util.putString(a, &obj, "args_json", t.args_json) catch return -3;
-        },
-        .sleep => |sl| {
-            json_util.putString(a, &obj, "action", "sleep") catch return -3;
-            json_util.putInt(a, &obj, "wait_ms", clampI64(sl.wait_ms)) catch return -3;
-            json_util.putString(a, &obj, "reason", sl.reason) catch return -3;
-            json_util.putString(a, &obj, "layer", sl.layer.toString()) catch return -3;
-            json_util.putInt(a, &obj, "attempt", sl.attempt) catch return -3;
-            if (sl.max_retries) |mr| json_util.putInt(a, &obj, "max_retries", mr) catch return -3;
-        },
-        .persist => |p| {
-            json_util.putString(a, &obj, "action", "persist") catch return -3;
-            json_util.putBool(a, &obj, "save_transcript", p.save_transcript) catch return -3;
-            json_util.putBool(a, &obj, "save_last_good", p.save_last_good) catch return -3;
-            json_util.putBool(a, &obj, "save_meta", p.save_meta) catch return -3;
-        },
-        .done => |d| {
-            json_util.putString(a, &obj, "action", "done") catch return -3;
-            json_util.putString(a, &obj, "status", d.status.toString()) catch return -3;
-            json_util.putString(a, &obj, "summary", d.summary) catch return -3;
-        },
+    const encoded = encodeActionJson(aa.allocator(), act) catch {
+        h.session.restoreUnemittedAction(act);
+        return -3;
+    };
+    if (encoded.len > @as(usize, std.math.maxInt(i32))) {
+        h.session.restoreUnemittedAction(act);
+        return -3;
     }
-
-    const encoded = json_util.stringify(a, json_util.Value{ .object = obj }) catch return -3;
-    if (encoded.len > @as(usize, std.math.maxInt(i32))) return -3;
     if (out_ptr == null or out_cap < encoded.len) {
-        h.pending_step_json = h.allocator.dupe(u8, encoded) catch return -3;
+        h.pending_step_json = h.allocator.dupe(u8, encoded) catch {
+            h.session.restoreUnemittedAction(act);
+            return -3;
+        };
         return -@as(i32, @intCast(encoded.len));
     }
     @memcpy(out_ptr.?[0..encoded.len], encoded);
@@ -400,6 +422,20 @@ pub export fn hz_feed_transcript_unchanged(sess_ptr: ?*anyopaque) i32 {
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
     h.session.feedTranscriptUnchanged(h.now_ms) catch return -2;
+    return 0;
+}
+
+pub export fn hz_mark_saved(
+    sess_ptr: ?*anyopaque,
+    raw_ptr: ?[*]const u8,
+    raw_len: usize,
+    is_good: bool,
+) i32 {
+    const ptr = sess_ptr orelse return -1;
+    if (raw_ptr == null and raw_len > 0) return -1;
+    const h: *Handle = @ptrCast(@alignCast(ptr));
+    const raw = if (raw_ptr) |p| p[0..raw_len] else "";
+    h.session.transcript.markSaved(raw, is_good) catch return -3;
     return 0;
 }
 
@@ -447,17 +483,41 @@ pub export fn hz_feed_ws_event(sess_ptr: ?*anyopaque, json_ptr: ?[*]const u8, js
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
     const raw = json_ptr.?[0..json_len];
-    const maybe_frames = h.session.feedWsTextFrame(raw, h.now_ms) catch return -2;
+    const maybe_frames = h.session.feedWsTextFrame(raw, h.now_ms) catch {
+        if (h.session.active_stream != .ws) h.clearPendingWsFrames();
+        return -2;
+    };
     if (maybe_frames) |frames| {
         defer h.allocator.free(frames);
         h.pending_ws_frames.ensureUnusedCapacity(h.allocator, frames.len) catch {
             for (frames) |f| h.allocator.free(f);
+            if (h.session.active_stream != .ws) h.clearPendingWsFrames();
             return -2;
         };
         for (frames) |f| {
             h.pending_ws_frames.appendAssumeCapacity(f);
         }
     }
+    if (h.session.active_stream != .ws) {
+        h.clearPendingWsFrames();
+    }
+    return 0;
+}
+
+pub export fn hz_feed_ws_handshake_error(
+    sess_ptr: ?*anyopaque,
+    status: u16,
+    body_ptr: ?[*]const u8,
+    body_len: usize,
+    now_ms: u64,
+) i32 {
+    const ptr = sess_ptr orelse return -1;
+    if (body_ptr == null and body_len > 0) return -1;
+    const h: *Handle = @ptrCast(@alignCast(ptr));
+    h.clearPendingStep();
+    h.clearPendingWsFrames();
+    const body = if (body_ptr) |p| p[0..body_len] else "";
+    h.session.feedWsHandshakeError(status, null, body, clampI64(now_ms)) catch return -2;
     return 0;
 }
 
@@ -526,11 +586,28 @@ pub export fn hz_feed_auth_error(sess_ptr: ?*anyopaque, msg_ptr: ?[*]const u8, m
     return 0;
 }
 
+pub export fn hz_feed_auth_error_ex(
+    sess_ptr: ?*anyopaque,
+    msg_ptr: ?[*]const u8,
+    msg_len: usize,
+    need_login: bool,
+    now_ms: u64,
+) i32 {
+    const ptr = sess_ptr orelse return -1;
+    if (msg_ptr == null and msg_len > 0) return -1;
+    const h: *Handle = @ptrCast(@alignCast(ptr));
+    h.clearPendingStep();
+    const msg = if (msg_ptr) |p| p[0..msg_len] else "";
+    h.session.feedAuthError(msg, need_login, clampI64(now_ms)) catch return -2;
+    return 0;
+}
+
 pub export fn hz_feed_network_error(sess_ptr: ?*anyopaque, kind: i32, msg_ptr: ?[*]const u8, msg_len: usize) i32 {
     const ptr = sess_ptr orelse return -1;
     if (msg_ptr == null and msg_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingWsFrames();
     const msg = if (msg_ptr) |p| p[0..msg_len] else "network error";
     const nk: harness.NetworkErrorKind = switch (kind) {
         1 => .connection_refused,
@@ -588,20 +665,16 @@ pub export fn hz_drain_events(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: u
         return written;
     }
 
-    const drained = h.session.drainEvents() catch return -2;
-    if (drained.len == 0) return 0;
-    defer {
-        for (drained) |*ev| ev.deinit(h.session.gpa);
-        h.session.gpa.free(drained);
-    }
+    const pending = h.session.pending_events.items;
+    if (pending.len == 0) return 0;
 
     var aa = std.heap.ArenaAllocator.init(h.allocator);
     defer aa.deinit();
     const a = aa.allocator();
 
     var arr = json_util.Array.init(a);
-    arr.ensureTotalCapacity(drained.len) catch return -3;
-    for (drained) |ev| {
+    arr.ensureTotalCapacity(pending.len) catch return -3;
+    for (pending) |ev| {
         var obj: json_util.ObjectMap = .empty;
         json_util.putString(a, &obj, "kind", @tagName(ev.kind)) catch return -3;
         json_util.putInt(a, &obj, "turn", clampI64(ev.turn)) catch return -3;
@@ -629,9 +702,11 @@ pub export fn hz_drain_events(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: u
     if (encoded.len > @as(usize, std.math.maxInt(i32))) return -3;
     if (out_ptr == null or out_cap < encoded.len) {
         h.pending_events_json = h.allocator.dupe(u8, encoded) catch return -3;
+        h.session.clearEvents();
         return -@as(i32, @intCast(encoded.len));
     }
     @memcpy(out_ptr.?[0..encoded.len], encoded);
+    h.session.clearEvents();
     return @intCast(encoded.len);
 }
 
@@ -651,16 +726,14 @@ pub export fn hz_drain_journal(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: 
         return written;
     }
 
-    const lines = h.session.drainJournalLines() catch return -2;
+    const lines = h.session.pending_journal.items;
     if (lines.len == 0) return 0;
-    defer {
-        for (lines) |l| h.session.gpa.free(l);
-        h.session.gpa.free(lines);
-    }
 
     var total: usize = 0;
     for (lines) |l| {
-        total += std.mem.trimEnd(u8, l, "\r\n").len + 1;
+        const add = std.mem.trimEnd(u8, l, "\r\n").len + 1;
+        if (add > @as(usize, std.math.maxInt(i32)) -| total) return -3;
+        total += add;
     }
     if (total > @as(usize, std.math.maxInt(i32))) return -3;
 
@@ -673,6 +746,7 @@ pub export fn hz_drain_journal(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: 
             out_ptr.?[pos] = '\n';
             pos += 1;
         }
+        h.session.clearJournal();
         return @intCast(total);
     }
 
@@ -686,6 +760,7 @@ pub export fn hz_drain_journal(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: 
         pos += 1;
     }
     h.pending_journal_json = joined;
+    h.session.clearJournal();
     return -@as(i32, @intCast(total));
 }
 
@@ -1748,5 +1823,209 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
         // Populate both pending caches via size probes, then destroy without reading
         try std.testing.expect(hz_drain_events(s, null, 0) < 0);
         try std.testing.expect(hz_drain_journal(s, null, 0) < 0);
+    }
+}
+
+test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, hz_feed_ws_handshake_error, hz_feed_auth_error_ex, pending_ws_frames clear, config validation, and FailingAllocator OOM atomicity" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    // 1. Config validation rejects unknown provider and invalid compaction
+    {
+        const bad_prov = "{\"provider\":\"not_a_provider\"}";
+        try std.testing.expect(hz_create(bad_prov.ptr, bad_prov.len) == null);
+        const bad_comp = "{\"provider\":\"openai-responses\",\"compaction\":{\"mode\":\"typo\"}}";
+        try std.testing.expect(hz_create(bad_comp.ptr, bad_comp.len) == null);
+    }
+
+    // 2. hz_mark_saved prevents 2^N duplication on persist + feed_transcript_disk and enables 400 rollback
+    {
+        try std.testing.expectEqual(@as(i32, -1), hz_mark_saved(null, null, 0, true));
+        const cfg = "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"stream\":false,\"ws_mode\":\"off\"}";
+        const s = hz_create(cfg.ptr, cfg.len).?;
+        defer hz_destroy(s);
+        try std.testing.expectEqual(@as(i32, -1), hz_mark_saved(s, null, 4, true));
+        try std.testing.expectEqual(@as(i32, 0), hz_submit(s, "persist test".ptr, 12));
+
+        var buf: [32768]u8 = undefined;
+        var disk: ?[]u8 = null;
+        defer if (disk) |d| gpa.free(d);
+        var injected_bad = false;
+        var calls: usize = 0;
+        var finished = false;
+
+        for (0..30) |_| {
+            const n = hz_step(s, &buf, buf.len);
+            try std.testing.expect(n > 0);
+            const slice = buf[0..@intCast(n)];
+            if (std.mem.indexOf(u8, slice, "\"action\":\"persist\"") != null) {
+                const save_good = std.mem.indexOf(u8, slice, "\"save_last_good\":true") != null;
+                const tr_probe = hz_get_transcript(s, null, 0);
+                try std.testing.expect(tr_probe < 0);
+                const tr_buf = try gpa.alloc(u8, @intCast(-tr_probe));
+                try std.testing.expectEqual(-tr_probe, hz_get_transcript(s, tr_buf.ptr, tr_buf.len));
+                try std.testing.expectEqual(@as(i32, 0), hz_mark_saved(s, tr_buf.ptr, tr_buf.len, save_good));
+                if (disk) |old| gpa.free(old);
+                disk = tr_buf;
+            } else if (std.mem.indexOf(u8, slice, "\"action\":\"check_transcript_edit\"") != null) {
+                if (disk != null and !injected_bad and std.mem.indexOf(u8, slice, "\"when\":\"before the call\"") != null) {
+                    // First verify feeding identical saved disk bytes does NOT duplicate items!
+                    try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_disk(s, disk.?.ptr, disk.?.len));
+                    const tr_len_after = hz_get_transcript(s, null, 0);
+                    try std.testing.expectEqual(-@as(i32, @intCast(disk.?.len)), tr_len_after);
+                } else if (disk) |d| {
+                    try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_disk(s, d.ptr, d.len));
+                } else {
+                    try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_disk(s, null, 0));
+                }
+            } else if (std.mem.indexOf(u8, slice, "\"action\":\"http_request\"") != null) {
+                calls += 1;
+                if (calls == 1 and !injected_bad) {
+                    injected_bad = true;
+                    const ok_resp = "{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}";
+                    try std.testing.expectEqual(@as(i32, 0), hz_feed_http_response(s, 200, null, 0, ok_resp.ptr, ok_resp.len));
+                }
+            } else if (std.mem.indexOf(u8, slice, "\"action\":\"done\"") != null) {
+                finished = true;
+                break;
+            }
+        }
+        try std.testing.expect(finished);
+        // Verify last_good_json was populated by hz_mark_saved
+        const h: *Handle = @ptrCast(@alignCast(s));
+        try std.testing.expect(h.session.transcript.last_good_json != null);
+    }
+
+    // 3. hz_feed_ws_handshake_error falls back to HTTP and clears stale pending_ws_frames
+    {
+        try std.testing.expectEqual(@as(i32, -1), hz_feed_ws_handshake_error(null, 403, null, 0, 1000));
+        const cfg = "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.2-sol\",\"stream\":true,\"ws_mode\":\"on\"}";
+        const s = hz_create(cfg.ptr, cfg.len).?;
+        defer hz_destroy(s);
+        try std.testing.expectEqual(@as(i32, 0), hz_submit(s, "ws hs".ptr, 5));
+
+        var buf: [32768]u8 = undefined;
+        var saw_ws = false;
+        var saw_http_fallback = false;
+        for (0..16) |_| {
+            const n = hz_step(s, &buf, buf.len);
+            try std.testing.expect(n > 0);
+            const slice = buf[0..@intCast(n)];
+            if (std.mem.indexOf(u8, slice, "\"action\":\"check_transcript_edit\"") != null) {
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
+            } else if (std.mem.indexOf(u8, slice, "\"action\":\"http_request\"") != null) {
+                if (!saw_ws) {
+                    try std.testing.expect(std.mem.indexOf(u8, slice, "\"use_ws\":true") != null);
+                    saw_ws = true;
+                    // Queue a live WS frame then fail handshake/network -> stale frame MUST be cleared!
+                    const ev = "{\"type\":\"response.created\",\"response\":{\"id\":\"r_old\",\"status\":\"in_progress\"}}";
+                    try std.testing.expectEqual(@as(i32, 0), hz_feed_ws_event(s, ev.ptr, ev.len));
+                    try std.testing.expectEqual(@as(i32, 0), hz_steer(s, "stale-frame".ptr, 11));
+                    try std.testing.expect(hz_take_ws_frame(s, null, 0) < 0);
+
+                    const body = "upgrade refused";
+                    try std.testing.expectEqual(@as(i32, 0), hz_feed_ws_handshake_error(s, 426, body.ptr, body.len, 1200));
+                    try std.testing.expectEqual(@as(i32, 0), hz_take_ws_frame(s, null, 0));
+                } else {
+                    try std.testing.expect(std.mem.indexOf(u8, slice, "\"use_ws\":false") != null);
+                    saw_http_fallback = true;
+                    break;
+                }
+            }
+        }
+        try std.testing.expect(saw_ws and saw_http_fallback);
+    }
+
+    // 4. hz_feed_auth_error_ex(..., need_login=false, ...) sleeps and re-enters need_auth_refresh
+    {
+        try std.testing.expectEqual(@as(i32, -1), hz_feed_auth_error_ex(null, null, 0, false, 1000));
+        const cfg = "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"stream\":false,\"auth_kind\":\"chatgpt\",\"token\":\"old\",\"retry_delay_base_ms\":1}";
+        const s = hz_create(cfg.ptr, cfg.len).?;
+        defer hz_destroy(s);
+        try std.testing.expectEqual(@as(i32, 0), hz_submit(s, "auth".ptr, 4));
+
+        var buf: [16384]u8 = undefined;
+        var auth_prompts: usize = 0;
+        var saw_sleep = false;
+        for (0..16) |_| {
+            const n = hz_step(s, &buf, buf.len);
+            try std.testing.expect(n > 0);
+            const slice = buf[0..@intCast(n)];
+            if (std.mem.indexOf(u8, slice, "\"action\":\"check_transcript_edit\"") != null) {
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
+            } else if (std.mem.indexOf(u8, slice, "\"action\":\"http_request\"") != null) {
+                const e401 = "{\"error\":{\"message\":\"expired\"}}";
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_http_response(s, 401, null, 0, e401.ptr, e401.len));
+            } else if (std.mem.indexOf(u8, slice, "\"action\":\"need_auth_refresh\"") != null) {
+                auth_prompts += 1;
+                if (auth_prompts == 1) {
+                    const msg = "temp timeout";
+                    try std.testing.expectEqual(@as(i32, 0), hz_feed_auth_error_ex(s, msg.ptr, msg.len, false, 1200));
+                } else {
+                    break;
+                }
+            } else if (std.mem.indexOf(u8, slice, "\"action\":\"sleep\"") != null) {
+                saw_sleep = true;
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_sleep_done(s));
+            }
+        }
+        try std.testing.expect(saw_sleep);
+        try std.testing.expectEqual(@as(usize, 2), auth_prompts);
+    }
+
+    // 5. FailingAllocator OOM atomicity for hz_drain_events, hz_drain_journal, and hz_step
+    {
+        var fa = std.testing.FailingAllocator.init(gpa, .{});
+        test_allocator_override = fa.allocator();
+        defer test_allocator_override = null;
+
+        const cfg = "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"stream\":false,\"ws_mode\":\"off\"}";
+        const s = hz_create(cfg.ptr, cfg.len).?;
+        defer {
+            fa.fail_index = std.math.maxInt(usize);
+            fa.resize_fail_index = std.math.maxInt(usize);
+            hz_destroy(s);
+        }
+
+        try std.testing.expectEqual(@as(i32, 0), hz_submit(s, "oom abi".ptr, 7));
+
+        // Step past submit_check_edit so a `.persist` action AND a journal entry are pending
+        var buf: [16384]u8 = undefined;
+        const n1 = hz_step(s, &buf, buf.len);
+        try std.testing.expect(n1 > 0);
+        try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
+
+        // Force OOM during hz_step on `.persist` (encode/dupe fails -> -3), then verify retry STILL yields `.persist`!
+        fa.fail_index = fa.alloc_index;
+        try std.testing.expectEqual(@as(i32, -3), hz_step(s, null, 0));
+        fa.fail_index = std.math.maxInt(usize);
+
+        const n_persist = hz_step(s, &buf, buf.len);
+        try std.testing.expect(n_persist > 0);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n_persist)], "\"action\":\"persist\"") != null);
+
+        // Force OOM during hz_drain_journal (probe alloc fails -> -3), then verify journal is NOT lost!
+        fa.fail_index = fa.alloc_index;
+        try std.testing.expectEqual(@as(i32, -3), hz_drain_journal(s, null, 0));
+        fa.fail_index = std.math.maxInt(usize);
+
+        const j_len = hz_drain_journal(s, &buf, buf.len);
+        try std.testing.expect(j_len > 0);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(j_len)], "\"kind\":\"user\"") != null);
+
+        // Advance to model_call so an event is queued, then force OOM during hz_drain_events -> events NOT lost!
+        const n_chk = hz_step(s, &buf, buf.len);
+        try std.testing.expect(n_chk > 0);
+        try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
+        const n_http = hz_step(s, &buf, buf.len);
+        try std.testing.expect(n_http > 0);
+
+        fa.fail_index = fa.alloc_index;
+        try std.testing.expectEqual(@as(i32, -3), hz_drain_events(s, null, 0));
+        fa.fail_index = std.math.maxInt(usize);
+
+        const ev_len = hz_drain_events(s, &buf, buf.len);
+        try std.testing.expect(ev_len > 0);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(ev_len)], "\"kind\":\"model_call\"") != null);
     }
 }

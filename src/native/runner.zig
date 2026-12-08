@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const core = @import("core");
 const Allocator = std.mem.Allocator;
@@ -8,11 +9,14 @@ const harness = core.harness;
 const pmod = core.providers.mod;
 
 const store = @import("store.zig");
+const net_util = @import("net_util.zig");
 const http = @import("http.zig");
 const ws = @import("ws.zig");
 const exec = @import("exec.zig");
 const auth = @import("auth.zig");
 const engine_plugin = @import("engine_plugin.zig");
+
+const is_posix_pipes = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
 
 pub const config = @import("runner/config.zig");
 pub const transports = @import("runner/transports.zig");
@@ -63,18 +67,24 @@ pub const RunControl = struct {
     socket_guard: NetSocketGuard = .{},
     active_proc: exec.ActiveProcess = .{},
     /// Protected by `mutex`. Only non-null while a live `WsClient` is open; cleared under `mutex`
-    /// BEFORE `client.deinit()`, so `cancel()` / `steer()` never race destruction.
+    /// BEFORE `client.deinit()`, so `cancel()` never races destruction.
     active_ws: NetWsClientPtr = null,
     /// Protected by `mutex`. Only non-null while inside `executeEnginePluginRequest`; cleared under
     /// `mutex` in `defer` before returning or closing the engine.
     active_engine: ?*engine_plugin.SharedEngine = null,
+    /// Protected by `mutex`. Non-null while waiting to acquire a busy `SharedEngine` so `cancel()`
+    /// immediately wakes the condvar waiter.
+    waiting_engine: ?*engine_plugin.SharedEngine = null,
     /// Protected by `mutex`. Non-empty only while a parallel bash batch is executing; cleared under
     /// `mutex` before worker handles go out of scope.
     active_parallel_procs: []exec.ActiveProcess = &.{},
-    /// Protected by `mutex`. Only non-null while the runner thread is strictly blocked inside
-    /// `client.recvText()` (`ws_in_recv == true`) and therefore not accessing `Session`.
-    active_session: ?*harness.Session = null,
+    /// Diagnostic flag set while the runner thread is inside `recvTextWakeable`.
     ws_in_recv: bool = false,
+    /// Lazily initialized non-blocking `O_CLOEXEC` self-pipe waking `WsClient.recvTextWakeable`
+    /// whenever `steer()` or `cancel()` arrives from another thread (keeping all WS/TLS I/O
+    /// strictly single-threaded on the runner thread).
+    wakeup_r: if (is_posix_pipes) std.posix.fd_t else i32 = -1,
+    wakeup_w: if (is_posix_pipes) std.posix.fd_t else i32 = -1,
     queued_steers: std.ArrayList([]u8) = .empty,
 
     pub fn init(allocator: Allocator, io: Io) RunControl {
@@ -84,16 +94,78 @@ pub const RunControl = struct {
     pub fn deinit(self: *RunControl) void {
         for (self.queued_steers.items) |s| self.allocator.free(s);
         self.queued_steers.deinit(self.allocator);
+        if (comptime is_posix_pipes) {
+            if (self.wakeup_r >= 0) {
+                _ = std.posix.system.close(self.wakeup_r);
+                self.wakeup_r = -1;
+            }
+            if (self.wakeup_w >= 0) {
+                _ = std.posix.system.close(self.wakeup_w);
+                self.wakeup_w = -1;
+            }
+        }
     }
 
     pub fn reset(self: *RunControl) void {
         self.cancelled.store(false, .seq_cst);
         self.socket_guard.reset(self.io);
         self.active_proc.reset();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.queued_steers.items) |s| self.allocator.free(s);
+        self.queued_steers.clearRetainingCapacity();
+        self.drainWakeupPipeLocked();
     }
 
     pub fn isCancelled(self: *const RunControl) bool {
         return self.cancelled.load(.seq_cst);
+    }
+
+    /// Lazily creates the non-blocking `O_CLOEXEC` wakeup pipe and returns its read fd (or `null` on non-POSIX).
+    pub fn ensureWakeupFd(self: *RunControl) ?std.posix.fd_t {
+        if (comptime !is_posix_pipes) return null;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.wakeup_r < 0) {
+            const fds = exec.process.createPipeCloexecNonblock() catch return null;
+            self.wakeup_r = fds[0];
+            self.wakeup_w = fds[1];
+        } else {
+            self.drainWakeupPipeLocked();
+        }
+        return self.wakeup_r;
+    }
+
+    pub fn drainWakeupPipe(self: *RunControl) void {
+        if (comptime !is_posix_pipes) return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.drainWakeupPipeLocked();
+    }
+
+    fn drainWakeupPipeLocked(self: *RunControl) void {
+        if (comptime !is_posix_pipes) return;
+        if (self.wakeup_r < 0) return;
+        var scratch: [64]u8 = undefined;
+        while (true) {
+            const rc = std.posix.system.read(self.wakeup_r, &scratch, scratch.len);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => if (rc == 0) break,
+                .INTR => continue,
+                else => break,
+            }
+        }
+    }
+
+    fn signalWakeupLocked(self: *RunControl) void {
+        if (comptime !is_posix_pipes) return;
+        if (self.wakeup_w < 0) return;
+        const byte = [1]u8{'w'};
+        while (true) {
+            const rc = std.posix.system.write(self.wakeup_w, &byte, 1);
+            if (std.posix.errno(rc) == .INTR) continue;
+            break;
+        }
     }
 
     /// Immediately cancels active HTTP/WS sockets and kills active bash process group.
@@ -103,45 +175,37 @@ pub const RunControl = struct {
         self.socket_guard.abort(self.io);
         self.active_proc.cancel();
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (comptime build_options.enable_net) {
-            if (self.active_ws) |client| {
-                client.close();
+        var waiting_eng: ?*engine_plugin.SharedEngine = null;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (comptime build_options.enable_net) {
+                if (self.active_ws) |client| {
+                    client.close();
+                }
             }
+            if (self.active_engine) |eng| {
+                eng.cancel();
+            }
+            waiting_eng = self.waiting_engine;
+            for (self.active_parallel_procs) |*ap| {
+                ap.cancel();
+            }
+            self.signalWakeupLocked();
         }
-        if (self.active_engine) |eng| {
-            eng.cancel();
-        }
-        for (self.active_parallel_procs) |*ap| {
-            ap.cancel();
+        if (waiting_eng) |weng| {
+            weng.wakeWaiters(self.io);
         }
     }
 
-    /// Queues a steering message. If the runner is currently blocked in a live Responses WebSocket
-    /// `recvText()`, immediately constructs and sends `response.steer` while holding `mutex` (mutually
-    /// exclusive with the runner thread touching `Session`); otherwise enqueues for the runner thread.
+    /// Queues a steering message and wakes the runner thread's `WsClient.recvTextWakeable` loop
+    /// via the self-pipe. Strictly avoids cross-thread `Session` / `WsClient` / TLS access and
+    /// never holds `self.mutex` across network I/O.
     pub fn steer(self: *RunControl, text: []const u8) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-
-        if (comptime build_options.enable_net) {
-            if (self.ws_in_recv) {
-                if (self.active_session) |sess| {
-                    const maybe_frame = try sess.queueSteer(text, null);
-                    if (maybe_frame) |frame| {
-                        defer self.allocator.free(frame);
-                        if (self.active_ws) |client| {
-                            // Best-effort live steer send: message is already queued in `sess.inbox`;
-                            // any socket drop is observed and handled by the active recv loop.
-                            client.sendText(frame) catch {};
-                        }
-                    }
-                    return;
-                }
-            }
-        }
         try self.queued_steers.append(self.allocator, try self.allocator.dupe(u8, text));
+        self.signalWakeupLocked();
     }
 
     /// Drains any queued steers into `sess` on the runner thread (sending WS frames if `ws_client` is active).
@@ -160,15 +224,36 @@ pub const RunControl = struct {
         }
         for (batch.items) |st| {
             if (try sess.queueSteer(st, null)) |frame| {
-                defer self.allocator.free(frame);
+                defer sess.gpa.free(frame);
                 if (comptime build_options.enable_net) {
                     if (ws_client) |client| {
-                        // Best-effort live steer send; recv loop handles transport errors.
-                        client.sendText(frame) catch {};
+                        client.sendText(frame) catch {
+                            sess.cancelLastPendingSteer();
+                        };
                     }
                 }
             }
         }
+    }
+
+    pub fn hookCancelCheck(ctx_ptr: ?*anyopaque) bool {
+        const self: *const RunControl = @ptrCast(@alignCast(ctx_ptr orelse return false));
+        return self.isCancelled();
+    }
+
+    pub fn toHookRunContext(self: ?*RunControl, base_environ: ?*const std.process.Environ.Map) exec.HookRunContext {
+        if (self) |ctrl| {
+            return .{
+                .active_proc = &ctrl.active_proc,
+                .socket_guard = if (comptime build_options.enable_net) &ctrl.socket_guard else null,
+                .base_environ = base_environ,
+                .cancel_ctx = @ptrCast(ctrl),
+                .is_cancelled_fn = RunControl.hookCancelCheck,
+            };
+        }
+        return .{
+            .base_environ = base_environ,
+        };
     }
 };
 
@@ -261,6 +346,7 @@ fn runSessionStartHook(
     workdir: []const u8,
     ephemeral: bool,
     session_transport: *exec.HookTransport,
+    hook_ctx: exec.HookRunContext,
     sess: *harness.Session,
 ) !void {
     if (hook_cfg.on_session_start.len == 0) return;
@@ -283,7 +369,7 @@ fn runSessionStartHook(
     }
     try json_util.putString(aa, &po, "cwd", workdir);
     const pjson = try json_util.stringify(aa, Value{ .object = po });
-    var dec = exec.runHookEventStructured(
+    var dec = exec.runHookEventStructuredWithContext(
         allocator,
         io,
         hook_cfg.on_session_start,
@@ -291,6 +377,7 @@ fn runSessionStartHook(
         pjson,
         workdir,
         session_transport,
+        hook_ctx,
     ) catch |err| {
         config.warnRunner(io, "on_session_start hook failed", err);
         return;
@@ -311,6 +398,7 @@ fn runPreTurnHook(
     upcoming_turn: u64,
     last_tool_exit: ?i32,
     session_transport: *exec.HookTransport,
+    hook_ctx: exec.HookRunContext,
 ) !exec.HookDecision {
     if (hook_cfg.pre_turn.len == 0) return .{};
     const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, session_dir, "/"));
@@ -349,7 +437,7 @@ fn runPreTurnHook(
         try json_util.putValue(aa, &po, "last_tool_exit", .null);
     }
     const pjson = try json_util.stringify(aa, Value{ .object = po });
-    return exec.runHookEventStructured(
+    return exec.runHookEventStructuredWithContext(
         allocator,
         io,
         hook_cfg.pre_turn,
@@ -357,6 +445,7 @@ fn runPreTurnHook(
         pjson,
         workdir,
         session_transport,
+        hook_ctx,
     );
 }
 
@@ -368,6 +457,7 @@ fn runPreBashHook(
     workdir: []const u8,
     command: []const u8,
     session_transport: *exec.HookTransport,
+    hook_ctx: exec.HookRunContext,
 ) !exec.HookDecision {
     if (hook_cfg.pre_bash.len == 0) return .{};
     var pa = std.heap.ArenaAllocator.init(allocator);
@@ -377,7 +467,7 @@ fn runPreBashHook(
     try json_util.putString(pa.allocator(), &po, "cwd", workdir);
     try json_util.putString(pa.allocator(), &po, "command", command);
     const pjson = try json_util.stringify(pa.allocator(), Value{ .object = po });
-    return exec.runHookEventStructured(
+    return exec.runHookEventStructuredWithContext(
         allocator,
         io,
         hook_cfg.pre_bash,
@@ -385,6 +475,7 @@ fn runPreBashHook(
         pjson,
         workdir,
         session_transport,
+        hook_ctx,
     );
 }
 
@@ -398,6 +489,7 @@ fn runPostBashHook(
     bres: *const exec.BashResult,
     output_file_opt: ?[]const u8,
     session_transport: *exec.HookTransport,
+    hook_ctx: exec.HookRunContext,
 ) !exec.HookDecision {
     if (hook_cfg.post_bash.len == 0) return .{};
     var pa = std.heap.ArenaAllocator.init(allocator);
@@ -423,7 +515,7 @@ fn runPostBashHook(
         try json_util.putValue(aa, &po, "output_file", .null);
     }
     const pjson = try json_util.stringify(aa, Value{ .object = po });
-    return exec.runHookEventStructured(
+    return exec.runHookEventStructuredWithContext(
         allocator,
         io,
         hook_cfg.post_bash,
@@ -431,6 +523,7 @@ fn runPostBashHook(
         pjson,
         workdir,
         session_transport,
+        hook_ctx,
     );
 }
 
@@ -445,6 +538,7 @@ fn runPostTurnHook(
     turn: u64,
     summary: []const u8,
     session_transport: *exec.HookTransport,
+    hook_ctx: exec.HookRunContext,
 ) !exec.HookDecision {
     if (hook_cfg.post_turn.len == 0) return .{};
     const clean_sdir = std.mem.trimEnd(u8, session_dir, "/");
@@ -469,7 +563,7 @@ fn runPostTurnHook(
     try json_util.putInt(aa, &po, "turn", @intCast(turn));
     try json_util.putString(aa, &po, "summary", summary[0..core.output.utf8FloorBoundary(summary, 4096)]);
     const pjson = try json_util.stringify(aa, Value{ .object = po });
-    return exec.runHookEventStructured(
+    return exec.runHookEventStructuredWithContext(
         allocator,
         io,
         hook_cfg.post_turn,
@@ -477,6 +571,7 @@ fn runPostTurnHook(
         pjson,
         workdir,
         session_transport,
+        hook_ctx,
     );
 }
 
@@ -562,8 +657,15 @@ fn executeToolAction(
     const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, opts.session_dir, "/"));
 
     // Pre-bash structured hook (allow / block / rewrite / note)
-    var pre_dec = try runPreBashHook(allocator, io, hook_cfg, sid_name, scfg.workdir, t.command, session_transport);
+    const hook_ctx = RunControl.toHookRunContext(opts.control, opts.environ_map);
+    var pre_dec = try runPreBashHook(allocator, io, hook_cfg, sid_name, scfg.workdir, t.command, session_transport, hook_ctx);
     defer pre_dec.deinit(allocator);
+    if (opts.control != null and opts.control.?.isCancelled()) {
+        pws.close(allocator);
+        resetNetConnections(session_transport);
+        sess.cancel();
+        return;
+    }
     if (pre_dec.note) |note| {
         try sess.injectHarnessNote(note);
     }
@@ -575,10 +677,7 @@ fn executeToolAction(
         try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
         return;
     }
-    const exec_command: []const u8 = if (pre_dec.kind == .rewrite and pre_dec.command != null)
-        pre_dec.command.?
-    else
-        t.command;
+    const exec_command: []const u8 = if (pre_dec.command) |cmd| cmd else t.command;
 
     const out_info = try allocToolOutputPath(allocator, io, out_dir_opt, persist_mode, sess.meta.turn, t.tool_index);
     defer out_info.cleanup(allocator, io);
@@ -634,6 +733,7 @@ fn executeToolAction(
             &bres,
             reported_out_file,
             session_transport,
+            hook_ctx,
         ) catch |err| blk: {
             config.warnRunner(io, "post_bash hook failed", err);
             break :blk exec.HookDecision{};
@@ -642,10 +742,7 @@ fn executeToolAction(
         if (post_dec.note) |note| {
             try sess.injectHarnessNote(note);
         }
-        const final_output: []const u8 = if (post_dec.kind == .replace and post_dec.output != null)
-            post_dec.output.?
-        else
-            bres.output;
+        const final_output: []const u8 = if (post_dec.output) |out| out else bres.output;
 
         try sess.feedToolResultWithCwd(
             t.call_id,
@@ -754,6 +851,7 @@ fn executeParallelBashBatch(
     defer for (slots[0..batch.len]) |*s| s.deinit(allocator, io);
 
     // 1. Run pre_bash hooks sequentially in deterministic original order.
+    const hook_ctx = RunControl.toHookRunContext(opts.control, opts.environ_map);
     var first_runnable: ?usize = null;
     for (batch, 0..) |call, i| {
         const slot = &slots[i];
@@ -763,8 +861,14 @@ fn executeParallelBashBatch(
         slot.timeout_s = call.timeout_s;
         slot.tool_index = @intCast(base_idx + i + 1);
 
-        var pre_dec = try runPreBashHook(allocator, io, hook_cfg, sid_name, scfg.workdir, call.command, session_transport);
+        var pre_dec = try runPreBashHook(allocator, io, hook_cfg, sid_name, scfg.workdir, call.command, session_transport, hook_ctx);
         defer pre_dec.deinit(allocator);
+        if (opts.control != null and opts.control.?.isCancelled()) {
+            pws.close(allocator);
+            resetNetConnections(session_transport);
+            sess.cancel();
+            return;
+        }
         if (pre_dec.note) |note| {
             try sess.injectHarnessNote(note);
         }
@@ -773,7 +877,7 @@ fn executeParallelBashBatch(
             slot.blocked_msg = try std.fmt.allocPrint(allocator, "bash: blocked by hook: {s}", .{reason});
             continue;
         }
-        if (pre_dec.kind == .rewrite and pre_dec.command != null) {
+        if (pre_dec.command != null) {
             slot.owned_rewritten_cmd = pre_dec.command;
             pre_dec.command = null;
             slot.exec_command = slot.owned_rewritten_cmd.?;
@@ -898,6 +1002,7 @@ fn executeParallelBashBatch(
                 bres,
                 reported_out_file,
                 session_transport,
+                hook_ctx,
             ) catch |err| blk: {
                 config.warnRunner(io, "post_bash hook failed", err);
                 break :blk exec.HookDecision{};
@@ -906,10 +1011,7 @@ fn executeParallelBashBatch(
             if (post_dec.note) |note| {
                 try sess.injectHarnessNote(note);
             }
-            const final_output: []const u8 = if (post_dec.kind == .replace and post_dec.output != null)
-                post_dec.output.?
-            else
-                bres.output;
+            const final_output: []const u8 = if (post_dec.output) |out| out else bres.output;
 
             try sess.feedToolResultWithCwd(
                 slot.call_id,
@@ -925,6 +1027,97 @@ fn executeParallelBashBatch(
     }
     try config.drainPendingAttachmentsToSession(allocator, io, opts.session_dir, sess);
     try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
+}
+
+fn isLocalOrUnixApiBase(api_base: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(api_base, "unix://") or
+        std.ascii.startsWithIgnoreCase(api_base, "http+unix://"))
+    {
+        return true;
+    }
+    const uri = std.Uri.parse(api_base) catch return false;
+    var host_buf: [Io.net.HostName.max_len + 2]u8 = undefined;
+    const host = if (uri.host) |h| (h.toRaw(&host_buf) catch return false) else return false;
+    return net_util.isLoopbackHost(host);
+}
+
+fn clampIdleTimeoutMs(ms: u64) u32 {
+    if (ms == 0) return 0;
+    return @intCast(@min(ms, @as(u64, std.math.maxInt(u32))));
+}
+
+/// Atomically commits a cross-provider or endpoint switch on disk:
+/// 1. Preserves pre-switch backups (`.state/config.pre_switch.json`, `.state/transcript.pre_switch.json`)
+/// 2. Persists converted `transcript.json` (WITHOUT clobbering `.state/transcript.last_good.json`,
+///    and with durable `fsync` when `.durable`) and `prompt.md` FIRST
+/// 3. Flips `config.json` LAST so a mid-switch crash never pairs new-provider `config.json` with
+///    an old-format `transcript.json`.
+fn commitProviderSwitchFiles(
+    allocator: Allocator,
+    io: Io,
+    session_dir: []const u8,
+    sess: *harness.Session,
+    persist_state: *PersistState,
+    switched_provider: bool,
+    persist_mode: store.PersistMode,
+    stat_cache: *TranscriptStatCache,
+) !void {
+    if (persist_mode == .ephemeral) return;
+    const do_fsync = (persist_mode == .durable);
+
+    // 1. Preserve pre-switch backups of existing config.json and transcript.json.
+    const cfg_src = try std.fmt.allocPrint(allocator, "{s}/config.json", .{session_dir});
+    defer allocator.free(cfg_src);
+    if (store.readFileAllocAuto(allocator, io, cfg_src, 4 * 1024 * 1024)) |cfg_raw| {
+        defer allocator.free(cfg_raw);
+        const cfg_bak = try std.fmt.allocPrint(allocator, "{s}/.state/config.pre_switch.json", .{session_dir});
+        defer allocator.free(cfg_bak);
+        try store.writeFileAtomicOpts(allocator, io, cfg_bak, cfg_raw, false, do_fsync);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    if (switched_provider) {
+        const tr_src = try std.fmt.allocPrint(allocator, "{s}/transcript.json", .{session_dir});
+        defer allocator.free(tr_src);
+        if (store.readFileAllocAuto(allocator, io, tr_src, 64 * 1024 * 1024)) |tr_raw| {
+            defer allocator.free(tr_raw);
+            const tr_bak = try std.fmt.allocPrint(allocator, "{s}/.state/transcript.pre_switch.json", .{session_dir});
+            defer allocator.free(tr_bak);
+            try store.writeFileAtomicOpts(allocator, io, tr_bak, tr_raw, false, do_fsync);
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        // 2. Persist converted transcript.json (with proper fsync in `.durable` mode, WITHOUT
+        //    clobbering `.state/transcript.last_good.json`) and prompt.md BEFORE flipping config.json.
+        try config.persistSessionFiles(
+            allocator,
+            io,
+            session_dir,
+            sess,
+            persist_state,
+            true,
+            false,
+            false,
+            persist_mode,
+            true,
+            stat_cache,
+        );
+        try config.persistPromptFile(
+            allocator,
+            io,
+            session_dir,
+            sess.rendered_prompt,
+            sess.cfg.progress_updates,
+            persist_mode,
+        );
+    }
+
+    // 3. Flip config.json LAST.
+    try config.persistSwitchedSessionConfig(allocator, io, session_dir, &sess.cfg, persist_mode);
 }
 
 /// Drives `core.harness.Session` against real disk, HTTP/TLS/`AF_UNIX`, WebSocket, EnginePlugin, `bash`, auth, and hooks.
@@ -1084,32 +1277,31 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     scfg.auth_kind = creds.auth_kind;
     scfg.is_chatgpt_plan = creds.is_chatgpt_plan;
 
-    // Persist updated `config.json` (plus converted `transcript.json` and `prompt.md` on cross-API switches)
-    // after credential resolution succeeds so subsequent `--resume` runs stay on the new provider/service preset.
+    // Persist updated `transcript.json` + `prompt.md` + `config.json` (in crash-safe order with
+    // pre-switch backups, without clobbering `last_good`) once credentials/config are valid; if
+    // credentials are missing for a remote cloud provider under `.auto`/`.api_key`, defer committing
+    // switched files until the first model call succeeds so an immediate 401 never corrupts the session.
+    const prior_model_calls = sess.meta.model_calls;
+    var pending_switch_commit = false;
     if ((switched_provider or loaded.extra.endpoint_switched) and effective_persist_mode != .ephemeral) {
-        try config.persistSwitchedSessionConfig(allocator, io, opts.session_dir, &sess.cfg, effective_persist_mode);
-        if (switched_provider) {
-            try config.persistPromptFile(
-                allocator,
-                io,
-                opts.session_dir,
-                sess.rendered_prompt,
-                sess.cfg.progress_updates,
-                effective_persist_mode,
-            );
-            try config.persistSessionFiles(
+        const eff_base = if (sess.cfg.api_base.len > 0) sess.cfg.api_base else sess.cfg.provider.defaultApiBase();
+        const creds_valid_for_commit = (active_eng != null) or
+            (sess.cfg.auth_mode == .none) or
+            (creds.token != null) or
+            isLocalOrUnixApiBase(eff_base);
+        if (creds_valid_for_commit) {
+            try commitProviderSwitchFiles(
                 allocator,
                 io,
                 opts.session_dir,
                 &sess,
                 &persist_state,
-                true,
-                true,
-                false,
+                switched_provider,
                 effective_persist_mode,
-                false,
                 &stat_cache,
             );
+        } else {
+            pending_switch_commit = true;
         }
     }
 
@@ -1131,13 +1323,15 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     } else null;
     defer if (persistent_shell) |*ps| ps.deinit();
 
-    // Load user lifecycle hooks strictly from `~/.handz/config.json` (never from a repository!)
-    var hook_cfg = exec.HookConfig.loadFromHome(allocator, io, opts.home_dir) catch |err| blk: {
+    // Load user lifecycle hooks strictly from `~/.handz/config.json` (never from a repository!).
+    // Fail closed if `config.json` exists but is malformed/unreadable so security hooks are never silently dropped.
+    var hook_cfg = exec.HookConfig.loadFromHome(allocator, io, opts.home_dir) catch |err| {
         config.warnRunner(io, "failed to load hooks from config.json", err);
-        break :blk exec.HookConfig{};
+        return err;
     };
     defer hook_cfg.deinit(allocator);
-    try runSessionStartHook(allocator, io, &hook_cfg, opts.session_dir, scfg.workdir, scfg.ephemeral, &session_transport, &sess);
+    const hook_ctx = RunControl.toHookRunContext(opts.control, opts.environ_map);
+    try runSessionStartHook(allocator, io, &hook_cfg, opts.session_dir, scfg.workdir, scfg.ephemeral, &session_transport, hook_ctx, &sess);
 
     var local_guard = NetSocketGuard{};
     var local_proc = exec.ActiveProcess{};
@@ -1158,9 +1352,9 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     defer if (opts.control) |ctrl| {
         ctrl.mutex.lockUncancelable(io);
         ctrl.ws_in_recv = false;
-        ctrl.active_session = null;
         ctrl.active_ws = null;
         ctrl.active_engine = null;
+        ctrl.waiting_engine = null;
         ctrl.active_parallel_procs = &.{};
         ctrl.mutex.unlock(io);
     };
@@ -1222,6 +1416,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     upcoming_turn,
                     last_tool_exit,
                     &session_transport,
+                    hook_ctx,
                 ) catch |err| blk: {
                     config.warnRunner(io, "pre_turn hook failed", err);
                     break :blk exec.HookDecision{};
@@ -1236,19 +1431,21 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                     if (!opts.interactive) {
                         config.writeResultMarkdown(allocator, io, opts.session_dir, final_status, final_summary, effective_persist_mode);
                     }
-                    try config.persistSessionFiles(
-                        allocator,
-                        io,
-                        opts.session_dir,
-                        &sess,
-                        &persist_state,
-                        true,
-                        true,
-                        true,
-                        effective_persist_mode,
-                        true,
-                        &stat_cache,
-                    );
+                    if (!pending_switch_commit) {
+                        try config.persistSessionFiles(
+                            allocator,
+                            io,
+                            opts.session_dir,
+                            &sess,
+                            &persist_state,
+                            true,
+                            true,
+                            true,
+                            effective_persist_mode,
+                            true,
+                            &stat_cache,
+                        );
+                    }
                     try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
                     break;
                 }
@@ -1259,7 +1456,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                 if (dec.note) |note| {
                     try sess.injectHarnessNote(note);
                 }
-                if (dec.kind == .compact) {
+                if (dec.kind == .compact or dec.compact_requested) {
                     _ = try sess.triggerProactiveCompaction(store.nowMs(io));
                 }
             }
@@ -1295,19 +1492,36 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
             },
 
             .persist => |p| {
-                try config.persistSessionFiles(
-                    allocator,
-                    io,
-                    opts.session_dir,
-                    &sess,
-                    &persist_state,
-                    p.save_transcript,
-                    p.save_last_good,
-                    p.save_meta,
-                    effective_persist_mode,
-                    false,
-                    &stat_cache,
-                );
+                if (pending_switch_commit) {
+                    if (sess.meta.model_calls > prior_model_calls) {
+                        try commitProviderSwitchFiles(
+                            allocator,
+                            io,
+                            opts.session_dir,
+                            &sess,
+                            &persist_state,
+                            switched_provider,
+                            effective_persist_mode,
+                            &stat_cache,
+                        );
+                        pending_switch_commit = false;
+                    }
+                }
+                if (!pending_switch_commit) {
+                    try config.persistSessionFiles(
+                        allocator,
+                        io,
+                        opts.session_dir,
+                        &sess,
+                        &persist_state,
+                        p.save_transcript,
+                        p.save_last_good,
+                        p.save_meta,
+                        effective_persist_mode,
+                        false,
+                        &stat_cache,
+                    );
+                }
                 try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
             },
 
@@ -1361,6 +1575,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         req.url,
                         req.headers,
                         req.ws_create_frame.?,
+                        clampIdleTimeoutMs(req.idle_timeout_ms),
                         trace_dir,
                         effective_persist_mode,
                         &log_handles,
@@ -1377,6 +1592,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         req.headers,
                         req.body_json,
                         req.is_stream,
+                        clampIdleTimeoutMs(req.idle_timeout_ms),
                         trace_dir,
                         effective_persist_mode,
                         &log_handles,
@@ -1437,21 +1653,36 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
             },
 
             .done => |d| {
-                if (hook_cfg.post_turn.len > 0) {
-                    // Flush state before invoking `post_turn` so external evaluators see fresh disk files.
-                    try config.persistSessionFiles(
+                if (pending_switch_commit and d.status != .@"error" and sess.meta.model_calls > prior_model_calls) {
+                    try commitProviderSwitchFiles(
                         allocator,
                         io,
                         opts.session_dir,
                         &sess,
                         &persist_state,
-                        true,
-                        true,
-                        true,
+                        switched_provider,
                         effective_persist_mode,
-                        false,
                         &stat_cache,
                     );
+                    pending_switch_commit = false;
+                }
+                if (hook_cfg.post_turn.len > 0) {
+                    // Flush state before invoking `post_turn` so external evaluators see fresh disk files.
+                    if (!pending_switch_commit) {
+                        try config.persistSessionFiles(
+                            allocator,
+                            io,
+                            opts.session_dir,
+                            &sess,
+                            &persist_state,
+                            true,
+                            true,
+                            true,
+                            effective_persist_mode,
+                            false,
+                            &stat_cache,
+                        );
+                    }
                     try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
 
                     var post_dec = runPostTurnHook(
@@ -1465,6 +1696,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                         sess.meta.turn,
                         d.summary,
                         &session_transport,
+                        hook_ctx,
                     ) catch |err| blk: {
                         config.warnRunner(io, "post_turn hook failed", err);
                         break :blk exec.HookDecision{};
@@ -1473,7 +1705,7 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
 
                     if ((d.status == .done or d.status == .replied) and
                         hook_continuations < MAX_HOOK_CONTINUATIONS and
-                        post_dec.kind == .@"continue" and
+                        (post_dec.kind == .@"continue" or post_dec.continue_requested) and
                         post_dec.message != null and
                         post_dec.message.?.len > 0)
                     {
@@ -1491,19 +1723,21 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
                 if (!opts.interactive) {
                     config.writeResultMarkdown(allocator, io, opts.session_dir, d.status, d.summary, effective_persist_mode);
                 }
-                try config.persistSessionFiles(
-                    allocator,
-                    io,
-                    opts.session_dir,
-                    &sess,
-                    &persist_state,
-                    true,
-                    true,
-                    true,
-                    effective_persist_mode,
-                    true,
-                    &stat_cache,
-                );
+                if (!pending_switch_commit) {
+                    try config.persistSessionFiles(
+                        allocator,
+                        io,
+                        opts.session_dir,
+                        &sess,
+                        &persist_state,
+                        true,
+                        true,
+                        true,
+                        effective_persist_mode,
+                        true,
+                        &stat_cache,
+                    );
+                }
                 try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, &log_handles);
                 break;
             },
@@ -1746,6 +1980,7 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
             act1.http_request.url,
             act1.http_request.headers,
             act1.http_request.ws_create_frame.?,
+            0,
             dirs.trace_dir,
             .durable,
             null,
@@ -1777,6 +2012,7 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
             act2.http_request.url,
             act2.http_request.headers,
             act2.http_request.ws_create_frame.?,
+            0,
             dirs.trace_dir,
             .durable,
             null,
@@ -1910,6 +2146,7 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
             act1.http_request.url,
             act1.http_request.headers,
             act1.http_request.ws_create_frame.?,
+            0,
             dirs.trace_dir,
             .durable,
             null,
@@ -1936,6 +2173,7 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
             act2.http_request.url,
             act2.http_request.headers,
             act2.http_request.ws_create_frame.?,
+            0,
             dirs.trace_dir,
             .durable,
             null,
@@ -2069,6 +2307,7 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
     try std.testing.expect(stat_cache.isUnchanged(io, tr_path));
 
     // Unchanged file hits stat cache and skips reading/hashing disk.
+    sess.phase = .before_call_check_edit;
     const hit1 = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
     try std.testing.expect(hit1);
     try std.testing.expectEqual(@as(u64, 0), sess.meta.transcript_edits);
@@ -2082,6 +2321,7 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
     try store.writeFileAtomicOpts(alloc, io, tr_path, edited_json, false, false);
     try std.testing.expect(!stat_cache.isUnchanged(io, tr_path));
 
+    sess.phase = .before_call_check_edit;
     const hit2 = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
     try std.testing.expect(!hit2);
     try std.testing.expectEqual(@as(u64, 1), sess.meta.transcript_edits);
@@ -2089,12 +2329,14 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
 
     // Subsequent check past the racy-clean window hits the refreshed stat cache again.
     io.sleep(.fromMilliseconds(15), .awake) catch {};
+    sess.phase = .before_call_check_edit;
     const hit3 = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
     try std.testing.expect(hit3);
     try std.testing.expectEqual(@as(u64, 1), sess.meta.transcript_edits);
 
     // Ephemeral mode skips disk completely even if disk changes.
     try store.writeFileAtomicOpts(alloc, io, tr_path, "{\"items\":[]}\n", false, false);
+    sess.phase = .before_call_check_edit;
     const hit_ephem = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .ephemeral, &stat_cache);
     try std.testing.expect(hit_ephem);
     try std.testing.expectEqual(@as(usize, 2), sess.transcript.items.items.len);

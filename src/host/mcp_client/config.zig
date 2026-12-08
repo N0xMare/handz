@@ -22,6 +22,9 @@ pub const MAX_BATCH_CONCURRENCY: usize = 32;
 
 pub const MAX_PENDING_SLOTS: usize = 64;
 pub const MAX_PENDING_SERVER_REPLIES: usize = 64;
+pub const MAX_SKIPPED_MESSAGES: usize = 10_000;
+pub const MAX_HTTP_INBOX_ITEMS: usize = 256;
+pub const MAX_HTTP_INBOX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ERR_TAIL_BYTES: usize = 2048;
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -121,7 +124,9 @@ pub const ServerSpec = struct {
                 list.deinit(allocator);
             }
             for (arr) |item| {
-                try list.append(allocator, try valueToStringAlloc(allocator, item));
+                try list.ensureUnusedCapacity(allocator, 1);
+                const s = try valueToStringAlloc(allocator, item);
+                list.appendAssumeCapacity(s);
             }
             spec.args = try list.toOwnedSlice(allocator);
         }
@@ -181,10 +186,11 @@ fn parseKvMap(allocator: Allocator, obj: json_util.ObjectMap) ![]KV {
     }
     var it = obj.iterator();
     while (it.next()) |e| {
-        try list.append(allocator, .{
-            .key = try allocator.dupe(u8, e.key_ptr.*),
-            .value = try valueToStringAlloc(allocator, e.value_ptr.*),
-        });
+        try list.ensureUnusedCapacity(allocator, 1);
+        const k = try allocator.dupe(u8, e.key_ptr.*);
+        errdefer allocator.free(k);
+        const v = try valueToStringAlloc(allocator, e.value_ptr.*);
+        list.appendAssumeCapacity(.{ .key = k, .value = v });
     }
     return list.toOwnedSlice(allocator);
 }
@@ -214,9 +220,13 @@ pub fn loadConfiguredServers(allocator: Allocator, io: Io, home: []const u8) ![]
 
     var it = ms.iterator();
     while (it.next()) |e| {
-        if (try ServerSpec.fromJsonValue(allocator, e.value_ptr.*)) |spec| {
-            try out.append(allocator, .{
-                .name = try allocator.dupe(u8, e.key_ptr.*),
+        if (try ServerSpec.fromJsonValue(allocator, e.value_ptr.*)) |spec_val| {
+            var spec = spec_val;
+            errdefer spec.deinit(allocator);
+            try out.ensureUnusedCapacity(allocator, 1);
+            const name_dup = try allocator.dupe(u8, e.key_ptr.*);
+            out.appendAssumeCapacity(.{
+                .name = name_dup,
                 .spec = spec,
             });
         }
@@ -254,40 +264,42 @@ pub fn formatToolResult(allocator: Allocator, result: Value) ![]u8 {
         for (content) |part| {
             if (part != .object) continue;
             const kind = json_util.getString(part, "type") orelse "";
-            if (std.mem.eql(u8, kind, "text")) {
-                try parts.append(allocator, try allocator.dupe(u8, json_util.getString(part, "text") orelse ""));
-            } else if (std.mem.eql(u8, kind, "image") or std.mem.eql(u8, kind, "audio")) {
+            try parts.ensureUnusedCapacity(allocator, 1);
+            const item_s: []u8 = if (std.mem.eql(u8, kind, "text"))
+                try allocator.dupe(u8, json_util.getString(part, "text") orelse "")
+            else if (std.mem.eql(u8, kind, "image") or std.mem.eql(u8, kind, "audio")) blk: {
                 const mime = json_util.getString(part, "mimeType") orelse "application/octet-stream";
-                try parts.append(allocator, try std.fmt.allocPrint(allocator, "[{s} ({s})]", .{ kind, mime }));
-            } else if (std.mem.eql(u8, kind, "resource")) {
+                break :blk try std.fmt.allocPrint(allocator, "[{s} ({s})]", .{ kind, mime });
+            } else if (std.mem.eql(u8, kind, "resource")) blk: {
                 if (json_util.getObject(part, "resource")) |res_obj| {
                     const res_val = Value{ .object = res_obj };
                     if (json_util.getString(res_val, "text")) |rtxt| {
-                        try parts.append(allocator, try allocator.dupe(u8, rtxt));
+                        break :blk try allocator.dupe(u8, rtxt);
                     } else if (json_util.getString(res_val, "uri")) |uri| {
-                        try parts.append(allocator, try std.fmt.allocPrint(allocator, "[resource {s}]", .{uri}));
+                        break :blk try std.fmt.allocPrint(allocator, "[resource {s}]", .{uri});
                     } else {
-                        try parts.append(allocator, try allocator.dupe(u8, "[resource]"));
+                        break :blk try allocator.dupe(u8, "[resource]");
                     }
                 } else {
-                    try parts.append(allocator, try json_util.stringify(allocator, part));
+                    break :blk try json_util.stringify(allocator, part);
                 }
-            } else if (std.mem.eql(u8, kind, "resource_link")) {
+            } else if (std.mem.eql(u8, kind, "resource_link")) blk: {
                 if (json_util.getString(part, "uri")) |uri| {
-                    try parts.append(allocator, try std.fmt.allocPrint(allocator, "[resource {s}]", .{uri}));
+                    break :blk try std.fmt.allocPrint(allocator, "[resource {s}]", .{uri});
                 } else {
-                    try parts.append(allocator, try allocator.dupe(u8, "[resource]"));
+                    break :blk try allocator.dupe(u8, "[resource]");
                 }
-            } else {
-                try parts.append(allocator, try json_util.stringify(allocator, part));
-            }
+            } else try json_util.stringify(allocator, part);
+            parts.appendAssumeCapacity(item_s);
         }
     }
 
     if (parts.items.len == 0 and result == .object) {
         if (result.object.get("structuredContent")) |sc| {
             if (sc != .null) {
-                try parts.append(allocator, try json_util.stringifyPretty(allocator, sc));
+                try parts.ensureUnusedCapacity(allocator, 1);
+                const s = try json_util.stringifyPretty(allocator, sc);
+                parts.appendAssumeCapacity(s);
             }
         }
     }
@@ -467,6 +479,7 @@ pub fn readStdinAll(allocator: Allocator, io: Io) ![]u8 {
             else => |e| return e,
         };
         if (n == 0) break;
+        if (out.items.len + n > MAX_LINE_BYTES) return error.StreamTooLong;
         try out.appendSlice(allocator, tmp[0..n]);
     }
     return out.toOwnedSlice(allocator);

@@ -237,6 +237,12 @@ pub fn readServerRequestBody(
     req: *std.http.Server.Request,
     max_bytes: usize,
 ) ReadBodyError![]u8 {
+    if (req.head.content_length) |cl| {
+        if (cl > @as(u64, max_bytes)) {
+            req.head.expect = null;
+            return error.PayloadTooLarge;
+        }
+    }
     var transfer_buf: [8192]u8 = undefined;
     const reader = req.readerExpectContinue(&transfer_buf) catch |err| switch (err) {
         error.HttpExpectationFailed => return error.ExpectationFailed,
@@ -279,6 +285,7 @@ pub fn respondBestEffort(
 ) void {
     respond(req, status, keep_alive, extra_headers, body) catch {
         // Intentional: peer socket may have already disconnected before receiving the response.
+        req.server.reader.state = .closing;
     };
 }
 
@@ -304,6 +311,7 @@ pub fn respondJsonBestEffort(
 ) void {
     respondJson(req, status, keep_alive, json_body) catch {
         // Intentional: peer socket may have already disconnected before receiving the response.
+        req.server.reader.state = .closing;
     };
 }
 
@@ -335,42 +343,64 @@ pub fn respondJsonWithHeaders(
     try respond(req, status, keep_alive, heap_combined, json_body);
 }
 
-/// Begins a chunked `text/event-stream` SSE response and flushes the HTTP headers immediately.
-pub fn beginSseStream(req: *std.http.Server.Request, body_buf: []u8) !std.http.BodyWriter {
+pub const SseStream = struct {
+    bw: std.http.BodyWriter,
+    chunked: bool,
+
+    pub fn isEliding(self: *const SseStream) bool {
+        return self.bw.isEliding();
+    }
+};
+
+/// Begins an SSE `text/event-stream` response and flushes the HTTP headers immediately.
+/// Uses `Transfer-Encoding: chunked` on HTTP/1.1 and raw unchunked streaming on HTTP/1.0.
+pub fn beginSseStream(req: *std.http.Server.Request, body_buf: []u8) !SseStream {
     if (req.server.reader.state == .received_head) {
         req.head.expect = null;
     }
+    const use_chunked = req.head.version != .@"HTTP/1.0";
+    const chunked_headers = [_]Header{
+        .{ .name = "content-type", .value = "text/event-stream" },
+        .{ .name = "cache-control", .value = "no-cache" },
+        .{ .name = "x-accel-buffering", .value = "no" },
+        .{ .name = "transfer-encoding", .value = "chunked" },
+    };
+    const raw_headers = [_]Header{
+        .{ .name = "content-type", .value = "text/event-stream" },
+        .{ .name = "cache-control", .value = "no-cache" },
+        .{ .name = "x-accel-buffering", .value = "no" },
+    };
     var bw = try req.respondStreaming(body_buf, .{
         .respond_options = .{
+            .version = if (use_chunked) .@"HTTP/1.1" else .@"HTTP/1.0",
             .status = .ok,
             .keep_alive = false,
             .transfer_encoding = .none,
-            .extra_headers = &.{
-                .{ .name = "content-type", .value = "text/event-stream" },
-                .{ .name = "cache-control", .value = "no-cache" },
-                .{ .name = "x-accel-buffering", .value = "no" },
-                .{ .name = "transfer-encoding", .value = "chunked" },
-            },
+            .extra_headers = if (use_chunked) &chunked_headers else &raw_headers,
         },
     });
     try bw.flush();
-    return bw;
+    return .{ .bw = bw, .chunked = use_chunked };
 }
 
-/// Writes one complete HTTP/1.1 chunk on an SSE `BodyWriter` and flushes it immediately.
-pub fn writeSseChunk(bw: *std.http.BodyWriter, data: []const u8) !void {
+/// Writes one complete SSE frame (chunked on HTTP/1.1, raw on HTTP/1.0) and flushes immediately.
+pub fn writeSseChunk(sse: *SseStream, data: []const u8) !void {
     if (data.len == 0) return;
-    try bw.writer.print("{x}\r\n{s}\r\n", .{ data.len, data });
-    try bw.writer.flush();
-    try bw.flush();
+    if (sse.chunked) {
+        try sse.bw.writer.print("{x}\r\n{s}\r\n", .{ data.len, data });
+    } else {
+        try sse.bw.writer.writeAll(data);
+    }
+    try sse.bw.writer.flush();
+    try sse.bw.flush();
 }
 
-/// Terminates a chunked SSE `BodyWriter` cleanly with `0\r\n\r\n`.
-pub fn endSseStream(bw: *std.http.BodyWriter) !void {
-    if (bw.isEliding()) return;
-    try bw.writer.writeAll("0\r\n\r\n");
-    try bw.writer.flush();
-    try bw.flush();
+/// Terminates a chunked HTTP/1.1 SSE stream cleanly with `0\r\n\r\n` (no-op for HEAD or HTTP/1.0).
+pub fn endSseStream(sse: *SseStream) !void {
+    if (sse.bw.isEliding() or !sse.chunked) return;
+    try sse.bw.writer.writeAll("0\r\n\r\n");
+    try sse.bw.writer.flush();
+    try sse.bw.flush();
 }
 
 // =============================================================================
@@ -393,7 +423,8 @@ pub fn setProcessUmask(mask: u32) u32 {
 }
 
 /// Binds an `AF_UNIX` listening socket with owner-only `0600` permissions (ensuring parent
-/// directory, unlinking any stale socket, clamping umask to `0177` under a mutex, and enforcing `chmod 0600`).
+/// directory, unlinking any stale socket, clamping umask to `0077` under a mutex so concurrent
+/// `mkdir` keeps owner `+x` while masking all group/other bits, and enforcing `chmod 0600`).
 pub fn bindUnixSocket0600(io: Io, socket_path: []const u8, kernel_backlog: u31) !Io.net.Server {
     if (std.fs.path.dirname(socket_path)) |parent| {
         if (parent.len > 0) try store.ensureDir(io, parent);
@@ -404,7 +435,7 @@ pub fn bindUnixSocket0600(io: Io, socket_path: []const u8, kernel_backlog: u31) 
     var net_srv = blk: {
         g_umask_mutex.lockUncancelable(io);
         defer g_umask_mutex.unlock(io);
-        const old_umask = setProcessUmask(0o177);
+        const old_umask = setProcessUmask(0o077);
         defer _ = setProcessUmask(old_umask);
         break :blk try ua.listen(io, .{ .kernel_backlog = kernel_backlog });
     };
@@ -507,4 +538,65 @@ test "http_server: respondJsonWithHeaders preserves more than 8 extra headers" {
     try std.testing.expect(std.mem.indexOf(u8, wire, "X-Extra-0: ok\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "X-Extra-19: ok\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\n{\"n\":20}"));
+}
+
+test "http_server: readServerRequestBody rejects oversized Content-Length before 100 Continue" {
+    const gpa = std.testing.allocator;
+
+    var in_r = Io.Reader.fixed("POST /upload HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 999999\r\n\r\n");
+    var out_w: Io.Writer.Allocating = .init(gpa);
+    defer out_w.deinit();
+
+    var srv = std.http.Server.init(&in_r, &out_w.writer);
+    var req = try srv.receiveHead();
+
+    try std.testing.expectError(error.PayloadTooLarge, readServerRequestBody(gpa, &req, 1024));
+    try std.testing.expectEqual(@as(usize, 0), out_w.written().len);
+    try respondJson(&req, .payload_too_large, false, "{\"error\":\"too large\"}");
+    const wire = out_w.written();
+    try std.testing.expect(std.mem.indexOf(u8, wire, "100 Continue") == null);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 413"));
+}
+
+test "http_server: beginSseStream omits Transfer-Encoding: chunked on HTTP/1.0" {
+    const gpa = std.testing.allocator;
+
+    // HTTP/1.0: raw stream without chunked header or chunk framing
+    {
+        var in_r = Io.Reader.fixed("GET /events HTTP/1.0\r\nHost: localhost\r\n\r\n");
+        var out_w: Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+        var srv = std.http.Server.init(&in_r, &out_w.writer);
+        var req = try srv.receiveHead();
+
+        var buf: [256]u8 = undefined;
+        var sse = try beginSseStream(&req, &buf);
+        try std.testing.expect(!sse.chunked);
+        try writeSseChunk(&sse, "data: hi\n\n");
+        try endSseStream(&sse);
+
+        const wire = out_w.written();
+        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.0 200"));
+        try std.testing.expect(std.mem.indexOf(u8, wire, "transfer-encoding") == null);
+        try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\ndata: hi\n\n"));
+    }
+
+    // HTTP/1.1: chunked framing preserved
+    {
+        var in_r = Io.Reader.fixed("GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var out_w: Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+        var srv = std.http.Server.init(&in_r, &out_w.writer);
+        var req = try srv.receiveHead();
+
+        var buf: [256]u8 = undefined;
+        var sse = try beginSseStream(&req, &buf);
+        try std.testing.expect(sse.chunked);
+        try writeSseChunk(&sse, "data: hi\n\n");
+        try endSseStream(&sse);
+
+        const wire = out_w.written();
+        try std.testing.expect(std.mem.indexOf(u8, wire, "transfer-encoding: chunked\r\n") != null);
+        try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\na\r\ndata: hi\n\n\r\n0\r\n\r\n"));
+    }
 }

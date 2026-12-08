@@ -57,6 +57,7 @@ pub fn formatFixed(buf: []u8, val: f64, comptime decimals: u8) []const u8 {
     comptime {
         std.debug.assert(decimals <= 9);
     }
+    std.debug.assert(buf.len >= 32);
     if (!std.math.isFinite(val)) {
         if (std.math.isNan(val)) return copyTrunc(buf, "nan");
         return copyTrunc(buf, if (val < 0.0) "-inf" else "inf");
@@ -70,8 +71,8 @@ pub fn formatFixed(buf: []u8, val: f64, comptime decimals: u8) []const u8 {
         if (rounded >= 9.0e18) return formatCompactFloat(buf, val);
         const iv: u64 = @intFromFloat(rounded);
         var w: std.Io.Writer = .fixed(buf);
-        if (is_neg and iv > 0) w.writeByte('-') catch {};
-        w.print("{d}", .{iv}) catch {};
+        if (is_neg and iv > 0) w.writeByte('-') catch unreachable;
+        w.print("{d}", .{iv}) catch unreachable;
         return w.buffered();
     }
 
@@ -97,9 +98,9 @@ pub fn formatFixed(buf: []u8, val: f64, comptime decimals: u8) []const u8 {
 
     var w: std.Io.Writer = .fixed(buf);
     if (is_neg and (int_part > 0 or frac_part > 0)) {
-        w.writeByte('-') catch {};
+        w.writeByte('-') catch unreachable;
     }
-    w.print("{d}.", .{int_part}) catch {};
+    w.print("{d}.", .{int_part}) catch unreachable;
     var frac_digits: [decimals]u8 = undefined;
     var rem = frac_part;
     var idx: usize = decimals;
@@ -108,14 +109,15 @@ pub fn formatFixed(buf: []u8, val: f64, comptime decimals: u8) []const u8 {
         frac_digits[idx] = '0' + @as(u8, @intCast(rem % 10));
         rem /= 10;
     }
-    w.writeAll(&frac_digits) catch {};
+    w.writeAll(&frac_digits) catch unreachable;
     return w.buffered();
 }
 
 /// Formats `val` using `writeCompactFloat` into `buf` (zero `std.fmt.float` / Dragonbox).
 pub fn formatCompactFloat(buf: []u8, val: f64) []const u8 {
+    std.debug.assert(buf.len >= 32);
     var w: std.Io.Writer = .fixed(buf);
-    writeCompactFloat(&w, val) catch {};
+    writeCompactFloat(&w, val) catch unreachable;
     return w.buffered();
 }
 
@@ -841,8 +843,10 @@ test "formatFixed and writeCompactFloat edge cases without std.fmt.float" {
     try std.testing.expectEqualStrings("-inf", formatFixed(&buf, -std.math.inf(f64), 2));
     try std.testing.expectEqualStrings("1e+20", formatFixed(&buf, 1.0e20, 2));
 
-    var tiny: [3]u8 = undefined;
-    try std.testing.expectEqualStrings("123", formatFixed(&tiny, 12345.67, 2));
+    var min_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("-999999999999999.125000000", formatFixed(&min_buf, -999_999_999_999_999.125, 9));
+    try std.testing.expectEqualStrings("-1234.123456789", formatFixed(&min_buf, -1234.123456789, 9));
+    try std.testing.expectEqualStrings("-1.23456789012346e-300", formatCompactFloat(&min_buf, -1.234567890123456e-300));
 
     // writeCompactFloat: non-finite -> null, exact ints, trimmed fractions, scientific notation
     try std.testing.expectEqualStrings("null", formatCompactFloat(&buf, std.math.nan(f64)));

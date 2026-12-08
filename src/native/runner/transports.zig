@@ -126,6 +126,7 @@ pub fn executeHttpRequest(
     headers: []const pmod.Header,
     body_json: []const u8,
     is_stream: bool,
+    idle_timeout_ms: u32,
     trace_dir: []const u8,
     persist_mode: store.PersistMode,
     log_handles: ?*config.SessionLogHandles,
@@ -162,7 +163,15 @@ pub fn executeHttpRequest(
         .func = SseStreamBridge.onChunk,
     };
 
-    const res = transport.post(url, headers, body_json, is_stream, guard, if (is_stream) cb else null);
+    const res = transport.postWithTimeout(
+        url,
+        headers,
+        body_json,
+        is_stream,
+        guard,
+        if (is_stream) cb else null,
+        idle_timeout_ms,
+    );
     if (res) |resp_val| {
         var resp = resp_val;
         defer resp.deinit(allocator);
@@ -563,21 +572,50 @@ pub fn executeEnginePluginRequest(
         .user_data = @ptrCast(&tctx),
     };
 
-    // Check cancellation before blocking on `eng.mutex`.
+    // Check cancellation before waiting on `SharedEngine`.
     if (tctx_in.control) |ctrl| {
         if (ctrl.isCancelled()) {
             sess.cancel();
             return;
         }
+        ctrl.mutex.lockUncancelable(io);
+        ctrl.waiting_engine = eng;
+        ctrl.mutex.unlock(io);
     }
+    defer if (tctx_in.control) |ctrl| {
+        ctrl.mutex.lockUncancelable(io);
+        ctrl.waiting_engine = null;
+        ctrl.mutex.unlock(io);
+    };
 
-    // Serialize `generate_fn` per SharedEngine handle while keeping `eng.cancel()` strictly lock-free.
-    eng.mutex.lockUncancelable(io);
-    defer eng.mutex.unlock(io);
+    const CancelCheck = struct {
+        fn check(ctx_ptr: ?*anyopaque) bool {
+            const ctrl: *const runner.RunControl = @ptrCast(@alignCast(ctx_ptr orelse return false));
+            return ctrl.isCancelled();
+        }
+    };
 
-    // Re-check cancellation immediately after acquiring `eng.mutex`, and only register
-    // `ctrl.active_engine` while holding `eng.mutex`. LIFO defer clears `ctrl.active_engine`
-    // under `ctrl.mutex` BEFORE `eng.mutex` is released.
+    // Serialize `generate_fn` per SharedEngine handle with cancelable condvar wait while keeping
+    // `eng.cancel()` strictly lock-free.
+    const acquired = eng.acquireGenerate(
+        io,
+        if (tctx_in.control) |ctrl| @ptrCast(ctrl) else null,
+        if (tctx_in.control != null) CancelCheck.check else null,
+    );
+    if (tctx_in.control) |ctrl| {
+        ctrl.mutex.lockUncancelable(io);
+        ctrl.waiting_engine = null;
+        ctrl.mutex.unlock(io);
+    }
+    if (!acquired) {
+        sess.cancel();
+        return;
+    }
+    defer eng.releaseGenerate(io);
+
+    // Re-check cancellation immediately after acquiring engine, and only register
+    // `ctrl.active_engine` while owning the engine. LIFO defer clears `ctrl.active_engine`
+    // under `ctrl.mutex` BEFORE `eng.releaseGenerate(io)` runs.
     if (tctx_in.control) |ctrl| {
         if (ctrl.isCancelled()) {
             sess.cancel();
@@ -642,7 +680,6 @@ fn detachWsControl(io: Io, ctrl_opt: ?*runner.RunControl, guard: *http.SocketGua
     if (ctrl_opt) |ctrl| {
         ctrl.mutex.lockUncancelable(io);
         ctrl.ws_in_recv = false;
-        ctrl.active_session = null;
         ctrl.active_ws = null;
         const cancelled = ctrl.isCancelled();
         ctrl.mutex.unlock(io);
@@ -661,6 +698,7 @@ fn openFreshWsInto(
     url: []const u8,
     headers: []const pmod.Header,
     hhash: [32]u8,
+    connect_timeout_ms: u32,
 ) !bool {
     if (isWsCancelled(tctx.control, guard)) {
         sess.cancel();
@@ -692,6 +730,7 @@ fn openFreshWsInto(
                 tc.guard.clear(tc.io);
             }
         }.clear,
+        .connect_timeout_ms = connect_timeout_ms,
     });
 
     var client = client_res catch |err| {
@@ -749,6 +788,7 @@ pub fn executeWsRequest(
     url: []const u8,
     headers: []const pmod.Header,
     create_frame: []const u8,
+    idle_timeout_ms: u32,
     trace_dir: []const u8,
     persist_mode: store.PersistMode,
     log_handles: ?*config.SessionLogHandles,
@@ -777,6 +817,8 @@ pub fn executeWsRequest(
         }
     }
 
+    const connect_timeout_ms: u32 = if (idle_timeout_ms > 0) @min(idle_timeout_ms, 30_000) else 0;
+
     const hhash = hashHeaders(headers);
     var reused = false;
     if (pws.matches(url, hhash)) {
@@ -799,10 +841,10 @@ pub fn executeWsRequest(
         }
     } else {
         pws.close(allocator);
-        if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, hhash)) return;
+        if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, hhash, connect_timeout_ms)) return;
     }
 
-    if (pws.client.?.sendText(create_frame)) |_| {} else |err| {
+    if (pws.client.?.sendTextWithTimeout(create_frame, idle_timeout_ms)) |_| {} else |err| {
         if (isWsCancelled(tctx.control, guard)) {
             sess.cancel();
             return;
@@ -814,20 +856,41 @@ pub fn executeWsRequest(
             }
             pws.close(allocator);
             reused = false;
-            if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, hhash)) return;
-            pws.client.?.sendText(create_frame) catch |err2| {
+            if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, hhash, connect_timeout_ms)) return;
+            pws.client.?.sendTextWithTimeout(create_frame, idle_timeout_ms) catch |err2| {
                 if (isWsCancelled(tctx.control, guard)) {
                     sess.cancel();
                     return;
                 }
-                try sess.feedNetworkError(.connection_reset, @errorName(err2), store.nowMs(io));
+                try sess.feedNetworkError(http.classifyNetworkError(err2), @errorName(err2), store.nowMs(io));
                 return;
             };
         } else {
-            try sess.feedNetworkError(.connection_reset, @errorName(err), store.nowMs(io));
+            try sess.feedNetworkError(http.classifyNetworkError(err), @errorName(err), store.nowMs(io));
             return;
         }
     }
+
+    // All WsClient reads AND writes (including live response.steer frames) run strictly on this
+    // single runner thread via `recvTextWakeable` + RunControl's wakeup pipe, eliminating TLS 1.3
+    // KeyUpdate cross-thread data races and mutex-held blocking send deadlocks.
+    const wakeup_fd: ?std.posix.fd_t = if (tctx.control) |ctrl| ctrl.ensureWakeupFd() else null;
+    const WsWakeupCtx = struct {
+        ctrl: *runner.RunControl,
+        sess: *harness.Session,
+
+        fn onWake(ctx_ptr: ?*anyopaque, client: *ws.WsClient) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            self.ctrl.drainWakeupPipe();
+            if (self.ctrl.isCancelled()) return error.Cancelled;
+            try self.ctrl.drainSteers(self.sess, client);
+        }
+    };
+    var wake_ctx: WsWakeupCtx = undefined;
+    const wake_cb: ?ws.WakeupCallback = if (tctx.control) |ctrl| blk: {
+        wake_ctx = .{ .ctrl = ctrl, .sess = sess };
+        break :blk .{ .ctx = @ptrCast(&wake_ctx), .func = WsWakeupCtx.onWake };
+    } else null;
 
     var saw_server_event = false;
     while (sess.phase == .awaiting_http) {
@@ -838,41 +901,39 @@ pub fn executeWsRequest(
             }
             try ctrl.drainSteers(sess, &pws.client.?);
             ctrl.mutex.lockUncancelable(io);
-            ctrl.active_session = sess;
             ctrl.ws_in_recv = true;
             ctrl.mutex.unlock(io);
         }
-        const recv_res = pws.client.?.recvText(allocator);
+        const recv_res = pws.client.?.recvTextWakeable(allocator, wakeup_fd, idle_timeout_ms, wake_cb);
         if (tctx.control) |ctrl| {
             ctrl.mutex.lockUncancelable(io);
             ctrl.ws_in_recv = false;
-            ctrl.active_session = null;
             ctrl.mutex.unlock(io);
         }
         const frame = recv_res catch |err| {
-            if (isWsCancelled(tctx.control, guard)) {
+            if (err == error.Cancelled or isWsCancelled(tctx.control, guard)) {
                 sess.cancel();
                 return;
             }
-            if (reused and !saw_server_event) {
+            if (reused and !saw_server_event and err != error.ConnectionTimedOut) {
                 if (detachWsControl(io, tctx.control, guard)) {
                     sess.cancel();
                     return;
                 }
                 pws.close(allocator);
                 reused = false;
-                if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, hhash)) return;
-                pws.client.?.sendText(create_frame) catch |send_err| {
+                if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, hhash, connect_timeout_ms)) return;
+                pws.client.?.sendTextWithTimeout(create_frame, idle_timeout_ms) catch |send_err| {
                     if (isWsCancelled(tctx.control, guard)) {
                         sess.cancel();
                         return;
                     }
-                    try sess.feedNetworkError(.connection_reset, @errorName(send_err), store.nowMs(io));
+                    try sess.feedNetworkError(http.classifyNetworkError(send_err), @errorName(send_err), store.nowMs(io));
                     return;
                 };
                 continue;
             }
-            try sess.feedNetworkError(.connection_reset, @errorName(err), store.nowMs(io));
+            try sess.feedNetworkError(http.classifyNetworkError(err), @errorName(err), store.nowMs(io));
             return;
         };
         saw_server_event = true;
@@ -882,12 +943,19 @@ pub fn executeWsRequest(
         // and returns `null` after transitioning `sess.phase` out of `.awaiting_http`.
         if (try sess.feedWsTextFrame(frame, store.nowMs(io))) |out_frames| {
             defer {
-                for (out_frames) |f| allocator.free(f);
-                allocator.free(out_frames);
+                for (out_frames) |f| sess.gpa.free(f);
+                sess.gpa.free(out_frames);
             }
+            var send_failed = false;
             for (out_frames) |f| {
-                // Best-effort steer frame flush; recvText handles socket drop on next iteration.
-                pws.client.?.sendText(f) catch {};
+                if (send_failed) {
+                    sess.cancelLastPendingSteer();
+                    continue;
+                }
+                pws.client.?.sendTextWithTimeout(f, idle_timeout_ms) catch {
+                    send_failed = true;
+                    sess.cancelLastPendingSteer();
+                };
             }
         }
         try config.flushEventsAndLogs(allocator, io, tctx.session_dir, trace_dir, sess, tctx.sink, persist_mode, log_handles);

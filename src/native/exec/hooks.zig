@@ -9,6 +9,25 @@ const json_util = core.json_util;
 const Header = core.providers.mod.Header;
 
 pub const HookTransport = if (build_options.enable_net) http.SessionTransport else struct {};
+pub const HookSocketGuard = if (build_options.enable_net) http.SocketGuard else struct {};
+
+pub const HookRunContext = struct {
+    active_proc: ?*process.ActiveProcess = null,
+    socket_guard: ?*HookSocketGuard = null,
+    base_environ: ?*const std.process.Environ.Map = null,
+    cancel_ctx: ?*anyopaque = null,
+    is_cancelled_fn: ?*const fn (?*anyopaque) bool = null,
+
+    pub fn isCancelled(self: HookRunContext) bool {
+        if (self.is_cancelled_fn) |f| {
+            if (f(self.cancel_ctx)) return true;
+        }
+        if (self.active_proc) |ap| {
+            if (ap.isCancelled()) return true;
+        }
+        return false;
+    }
+};
 
 pub const HOOK_MAX_STREAM_BYTES: usize = 64 * 1024;
 pub const HOOK_MAX_REASON_CHARS: usize = 1000;
@@ -67,6 +86,8 @@ pub const HookDecisionKind = enum {
 
 pub const HookDecision = struct {
     kind: HookDecisionKind = .noop,
+    compact_requested: bool = false,
+    continue_requested: bool = false,
     reason: ?[]u8 = null,
     command: ?[]u8 = null,
     output: ?[]u8 = null,
@@ -119,7 +140,11 @@ pub const HookConfig = struct {
 
     /// Parses the `hooks` object from a parsed `~/.handz/config.json` JSON value.
     pub fn parseFromConfigValue(allocator: Allocator, root: json_util.Value) !HookConfig {
-        const hooks_obj = json_util.getObject(root, "hooks") orelse return .{};
+        if (root != .object) return error.InvalidHookConfig;
+        const hooks_val = root.object.get("hooks") orelse return .{};
+        if (hooks_val == .null) return .{};
+        if (hooks_val != .object) return error.InvalidHookConfig;
+        const hooks_obj = hooks_val.object;
 
         var cfg: HookConfig = .{};
         errdefer cfg.deinit(allocator);
@@ -133,19 +158,25 @@ pub const HookConfig = struct {
         return cfg;
     }
 
-    /// Parses `hooks` from raw `config.json` text (returns empty config on invalid JSON).
+    /// Parses `hooks` from raw `config.json` text (propagates parse errors so malformed
+    /// `config.json` fails closed instead of silently dropping security hooks).
     pub fn parseFromConfigJson(allocator: Allocator, raw_json: []const u8) !HookConfig {
-        var parsed = json_util.parse(allocator, raw_json) catch return .{};
+        var parsed = try json_util.parse(allocator, raw_json);
         defer parsed.deinit();
         return parseFromConfigValue(allocator, parsed.value);
     }
 
-    /// Loads `hooks` from `<home_dir>/config.json` (returns empty config if missing or unreadable).
+    /// Loads `hooks` from `<home_dir>/config.json`.
+    /// Returns an empty `HookConfig` ONLY when `config.json` does not exist (`error.FileNotFound`);
+    /// propagates read and parse errors so security hooks are never silently dropped.
     pub fn loadFromHome(allocator: Allocator, io: Io, home_dir: []const u8) !HookConfig {
         const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{std.mem.trimEnd(u8, home_dir, "/")});
         defer allocator.free(cfg_path);
 
-        const raw = process.readFileUpTo(allocator, io, cfg_path, 1024 * 1024) catch return .{};
+        const raw = process.readFileUpTo(allocator, io, cfg_path, 1024 * 1024) catch |err| switch (err) {
+            error.FileNotFound => return .{},
+            else => return err,
+        };
         defer allocator.free(raw);
         return parseFromConfigJson(allocator, raw);
     }
@@ -378,19 +409,43 @@ pub fn runHookEventStructured(
     workdir: ?[]const u8,
     transport_opt: ?*HookTransport,
 ) !HookDecision {
+    return runHookEventStructuredWithContext(
+        allocator,
+        io,
+        specs,
+        event,
+        payload_json_obj,
+        workdir,
+        transport_opt,
+        .{},
+    );
+}
+
+pub fn runHookEventStructuredWithContext(
+    allocator: Allocator,
+    io: Io,
+    specs: []const HookSpec,
+    event: HookEvent,
+    payload_json_obj: []const u8,
+    workdir: ?[]const u8,
+    transport_opt: ?*HookTransport,
+    run_ctx: HookRunContext,
+) !HookDecision {
     var combined: HookDecision = .{};
     errdefer combined.deinit(allocator);
     if (specs.len == 0) return combined;
 
-    const base_env: ?*const std.process.Environ.Map = if (comptime build_options.enable_net)
+    const base_env: ?*const std.process.Environ.Map = run_ctx.base_environ orelse (if (comptime build_options.enable_net)
         (if (transport_opt) |t| t.environ_map else null)
     else
-        null;
+        null);
 
     var current_payload = try allocator.dupe(u8, payload_json_obj);
     defer allocator.free(current_payload);
 
     for (specs) |spec| {
+        if (run_ctx.isCancelled()) return combined;
+
         const body = try buildHookPayloadJson(allocator, event, current_payload);
         defer allocator.free(body);
 
@@ -398,12 +453,14 @@ pub fn runHookEventStructured(
         const treat_nonzero_as_block = (event == .pre_bash) or (policy == .block);
 
         var step = if (spec.url != null)
-            try runUrlHookSingle(allocator, io, spec, body, policy, transport_opt)
+            try runUrlHookSingle(allocator, io, spec, body, policy, transport_opt, base_env, run_ctx)
         else if (spec.command != null)
-            try runCommandHookSingle(allocator, io, spec, body, workdir, policy, treat_nonzero_as_block, base_env)
+            try runCommandHookSingle(allocator, io, spec, body, workdir, policy, treat_nonzero_as_block, base_env, run_ctx)
         else
             HookDecision{};
         defer step.deinit(allocator);
+
+        if (run_ctx.isCancelled()) return combined;
 
         // Merge dynamic overrides (later hook wins).
         replaceOwnedOpt(allocator, &combined.model, &step.model);
@@ -446,13 +503,27 @@ pub fn runHookEventStructured(
             replaceOwnedOpt(allocator, &combined.message, &step.message);
         }
 
+        if (step.compact_requested or step.kind == .compact) {
+            combined.compact_requested = true;
+        }
+        if (step.continue_requested or step.kind == .@"continue") {
+            combined.continue_requested = true;
+        }
+
         switch (step.kind) {
             .block, .stop => {
                 combined.kind = step.kind;
                 return combined;
             },
-            .rewrite, .replace, .compact, .@"continue" => {
+            .rewrite, .replace => {
                 combined.kind = step.kind;
+            },
+            .compact, .@"continue" => {
+                // Preserve higher-precedence `.rewrite` / `.replace` while retaining
+                // `compact_requested` / `continue_requested` flags.
+                if (combined.kind != .rewrite and combined.kind != .replace) {
+                    combined.kind = step.kind;
+                }
             },
             .allow => {
                 if (combined.kind == .noop) {
@@ -474,6 +545,15 @@ fn replaceOwnedOpt(allocator: Allocator, dst: *?[]u8, src: *?[]u8) void {
     }
 }
 
+fn createExclusiveHookFile(io: Io, path: []const u8) !Io.File {
+    return process.createFileAuto(io, path, .{
+        .truncate = true,
+        .read = false,
+        .exclusive = true,
+        .permissions = Io.File.Permissions.fromMode(0o600),
+    });
+}
+
 fn runCommandHookSingle(
     allocator: Allocator,
     io: Io,
@@ -483,41 +563,94 @@ fn runCommandHookSingle(
     error_policy: HookErrorPolicy,
     nonzero_blocks: bool,
     base_environ: ?*const std.process.Environ.Map,
+    run_ctx: HookRunContext,
 ) !HookDecision {
     const cmd = spec.command orelse return .{};
+    if (run_ctx.isCancelled()) return .{};
 
-    var rand_bytes: [8]u8 = undefined;
-    io.random(&rand_bytes);
-    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    var stdin_path: []u8 = &.{};
+    var stdout_path: []u8 = &.{};
+    var stderr_path: []u8 = &.{};
+    var stdout_file_opt: ?Io.File = null;
+    var stderr_file_opt: ?Io.File = null;
+    defer {
+        if (stdout_file_opt) |f| f.close(io);
+        if (stderr_file_opt) |f| f.close(io);
+        if (stdin_path.len > 0) {
+            process.deleteFileAuto(io, stdin_path);
+            allocator.free(stdin_path);
+        }
+        if (stdout_path.len > 0) {
+            process.deleteFileAuto(io, stdout_path);
+            allocator.free(stdout_path);
+        }
+        if (stderr_path.len > 0) {
+            process.deleteFileAuto(io, stderr_path);
+            allocator.free(stderr_path);
+        }
+    }
 
-    const stdin_path = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.in", .{&rand_hex});
-    defer {
-        process.deleteFileAuto(io, stdin_path);
-        allocator.free(stdin_path);
-    }
-    const stdout_path = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.out", .{&rand_hex});
-    defer {
-        process.deleteFileAuto(io, stdout_path);
-        allocator.free(stdout_path);
-    }
-    const stderr_path = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.err", .{&rand_hex});
-    defer {
-        process.deleteFileAuto(io, stderr_path);
-        allocator.free(stderr_path);
-    }
+    var attempt: usize = 0;
+    while (attempt < 8) : (attempt += 1) {
+        var rand_bytes: [8]u8 = undefined;
+        io.random(&rand_bytes);
+        const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
 
-    {
-        const f = process.createFileAuto(io, stdin_path, .{
-            .truncate = true,
-            .read = false,
-            .permissions = Io.File.Permissions.fromMode(0o600),
-        }) catch |err| {
+        const in_p = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.in", .{&rand_hex});
+        errdefer allocator.free(in_p);
+        const out_p = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.out", .{&rand_hex});
+        errdefer allocator.free(out_p);
+        const err_p = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.err", .{&rand_hex});
+        errdefer allocator.free(err_p);
+
+        const in_w = createExclusiveHookFile(io, in_p) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                allocator.free(err_p);
+                allocator.free(out_p);
+                allocator.free(in_p);
+                continue;
+            },
+            else => {
+                allocator.free(err_p);
+                allocator.free(out_p);
+                allocator.free(in_p);
+                return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
+            },
+        };
+        const out_f = createExclusiveHookFile(io, out_p) catch |err| {
+            in_w.close(io);
+            process.deleteFileAuto(io, in_p);
+            allocator.free(err_p);
+            allocator.free(out_p);
+            allocator.free(in_p);
+            if (err == error.PathAlreadyExists) continue;
             return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
         };
-        defer f.close(io);
-        f.writeStreamingAll(io, body) catch |err| {
+        const err_f = createExclusiveHookFile(io, err_p) catch |err| {
+            out_f.close(io);
+            in_w.close(io);
+            process.deleteFileAuto(io, out_p);
+            process.deleteFileAuto(io, in_p);
+            allocator.free(err_p);
+            allocator.free(out_p);
+            allocator.free(in_p);
+            if (err == error.PathAlreadyExists) continue;
             return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
         };
+
+        stdin_path = in_p;
+        stdout_path = out_p;
+        stderr_path = err_p;
+        stdout_file_opt = out_f;
+        stderr_file_opt = err_f;
+
+        defer in_w.close(io);
+        in_w.writeStreamingAll(io, body) catch |err| {
+            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
+        };
+        break;
+    } else {
+        return applyHookErrorPolicy(allocator, error_policy, "hook could not run (PathAlreadyExists)", .{});
     }
 
     const stdin_file = process.openFileAuto(io, stdin_path, .{ .mode = .read_only }) catch |err| {
@@ -526,25 +659,8 @@ fn runCommandHookSingle(
     var stdin_closed = false;
     defer if (!stdin_closed) stdin_file.close(io);
 
-    const stdout_file = process.createFileAuto(io, stdout_path, .{
-        .truncate = true,
-        .read = false,
-        .permissions = Io.File.Permissions.fromMode(0o600),
-    }) catch |err| {
-        return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
-    };
-    var stdout_closed = false;
-    defer if (!stdout_closed) stdout_file.close(io);
-
-    const stderr_file = process.createFileAuto(io, stderr_path, .{
-        .truncate = true,
-        .read = false,
-        .permissions = Io.File.Permissions.fromMode(0o600),
-    }) catch |err| {
-        return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
-    };
-    var stderr_closed = false;
-    defer if (!stderr_closed) stderr_file.close(io);
+    const stdout_file = stdout_file_opt.?;
+    const stderr_file = stderr_file_opt.?;
 
     const spawn_cwd: std.process.Child.Cwd = blk: {
         if (cwd) |d| {
@@ -567,7 +683,10 @@ fn runCommandHookSingle(
     else
         true;
     if (needs_fallback) {
-        process.populateFallbackEnvMap(allocator, io, &fallback_env) catch {};
+        process.populateFallbackEnvMap(allocator, io, &fallback_env) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
+        };
     }
     const env_map_ptr: *const std.process.Environ.Map = base_environ orelse &fallback_env;
     const extra_env_ptr: ?*const std.process.Environ.Map = if (base_environ != null and needs_fallback) &fallback_env else null;
@@ -576,50 +695,97 @@ fn runCommandHookSingle(
         .is_bash = false,
     };
 
+    const cancel_pipe: ?[2]std.posix.fd_t = if (run_ctx.active_proc != null and process.isPosixPlatform())
+        process.createPipe(true, true) catch |err| {
+            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
+        }
+    else
+        null;
+    defer if (cancel_pipe) |cp| process.closePipe(cp);
+
     const exe_slice: []const u8 = resolved.exe_z;
     const argv_bash = [_][]const u8{ exe_slice, "-c", cmd };
     const argv_bin_sh = [_][]const u8{ "/bin/sh", "-c", cmd };
 
-    var child = std.process.spawn(io, .{
-        .exe = .{ .explicit = .{ .dir = Io.Dir.cwd(), .path = exe_slice } },
+    var child = process.spawnWithSigPipeDefault(allocator, io, .{
+        .exe_path = exe_slice,
         .argv = &argv_bash,
         .cwd = spawn_cwd,
-        .stdin = .{ .file = stdin_file },
-        .stdout = .{ .file = stdout_file },
-        .stderr = .{ .file = stderr_file },
+        .environ_map = env_map_ptr,
+        .stdin_file = stdin_file,
+        .stdout_file = stdout_file,
+        .stderr_file = stderr_file,
         .pgid = 0,
     }) catch |err| switch (err) {
-        error.FileNotFound => std.process.spawn(io, .{
-            .exe = .{ .explicit = .{ .dir = Io.Dir.cwd(), .path = "/bin/sh" } },
+        error.FileNotFound, error.AccessDenied => process.spawnWithSigPipeDefault(allocator, io, .{
+            .exe_path = "/bin/sh",
             .argv = &argv_bin_sh,
             .cwd = spawn_cwd,
-            .stdin = .{ .file = stdin_file },
-            .stdout = .{ .file = stdout_file },
-            .stderr = .{ .file = stderr_file },
+            .environ_map = env_map_ptr,
+            .stdin_file = stdin_file,
+            .stdout_file = stdout_file,
+            .stderr_file = stderr_file,
             .pgid = 0,
         }) catch |err2| {
+            if (err2 == error.OutOfMemory) return err2;
             return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err2});
         },
+        error.OutOfMemory => return error.OutOfMemory,
         else => {
             return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
         },
     };
 
     const child_pid: i32 = @intCast(child.id.?);
-    const timeout_ns: i96 = @as(i96, timeout_ms) * std.time.ns_per_ms;
+    if (run_ctx.active_proc) |ap| {
+        ap.pid.store(child_pid, .seq_cst);
+        if (cancel_pipe) |cp| {
+            ap.registerCancelFd(cp[1]);
+        }
+        if (ap.cancelled.load(.seq_cst)) {
+            process.sendTermProcessGroup(child_pid);
+        }
+    }
+    defer if (run_ctx.active_proc) |ap| {
+        ap.clearPid();
+        ap.clearCancelFd();
+    };
 
-    const wait_res = process.waitChildWithTimeout(io, &child, start_ts, timeout_ns, null, null) catch |err| {
+    const timeout_ns: i96 = @as(i96, timeout_ms) * std.time.ns_per_ms;
+    const cancel_rd: ?std.posix.fd_t = if (cancel_pipe) |cp| cp[0] else null;
+
+    const wait_res = process.waitChildWithTimeout(
+        io,
+        &child,
+        start_ts,
+        timeout_ns,
+        cancel_rd,
+        run_ctx.active_proc,
+    ) catch |err| {
+        if (run_ctx.active_proc) |ap| {
+            ap.clearPid();
+            ap.clearCancelFd();
+        }
         process.killProcessGroup(child_pid);
         child.kill(io);
         return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
     };
 
+    if (run_ctx.active_proc) |ap| {
+        ap.clearPid();
+        ap.clearCancelFd();
+    }
+
     stdin_file.close(io);
     stdin_closed = true;
-    stdout_file.close(io);
-    stdout_closed = true;
-    stderr_file.close(io);
-    stderr_closed = true;
+    stdout_file_opt.?.close(io);
+    stdout_file_opt = null;
+    stderr_file_opt.?.close(io);
+    stderr_file_opt = null;
+
+    if (wait_res.cancelled or run_ctx.isCancelled()) {
+        return .{};
+    }
 
     const timed_out = wait_res.timed_out;
     if (timed_out) {
@@ -644,12 +810,16 @@ fn runCommandHookSingle(
     }
 
     // Exit 0: if stdout starts with '{', parse structured JSON HookDecision.
-    const raw_out = process.readFileUpTo(allocator, io, stdout_path, HOOK_MAX_STREAM_BYTES) catch return .{};
+    const raw_out = process.readFileUpTo(allocator, io, stdout_path, HOOK_MAX_STREAM_BYTES) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return applyHookErrorPolicy(allocator, error_policy, "hook stdout read failed ({t})", .{err});
+    };
     defer allocator.free(raw_out);
 
     const trimmed = std.mem.trim(u8, raw_out, " \t\r\n");
     if (trimmed.len > 0 and trimmed[0] == '{') {
-        return parseHookDecisionJson(allocator, trimmed) catch {
+        return parseHookDecisionJson(allocator, trimmed) catch |err| {
+            if (err == error.OutOfMemory) return err;
             return applyHookErrorPolicy(allocator, error_policy, "hook returned invalid JSON", .{});
         };
     }
@@ -664,19 +834,20 @@ fn runUrlHookSingle(
     body: []const u8,
     error_policy: HookErrorPolicy,
     transport_opt: ?*HookTransport,
+    base_env: ?*const std.process.Environ.Map,
+    run_ctx: HookRunContext,
 ) !HookDecision {
     if (comptime !build_options.enable_net) {
         return applyHookErrorPolicy(allocator, error_policy, "hook request failed (NetworkDisabled)", .{});
     }
     const url = spec.url orelse return .{};
+    if (run_ctx.isCancelled()) return .{};
     const timeout_ms = std.math.clamp(spec.timeout_ms, MIN_HOOK_TIMEOUT_MS, MAX_HOOK_TIMEOUT_MS);
 
     // Prepare headers with `${VAR}` env expansion + default Content-Type / Accept.
     var fallback_env = std.process.Environ.Map.init(allocator);
     defer fallback_env.deinit();
     var fallback_loaded = false;
-
-    const base_env: ?*const std.process.Environ.Map = if (transport_opt) |t| t.environ_map else null;
 
     var hdr_arena = std.heap.ArenaAllocator.init(allocator);
     defer hdr_arena.deinit();
@@ -696,7 +867,10 @@ fn runUrlHookSingle(
         if (std.mem.indexOf(u8, h.value, "${") != null) {
             const env_ptr: *const std.process.Environ.Map = if (base_env) |em| em else blk: {
                 if (!fallback_loaded) {
-                    process.populateFallbackEnvMap(allocator, io, &fallback_env) catch {};
+                    process.populateFallbackEnvMap(allocator, io, &fallback_env) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return applyHookErrorPolicy(allocator, error_policy, "hook request failed ({t})", .{err});
+                    };
                     fallback_loaded = true;
                 }
                 break :blk &fallback_env;
@@ -722,7 +896,7 @@ fn runUrlHookSingle(
         .headers = req_headers.items,
         .body = body,
         .expect_stream = false,
-        .guard = null,
+        .guard = run_ctx.socket_guard,
         .on_chunk = null,
         .max_body_bytes = HOOK_MAX_STREAM_BYTES,
         .socket_timeout_ms = timeout_ms,
@@ -731,11 +905,23 @@ fn runUrlHookSingle(
     const post_res = if (transport_opt) |t|
         t.request(.POST, url, req_opts)
     else blk: {
-        const one_shot = http.Transport.init(allocator, io, null);
+        const transport_env: ?*const std.process.Environ.Map = if (base_env) |em| em else env_blk: {
+            if (!fallback_loaded) {
+                process.populateFallbackEnvMap(allocator, io, &fallback_env) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    break :env_blk null;
+                };
+                fallback_loaded = true;
+            }
+            break :env_blk &fallback_env;
+        };
+        const one_shot = http.Transport.init(allocator, io, transport_env);
         break :blk one_shot.request(.POST, url, req_opts);
     };
 
     var resp = post_res catch |err| {
+        if (err == error.OutOfMemory) return err;
+        if (run_ctx.isCancelled()) return .{};
         const any_err: anyerror = err;
         const is_timeout = switch (any_err) {
             error.Timeout,
@@ -780,11 +966,12 @@ fn runUrlHookSingle(
     const trimmed = std.mem.trim(u8, resp.body, " \t\r\n");
     if (trimmed.len == 0) return .{};
     if (trimmed[0] == '{') {
-        return parseHookDecisionJson(allocator, trimmed) catch {
+        return parseHookDecisionJson(allocator, trimmed) catch |err| {
+            if (err == error.OutOfMemory) return err;
             return applyHookErrorPolicy(allocator, error_policy, "hook returned invalid JSON", .{});
         };
     }
-    return .{};
+    return applyHookErrorPolicy(allocator, error_policy, "hook returned non-JSON response", .{});
 }
 
 fn applyHookErrorPolicy(
@@ -879,18 +1066,20 @@ fn parseHookDecisionJson(allocator: Allocator, raw_json: []const u8) !HookDecisi
             explicit_kind = true;
         };
     }
-    if (!explicit_kind) {
-        if (obj.get("compact")) |v| if (v == .bool and v.bool) {
+    if (obj.get("compact")) |v| if (v == .bool and v.bool) {
+        dec.compact_requested = true;
+        if (!explicit_kind) {
             dec.kind = .compact;
             explicit_kind = true;
-        };
-    }
-    if (!explicit_kind) {
-        if (obj.get("continue")) |v| if (v == .bool and v.bool) {
+        }
+    };
+    if (obj.get("continue")) |v| if (v == .bool and v.bool) {
+        dec.continue_requested = true;
+        if (!explicit_kind) {
             dec.kind = .@"continue";
             explicit_kind = true;
-        };
-    }
+        }
+    };
     if (!explicit_kind) {
         if (dec.command != null) {
             dec.kind = .rewrite;
@@ -900,6 +1089,8 @@ fn parseHookDecisionJson(allocator: Allocator, raw_json: []const u8) !HookDecisi
             dec.kind = .@"continue";
         }
     }
+    if (dec.kind == .compact) dec.compact_requested = true;
+    if (dec.kind == .@"continue") dec.continue_requested = true;
 
     return dec;
 }
@@ -1738,5 +1929,183 @@ test "on_session_start structured hook delivers session payload fields, honors H
         const s = try expandEnvVars(gpa, "x=${DOCS_TOKEN}", null);
         defer gpa.free(s);
         try std.testing.expectEqualStrings("x=", s);
+    }
+}
+
+test "HookConfig fails closed on malformed config.json, preserves rewrite precedence over compact/continue, passes base_environ, and cancels cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = try process.makeTestDir(gpa, io, "hook-hardening");
+    defer {
+        process.deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    // 1. Malformed config.json fails closed (never silently drops security hooks).
+    if (HookConfig.parseFromConfigJson(gpa, "{broken json")) |*unexpected| {
+        var u = unexpected.*;
+        u.deinit(gpa);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expectError(error.InvalidHookConfig, HookConfig.parseFromConfigJson(gpa, "{\"hooks\": \"bad\"}"));
+
+    const cfg_file = try std.fmt.allocPrint(gpa, "{s}/config.json", .{tmp_root});
+    defer gpa.free(cfg_file);
+    {
+        const f = try process.createFileAuto(io, cfg_file, .{ .truncate = true, .read = false });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{not valid json");
+    }
+    if (HookConfig.loadFromHome(gpa, io, tmp_root)) |*unexpected| {
+        var u = unexpected.*;
+        u.deinit(gpa);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+
+    // 2. Chaining precedence: `.rewrite` followed by `.compact` + `.continue` preserves `.rewrite`
+    //    AND keeps `compact_requested`/`continue_requested` flags!
+    var chained = try runHookEventStructured(
+        gpa,
+        io,
+        &.{
+            .{ .command = "printf '{\"action\":\"rewrite\",\"command\":\"echo safe\"}'", .timeout_ms = 5000 },
+            .{ .command = "printf '{\"action\":\"compact\",\"note\":\"compact please\"}'", .timeout_ms = 5000 },
+            .{ .command = "printf '{\"action\":\"continue\",\"message\":\"follow up\"}'", .timeout_ms = 5000 },
+        },
+        .pre_bash,
+        "{\"command\":\"echo unsafe\"}",
+        tmp_root,
+        null,
+    );
+    defer chained.deinit(gpa);
+    try std.testing.expectEqual(HookDecisionKind.rewrite, chained.kind);
+    try std.testing.expectEqualStrings("echo safe", chained.command.?);
+    try std.testing.expect(chained.compact_requested);
+    try std.testing.expect(chained.continue_requested);
+    try std.testing.expectEqualStrings("compact please", chained.note.?);
+    try std.testing.expectEqualStrings("follow up", chained.message.?);
+
+    // 3. Custom base_environ via HookRunContext is forwarded to spawned command hook child.
+    var custom_env = try std.testing.environ.createMap(gpa);
+    defer custom_env.deinit();
+    try custom_env.put("HZ_CUSTOM_HOOK_ENV", "passed_through_ok");
+    var env_dec = try runHookEventStructuredWithContext(
+        gpa,
+        io,
+        &.{.{
+            .command = "printf '{\"note\":\"env=%s\"}' \"$HZ_CUSTOM_HOOK_ENV\"",
+            .timeout_ms = 5000,
+        }},
+        .on_session_start,
+        "{}",
+        tmp_root,
+        null,
+        .{ .base_environ = &custom_env },
+    );
+    defer env_dec.deinit(gpa);
+    try std.testing.expectEqualStrings("env=passed_through_ok", env_dec.note.?);
+
+    // 4. Non-JSON HTTP 200 URL body fails closed when on_error == .block, allows when .allow.
+    if (comptime build_options.enable_net) {
+        var rand_bytes: [6]u8 = undefined;
+        io.random(&rand_bytes);
+        const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+        const sock_path = try std.fmt.allocPrint(gpa, "/tmp/hz-hook-nonjson-{s}.sock", .{&hex});
+        defer gpa.free(sock_path);
+        Io.Dir.deleteFileAbsolute(io, sock_path) catch {};
+        defer Io.Dir.deleteFileAbsolute(io, sock_path) catch {};
+
+        const ua = try Io.net.UnixAddress.init(sock_path);
+        var server = try ua.listen(io, .{});
+        defer server.deinit(io);
+
+        const HtmlSrv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+
+            fn run(ctx: *@This()) !void {
+                for (0..2) |_| {
+                    const conn = try ctx.srv.accept(ctx.io);
+                    defer conn.close(ctx.io);
+                    const raw = try readHttpRequestFromStreamTest(ctx.alloc, ctx.io, conn);
+                    defer ctx.alloc.free(raw);
+                    const body = "<html>proxy error page</html>";
+                    const resp = try std.fmt.allocPrint(
+                        ctx.alloc,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ body.len, body },
+                    );
+                    defer ctx.alloc.free(resp);
+                    try writeAllStreamTest(ctx.io, conn, resp);
+                }
+            }
+        };
+        var hctx = HtmlSrv{ .srv = &server, .io = io, .alloc = gpa };
+        var hfut = try io.concurrent(HtmlSrv.run, .{&hctx});
+
+        const url = try std.fmt.allocPrint(gpa, "unix://{s}:/check", .{sock_path});
+        defer gpa.free(url);
+
+        var d_block = try runHookEventStructured(
+            gpa,
+            io,
+            &.{.{ .url = url, .timeout_ms = 5000, .on_error = .block }},
+            .pre_bash,
+            "{\"command\":\"echo hi\"}",
+            tmp_root,
+            null,
+        );
+        defer d_block.deinit(gpa);
+        try std.testing.expectEqual(HookDecisionKind.block, d_block.kind);
+        try std.testing.expect(std.mem.indexOf(u8, d_block.reason orelse "", "non-JSON") != null);
+
+        var d_allow = try runHookEventStructured(
+            gpa,
+            io,
+            &.{.{ .url = url, .timeout_ms = 5000, .on_error = .allow }},
+            .post_bash,
+            "{}",
+            tmp_root,
+            null,
+        );
+        defer d_allow.deinit(gpa);
+        try std.testing.expectEqual(HookDecisionKind.noop, d_allow.kind);
+
+        try hfut.await(io);
+    }
+
+    // 5. HookRunContext cancellation interrupts a long-running command hook promptly.
+    if (comptime process.isPosixPlatform()) {
+        var active = process.ActiveProcess{};
+        const Canceller = struct {
+            fn run(c_io: Io, ap: *process.ActiveProcess) void {
+                while (ap.pid.load(.seq_cst) == 0) {
+                    c_io.sleep(Io.Duration.fromMilliseconds(2), .awake) catch return;
+                }
+                c_io.sleep(Io.Duration.fromMilliseconds(20), .awake) catch {};
+                ap.cancel();
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Canceller.run, .{ io, &active });
+        defer th.join();
+
+        const start = Io.Clock.awake.now(io);
+        var c_dec = try runHookEventStructuredWithContext(
+            gpa,
+            io,
+            &.{.{ .command = "sleep 30", .timeout_ms = 30_000, .on_error = .block }},
+            .pre_bash,
+            "{}",
+            tmp_root,
+            null,
+            .{ .active_proc = &active },
+        );
+        defer c_dec.deinit(gpa);
+        const elapsed_ms = start.untilNow(io, .awake).toMilliseconds();
+        try std.testing.expect(active.isCancelled());
+        try std.testing.expect(elapsed_ms < 1500);
+        try std.testing.expectEqual(HookDecisionKind.noop, c_dec.kind);
     }
 }

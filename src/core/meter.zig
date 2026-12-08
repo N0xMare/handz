@@ -271,12 +271,31 @@ pub fn effectiveCompactionThreshold(
     explicit_threshold: ?u64,
     reserve_tokens: u64,
 ) u64 {
+    return effectiveCompactionThresholdWithPricing(
+        api_base,
+        model,
+        explicit_window,
+        explicit_threshold,
+        reserve_tokens,
+        null,
+    );
+}
+
+/// Unified 3-rule compaction trigger derivation taking an optional configured `pricing_override`.
+pub fn effectiveCompactionThresholdWithPricing(
+    api_base: []const u8,
+    model: []const u8,
+    explicit_window: ?u64,
+    explicit_threshold: ?u64,
+    reserve_tokens: u64,
+    pricing_override: ?ModelPricing,
+) u64 {
     if (explicit_threshold) |et| {
         return @max(@as(u64, 1), et);
     }
 
     const window = explicit_window orelse lookupContextWindowForHost(api_base, model);
-    const pricing = lookupPricingForHost(api_base, model);
+    const pricing = pricing_override orelse lookupPricingForHost(api_base, model);
 
     var ceiling: u64 = window orelse DEFAULT_SOFT_CAP_TOKENS;
 
@@ -385,6 +404,19 @@ pub const Meta = struct {
     /// 1. Explicit `pricing_override` (from `config.json`)
     /// 2. Server-reported `usage.reported_cost_usd` (e.g. OpenRouter exact billed cost)
     /// 3. `(host, model)` override table (`HOST_MODELS`), falling back to slug `BUILTIN_MODELS`
+    fn isValidRates(r: RateTier) bool {
+        return std.math.isFinite(r.input) and r.input >= 0.0 and
+            std.math.isFinite(r.cached_input) and r.cached_input >= 0.0 and
+            std.math.isFinite(r.cache_write) and r.cache_write >= 0.0 and
+            std.math.isFinite(r.output) and r.output >= 0.0;
+    }
+
+    fn isValidPricing(p: ModelPricing) bool {
+        if (!isValidRates(p.standard)) return false;
+        if (p.long) |l| if (!isValidRates(l)) return false;
+        return true;
+    }
+
     pub fn accountForHost(
         self: *Meta,
         usage: Usage,
@@ -396,35 +428,69 @@ pub const Meta = struct {
         var cost: f64 = 0.0;
         var has_cost = false;
         if (pricing_override) |p| {
-            cost = computeTieredCost(usage, p);
-            has_cost = true;
+            if (isValidPricing(p)) {
+                const c = computeTieredCost(usage, p);
+                if (std.math.isFinite(c) and c >= 0.0) {
+                    cost = c;
+                    has_cost = true;
+                } else {
+                    self.cost_known = false;
+                }
+            } else {
+                self.cost_known = false;
+            }
         } else if (usage.reported_cost_usd) |rc| {
-            cost = rc;
-            has_cost = true;
+            if (std.math.isFinite(rc) and rc >= 0.0) {
+                cost = rc;
+                has_cost = true;
+            } else if (lookupPricingForHost(api_base, model)) |p| {
+                const c = computeTieredCost(usage, p);
+                if (std.math.isFinite(c) and c >= 0.0) {
+                    cost = c;
+                    has_cost = true;
+                } else {
+                    self.cost_known = false;
+                }
+            } else {
+                self.cost_known = false;
+            }
         } else if (lookupPricingForHost(api_base, model)) |p| {
-            cost = computeTieredCost(usage, p);
-            has_cost = true;
+            const c = computeTieredCost(usage, p);
+            if (std.math.isFinite(c) and c >= 0.0) {
+                cost = c;
+                has_cost = true;
+            } else {
+                self.cost_known = false;
+            }
         } else {
             self.cost_known = false;
         }
 
-        self.model_calls += 1;
-        self.input_tokens += usage.input_tokens;
-        self.cached_tokens += usage.cachedTokensOrZero();
-        self.cache_write_tokens += usage.cache_write_tokens;
-        self.output_tokens += usage.output_tokens;
-        self.reasoning_tokens += usage.reasoning_tokens;
-        self.cost_usd = round6(self.cost_usd + cost);
+        self.model_calls +|= 1;
+        self.input_tokens +|= usage.input_tokens;
+        self.cached_tokens +|= usage.cachedTokensOrZero();
+        self.cache_write_tokens +|= usage.cache_write_tokens;
+        self.output_tokens +|= usage.output_tokens;
+        self.reasoning_tokens +|= usage.reasoning_tokens;
+        if (has_cost) {
+            const next_cost = round6(self.cost_usd + cost);
+            if (std.math.isFinite(next_cost) and next_cost >= self.cost_usd) {
+                self.cost_usd = next_cost;
+            }
+        }
         self.last_context_tokens = usage.input_tokens;
         self.last_cached_tokens = usage.cached_tokens;
-        self.model_latency_s = round1(self.model_latency_s + latency_s);
+        if (std.math.isFinite(latency_s) and latency_s >= 0.0) {
+            const next_lat = round1(self.model_latency_s + latency_s);
+            if (std.math.isFinite(next_lat)) self.model_latency_s = next_lat;
+        }
         return if (has_cost) round6(cost) else null;
     }
 
     fn computeTieredCost(usage: Usage, p: ModelPricing) f64 {
         const tier = if (p.long != null and usage.input_tokens > p.long_above) p.long.? else p.standard;
         const cached = usage.cachedTokensOrZero();
-        const non_plain = cached + usage.cache_write_tokens;
+        const non_plain = cached +| usage.cache_write_tokens;
         const plain: u64 = if (usage.input_tokens > non_plain) usage.input_tokens - non_plain else 0;
         return @as(f64, @floatFromInt(plain)) * tier.input +
             @as(f64, @floatFromInt(cached)) * tier.cached_input +
@@ -810,4 +876,47 @@ test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped 
     }, "gpt-5.4", null, 0.5).?;
     // Long tier (>272k): (200k * 5.00 + 100k * 0.50 + 10k * 22.50) / 1e6 = 1.275
     try std.testing.expectApproxEqAbs(@as(f64, 1.275), c54_long, 1e-6);
+}
+
+test "meter rejects negative/NaN/Inf costs & pricing, saturates u64 tokens, and honors pricing_override cliff" {
+    // 1. Negative / NaN / Inf reported_cost_usd cannot lower cost_usd or turn it NaN
+    var m = Meta{ .turn = 1, .t0_ms = 0 };
+    _ = m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100, .reported_cost_usd = 0.50 }, "", "unknown-model", null, 0.2);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
+
+    try std.testing.expect(m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100, .reported_cost_usd = -10.0 }, "", "unknown-model", null, -1.0) == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), m.model_latency_s, 1e-9);
+
+    try std.testing.expect(m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100, .reported_cost_usd = std.math.nan(f64) }, "", "unknown-model", null, std.math.nan(f64)) == null);
+    try std.testing.expect(std.math.isFinite(m.cost_usd));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
+
+    // Invalid negative/NaN pricing_override is rejected cleanly
+    const bad_pricing = ModelPricing{
+        .standard = .{ .input = -1.0, .cached_input = 0.0, .cache_write = 0.0, .output = std.math.inf(f64) },
+    };
+    try std.testing.expect(m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100 }, "", "gpt-5", bad_pricing, 0.1) == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
+
+    // 2. Saturating u64 token addition never panics on maxInt(u64)
+    var sat = Meta{ .input_tokens = std.math.maxInt(u64) - 5, .cached_tokens = std.math.maxInt(u64) - 2 };
+    _ = sat.accountForHost(.{
+        .input_tokens = 100,
+        .cached_tokens = 50,
+        .cache_write_tokens = std.math.maxInt(u64),
+        .output_tokens = 10,
+    }, "", "gpt-5", null, 0.1);
+    try std.testing.expectEqual(std.math.maxInt(u64), sat.input_tokens);
+    try std.testing.expectEqual(std.math.maxInt(u64), sat.cached_tokens);
+
+    // 3. effectiveCompactionThresholdWithPricing honors custom tiered pricing_override.long_above
+    const custom_tiered = ModelPricing{
+        .standard = .{ .input = 1.0e-6, .cached_input = 0.1e-6, .cache_write = 1.0e-6, .output = 2.0e-6 },
+        .long = .{ .input = 2.0e-6, .cached_input = 0.2e-6, .cache_write = 2.0e-6, .output = 4.0e-6 },
+        .long_above = 100_000,
+    };
+    const thr = effectiveCompactionThresholdWithPricing("", "custom-1m-model", 1_000_000, null, 16_384, custom_tiered);
+    // ceiling = min(1_000_000, 100_000) = 100_000; headroom = max(min(16_384, 25_000), 10_000) = 16_384 -> 83_616
+    try std.testing.expectEqual(@as(u64, 83_616), thr);
 }

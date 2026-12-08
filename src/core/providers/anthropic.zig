@@ -50,10 +50,24 @@ pub fn claudeName(model: []const u8) []const u8 {
     return model;
 }
 
+fn normalizeClaudeSlug(name: []const u8, buf: *[128]u8) []const u8 {
+    if (common.startsWithIgnoreCase(name, "claude-") and
+        std.mem.indexOfScalar(u8, name, '.') != null)
+    {
+        const n = @min(name.len, buf.len);
+        for (name[0..n], 0..) |ch, i| {
+            buf[i] = if (ch == '.') '-' else ch;
+        }
+        return buf[0..n];
+    }
+    return name;
+}
+
 /// Whether the model accepts mid-conversation `system` messages.
 /// Matches `SYSTEM_MESSAGES` prefixes plus `^claude-(?:opus|sonnet|haiku|fable)-(?:[6-9]|\d{2,})`.
 pub fn takesSystem(model: []const u8) bool {
-    const name = claudeName(model);
+    var norm_buf: [128]u8 = undefined;
+    const name = normalizeClaudeSlug(claudeName(model), &norm_buf);
     for (SYSTEM_MESSAGES) |prefix| {
         if (common.startsWithIgnoreCase(name, prefix)) return true;
     }
@@ -75,7 +89,8 @@ pub fn takesSystem(model: []const u8) bool {
 
 /// Whether the model is an older Claude model that does not support adaptive thinking / `output_config`.
 pub fn isOldNoAdaptiveThinking(model: []const u8) bool {
-    const name = claudeName(model);
+    var norm_buf: [128]u8 = undefined;
+    const name = normalizeClaudeSlug(claudeName(model), &norm_buf);
     for (NO_ADAPTIVE_THINKING) |prefix| {
         if (common.startsWithIgnoreCase(name, prefix)) return true;
     }
@@ -1323,7 +1338,7 @@ fn tryScanFastContentBlockDelta(raw: []const u8, sse_event: ?[]const u8, text_bu
             ev_type = t;
         } else if (std.mem.eql(u8, key, "index")) {
             const idx = json_util.scanInt(&scanner) orelse return null;
-            if (idx < 0) return null;
+            if (idx < 0 or @as(u64, @intCast(idx)) >= MAX_CONTENT_BLOCKS) return null;
             index_opt = idx;
         } else if (std.mem.eql(u8, key, "delta")) {
             const d_open = scanner.next() catch return null;
@@ -1616,9 +1631,8 @@ pub const StreamAssembler = struct {
 
         if (std.mem.eql(u8, ev_type, "content_block_start")) {
             const idx_i = json_util.getInt(payload, "index") orelse return;
-            if (idx_i < 0) return;
+            if (idx_i < 0 or @as(u64, @intCast(idx_i)) >= MAX_CONTENT_BLOCKS) return;
             const idx: usize = @intCast(idx_i);
-            if (idx >= MAX_CONTENT_BLOCKS) return;
             const cb_val = payload.object.get("content_block") orelse return;
             if (cb_val != .object) return;
 
@@ -1653,13 +1667,13 @@ pub const StreamAssembler = struct {
         if (std.mem.eql(u8, ev_type, "content_block_delta")) {
             const idx_i = json_util.getInt(payload, "index") orelse return;
             if (idx_i < 0) return;
-            const idx: usize = @intCast(idx_i);
+            const idx_u64: u64 = @intCast(idx_i);
             const delta = payload.object.get("delta") orelse return;
             if (delta != .object) return;
             const dtype = json_util.getString(delta, "type") orelse "";
 
-            const slot: ?*BlockState = if (idx < self.blocks.items.len and self.blocks.items[idx].present)
-                &self.blocks.items[idx]
+            const slot: ?*BlockState = if (idx_u64 < self.blocks.items.len and self.blocks.items[@intCast(idx_u64)].present)
+                &self.blocks.items[@intCast(idx_u64)]
             else
                 null;
 
@@ -1691,9 +1705,9 @@ pub const StreamAssembler = struct {
         if (std.mem.eql(u8, ev_type, "content_block_stop")) {
             const idx_i = json_util.getInt(payload, "index") orelse return;
             if (idx_i < 0) return;
-            const idx: usize = @intCast(idx_i);
-            const kind: []const u8 = if (idx < self.blocks.items.len and self.blocks.items[idx].present)
-                self.blocks.items[idx].kind
+            const idx_u64: u64 = @intCast(idx_i);
+            const kind: []const u8 = if (idx_u64 < self.blocks.items.len and self.blocks.items[@intCast(idx_u64)].present)
+                self.blocks.items[@intCast(idx_u64)].kind
             else
                 "";
             if (ctx.cb) |cb| {
@@ -1935,7 +1949,7 @@ fn buildModelResponse(
         .arena = resp_arena.*,
         .output = output,
         .usage = .{
-            .input_tokens = raw_input_tokens + cache_read_val + cache_write_tokens,
+            .input_tokens = raw_input_tokens +| cache_read_val +| cache_write_tokens,
             .cached_tokens = cache_read_tokens,
             .cache_write_tokens = cache_write_tokens,
             .output_tokens = output_tokens,
@@ -3135,4 +3149,34 @@ test "anthropic request_extra, header dedup, tools_json, and MAX_CONTENT_BLOCKS 
     defer resp.deinit();
     try std.testing.expectEqual(@as(usize, 1), resp.output.array.items.len);
     try std.testing.expectEqualStrings("ok", json_util.getString(resp.output.array.items[0], "text").?);
+}
+
+test "anthropic P1 fixes: dotted Claude slug normalization, >u32 SSE index safety, and saturating usage" {
+    const gpa = std.testing.allocator;
+
+    // 1. Dotted Claude slugs normalize `.` -> `-` matching meter.zig
+    try std.testing.expect(isOldNoAdaptiveThinking("claude-haiku-4.5"));
+    try std.testing.expect(isOldNoAdaptiveThinking("claude-sonnet-4.5"));
+    try std.testing.expect(isOldNoAdaptiveThinking("my-gw-claude-opus-4.5"));
+    try std.testing.expect(!isOldNoAdaptiveThinking("claude-opus-5.5"));
+    try std.testing.expect(takesSystem("claude-sonnet-5.5"));
+    try std.testing.expect(takesSystem("claude-opus-5.5"));
+    try std.testing.expect(takesSystem("claude-haiku-5.5"));
+
+    // 2. >u32 index in SSE events does not panic on wasm32, and huge usage sums saturate cleanly
+    var sa = StreamAssembler.init(gpa);
+    defer sa.deinit();
+    const s =
+        "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5.5\",\"usage\":{\"input_tokens\":9223372036854775807,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":500}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":5000000000,\"content_block\":{\"type\":\"text\",\"text\":\"drop\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":5000000000,\"delta\":{\"type\":\"text_delta\",\"text\":\"drop\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":5000000000}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    try sa.feed(s, null);
+    var resp = try sa.finish(null);
+    defer resp.deinit();
+    try std.testing.expectEqual(@as(usize, 1), resp.output.array.items.len);
+    try std.testing.expect(resp.usage.input_tokens >= @as(u64, std.math.maxInt(i64)));
 }

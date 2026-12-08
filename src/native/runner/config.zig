@@ -50,7 +50,8 @@ pub const PersistState = struct {
 };
 
 /// O(1) stat-signature cache avoiding redundant full reads & SHA-256 hashes of `transcript.json`
-/// when unchanged since our last write or read (guarded by `ctime_ns` + 10 ms racy-clean window).
+/// when unchanged since our last write or read (guarded by `ctime_ns` + racy-clean window; uses
+/// 1 s window on coarse whole-second filesystems and 10 ms on nanosecond filesystems).
 pub const TranscriptStatCache = struct {
     last_stat: ?store.FileStatSig = null,
 
@@ -58,12 +59,19 @@ pub const TranscriptStatCache = struct {
         self.last_stat = store.statFileSig(io, tr_path);
     }
 
+    pub fn updateSig(self: *TranscriptStatCache, sig: ?store.FileStatSig) void {
+        self.last_stat = sig;
+    }
+
     pub fn sigIsUnchanged(self: *const TranscriptStatCache, io: Io, cur: store.FileStatSig) bool {
         const prev = self.last_stat orelse return false;
         if (!prev.eql(cur)) return false;
+        const coarse_ts = (@rem(cur.mtime_ns, std.time.ns_per_s) == 0) or
+            (@rem(cur.ctime_ns, std.time.ns_per_s) == 0);
+        const window_ns: u96 = if (coarse_ts) std.time.ns_per_s else RACY_CLEAN_WINDOW_NS;
         const now_ns: i96 = Io.Clock.real.now(io).nanoseconds;
-        if (@abs(now_ns - cur.mtime_ns) < RACY_CLEAN_WINDOW_NS) return false;
-        if (@abs(now_ns - cur.ctime_ns) < RACY_CLEAN_WINDOW_NS) return false;
+        if (@abs(now_ns - cur.mtime_ns) < window_ns) return false;
+        if (@abs(now_ns - cur.ctime_ns) < window_ns) return false;
         return true;
     }
 
@@ -458,7 +466,7 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
     if (!provider_switching) {
         if (opts.provider_override != null) {
             if (opts.api_base_override) |ab| {
-                const old_clean = std.mem.trimEnd(u8, scfg.api_base, "/");
+                const old_clean = std.mem.trimEnd(u8, scfg.effectiveApiBase(), "/");
                 const new_clean = std.mem.trimEnd(u8, ab, "/");
                 if (!std.ascii.eqlIgnoreCase(old_clean, new_clean)) {
                     extra.endpoint_switched = true;
@@ -489,7 +497,7 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
         scfg.log_dir = try std.fmt.allocPrint(ca, "{s}/log", .{opts.session_dir});
     }
     if (scfg.context_window == null) {
-        scfg.context_window = core.meter.lookupContextWindowForHost(scfg.api_base, scfg.model);
+        scfg.context_window = core.meter.lookupContextWindowForHost(scfg.effectiveApiBase(), scfg.model);
     }
 
     const prompt_path = try std.fmt.allocPrint(ca, "{s}/prompt.md", .{opts.session_dir});
@@ -534,7 +542,7 @@ pub fn persistSwitchedSessionConfig(
 
     try json_util.putString(aa, &obj, "provider", scfg.provider.toString());
     try json_util.putString(aa, &obj, "model", scfg.model);
-    try json_util.putString(aa, &obj, "api_base", scfg.api_base);
+    try json_util.putString(aa, &obj, "api_base", scfg.effectiveApiBase());
     if (scfg.api_key_env) |ake| {
         try json_util.putString(aa, &obj, "api_key_env", ake);
     } else {
@@ -750,21 +758,22 @@ pub fn checkTranscriptEdit(
         try sess.feedTranscriptUnchanged(now);
         return true;
     }
-    const cur = store.statFileSig(io, tr_path);
-    if (cur) |c| {
-        if (stat_cache.sigIsUnchanged(io, c)) {
-            try sess.feedTranscriptUnchanged(now);
-            return true;
+    if (stat_cache.last_stat != null) {
+        if (store.statFileSig(io, tr_path)) |c| {
+            if (stat_cache.sigIsUnchanged(io, c)) {
+                try sess.feedTranscriptUnchanged(now);
+                return true;
+            }
         }
-    } else {
-        stat_cache.last_stat = null;
-        try sess.feedTranscriptUnchanged(now);
-        return false;
     }
-    const disk = store.readFileAllocAuto(allocator, io, tr_path, 64 * 1024 * 1024) catch null;
-    defer if (disk) |d| allocator.free(d);
-    try sess.feedTranscriptDisk(disk, now);
-    stat_cache.last_stat = if (disk != null) cur else null;
+    const disk_res: ?store.FileBytesWithStat = store.readFileWithStatSig(allocator, io, tr_path, 64 * 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (disk_res) |r| allocator.free(r.bytes);
+    const disk_bytes: ?[]const u8 = if (disk_res) |r| r.bytes else null;
+    try sess.feedTranscriptDisk(disk_bytes, now);
+    stat_cache.updateSig(if (disk_res) |r| r.stat else null);
     return false;
 }
 
@@ -789,8 +798,8 @@ pub fn persistSessionFiles(
         defer allocator.free(raw);
         const tr_path = try std.fmt.allocPrint(allocator, "{s}/transcript.json", .{session_dir});
         defer allocator.free(tr_path);
-        try store.writeFileAtomicOpts(allocator, io, tr_path, raw, false, do_fsync);
-        if (stat_cache) |sc| sc.update(io, tr_path);
+        const written_sig = try store.writeFileAtomicWithStat(allocator, io, tr_path, raw, false, do_fsync);
+        if (stat_cache) |sc| sc.updateSig(written_sig);
         try sess.transcript.markSaved(raw, save_last_good);
         if (save_last_good and !sess.transcript.edited_pending) {
             var sha: [32]u8 = undefined;
@@ -932,16 +941,16 @@ pub fn loadPriorState(
         }
     } else |_| {}
 
-    if (store.readFileAllocAuto(allocator, io, tr_path, 64 * 1024 * 1024)) |raw| {
-        defer allocator.free(raw);
-        if (json_util.parse(allocator, raw)) |p_val| {
+    if (store.readFileWithStatSig(allocator, io, tr_path, 64 * 1024 * 1024)) |read_res| {
+        defer allocator.free(read_res.bytes);
+        if (json_util.parse(allocator, read_res.bytes)) |p_val| {
             var p = p_val;
             defer p.deinit();
             if (p.value == .object) {
                 if (json_util.getArray(p.value, "items")) |arr| {
                     try sess.transcript.replaceItemsClone(arr);
-                    try sess.transcript.markSaved(raw, false);
-                    if (stat_cache) |sc| sc.update(io, tr_path);
+                    try sess.transcript.markSaved(read_res.bytes, false);
+                    if (stat_cache) |sc| sc.updateSig(read_res.stat);
                     return true;
                 }
             }

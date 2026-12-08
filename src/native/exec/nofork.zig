@@ -409,16 +409,25 @@ pub fn tryRunNoFork(allocator: Allocator, io: Io, opts: NoForkOptions) !?NoForkR
     defer allocator.free(raw);
 
     // If caller requested persistent output file logging, write "$ <cmd>\n" + full raw output.
-    if (opts.output_file_path) |out_path| {
-        if (out_path.len > 0) {
-            try writeOutputLogFile(allocator, io, out_path, opts.command, raw);
-        }
+    // Skip creating ephemeral `/tmp/hz-ephem-*` files and display "(ephemeral)" in any omission marker.
+    const is_ephemeral = if (opts.output_file_path) |p|
+        (p.len > 0 and process.isEphemeralOutputPath(p))
+    else
+        false;
+    const persist_out: ?[]const u8 = if (opts.output_file_path) |p|
+        (if (p.len > 0 and !is_ephemeral) p else null)
+    else
+        null;
+
+    if (persist_out) |out_path| {
+        try writeOutputLogFile(allocator, io, out_path, opts.command, raw);
     }
 
+    const label_path: ?[]const u8 = persist_out orelse (if (is_ephemeral) "(ephemeral)" else null);
     const capped = try process.capAndSanitize(
         allocator,
         raw,
-        opts.output_file_path,
+        label_path,
         opts.max_output_bytes,
         opts.half_output_bytes,
     );
@@ -584,7 +593,8 @@ fn execCat(
 
     if (!number_lines) {
         const out = try allocator.alloc(u8, @intCast(total_size));
-        errdefer allocator.free(out);
+        var keep_out = false;
+        defer if (!keep_out) allocator.free(out);
         var pos: usize = 0;
         for (opened[0..opened_count]) |of| {
             const want: usize = @intCast(of.size);
@@ -592,13 +602,18 @@ fn execCat(
             const n = of.file.readPositionalAll(io, out[pos .. pos + want], 0) catch return null;
             pos += n;
         }
-        if (pos == out.len) return out;
-        return try allocator.realloc(out, pos);
+        if (pos == out.len) {
+            keep_out = true;
+            return out;
+        }
+        const shrunk = try allocator.realloc(out, pos);
+        keep_out = true;
+        return shrunk;
     }
 
     // `cat -n`: 6-char right-aligned 1-based line numbers + '\t' + line.
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
+    defer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, @intCast(@min(total_size + total_size / 8 + 64, MAX_NOFORK_RAW_BYTES)));
 
     var chunk: [STREAM_CHUNK_BYTES]u8 = undefined;
@@ -655,7 +670,7 @@ fn execHead(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
     defer of.file.close(io);
 
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
+    defer out.deinit(allocator);
 
     var chunk: [STREAM_CHUNK_BYTES]u8 = undefined;
     var offset: u64 = 0;
@@ -697,9 +712,11 @@ fn execTail(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
     var scan_end: u64 = of.size;
 
     // Check if the last byte is '\n'; if so, start counting backwards strictly before it.
+    // If the file shrank or reported a bogus virtual size (`ln != 1`), fail open to Bash.
     var last_byte: [1]u8 = undefined;
     const ln = of.file.readPositionalAll(io, &last_byte, of.size - 1) catch return null;
-    if (ln == 1 and last_byte[0] == '\n') {
+    if (ln != 1) return null;
+    if (last_byte[0] == '\n') {
         scan_end = of.size - 1;
     }
 
@@ -711,7 +728,7 @@ fn execTail(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
         const step: usize = @intCast(@min(cursor, @as(u64, chunk.len)));
         const read_off = cursor - step;
         const n = of.file.readPositionalAll(io, chunk[0..step], read_off) catch return null;
-        if (n == 0) break;
+        if (n != step) return null;
 
         var idx: usize = n;
         while (idx > 0) {
@@ -732,11 +749,16 @@ fn execTail(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
     const out_len: usize = @intCast(out_len_u64);
 
     const out = try allocator.alloc(u8, out_len);
-    errdefer allocator.free(out);
-    if (out_len == 0) return out;
+    var keep_out = false;
+    defer if (!keep_out) allocator.free(out);
+    if (out_len == 0) {
+        keep_out = true;
+        return out;
+    }
     const got = of.file.readPositionalAll(io, out, start_offset) catch return null;
-    if (got == out.len) return out;
-    return try allocator.realloc(out, got);
+    if (got != out.len) return null;
+    keep_out = true;
+    return out;
 }
 
 fn execWcLines(
@@ -768,7 +790,7 @@ fn execWcLines(
     }
 
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
+    defer out.deinit(allocator);
     var line_buf: [64]u8 = undefined;
 
     if (!show_filename) {
@@ -828,7 +850,7 @@ fn execSedRange(
     defer of.file.close(io);
 
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
+    defer out.deinit(allocator);
 
     var chunk: [STREAM_CHUNK_BYTES]u8 = undefined;
     var num_buf: [32]u8 = undefined;
@@ -872,6 +894,13 @@ fn execSedRange(
                 i = n;
             }
         }
+    }
+
+    // GNU `nl -ba`, macOS `nl -ba`, GNU `sed`, and BSD `sed` diverge on EOF lines lacking a
+    // trailing '\n'. Fail open to real Bash/system `nl`/`sed` in that edge case so output always
+    // matches the host tools byte-for-byte.
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') {
+        return null;
     }
 
     return try out.toOwnedSlice(allocator);
@@ -1261,6 +1290,33 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         defer r.deinit(gpa);
         try std.testing.expect(std.mem.endsWith(u8, r.output, "\n"));
         try std.testing.expect(std.mem.indexOf(u8, r.output, "hz-nofork-") != null);
+    }
+
+    // 11. Ephemeral output_file_path skips disk write and prints "(ephemeral)" in omission marker;
+    //     sed/nl range touching an EOF line without trailing '\n' fails open cleanly for OS parity.
+    const ephem_out = try std.fmt.allocPrint(gpa, "/tmp/hz-ephem-nofork-{s}/out.txt", .{&hex});
+    defer gpa.free(ephem_out);
+    {
+        var r = (try tryRunNoFork(gpa, io, .{
+            .command = "cat cap_in.txt",
+            .cwd = tmp,
+            .output_file_path = ephem_out,
+            .max_output_bytes = 200,
+            .half_output_bytes = 100,
+        })) orelse return error.TestExpectedEqual;
+        defer r.deinit(gpa);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "full output: (ephemeral)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "/tmp/hz-ephem-") == null);
+        try std.testing.expectError(error.FileNotFound, process.openFileAuto(io, ephem_out, .{ .mode = .read_only }));
+    }
+    {
+        // Line 1 of beta.txt ("one\ntwo") has '\n' -> handled in-process.
+        var r1 = (try tryRunNoFork(gpa, io, .{ .command = "sed -n '1p' beta.txt", .cwd = tmp })) orelse return error.TestExpectedEqual;
+        defer r1.deinit(gpa);
+        try std.testing.expectEqualStrings("one\n", r1.output);
+        // Line 2 of beta.txt lacks '\n' -> fails open cleanly to host sed/nl.
+        try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "sed -n '2p' beta.txt", .cwd = tmp })) == null);
+        try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "nl -ba beta.txt | sed -n '1,2p'", .cwd = tmp })) == null);
     }
 }
 

@@ -17,6 +17,9 @@ const max_handshake_header_bytes: usize = 64 * 1024;
 const max_handshake_err_body_bytes: usize = 1024 * 1024;
 const max_frame_payload_bytes: usize = 128 * 1024 * 1024;
 const max_message_bytes: usize = 128 * 1024 * 1024;
+const max_frames_per_message: u32 = 4096;
+
+const is_posix_sockets = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
 
 const tls_min_buf_len: usize = if (build_options.enable_tls) std.crypto.tls.Client.min_buffer_len else 0;
 const plain_read_buf_len: usize = 8192;
@@ -51,6 +54,13 @@ pub const ConnectOptions = struct {
     /// Optional cleanup callback invoked BEFORE the socket fd is closed on any connect error,
     /// ensuring an external `SocketGuard` never retains a closed/recycled fd.
     on_socket_clear_fn: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// Optional connect/handshake timeout in milliseconds (0 = none).
+    connect_timeout_ms: u32 = 0,
+};
+
+pub const WakeupCallback = struct {
+    ctx: ?*anyopaque,
+    func: *const fn (ctx: ?*anyopaque, client: *WsClient) anyerror!void,
 };
 
 pub const WsError = error{
@@ -78,6 +88,7 @@ pub const WsClient = struct {
     const State = struct {
         allocator: Allocator,
         io: Io,
+        deadline_io: net_util.DeadlineIo,
         stream: Io.net.Stream,
         stream_reader: Io.net.Stream.Reader,
         stream_writer: Io.net.Stream.Writer,
@@ -217,9 +228,9 @@ pub const WsClient = struct {
 
         const state = state_blk: {
             const stream = if (parsed_proxy) |*p|
-                try connectTcp(io, p.host(), p.port)
+                try connectTcp(io, p.host(), p.port, options.connect_timeout_ms)
             else
-                try connectTcp(io, target_host, target_port);
+                try connectTcp(io, target_host, target_port, options.connect_timeout_ms);
             errdefer stream.close(io);
 
             if (options.on_socket_fn) |cb| {
@@ -229,7 +240,7 @@ pub const WsClient = struct {
                 clear_cb(options.on_socket_ctx);
             };
 
-            // Allocate heap state with stable addresses for Io.net.Stream.Reader/Writer and tls.Client(s).
+            // Allocate heap state with stable addresses for Io.net.Stream.Reader/Writer, DeadlineIo, and tls.Client(s).
             const s_read_len: usize = if (proxy_secure or target_secure) tls_min_buf_len else plain_read_buf_len;
             const s_write_len: usize = if (proxy_secure and target_secure)
                 tls_min_buf_len * 2
@@ -247,12 +258,16 @@ pub const WsClient = struct {
             st.* = .{
                 .allocator = allocator,
                 .io = io,
+                .deadline_io = net_util.DeadlineIo.init(io, options.connect_timeout_ms),
                 .stream = stream,
-                .stream_reader = stream.reader(io, s_read_buf),
-                .stream_writer = stream.writer(io, s_write_buf),
+                .stream_reader = undefined,
+                .stream_writer = undefined,
                 .stream_read_buf = s_read_buf,
                 .stream_write_buf = s_write_buf,
             };
+            const stream_io = st.deadline_io.io();
+            st.stream_reader = stream.reader(stream_io, s_read_buf);
+            st.stream_writer = stream.writer(stream_io, s_write_buf);
             break :state_blk st;
         };
         errdefer state.destroy();
@@ -369,12 +384,39 @@ pub const WsClient = struct {
         // 3. RFC 6455 HTTP/1.1 WebSocket Upgrade handshake.
         try performWebSocketHandshake(state, target, options.headers, options.handshake_err_out);
 
+        // Clear any connect/handshake deadline before returning the live socket.
+        state.deadline_io.reset(0);
+
         return .{ .state = state };
     }
 
     /// Underlying socket handle (`std.posix.fd_t`) so a caller / `SocketGuard` can track or abort it.
     pub fn socketHandle(self: *const WsClient) std.posix.fd_t {
         return self.state.stream.socket.handle;
+    }
+
+    /// Returns true if decrypted plaintext, a complete buffered TLS record, or a pending
+    /// `close_notify` is already resident in user-space buffers (so `poll()` on the socket fd
+    /// must be skipped to avoid stalling on an empty kernel recv buffer).
+    pub fn hasBufferedReadData(self: *const WsClient) bool {
+        const state = self.state;
+        if (state.activeReader().buffered().len > 0) return true;
+        if (comptime build_options.enable_tls) {
+            if (state.target_tls) |*t| {
+                if (t.received_close_notify) return true;
+                if (state.proxy_tls) |*pt| {
+                    if (pt.received_close_notify) return true;
+                    if (hasCompleteTlsRecord(pt.reader.buffered())) return true;
+                    return hasCompleteTlsRecord(state.stream_reader.interface.buffered());
+                }
+                return hasCompleteTlsRecord(state.stream_reader.interface.buffered());
+            }
+            if (state.proxy_tls) |*pt| {
+                if (pt.received_close_notify) return true;
+                return hasCompleteTlsRecord(state.stream_reader.interface.buffered());
+            }
+        }
+        return false;
     }
 
     /// Idempotent, thread-safe shutdown + close of the underlying socket.
@@ -391,14 +433,27 @@ pub const WsClient = struct {
         self.* = undefined;
     }
 
-    /// Thread-safe masked RFC 6455 text frame send (`opcode = 0x1`, `FIN = 1`).
-    /// Guarded by `std.Io.Mutex` so live `response.steer` frames can be sent safely from another
-    /// thread while `recvText` blocks reading.
+    /// Masked RFC 6455 text frame send (`opcode = 0x1`, `FIN = 1`).
+    /// For `wss://`, callers MUST serialize `sendText` and `recvText*` onto one I/O owner thread
+    /// (e.g. via `recvTextWakeable` + wakeup pipe) to prevent concurrent TLS 1.3 `KeyUpdate` races.
     pub fn sendText(self: *WsClient, payload: []const u8) !void {
         try self.sendFrame(0x1, payload);
     }
 
-    /// Send a masked RFC 6455 frame with `FIN = 1` and the given `opcode` (thread-safe).
+    /// Send a masked RFC 6455 text frame bounded by `timeout_ms` (0 = no write timeout).
+    pub fn sendTextWithTimeout(self: *WsClient, payload: []const u8, timeout_ms: u32) !void {
+        if (timeout_ms > 0) {
+            self.state.deadline_io.reset(timeout_ms);
+            defer self.state.deadline_io.reset(0);
+            try self.sendFrame(0x1, payload);
+            return;
+        }
+        try self.sendFrame(0x1, payload);
+    }
+
+    /// Send a masked RFC 6455 frame with `FIN = 1` and the given `opcode`.
+    /// On any partial write/flush failure, closes the socket immediately so mid-frame state
+    /// cannot corrupt subsequent writes or pongs.
     fn sendFrame(self: *WsClient, opcode: u4, payload: []const u8) !void {
         const state = self.state;
         const io = state.io;
@@ -432,7 +487,10 @@ pub const WsClient = struct {
         if (state.isClosed()) return error.Closed;
 
         const w = state.activeWriter();
-        w.writeAll(hdr[0..hdr_len]) catch return error.Closed;
+        w.writeAll(hdr[0..hdr_len]) catch {
+            state.close();
+            return error.Closed;
+        };
 
         // Stream masked payload in stack chunks (8192 is a multiple of 4 so mask alignment resets cleanly).
         var chunk_buf: [8192]u8 = undefined;
@@ -440,30 +498,62 @@ pub const WsClient = struct {
         while (off < payload.len) {
             const n = @min(chunk_buf.len, payload.len - off);
             maskBytes(chunk_buf[0..n], payload[off .. off + n], mask);
-            w.writeAll(chunk_buf[0..n]) catch return error.Closed;
+            w.writeAll(chunk_buf[0..n]) catch {
+                state.close();
+                return error.Closed;
+            };
             off += n;
         }
 
-        state.flushWriter() catch return error.Closed;
+        state.flushWriter() catch {
+            state.close();
+            return error.Closed;
+        };
     }
 
     /// Receive the next complete RFC 6455 text message, reassembling fragmented continuation frames.
     /// Automatically replies with `pong` (`0xA`) to incoming `ping` (`0x9`) frames, ignores `pong` (`0xA`)
     /// frames, skips binary messages, and returns `error.Closed` on `close` (`0x8`), EOF, or `close()`.
     pub fn recvText(self: *WsClient, allocator: Allocator) ![]u8 {
+        return self.recvTextWakeable(allocator, null, 0, null);
+    }
+
+    /// Single-threaded wakeable receive with optional `wakeup_fd` (for live steering / cancellation
+    /// without cross-thread TLS writes) and per-frame `idle_timeout_ms` (0 = none).
+    /// Always drains already-buffered TLS/stream bytes before calling `poll()`.
+    pub fn recvTextWakeable(
+        self: *WsClient,
+        allocator: Allocator,
+        wakeup_fd: ?std.posix.fd_t,
+        idle_timeout_ms: u32,
+        on_wakeup: ?WakeupCallback,
+    ) ![]u8 {
         const state = self.state;
         if (!state.acquireFd()) return error.Closed;
         defer state.releaseFd();
+
+        var deadline_ns: ?i96 = if (idle_timeout_ms > 0)
+            Io.Clock.awake.now(state.io).nanoseconds + @as(i96, idle_timeout_ms) * std.time.ns_per_ms
+        else
+            null;
+        if (idle_timeout_ms > 0) {
+            state.deadline_io.reset(idle_timeout_ms);
+        }
+        defer if (idle_timeout_ms > 0) state.deadline_io.reset(0);
 
         var message: std.ArrayList(u8) = .empty;
         errdefer message.deinit(allocator);
 
         var in_fragment = false;
         var msg_opcode: u4 = 0;
+        var frame_count: u32 = 0;
 
         while (true) {
             var head2: [2]u8 = undefined;
-            self.readExact(&head2) catch |err| return mapReadError(state, err);
+            try self.readExactWakeable(&head2, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
+
+            // RFC 6455 Section 5.2: RSV1-3 MUST be 0 when no extensions are negotiated.
+            if ((head2[0] & 0x70) != 0) return error.ProtocolError;
 
             const fin = (head2[0] & 0x80) != 0;
             const op: u4 = @truncate(head2[0] & 0x0F);
@@ -472,18 +562,18 @@ pub const WsClient = struct {
 
             if (payload_len == 126) {
                 var ext2: [2]u8 = undefined;
-                self.readExact(&ext2) catch |err| return mapReadError(state, err);
+                try self.readExactWakeable(&ext2, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
                 payload_len = std.mem.readInt(u16, &ext2, .big);
             } else if (payload_len == 127) {
                 var ext8: [8]u8 = undefined;
-                self.readExact(&ext8) catch |err| return mapReadError(state, err);
+                try self.readExactWakeable(&ext8, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
                 payload_len = std.mem.readInt(u64, &ext8, .big);
                 if ((payload_len & (@as(u64, 1) << 63)) != 0) return error.ProtocolError;
             }
 
             var mask_key: [4]u8 = undefined;
             if (masked) {
-                self.readExact(&mask_key) catch |err| return mapReadError(state, err);
+                try self.readExactWakeable(&mask_key, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
             }
 
             // Control frames (0x8..0xF) may be interleaved between fragments and MUST NOT be fragmented.
@@ -493,9 +583,13 @@ pub const WsClient = struct {
                 var ctrl_buf: [125]u8 = undefined;
                 const ctrl = ctrl_buf[0..ctrl_len];
                 if (ctrl_len > 0) {
-                    self.readExact(ctrl) catch |err| return mapReadError(state, err);
+                    try self.readExactWakeable(ctrl, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
                     if (masked) unmaskInPlace(ctrl, mask_key);
                 }
+
+                frame_count += 1;
+                if (frame_count > max_frames_per_message) return error.ProtocolError;
+                refreshDeadline(state, idle_timeout_ms, &deadline_ns);
 
                 switch (op) {
                     0x9 => {
@@ -532,15 +626,19 @@ pub const WsClient = struct {
                 else => return error.ProtocolError,
             }
 
+            frame_count += 1;
+            if (frame_count > max_frames_per_message) return error.ProtocolError;
+
             if (msg_opcode == 0x1) {
                 if (frame_len > max_message_bytes -| message.items.len) return error.FrameTooLarge;
                 const start = message.items.len;
                 try message.resize(allocator, start + frame_len);
                 const dest = message.items[start..];
                 if (frame_len > 0) {
-                    self.readExact(dest) catch |err| return mapReadError(state, err);
+                    try self.readExactWakeable(dest, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
                     if (masked) unmaskInPlace(dest, mask_key);
                 }
+                refreshDeadline(state, idle_timeout_ms, &deadline_ns);
                 if (fin) {
                     return message.toOwnedSlice(allocator);
                 }
@@ -550,21 +648,138 @@ pub const WsClient = struct {
                 var rem = frame_len;
                 while (rem > 0) {
                     const n = @min(discard_buf.len, rem);
-                    self.readExact(discard_buf[0..n]) catch |err| return mapReadError(state, err);
+                    try self.readExactWakeable(discard_buf[0..n], wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
                     rem -= n;
                 }
+                refreshDeadline(state, idle_timeout_ms, &deadline_ns);
             }
         }
     }
 
-    fn readExact(self: *WsClient, buf: []u8) Io.Reader.Error!void {
+    fn refreshDeadline(state: *State, idle_timeout_ms: u32, deadline_ns: *?i96) void {
+        if (idle_timeout_ms == 0) return;
+        const now_ns = Io.Clock.awake.now(state.io).nanoseconds;
+        deadline_ns.* = now_ns + @as(i96, idle_timeout_ms) * std.time.ns_per_ms;
+        state.deadline_io.reset(idle_timeout_ms);
+    }
+
+    const PollWakeResult = enum { socket_ready, wakeup_ready, timed_out };
+
+    fn pollForReadOrWakeup(
+        self: *WsClient,
+        wakeup_fd: ?std.posix.fd_t,
+        deadline_ns_opt: ?i96,
+    ) PollWakeResult {
+        if (comptime !is_posix_sockets) return .socket_ready;
+        if (wakeup_fd == null and deadline_ns_opt == null) return .socket_ready;
+
+        const state = self.state;
+        const sock_fd = state.stream.socket.handle;
+
+        while (true) {
+            if (state.isClosed()) return .socket_ready;
+            var poll_ms: i32 = -1;
+            if (deadline_ns_opt) |deadline_ns| {
+                const now_ns = Io.Clock.awake.now(state.io).nanoseconds;
+                if (now_ns >= deadline_ns) return .timed_out;
+                const rem_ns = deadline_ns - now_ns;
+                const rem_ms = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                poll_ms = @intCast(@min(rem_ms, @as(i96, std.math.maxInt(i32))));
+            }
+
+            if (wakeup_fd) |wfd| {
+                var pfds = [_]std.posix.pollfd{
+                    .{ .fd = sock_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                    .{ .fd = wfd, .events = std.posix.POLL.IN, .revents = 0 },
+                };
+                const rc = std.posix.poll(&pfds, poll_ms) catch return .socket_ready;
+                if (rc == 0) {
+                    if (deadline_ns_opt) |deadline_ns| {
+                        if (Io.Clock.awake.now(state.io).nanoseconds >= deadline_ns) return .timed_out;
+                    }
+                    continue;
+                }
+                if ((pfds[1].revents & std.posix.POLL.IN) != 0) return .wakeup_ready;
+                if ((pfds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                    return .socket_ready;
+                }
+                if ((pfds[1].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                    return .wakeup_ready;
+                }
+            } else {
+                var pfds = [_]std.posix.pollfd{
+                    .{ .fd = sock_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                };
+                const rc = std.posix.poll(&pfds, poll_ms) catch return .socket_ready;
+                if (rc == 0) {
+                    if (deadline_ns_opt) |deadline_ns| {
+                        if (Io.Clock.awake.now(state.io).nanoseconds >= deadline_ns) return .timed_out;
+                    }
+                    continue;
+                }
+                return .socket_ready;
+            }
+        }
+    }
+
+    fn readExactWakeable(
+        self: *WsClient,
+        buf: []u8,
+        wakeup_fd: ?std.posix.fd_t,
+        idle_timeout_ms: u32,
+        deadline_ns: *?i96,
+        on_wakeup: ?WakeupCallback,
+    ) anyerror!void {
         if (buf.len == 0) return;
-        const r = self.state.activeReader();
-        try r.readSliceAll(buf);
+        const state = self.state;
+        const r = state.activeReader();
+        var off: usize = 0;
+
+        while (off < buf.len) {
+            const avail = r.buffered();
+            if (avail.len > 0) {
+                const n = @min(avail.len, buf.len - off);
+                @memcpy(buf[off .. off + n], avail[0..n]);
+                r.toss(n);
+                off += n;
+                if (idle_timeout_ms > 0) refreshDeadline(state, idle_timeout_ms, deadline_ns);
+                continue;
+            }
+
+            // CRITICAL: Only poll the kernel socket when NO plaintext or complete TLS record
+            // is already resident in user-space buffers.
+            if (!self.hasBufferedReadData()) {
+                switch (self.pollForReadOrWakeup(wakeup_fd, deadline_ns.*)) {
+                    .wakeup_ready => {
+                        if (on_wakeup) |cb| {
+                            try cb.func(cb.ctx, self);
+                        }
+                        if (state.isClosed()) return error.Closed;
+                        continue;
+                    },
+                    .timed_out => return error.ConnectionTimedOut,
+                    .socket_ready => {},
+                }
+            }
+
+            if (state.isClosed()) return error.Closed;
+
+            // Perform a single underlying read / TLS record decrypt so post-handshake TLS
+            // records (e.g. NewSessionTicket / KeyUpdate) return control cleanly to the poll loop.
+            r.fillMore() catch |err| return mapReadError(state, err);
+        }
     }
 };
 
-fn mapReadError(state: *const WsClient.State, err: Io.Reader.Error) WsError {
+fn hasCompleteTlsRecord(buf: []const u8) bool {
+    if (comptime !build_options.enable_tls) return false;
+    if (buf.len < 5) return false;
+    const record_len = std.mem.readInt(u16, buf[3..5], .big);
+    if (record_len > std.crypto.tls.max_ciphertext_len) return true;
+    return buf.len >= 5 + @as(usize, record_len);
+}
+
+fn mapReadError(state: *const WsClient.State, err: Io.Reader.Error) anyerror {
     return switch (err) {
         error.EndOfStream => error.Closed,
         error.ReadFailed => {
@@ -572,21 +787,21 @@ fn mapReadError(state: *const WsClient.State, err: Io.Reader.Error) WsError {
             if (comptime build_options.enable_tls) {
                 if (state.target_tls) |*t| {
                     if (t.read_err) |te| {
-                        if (te == error.TlsConnectionTruncated) return error.Closed;
+                        return if (te == error.TlsConnectionTruncated) error.Closed else te;
                     }
                 }
                 if (state.proxy_tls) |*p| {
                     if (p.read_err) |pe| {
-                        if (pe == error.TlsConnectionTruncated) return error.Closed;
+                        return if (pe == error.TlsConnectionTruncated) error.Closed else pe;
                     }
                 }
             }
             if (state.stream_reader.err) |se| switch (se) {
+                error.ConnectionTimedOut => return error.ConnectionTimedOut,
                 error.ConnectionResetByPeer,
                 error.SocketUnconnected,
-                error.ConnectionTimedOut,
                 => return error.Closed,
-                else => {},
+                else => return se,
             };
             return error.Closed;
         },
@@ -763,12 +978,21 @@ fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
     return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
 }
 
-fn connectTcp(io: Io, host: []const u8, port: u16) !Io.net.Stream {
-    const stream = if (Io.net.IpAddress.resolve(io, host, port)) |ip_addr|
-        try ip_addr.connect(io, .{ .mode = .stream, .protocol = .tcp, .timeout = .none })
+fn connectTcp(io: Io, host: []const u8, port: u16, timeout_ms: u32) !Io.net.Stream {
+    const use_dl = (comptime is_posix_sockets) and timeout_ms > 0;
+    var dl: net_util.DeadlineIo = if (use_dl) net_util.DeadlineIo.init(io, timeout_ms) else undefined;
+    const dial_io: Io = if (use_dl) dl.io() else io;
+    const stream = if (Io.net.IpAddress.resolve(dial_io, host, port)) |ip_addr|
+        ip_addr.connect(dial_io, .{ .mode = .stream, .protocol = .tcp, .timeout = .none }) catch |err| {
+            if (use_dl and dl.timed_out) return error.ConnectionTimedOut;
+            return err;
+        }
     else |_| blk: {
         const host_name = Io.net.HostName.init(host) catch return error.InvalidUrl;
-        break :blk try host_name.connect(io, port, .{ .mode = .stream, .protocol = .tcp, .timeout = .none });
+        break :blk host_name.connect(dial_io, port, .{ .mode = .stream, .protocol = .tcp, .timeout = .none }) catch |err| {
+            if (use_dl and dl.timed_out) return error.ConnectionTimedOut;
+            return err;
+        };
     };
     setTcpNoDelay(stream.socket.handle);
     return stream;
@@ -787,7 +1011,6 @@ fn sendConnectTunnel(
     handshake_err_out: ?*?HandshakeFailure,
 ) !void {
     const allocator = state.allocator;
-    const io = state.io;
 
     var auth_buf: [Io.net.HostName.max_len + 16]u8 = undefined;
     const authority = if (target_is_ipv6)
@@ -825,20 +1048,27 @@ fn sendConnectTunnel(
     var resp_head: std.ArrayList(u8) = .empty;
     defer resp_head.deinit(allocator);
 
+    const stream_io = state.deadline_io.io();
     while (!std.mem.endsWith(u8, resp_head.items, "\r\n\r\n")) {
         const byte: u8 = if (comptime build_options.enable_tls) blk: {
             if (state.proxy_tls) |*pt| {
-                break :blk pt.reader.takeByte() catch return error.Closed;
+                break :blk pt.reader.takeByte() catch |err| return mapReadError(state, err);
             }
             var one: [1]u8 = undefined;
             var vecs = [_][]u8{&one};
-            const n = state.stream.read(io, &vecs) catch return error.Closed;
+            const n = state.stream.read(stream_io, &vecs) catch |err| {
+                if (err == error.ConnectionTimedOut) return error.ConnectionTimedOut;
+                return error.Closed;
+            };
             if (n == 0) return error.Closed;
             break :blk one[0];
         } else blk: {
             var one: [1]u8 = undefined;
             var vecs = [_][]u8{&one};
-            const n = state.stream.read(io, &vecs) catch return error.Closed;
+            const n = state.stream.read(stream_io, &vecs) catch |err| {
+                if (err == error.ConnectionTimedOut) return error.ConnectionTimedOut;
+                return error.Closed;
+            };
             if (n == 0) return error.Closed;
             break :blk one[0];
         };
@@ -881,6 +1111,21 @@ fn sendConnectTunnel(
     }
 }
 
+fn isValidWsHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (c == ':' or c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
+fn isValidWsHeaderValue(value: []const u8) bool {
+    for (value) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
 fn performWebSocketHandshake(
     state: *WsClient.State,
     target: *const ParsedUrl,
@@ -889,6 +1134,12 @@ fn performWebSocketHandshake(
 ) !void {
     const allocator = state.allocator;
     const io = state.io;
+
+    for (headers) |h| {
+        if (!isValidWsHeaderName(h.name) or !isValidWsHeaderValue(h.value)) {
+            return error.InvalidHandshake;
+        }
+    }
 
     var raw_key: [16]u8 = undefined;
     io.random(&raw_key);
@@ -939,7 +1190,7 @@ fn performWebSocketHandshake(
     defer resp_head.deinit(allocator);
 
     while (!std.mem.endsWith(u8, resp_head.items, "\r\n\r\n")) {
-        const b = r.takeByte() catch return error.Closed;
+        const b = r.takeByte() catch |err| return mapReadError(state, err);
         try resp_head.append(allocator, b);
         if (resp_head.items.len > max_handshake_header_bytes) {
             return error.InvalidHandshake;
@@ -953,6 +1204,8 @@ fn performWebSocketHandshake(
 
     var sec_accept: ?[]const u8 = null;
     var content_length: ?usize = null;
+    var is_chunked = false;
+    var connection_close = false;
     var retry_after_hdr: ?[]const u8 = null;
 
     if (first_line_end + 2 <= head_bytes.len) {
@@ -967,6 +1220,14 @@ fn performWebSocketHandshake(
                 if (std.fmt.parseInt(u64, val, 10)) |cl| {
                     content_length = @intCast(@min(cl, max_handshake_err_body_bytes));
                 } else |_| {}
+            } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                if (core.errors.containsIgnoreCase(val, "chunked")) {
+                    is_chunked = true;
+                }
+            } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+                if (core.errors.containsIgnoreCase(val, "close")) {
+                    connection_close = true;
+                }
             } else if (std.ascii.eqlIgnoreCase(name, "retry-after") and val.len > 0) {
                 retry_after_hdr = val;
             }
@@ -975,7 +1236,7 @@ fn performWebSocketHandshake(
 
     if (status != 101) {
         if (handshake_err_out) |out| {
-            const body = try readHandshakeErrorBody(allocator, r, content_length);
+            const body = try readHandshakeErrorBody(allocator, r, content_length, is_chunked, connection_close);
             errdefer allocator.free(body);
             const ra: ?[]u8 = if (retry_after_hdr) |v| try allocator.dupe(u8, v) else null;
             out.* = .{
@@ -994,7 +1255,58 @@ fn performWebSocketHandshake(
     }
 }
 
-fn readHandshakeErrorBody(allocator: Allocator, r: *Io.Reader, content_length: ?usize) ![]u8 {
+fn readHandshakeLine(allocator: Allocator, r: *Io.Reader, out: *std.ArrayList(u8)) !bool {
+    out.clearRetainingCapacity();
+    while (out.items.len < 8192) {
+        const b = r.takeByte() catch return false;
+        if (b == '\n') {
+            if (out.items.len > 0 and out.items[out.items.len - 1] == '\r') {
+                out.items.len -= 1;
+            }
+            return true;
+        }
+        try out.append(allocator, b);
+    }
+    return false;
+}
+
+fn readHandshakeErrorBody(
+    allocator: Allocator,
+    r: *Io.Reader,
+    content_length: ?usize,
+    is_chunked: bool,
+    connection_close: bool,
+) ![]u8 {
+    if (is_chunked) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(allocator);
+        while (true) {
+            if (!try readHandshakeLine(allocator, r, &line)) break;
+            const raw_sz = if (std.mem.indexOfScalar(u8, line.items, ';')) |semi| line.items[0..semi] else line.items;
+            const sz_str = std.mem.trim(u8, raw_sz, " \t");
+            const chunk_sz = std.fmt.parseInt(usize, sz_str, 16) catch break;
+            if (chunk_sz == 0) break;
+            var rem = chunk_sz;
+            while (rem > 0) {
+                var tmp: [4096]u8 = undefined;
+                const want = @min(tmp.len, rem);
+                const got = r.readSliceShort(tmp[0..want]) catch break;
+                if (got == 0) {
+                    rem = 0;
+                    break;
+                }
+                const space = max_handshake_err_body_bytes -| out.items.len;
+                const keep = @min(got, space);
+                if (keep > 0) try out.appendSlice(allocator, tmp[0..keep]);
+                rem -= got;
+            }
+            if (!try readHandshakeLine(allocator, r, &line)) break;
+            if (out.items.len >= max_handshake_err_body_bytes) break;
+        }
+        return out.toOwnedSlice(allocator);
+    }
     if (content_length) |want| {
         if (want == 0) return allocator.dupe(u8, "");
         const buf = try allocator.alloc(u8, want);
@@ -1005,7 +1317,18 @@ fn readHandshakeErrorBody(allocator: Allocator, r: *Io.Reader, content_length: ?
         allocator.free(buf);
         return shrunk;
     }
-    // No Content-Length: capture any already-buffered bytes without blocking on keep-alive.
+    if (connection_close) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        while (out.items.len < max_handshake_err_body_bytes) {
+            const avail = r.peekGreedy(1) catch break;
+            const keep = @min(avail.len, max_handshake_err_body_bytes - out.items.len);
+            try out.appendSlice(allocator, avail[0..keep]);
+            r.toss(keep);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+    // No Content-Length or Connection: close: capture any already-buffered bytes without blocking.
     const buffered = r.buffered();
     const take_len = @min(buffered.len, max_handshake_err_body_bytes);
     const out = try allocator.dupe(u8, buffered[0..take_len]);
@@ -1942,4 +2265,191 @@ test "close() does not deadlock when a writer is blocked inside sendFrame holdin
 
     server_done.store(true, .release);
     try srv_future.await(io);
+}
+
+test "WS rejects CRLF headers, rejects non-zero RSV bits, decodes chunked handshake errors, and wakes via wakeup_fd with idle timeout" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. CRLF injection in header value is rejected before sending.
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+        const AcceptClose = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            fn run(ctx: @This()) void {
+                const c = ctx.srv.accept(ctx.io) catch return;
+                c.close(ctx.io);
+            }
+        };
+        var fut = try io.concurrent(AcceptClose.run, .{AcceptClose{ .srv = &srv, .io = io }});
+        var url_buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/badhdr", .{port});
+        const bad_hdrs = [_]Header{.{
+            .name = @constCast("X-Evil"),
+            .value = @constCast("ok\r\nInjected: yes"),
+        }};
+        try std.testing.expectError(error.InvalidHandshake, WsClient.connect(allocator, io, url, .{ .headers = &bad_hdrs }));
+        fut.await(io);
+    }
+
+    // 2. Non-101 chunked handshake error body is decoded cleanly.
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+        const Srv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            fn run(ctx: @This()) !void {
+                const c = try ctx.srv.accept(ctx.io);
+                defer c.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var sr = c.reader(ctx.io, &rbuf);
+                var sw = c.writer(ctx.io, &wbuf);
+                const req = try testReadHttpRequestHead(ctx.alloc, &sr.interface);
+                ctx.alloc.free(req);
+                try sw.interface.writeAll(
+                    "HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                );
+                try sw.interface.flush();
+            }
+        };
+        var fut = try io.concurrent(Srv.run, .{Srv{ .srv = &srv, .io = io, .alloc = allocator }});
+        var url_buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/chunkerr", .{port});
+        var hs_err: ?HandshakeFailure = null;
+        defer if (hs_err) |*e| e.deinit(allocator);
+        try std.testing.expectError(error.HandshakeFailed, WsClient.connect(allocator, io, url, .{ .handshake_err_out = &hs_err }));
+        try std.testing.expect(hs_err != null);
+        try std.testing.expectEqual(@as(u16, 503), hs_err.?.status);
+        try std.testing.expectEqualStrings("hello world", hs_err.?.body);
+        try fut.await(io);
+    }
+
+    // 3. Non-zero RSV1 bit on server frame returns error.ProtocolError.
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+        const Srv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            fn run(ctx: @This()) !void {
+                const c = try ctx.srv.accept(ctx.io);
+                defer c.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var sr = c.reader(ctx.io, &rbuf);
+                var sw = c.writer(ctx.io, &wbuf);
+                const req = try testServerHandshake(ctx.alloc, &sr.interface, &sw.interface);
+                ctx.alloc.free(req);
+                // FIN=1, RSV1=1 (0x40), opcode=0x1 -> 0xC1, payload "hi"
+                try sw.interface.writeAll(&.{ 0xC1, 0x02, 'h', 'i' });
+                try sw.interface.flush();
+            }
+        };
+        var fut = try io.concurrent(Srv.run, .{Srv{ .srv = &srv, .io = io, .alloc = allocator }});
+        var url_buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/rsv", .{port});
+        var ws = try WsClient.connect(allocator, io, url, .{});
+        defer ws.deinit();
+        try std.testing.expectError(error.ProtocolError, ws.recvText(allocator));
+        try fut.await(io);
+    }
+
+    // 4. recvTextWakeable wakes on wakeup_fd to send steer on the single owner thread, then times out when idle.
+    if (comptime is_posix_sockets) {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+        var srv_stop: std.atomic.Value(bool) = .init(false);
+
+        const Srv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            stop: *std.atomic.Value(bool),
+            fn run(ctx: @This()) !void {
+                const c = try ctx.srv.accept(ctx.io);
+                defer c.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var sr = c.reader(ctx.io, &rbuf);
+                var sw = c.writer(ctx.io, &wbuf);
+                const req = try testServerHandshake(ctx.alloc, &sr.interface, &sw.interface);
+                ctx.alloc.free(req);
+
+                // Expect steer frame driven by wakeup_fd callback on the client's single thread.
+                var steer = try testServerReadFrame(ctx.alloc, &sr.interface);
+                defer steer.deinit(ctx.alloc);
+                try std.testing.expectEqualStrings("{\"type\":\"response.steer\"}", steer.payload);
+                try testServerWriteFrame(&sw.interface, true, 0x1, "{\"ok\":true}");
+
+                // Then stall so second recvTextWakeable hits idle timeout.
+                while (!ctx.stop.load(.acquire)) {
+                    ctx.io.sleep(.fromMilliseconds(5), .awake) catch break;
+                }
+            }
+        };
+        var fut = try io.concurrent(Srv.run, .{Srv{ .srv = &srv, .io = io, .alloc = allocator, .stop = &srv_stop }});
+
+        var pipe_fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.pipe(&pipe_fds)));
+        defer {
+            _ = std.posix.system.close(pipe_fds[0]);
+            _ = std.posix.system.close(pipe_fds[1]);
+        }
+
+        var url_buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/wake", .{port});
+        var ws = try WsClient.connect(allocator, io, url, .{});
+        defer ws.deinit();
+
+        const Waker = struct {
+            wfd: std.posix.fd_t,
+            io: Io,
+            fn run(ctx: @This()) void {
+                ctx.io.sleep(.fromMilliseconds(25), .awake) catch {};
+                const b = [1]u8{'w'};
+                _ = std.posix.system.write(ctx.wfd, &b, 1);
+            }
+        };
+        var wfut = try io.concurrent(Waker.run, .{Waker{ .wfd = pipe_fds[1], .io = io }});
+
+        const WakeCtx = struct {
+            rfd: std.posix.fd_t,
+            fired: bool = false,
+            fn onWake(ctx_ptr: ?*anyopaque, client: *WsClient) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+                var tmp: [16]u8 = undefined;
+                _ = std.posix.system.read(self.rfd, &tmp, tmp.len);
+                self.fired = true;
+                try client.sendText("{\"type\":\"response.steer\"}");
+            }
+        };
+        var wctx = WakeCtx{ .rfd = pipe_fds[0] };
+        const msg = try ws.recvTextWakeable(allocator, pipe_fds[0], 2000, .{
+            .ctx = @ptrCast(&wctx),
+            .func = WakeCtx.onWake,
+        });
+        defer allocator.free(msg);
+        try std.testing.expect(wctx.fired);
+        try std.testing.expectEqualStrings("{\"ok\":true}", msg);
+        wfut.await(io);
+
+        // Next call must hit idle_timeout_ms cleanly.
+        try std.testing.expectError(error.ConnectionTimedOut, ws.recvTextWakeable(allocator, pipe_fds[0], 60, null));
+        srv_stop.store(true, .release);
+        try fut.await(io);
+    }
 }

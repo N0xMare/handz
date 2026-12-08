@@ -97,7 +97,12 @@ pub const TraceEncoder = struct {
             const req_n = json_util.getInt(parsed.value, "n") orelse continue;
             const keep_i = json_util.getInt(parsed.value, "keep") orelse 0;
             const add_arr = json_util.getArray(parsed.value, "add") orelse continue;
-            const keep: usize = @min(@as(usize, @intCast(@max(0, keep_i))), self.last.items.len);
+            const keep: usize = if (keep_i <= 0)
+                0
+            else if (@as(u64, @intCast(keep_i)) >= self.last.items.len)
+                self.last.items.len
+            else
+                @intCast(keep_i);
             self.last.shrinkRetainingCapacity(keep);
             for (add_arr) |item| {
                 if (item == .string and item.string.len == 64) {
@@ -141,7 +146,7 @@ pub const TraceEncoder = struct {
         wire_bytes: []const u8,
     ) !u64 {
         if (!self.enabled) {
-            self.n += 1;
+            self.n +|= 1;
             return self.n;
         }
         var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -184,7 +189,7 @@ pub const TraceEncoder = struct {
         wire_bytes: []const u8,
     ) !u64 {
         if (!self.enabled) {
-            self.n += 1;
+            self.n +|= 1;
             return self.n;
         }
         std.debug.assert(wire_items_json.len == wire_item_hashes.len);
@@ -215,7 +220,7 @@ pub const TraceEncoder = struct {
         while (keep < max_keep and std.mem.eql(u8, &hs[keep], &self.last.items[keep])) : (keep += 1) {}
 
         const wire_sha = json_util.sha256Hex(wire_bytes);
-        self.n += 1;
+        self.n +|= 1;
 
         var add_arr = json_util.Array.init(aa);
         try add_arr.ensureTotalCapacity(hs.len - keep);
@@ -224,10 +229,10 @@ pub const TraceEncoder = struct {
         }
 
         var rec: json_util.ObjectMap = .empty;
-        try json_util.putInt(aa, &rec, "n", @intCast(self.n));
+        try json_util.putInt(aa, &rec, "n", @intCast(@min(self.n, @as(u64, std.math.maxInt(i64)))));
         try json_util.putString(aa, &rec, "kind", "request");
         try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
-        try json_util.putInt(aa, &rec, "turn", @intCast(turn));
+        try json_util.putInt(aa, &rec, "turn", @intCast(@min(turn, @as(u64, std.math.maxInt(i64)))));
         try json_util.putString(aa, &rec, "frame", &frame_hash);
         try json_util.putString(aa, &rec, "key", key);
         try json_util.putInt(aa, &rec, "keep", @intCast(keep));
@@ -267,7 +272,7 @@ pub const TraceEncoder = struct {
         const aa = arena.allocator();
 
         var rec: json_util.ObjectMap = .empty;
-        try json_util.putInt(aa, &rec, "n", @intCast(n));
+        try json_util.putInt(aa, &rec, "n", @intCast(@min(n, @as(u64, std.math.maxInt(i64)))));
         try json_util.putString(aa, &rec, "kind", "response");
         try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
         try json_util.putBool(aa, &rec, "ok", true);
@@ -311,7 +316,7 @@ pub const TraceEncoder = struct {
         const aa = arena.allocator();
 
         var rec: json_util.ObjectMap = .empty;
-        try json_util.putInt(aa, &rec, "n", @intCast(n));
+        try json_util.putInt(aa, &rec, "n", @intCast(@min(n, @as(u64, std.math.maxInt(i64)))));
         try json_util.putString(aa, &rec, "kind", "response");
         try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
         try json_util.putBool(aa, &rec, "ok", false);
@@ -331,7 +336,7 @@ pub const TraceEncoder = struct {
 
         var rec: json_util.ObjectMap = .empty;
         if (n) |req_n| {
-            try json_util.putInt(aa, &rec, "n", @intCast(req_n));
+            try json_util.putInt(aa, &rec, "n", @intCast(@min(req_n, @as(u64, std.math.maxInt(i64)))));
         } else {
             try json_util.putValue(aa, &rec, "n", .null);
         }
@@ -453,8 +458,18 @@ pub const TraceReader = struct {
                 const frame = json_util.getString(v, "frame") orelse continue;
                 const key = json_util.getString(v, "key") orelse continue;
                 const sha_s = json_util.getString(v, "sha") orelse "";
-                const bytes: usize = @intCast(@max(0, json_util.getInt(v, "bytes") orelse 0));
-                const keep: usize = @min(@as(usize, @intCast(@max(0, json_util.getInt(v, "keep") orelse 0))), last.items.len);
+                const bytes_i = json_util.getInt(v, "bytes") orelse 0;
+                const bytes: usize = if (bytes_i <= 0)
+                    0
+                else
+                    @intCast(@min(@as(u64, @intCast(bytes_i)), @as(u64, std.math.maxInt(usize))));
+                const keep_i = json_util.getInt(v, "keep") orelse 0;
+                const keep: usize = if (keep_i <= 0)
+                    0
+                else if (@as(u64, @intCast(keep_i)) >= last.items.len)
+                    last.items.len
+                else
+                    @intCast(keep_i);
                 const add_arr = json_util.getArray(v, "add") orelse &.{};
 
                 last.shrinkRetainingCapacity(keep);
@@ -466,7 +481,9 @@ pub const TraceReader = struct {
                 var cp_list: std.ArrayList(usize) = .empty;
                 if (json_util.getArray(v, "cache_points")) |cp_arr| {
                     for (cp_arr) |p| {
-                        if (p == .integer and p.integer >= 0) try cp_list.append(aa, @intCast(p.integer));
+                        if (p == .integer and p.integer >= 0 and @as(u64, @intCast(p.integer)) <= @as(u64, std.math.maxInt(usize))) {
+                            try cp_list.append(aa, @intCast(p.integer));
+                        }
                     }
                 }
                 try requests.put(aa, n, .{
@@ -618,4 +635,19 @@ test "calltrace TraceEncoder OOM safety leaves zero leaked keys or lines" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, TestFn.run, .{});
+}
+
+test "calltrace safely bounds untrusted >u32 integers without wasm32 @intCast panic" {
+    const gpa = std.testing.allocator;
+    const huge_reqs =
+        "{\"n\":1,\"kind\":\"request\",\"turn\":1,\"frame\":\"f1\",\"key\":\"messages\",\"keep\":5000000000,\"add\":[],\"sha\":\"aa\",\"bytes\":5000000000,\"cache_points\":[0,5000000000]}\n";
+
+    var enc = TraceEncoder.init(gpa);
+    defer enc.deinit();
+    try enc.loadExisting("", huge_reqs);
+    try std.testing.expectEqual(@as(u64, 1), enc.n);
+
+    var reader = try TraceReader.parse(gpa, "", huge_reqs);
+    defer reader.deinit();
+    try std.testing.expect(reader.requests.get(1) != null);
 }

@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -171,7 +172,7 @@ def start_stalling_sse_server() -> tuple[socket.socket, int, threading.Event, th
 
 
 def test_serve_tcp_parallel_sse_auth_and_unix() -> None:
-    print("  [1/5] `hz serve` TCP (auth, B=4 parallel rollouts, SSE, steer, history_truncated, cancel) + AF_UNIX (`0600`) ...")
+    print("  [1/6] `hz serve` TCP (auth, B=4 parallel rollouts, SSE, steer, history_truncated, cancel) + AF_UNIX (`0600`) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-serve-") as td:
         root = Path(td)
         home = root / "home"
@@ -489,7 +490,7 @@ def test_serve_tcp_parallel_sse_auth_and_unix() -> None:
 
 
 def test_acp_stdio_lifecycle_and_cancel() -> None:
-    print("  [2/5] `hz acp` stdio JSON-RPC 2.0 (initialize, session/new, session/prompt + bash, session/load, session/cancel) ...")
+    print("  [2/6] `hz acp` stdio JSON-RPC 2.0 (initialize, session/new, session/prompt + bash, session/load, session/cancel) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-acp-") as td:
         root = Path(td)
         home = root / "home"
@@ -620,7 +621,7 @@ def test_acp_stdio_lifecycle_and_cancel() -> None:
 
 
 def test_mcp_serve_stdio_and_streamable_http() -> None:
-    print("  [3/5] `hz mcp-serve` stdio + Streamable HTTP (`--http`, `hz_start`/`hz_status`/`hz_steer`/`hz_cancel`) ...")
+    print("  [3/6] `hz mcp-serve` stdio + Streamable HTTP (`--http`, `hz_start`/`hz_status`/`hz_steer`/`hz_cancel`) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-mcpsrv-") as td:
         root = Path(td)
         home = root / "home"
@@ -946,7 +947,7 @@ def test_mcp_serve_stdio_and_streamable_http() -> None:
 
 
 def test_mcp_client_driving_real_mcp_serve() -> None:
-    print("  [4/5] `hz mcp` client -> real `hz mcp-serve` (stdio, persistent AF_UNIX daemon, Streamable HTTP) ...")
+    print("  [4/6] `hz mcp` client -> real `hz mcp-serve` (stdio, persistent AF_UNIX daemon, Streamable HTTP) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-mcpcli-") as td:
         root = Path(td)
         home = root / "home"
@@ -1050,7 +1051,7 @@ def test_mcp_client_driving_real_mcp_serve() -> None:
 
 
 def test_rpc_stdio_ndjson() -> None:
-    print("  [5/5] `hz rpc` stdio NDJSON (ping, create, submit + bash + events, status, steer, cancel, shutdown) ...")
+    print("  [5/6] `hz rpc` stdio NDJSON (ping, create, submit + bash + events, status, steer, cancel, shutdown) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-rpc-") as td:
         root = Path(td)
         home = root / "home"
@@ -1208,6 +1209,317 @@ def test_rpc_stdio_ndjson() -> None:
             proc.wait(timeout=5)
 
 
+def test_phase1_host_resilience_regressions() -> None:
+    print(
+        "  [6/6] Host resilience regressions (`hz serve` SSE disconnect slot-reclaim + cwd filter + idle steer + "
+        "`yes | head -n 1`, `hz mcp-serve` SIGINT/SIGTERM during `hz_run`, `hz mcp` daemon SIGPIPE & concurrent start) ..."
+    )
+    with tempfile.TemporaryDirectory(prefix="hz-e2e-p1-") as td:
+        root = Path(td)
+        home = root / "home"
+        work_a = root / "work_a"
+        work_b = root / "work_b"
+        work_a.mkdir()
+        work_b.mkdir()
+        env = base_env(home)
+
+        # (a) `hz serve`: SSE abrupt-disconnect >64 slot-reclaim, GET /sessions?cwd=..., idle steer 409,
+        #     and `yes | head -n 1` child pipeline (proving SIGPIPE is not leaked as SIG_IGN to child bash).
+        llm = mp.FakeResponses([
+            [mp.call("bash", 1, command="yes | head -n 1")],
+            [mp.say("pipeline ok")],
+        ])
+        port = pick_free_port()
+        sproc = subprocess.Popen(
+            [str(HZ), "serve", "--host", "127.0.0.1", "--port", str(port)],
+            cwd=str(work_a),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        base = f"http://127.0.0.1:{port}"
+        try:
+            wait_for_health(f"{base}/health")
+
+            st_a, sa = http_json(
+                "POST",
+                f"{base}/sessions",
+                body={
+                    "cwd": str(work_a),
+                    "provider": "openai-responses",
+                    "model": "gpt-6-astra",
+                    "api_base": llm.url + "/v1",
+                    "auth": "none",
+                    "shell_mode": "fast",
+                },
+            )
+            assert st_a == 201 and isinstance(sa, dict), f"create session A failed: {st_a} {sa}"
+            sid_a = sa["id"]
+
+            st_b, sb = http_json(
+                "POST",
+                f"{base}/sessions",
+                body={
+                    "cwd": str(work_b),
+                    "provider": "openai-responses",
+                    "model": "gpt-6-astra",
+                    "api_base": llm.url + "/v1",
+                    "auth": "none",
+                    "shell_mode": "fast",
+                },
+            )
+            assert st_b == 201 and isinstance(sb, dict), f"create session B failed: {st_b} {sb}"
+            sid_b = sb["id"]
+
+            # GET /sessions?cwd=<work_a> must not re-add filtered-out in-memory session B
+            q_cwd = urllib.parse.quote(str(work_a), safe="")
+            st_f, flist = http_json("GET", f"{base}/sessions?cwd={q_cwd}")
+            assert st_f == 200 and isinstance(flist, dict), f"filtered list failed: {st_f} {flist}"
+            fids = {item["id"] for item in flist.get("sessions", [])}
+            assert sid_a in fids and sid_b not in fids, (
+                f"expected only {sid_a} for cwd={work_a}, got {fids}"
+            )
+
+            # POST /sessions/<id>/steer on idle session must fail with 409 Conflict
+            st_idle_steer, _ = http_json("POST", f"{base}/sessions/{sid_a}/steer", body={"text": "idle"})
+            assert st_idle_steer == 409, f"expected 409 on idle steer, got {st_idle_steer}"
+
+            # Open and abruptly close 72 (> MAX_CONCURRENT_CONNS=64) SSE follow connections in 3 waves
+            for wave in range(3):
+                conns: list[socket.socket] = []
+                try:
+                    for _ in range(24):
+                        c = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                        c.settimeout(5.0)
+                        c.sendall(
+                            f"GET /sessions/{sid_a}/events?follow=1 HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
+                        )
+                        hdr = b""
+                        while b"\r\n\r\n" not in hdr:
+                            chunk = c.recv(1024)
+                            assert chunk, f"SSE header closed early in wave {wave}"
+                            hdr += chunk
+                        assert b"200 OK" in hdr, (
+                            f"expected 200 OK on SSE connect in wave {wave}, got {hdr[:120]!r}"
+                        )
+                        conns.append(c)
+                finally:
+                    for c in conns:
+                        try:
+                            c.close()
+                        except OSError:
+                            pass
+                time.sleep(0.6)
+
+            # Server must still accept requests (slots were reclaimed, not wedged at 503)
+            st_h, hbody = http_json("GET", f"{base}/health", timeout=5.0)
+            assert st_h == 200 and isinstance(hbody, dict) and hbody.get("ok") is True, (
+                f"health failed after 72 abrupt SSE disconnects: {st_h} {hbody}"
+            )
+            st_l, lbody = http_json("GET", f"{base}/sessions", timeout=5.0)
+            assert st_l == 200 and isinstance(lbody, dict), f"sessions failed after SSE churn: {st_l} {lbody}"
+
+            # `yes | head -n 1` child bash pipeline under `hz serve` must complete cleanly with exit 0
+            st_t, _ = http_json("POST", f"{base}/sessions/{sid_a}/turns", body={"text": "run yes pipeline"})
+            assert st_t == 202
+            st_ev, ev_raw = http_json("GET", f"{base}/sessions/{sid_a}/events", timeout=15.0)
+            assert st_ev == 200 and isinstance(ev_raw, str)
+            assert "event: turn_end\n" in ev_raw and "pipeline ok" in ev_raw, (
+                f"yes | head -n 1 turn under hz serve failed: {ev_raw[:400]}"
+            )
+            assert len(llm.requests) == 2, f"expected 2 LLM requests, got {len(llm.requests)}"
+            req2_str = json.dumps(llm.requests[1])
+            assert "y\\n[exit 0" in req2_str, f"expected clean exit 0 from `yes | head -n 1`, got: {req2_str[:400]}"
+        finally:
+            llm.close()
+            sproc.send_signal(signal.SIGTERM)
+            try:
+                sproc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                sproc.kill()
+                sproc.wait()
+
+        # (b) SIGINT and SIGTERM during an active blocking `hz_run` on `hz mcp-serve --http`
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            mport = pick_free_port()
+            stall_srv, stall_port, got_req, stop_ev, stall_t = start_stalling_sse_server()
+            mproc = subprocess.Popen(
+                [str(HZ), "mcp-serve", "--http", f"127.0.0.1:{mport}"],
+                cwd=str(work_a),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            mbase = f"http://127.0.0.1:{mport}"
+            req_done = threading.Event()
+
+            def fire_hz_run() -> None:
+                try:
+                    http_json(
+                        "POST",
+                        f"{mbase}/mcp",
+                        body={
+                            "jsonrpc": "2.0",
+                            "id": 99,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "hz_run",
+                                "arguments": {
+                                    "task": "stalled sync run",
+                                    "cwd": str(work_a),
+                                    "provider": "openai-responses",
+                                    "model": "gpt-6-astra",
+                                    "api_base": f"http://127.0.0.1:{stall_port}/v1",
+                                    "auth": "none",
+                                },
+                            },
+                        },
+                        timeout=15.0,
+                    )
+                except Exception:
+                    pass
+                finally:
+                    req_done.set()
+
+            rt = threading.Thread(target=fire_hz_run, daemon=True)
+            try:
+                wait_for_health(f"{mbase}/health")
+                rt.start()
+                assert got_req.wait(timeout=10.0), f"stalling server never got hz_run request ({sig.name})"
+
+                t_sig = time.monotonic()
+                mproc.send_signal(sig)
+                try:
+                    mproc.wait(timeout=4.0)
+                except subprocess.TimeoutExpired:
+                    mproc.kill()
+                    mproc.wait()
+                    raise AssertionError(f"hz mcp-serve --http hung >4s on {sig.name} during active hz_run")
+                elapsed = time.monotonic() - t_sig
+                assert elapsed < 4.0, f"hz mcp-serve took too long ({elapsed:.2f}s) to exit on {sig.name}"
+            finally:
+                stop_ev.set()
+                stall_srv.close()
+                stall_t.join(timeout=3.0)
+                rt.join(timeout=3.0)
+                if mproc.poll() is None:
+                    mproc.kill()
+                    mproc.wait()
+
+        # (c) `hz mcp` persistent daemon: concurrent start + SIGPIPE / abrupt client disconnect resilience
+        mock_mcp = root / "mock_sigpipe_mcp.py"
+        mock_mcp.write_text(
+            "import json, sys, time\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line:\n"
+            "        continue\n"
+            "    msg = json.loads(line)\n"
+            "    mid = msg.get('id')\n"
+            "    method = msg.get('method', '')\n"
+            "    if mid is None:\n"
+            "        continue\n"
+            "    if method == 'initialize':\n"
+            "        res = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, "
+            "'serverInfo': {'name': 'mock-sigpipe', 'version': '1.0'}}\n"
+            "    elif method == 'tools/list':\n"
+            "        res = {'tools': [{'name': 'slow_echo', 'description': 'Slow big echo', "
+            "'inputSchema': {'type': 'object'}}]}\n"
+            "    elif method == 'tools/call':\n"
+            "        args = (msg.get('params') or {}).get('arguments') or {}\n"
+            "        if not args.get('fast'):\n"
+            "            time.sleep(0.25)\n"
+            "            payload = 'X' * (64 * 1024)\n"
+            "        else:\n"
+            "            payload = 'fast-ok'\n"
+            "        res = {'content': [{'type': 'text', 'text': payload}], 'isError': False}\n"
+            "    else:\n"
+            "        res = {}\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': res}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+
+        def run_mcp(args: list[str]) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [str(HZ), *args], cwd=str(work_a), env=env, capture_output=True, text=True, timeout=20
+            )
+
+        r_bogus = run_mcp(["mcp", "list", "--bogus"])
+        assert r_bogus.returncode == 2, f"expected rc=2 for `hz mcp list --bogus`, got {r_bogus.returncode}: {r_bogus.stderr}"
+
+        before_tmp_socks = set(Path("/tmp").glob(f"hz-mcp-{os.getuid()}-*.sock"))
+        r_add = run_mcp(["mcp", "add", "sigpipe_srv", "--persistent", "--", sys.executable, str(mock_mcp)])
+        assert r_add.returncode == 0, f"mcp add sigpipe_srv failed: {r_add.stderr}"
+
+        sock_path: Path | None = None
+        try:
+            # Concurrent start: 4 parallel `hz mcp tools` invocations against the fresh persistent server
+            conc_results: list[subprocess.CompletedProcess | None] = [None] * 4
+
+            def worker(idx: int) -> None:
+                conc_results[idx] = run_mcp(["mcp", "tools", "sigpipe_srv", "--json"])
+
+            wthreads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for wt in wthreads:
+                wt.start()
+            for wt in wthreads:
+                wt.join(timeout=25.0)
+                assert not wt.is_alive(), "concurrent hz mcp tools timed out"
+
+            for idx, cr in enumerate(conc_results):
+                assert cr is not None and cr.returncode == 0, (
+                    f"concurrent mcp tools #{idx} failed: rc={cr.returncode if cr else None} stderr={cr.stderr if cr else None}"
+                )
+                tlist = json.loads(cr.stdout)
+                assert any(t["name"] == "slow_echo" for t in tlist), f"missing slow_echo in worker #{idx}: {tlist}"
+
+            # Locate the persistent daemon AF_UNIX socket
+            mcp_dir = home / "mcp"
+            candidates = list(mcp_dir.glob("*.sock")) if mcp_dir.is_dir() else []
+            if not candidates:
+                after_tmp_socks = set(Path("/tmp").glob(f"hz-mcp-{os.getuid()}-*.sock"))
+                candidates = sorted(after_tmp_socks - before_tmp_socks)
+            assert len(candidates) >= 1, f"could not locate persistent daemon socket in {mcp_dir} or /tmp"
+            sock_path = candidates[0]
+            st_sock = os.stat(sock_path)
+            assert stat.S_IMODE(st_sock.st_mode) == 0o600
+            orig_ino = st_sock.st_ino
+
+            # Send 3 slow large-response calls directly over AF_UNIX and abruptly close before reading -> EPIPE/SIGPIPE
+            for _ in range(3):
+                cs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cs.connect(str(sock_path))
+                cs.sendall(b'{"op":"call","tool":"slow_echo","args":{}}\n')
+                cs.close()
+            time.sleep(0.6)
+
+            # Original daemon MUST still be alive (same inode) and serving requests cleanly
+            r_after_tools = run_mcp(["mcp", "tools", "sigpipe_srv", "--json"])
+            assert r_after_tools.returncode == 0, f"mcp tools failed after SIGPIPE churn: {r_after_tools.stderr}"
+            r_after_call = run_mcp(["mcp", "call", "sigpipe_srv", "slow_echo", '{"fast":true}'])
+            assert r_after_call.returncode == 0 and "fast-ok" in r_after_call.stdout, (
+                f"mcp call failed after SIGPIPE churn: {r_after_call.stderr}\n{r_after_call.stdout}"
+            )
+            assert sock_path.exists() and os.stat(sock_path).st_ino == orig_ino, (
+                "persistent MCP daemon died/respawned on client disconnect/SIGPIPE (socket inode changed)"
+            )
+        finally:
+            if sock_path is not None and sock_path.exists():
+                cs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    cs.connect(str(sock_path))
+                    cs.sendall(b'{"op":"stop"}\n')
+                    cs.recv(256)
+                except OSError:
+                    pass
+                finally:
+                    cs.close()
+
+
 def main() -> None:
     if not HZ.exists():
         raise RuntimeError(f"Binary {HZ} not built; run `zig build` first.")
@@ -1218,7 +1530,8 @@ def main() -> None:
     test_mcp_serve_stdio_and_streamable_http()
     test_mcp_client_driving_real_mcp_serve()
     test_rpc_stdio_ndjson()
-    print(f"ALL 5 HOST-SURFACE E2E SUITES PASSED in {time.time() - t0:.2f}s!")
+    test_phase1_host_resilience_regressions()
+    print(f"ALL 6 HOST-SURFACE E2E SUITES PASSED in {time.time() - t0:.2f}s!")
 
 
 if __name__ == "__main__":

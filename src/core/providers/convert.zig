@@ -442,19 +442,11 @@ pub fn anthropicToResponses(allocator: Allocator, items: []const Value) !json_ut
                     try json_util.putString(allocator, &fco, "output", txt);
                     try out.append(.{ .object = fco });
 
-                    var imgs = json_util.Array.init(allocator);
                     for (sub.items) |sp| {
                         const st = json_util.getString(sp, "type") orelse "";
                         if (std.mem.eql(u8, st, "input_image") or std.mem.eql(u8, st, "image")) {
-                            try imgs.append(sp);
+                            try parts.append(sp);
                         }
-                    }
-                    if (imgs.items.len > 0) {
-                        var umsg: json_util.ObjectMap = .empty;
-                        try json_util.putString(allocator, &umsg, "type", "message");
-                        try json_util.putString(allocator, &umsg, "role", "user");
-                        try json_util.putValue(allocator, &umsg, "content", .{ .array = imgs });
-                        try out.append(.{ .object = umsg });
                     }
                 } else {
                     const one = try responsesPartsFromBlocks(allocator, &.{b});
@@ -585,11 +577,13 @@ pub fn responsesToChat(allocator: Allocator, items: []const Value) !json_util.Ar
             const txt = try json_util.extractPlainText(allocator, it.object.get("content") orelse .null);
             if (txt.len > 0) {
                 if (out.items.len > 0 and
-                    std.mem.eql(u8, json_util.getString(out.items[out.items.len - 1], "role") orelse "", "assistant") and
-                    !out.items[out.items.len - 1].object.contains("tool_calls"))
+                    std.mem.eql(u8, json_util.getString(out.items[out.items.len - 1], "role") orelse "", "assistant"))
                 {
                     const prev = json_util.getString(out.items[out.items.len - 1], "content") orelse "";
-                    const joined = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prev, txt });
+                    const joined = if (prev.len > 0)
+                        try std.fmt.allocPrint(allocator, "{s}{s}", .{ prev, txt })
+                    else
+                        txt;
                     try json_util.putString(allocator, &out.items[out.items.len - 1].object, "content", joined);
                 } else {
                     var msg: json_util.ObjectMap = .empty;
@@ -768,4 +762,48 @@ test "cross-provider conversion preserves immutable path image blobs across Resp
     const tr_img = json_util.getArray(tr_resp.items[1], "content").?[0];
     try std.testing.expectEqualStrings("/tmp/tool.png", json_util.getString(tr_img, "path").?);
     try std.testing.expectEqual(@as(?bool, true), json_util.getBool(tr_img, "immutable"));
+}
+
+test "cross-provider conversion keeps Chat tool_calls merged and tool_result images after all tool messages" {
+    if (comptime !(build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat)) return;
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Trigger (a) & (b): interleaved assistant [text1, tool_use(t1), text2, tool_use(t2)] +
+    // user [tool_result(t1, [text, image]), tool_result(t2, text)] -> Anthropic -> Chat
+    const ant_msgs = try json_util.parseLeaky(aa,
+        \\[
+        \\ {"role":"assistant","content":[
+        \\   {"type":"text","text":"step1 "},
+        \\   {"type":"tool_use","id":"tu1","name":"bash","input":{"command":"ls"}},
+        \\   {"type":"text","text":"step2"},
+        \\   {"type":"tool_use","id":"tu2","name":"bash","input":{"command":"pwd"}}
+        \\ ]},
+        \\ {"role":"user","content":[
+        \\   {"type":"tool_result","tool_use_id":"tu1","content":[
+        \\     {"type":"text","text":"out1"},
+        \\     {"type":"image","path":"/tmp/t1.png","immutable":true}
+        \\   ]},
+        \\   {"type":"tool_result","tool_use_id":"tu2","content":"out2"}
+        \\ ]}
+        \\]
+    );
+
+    const chat_msgs = try convert(aa, ant_msgs.array.items, .anthropic, .openai_chat);
+    // Must be: [assistant(content="step1 step2", tool_calls=[tu1, tu2]), tool(tu1), tool(tu2), user([img])]
+    try std.testing.expectEqual(@as(usize, 4), chat_msgs.items.len);
+    try std.testing.expectEqualStrings("assistant", json_util.getString(chat_msgs.items[0], "role").?);
+    try std.testing.expectEqualStrings("step1 step2", json_util.getString(chat_msgs.items[0], "content").?);
+    const tcs = json_util.getArray(chat_msgs.items[0], "tool_calls").?;
+    try std.testing.expectEqual(@as(usize, 2), tcs.len);
+    try std.testing.expectEqualStrings("tool", json_util.getString(chat_msgs.items[1], "role").?);
+    try std.testing.expectEqualStrings("tu1", json_util.getString(chat_msgs.items[1], "tool_call_id").?);
+    try std.testing.expectEqualStrings("tool", json_util.getString(chat_msgs.items[2], "role").?);
+    try std.testing.expectEqualStrings("tu2", json_util.getString(chat_msgs.items[2], "tool_call_id").?);
+    try std.testing.expectEqualStrings("user", json_util.getString(chat_msgs.items[3], "role").?);
+    const user_parts = json_util.getArray(chat_msgs.items[3], "content").?;
+    try std.testing.expectEqual(@as(usize, 1), user_parts.len);
+    try std.testing.expectEqualStrings("/tmp/t1.png", json_util.getString(user_parts[0], "path").?);
 }

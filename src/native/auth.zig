@@ -10,6 +10,7 @@ const pmod = core.providers.mod;
 
 const store = @import("store.zig");
 const http = @import("http.zig");
+const net_util = @import("net_util.zig");
 
 pub const Value = json_util.Value;
 
@@ -24,9 +25,21 @@ pub const USAGE_URL = "https://chatgpt.com/settings/usage";
 pub const SYNC_REFRESH_MARGIN_S: f64 = 60.0;
 pub const ASYNC_REFRESH_MARGIN_S: f64 = 600.0;
 pub const ASYNC_REFRESH_FAIL_COOLDOWN_S: i64 = 30;
+pub const ASYNC_REFRESH_SUCCESS_COOLDOWN_S: i64 = 60;
+pub const OAUTH_HTTP_TIMEOUT_MS: u32 = 20_000;
+pub const CALLBACK_READ_TIMEOUT_MS: u32 = 5_000;
 
 var async_refresh_inflight: std.atomic.Value(bool) = .init(false);
 var async_refresh_last_fail_s: std.atomic.Value(i64) = .init(0);
+var async_refresh_last_fail_home: std.atomic.Value(u64) = .init(0);
+var async_refresh_last_success_s: std.atomic.Value(i64) = .init(0);
+var async_refresh_last_success_home: std.atomic.Value(u64) = .init(0);
+var host_id_mutex: Io.Mutex = .init;
+
+fn hashHomePath(home: []const u8) u64 {
+    const h = std.hash.Wyhash.hash(0, std.mem.trimEnd(u8, home, "/"));
+    return if (h == 0) 1 else h;
+}
 
 pub fn isAsyncRefreshInflight() bool {
     return async_refresh_inflight.load(.acquire);
@@ -68,13 +81,19 @@ fn asyncRefreshWorker(ctx: *AsyncRefreshCtx) void {
     const alloc = std.heap.smp_allocator;
     var threaded: Io.Threaded = .init(alloc, .{ .environ = .empty });
     const io = threaded.io();
+    const home_hash = hashHomePath(ctx.home);
     var succeeded = false;
     defer {
+        const now_s: i64 = @divFloor(store.nowMs(io), 1000);
+        const stamped: i64 = if (now_s > 0) now_s else 1;
         if (succeeded) {
             async_refresh_last_fail_s.store(0, .release);
+            async_refresh_last_fail_home.store(0, .release);
+            async_refresh_last_success_home.store(home_hash, .release);
+            async_refresh_last_success_s.store(stamped, .release);
         } else {
-            const fail_s: i64 = @divFloor(store.nowMs(io), 1000);
-            async_refresh_last_fail_s.store(if (fail_s > 0) fail_s else 1, .release);
+            async_refresh_last_fail_home.store(home_hash, .release);
+            async_refresh_last_fail_s.store(stamped, .release);
         }
         threaded.deinit();
         ctx.deinit(alloc);
@@ -87,7 +106,7 @@ fn asyncRefreshWorker(ctx: *AsyncRefreshCtx) void {
         env_map.put("HANDZ_AUTH_BASE", base) catch return;
     }
     for (ctx.proxy_vars.items) |kv| {
-        env_map.put(kv.key, kv.val) catch {};
+        env_map.put(kv.key, kv.val) catch return;
     }
 
     const bg_store = AuthStore.init(alloc, io, ctx.home, &env_map);
@@ -382,20 +401,25 @@ pub const AuthStore = struct {
     }
 
     /// Opaque, stable, per-install ID (`urn:uuid:<uuid36>`), persisted atomically mode `0600` in `<home>/host_id`.
+    /// Serializes fresh initialization with an in-process mutex + `<home>/auth.lock` double-check.
     pub fn hostId(self: AuthStore) ![]u8 {
         const path = try self.hostIdPath(self.allocator);
         defer self.allocator.free(path);
 
-        if (store.readFileAllocAuto(self.allocator, self.io, path, 4096)) |raw| {
-            defer self.allocator.free(raw);
-            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            if (std.mem.startsWith(u8, trimmed, "urn:uuid:") and trimmed.len > "urn:uuid:".len) {
-                return try self.allocator.dupe(u8, trimmed);
-            }
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {},
+        if (try self.readExistingHostId(path)) |existing| {
+            return existing;
+        }
+
+        host_id_mutex.lockUncancelable(self.io);
+        defer host_id_mutex.unlock(self.io);
+
+        const lp = try self.lockPath(self.allocator);
+        defer self.allocator.free(lp);
+        var lk = try store.FileLock.acquire(self.io, lp);
+        defer lk.release();
+
+        if (try self.readExistingHostId(path)) |existing| {
+            return existing;
         }
 
         const hex32 = store.generateUuidHex32(self.io);
@@ -408,6 +432,21 @@ pub const AuthStore = struct {
 
         try store.writeFileAtomic(self.allocator, self.io, path, with_nl, true);
         return value;
+    }
+
+    fn readExistingHostId(self: AuthStore, path: []const u8) !?[]u8 {
+        if (store.readFileAllocAuto(self.allocator, self.io, path, 4096)) |raw| {
+            defer self.allocator.free(raw);
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (std.mem.startsWith(u8, trimmed, "urn:uuid:") and trimmed.len > "urn:uuid:".len) {
+                return try self.allocator.dupe(u8, trimmed);
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+        return null;
     }
 
     fn loadAuthObjLeaky(self: AuthStore, aa: Allocator) !json_util.ObjectMap {
@@ -673,8 +712,22 @@ pub const AuthStore = struct {
     fn spawnAsyncRefresh(self: AuthStore) void {
         if (comptime builtin.single_threaded) return;
         const now_s: i64 = @divFloor(store.nowMs(self.io), 1000);
+        const home_hash = hashHomePath(self.home);
         const last_fail = async_refresh_last_fail_s.load(.acquire);
-        if (last_fail > 0 and now_s >= last_fail and (now_s - last_fail) < ASYNC_REFRESH_FAIL_COOLDOWN_S) {
+        if (last_fail > 0 and
+            async_refresh_last_fail_home.load(.acquire) == home_hash and
+            now_s >= last_fail and
+            (now_s - last_fail) < ASYNC_REFRESH_FAIL_COOLDOWN_S)
+        {
+            return;
+        }
+        // Guard against refresh storms when an issuer mints short-TTL (<= 600s) access tokens.
+        const last_ok = async_refresh_last_success_s.load(.acquire);
+        if (last_ok > 0 and
+            async_refresh_last_success_home.load(.acquire) == home_hash and
+            now_s >= last_ok and
+            (now_s - last_ok) < ASYNC_REFRESH_SUCCESS_COOLDOWN_S)
+        {
             return;
         }
         if (async_refresh_inflight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
@@ -729,6 +782,7 @@ pub const AuthStore = struct {
 
         const th = std.Thread.spawn(.{}, asyncRefreshWorker, .{ctx}) catch {
             ctx.deinit(alloc);
+            async_refresh_last_fail_home.store(home_hash, .release);
             async_refresh_last_fail_s.store(if (now_s > 0) now_s else 1, .release);
             async_refresh_inflight.store(false, .release);
             return;
@@ -780,7 +834,7 @@ pub const AuthStore = struct {
         const token_url = try std.fmt.allocPrint(aa, "{s}/api/accounts/oauth/token", .{self.authBase()});
 
         const transport = http.Transport.init(self.allocator, self.io, self.environ_map);
-        var resp = transport.postForm(token_url, form_body, &.{}, null) catch |err| switch (err) {
+        var resp = transport.postFormWithTimeout(token_url, form_body, &.{}, null, OAUTH_HTTP_TIMEOUT_MS) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.AuthFailed,
         };
@@ -792,7 +846,7 @@ pub const AuthStore = struct {
                 clearTokens(acct_ptr);
                 self.saveAuthObj(aa, root) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
+                    else => return error.AuthFailed,
                 };
                 return error.NeedLogin;
             }
@@ -960,8 +1014,7 @@ pub const AuthStore = struct {
         var cb_joined = false;
         defer {
             if (!cb_joined) {
-                cb_ctx.stop.store(true, .release);
-                if (!cb_ctx.done.isSet()) wakeLoopback(self.io, bound_port);
+                cb_ctx.stopAndAbort(bound_port);
                 cb_future.await(self.io);
             }
         }
@@ -986,8 +1039,7 @@ pub const AuthStore = struct {
             },
         });
 
-        cb_ctx.stop.store(true, .release);
-        if (!cb_ctx.done.isSet()) wakeLoopback(self.io, bound_port);
+        cb_ctx.stopAndAbort(bound_port);
         cb_future.await(self.io);
         cb_joined = true;
 
@@ -1026,7 +1078,7 @@ pub const AuthStore = struct {
         const token_url = try std.fmt.allocPrint(aa, "{s}/api/accounts/oauth/token", .{self.authBase()});
 
         const transport = http.Transport.init(self.allocator, self.io, self.environ_map);
-        var resp = transport.postForm(token_url, exch_form, &.{}, null) catch |err| switch (err) {
+        var resp = transport.postFormWithTimeout(token_url, exch_form, &.{}, null, OAUTH_HTTP_TIMEOUT_MS) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.AuthFailed,
         };
@@ -1106,6 +1158,8 @@ pub const AuthStore = struct {
     /// and clears tokens locally while preserving `client_id` and `host_id`.
     /// Returns whether revocation was confirmed by the server (or true if already signed out).
     pub fn logoutChatGpt(self: AuthStore) !bool {
+        var active_sub_opt: ?[]u8 = null;
+        defer if (active_sub_opt) |s| self.allocator.free(s);
         var refresh_token_opt: ?[]u8 = null;
         defer if (refresh_token_opt) |rt| self.allocator.free(rt);
         var client_id_opt: ?[]u8 = null;
@@ -1118,9 +1172,12 @@ pub const AuthStore = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return true,
             };
+            const active_val = root.get("active") orelse return true;
+            if (active_val != .string or active_val.string.len == 0) return true;
             const acct = getActiveAccount(root) orelse return true;
             const rt = json_util.getString(acct, "refresh_token") orelse return true;
             if (rt.len == 0) return true;
+            active_sub_opt = try self.allocator.dupe(u8, active_val.string);
             refresh_token_opt = try self.allocator.dupe(u8, rt);
             if (json_util.getString(acct, "client_id")) |cid| {
                 if (cid.len > 0) client_id_opt = try self.allocator.dupe(u8, cid);
@@ -1133,13 +1190,10 @@ pub const AuthStore = struct {
             const refresh_token = refresh_token_opt.?;
             if (client_id_opt) |client_id| {
                 const transport = http.Transport.init(self.allocator, self.io, self.environ_map);
-                const accept_name = try self.allocator.dupe(u8, "Accept");
-                defer self.allocator.free(accept_name);
-                const accept_val = try self.allocator.dupe(u8, "application/json");
-                defer self.allocator.free(accept_val);
-                const get_hdrs = [_]pmod.Header{.{ .name = accept_name, .value = accept_val }};
+                const get_hdrs = [_]http.RawHeader{.{ .name = "Accept", .value = "application/json" }};
 
-                const disco_url = try std.fmt.allocPrint(self.allocator, "{s}/.well-known/openid-configuration", .{self.authBase()});
+                const auth_base = self.authBase();
+                const disco_url = try std.fmt.allocPrint(self.allocator, "{s}/.well-known/openid-configuration", .{auth_base});
                 defer self.allocator.free(disco_url);
 
                 const revoke_form = try encodeForm(self.allocator, &.{
@@ -1152,7 +1206,10 @@ pub const AuthStore = struct {
                 var attempt: usize = 0;
                 while (attempt < 3) : (attempt += 1) {
                     const outcome = blk: {
-                        var disco_resp = transport.get(disco_url, &get_hdrs, null) catch break :blk AttemptOutcome.retry;
+                        var disco_resp = transport.request(.GET, disco_url, .{
+                            .headers = &get_hdrs,
+                            .socket_timeout_ms = OAUTH_HTTP_TIMEOUT_MS,
+                        }) catch break :blk AttemptOutcome.retry;
                         defer disco_resp.deinit(self.allocator);
                         if (disco_resp.status >= 400 and disco_resp.status < 500) break :blk AttemptOutcome.stop;
                         if (disco_resp.status < 200 or disco_resp.status >= 300) break :blk AttemptOutcome.retry;
@@ -1161,8 +1218,9 @@ pub const AuthStore = struct {
                         defer parsed.deinit();
                         const rev_ep = json_util.getString(parsed.value, "revocation_endpoint") orelse break :blk AttemptOutcome.retry;
                         if (rev_ep.len == 0) break :blk AttemptOutcome.retry;
+                        if (!isValidRevocationEndpoint(auth_base, rev_ep)) break :blk AttemptOutcome.stop;
 
-                        var rev_resp = transport.postForm(rev_ep, revoke_form, &.{}, null) catch break :blk AttemptOutcome.retry;
+                        var rev_resp = transport.postFormWithTimeout(rev_ep, revoke_form, &.{}, null, OAUTH_HTTP_TIMEOUT_MS) catch break :blk AttemptOutcome.retry;
                         defer rev_resp.deinit(self.allocator);
                         if (rev_resp.status >= 200 and rev_resp.status < 300) break :blk AttemptOutcome.confirmed;
                         if (rev_resp.status >= 400 and rev_resp.status < 500) break :blk AttemptOutcome.stop;
@@ -1185,7 +1243,8 @@ pub const AuthStore = struct {
             }
         }
 
-        // Clear tokens locally while preserving client_id, host_id, api_keys
+        // Clear tokens locally while preserving client_id, host_id, api_keys.
+        // Re-verify active account and refresh_token under lock so a concurrent fresh login is not wiped.
         const lp = try self.lockPath(self.allocator);
         defer self.allocator.free(lp);
         var lk = try store.FileLock.acquire(self.io, lp);
@@ -1196,9 +1255,17 @@ pub const AuthStore = struct {
         const aa = arena.allocator();
 
         var root = try self.loadAuthObjLeaky(aa);
-        if (getActiveAccountPtr(&root)) |acct_ptr| {
-            clearTokens(acct_ptr);
-            try self.saveAuthObj(aa, root);
+        const cur_active = root.get("active");
+        const same_active = (cur_active != null and cur_active.? == .string and active_sub_opt != null and
+            std.mem.eql(u8, cur_active.?.string, active_sub_opt.?));
+        if (same_active) {
+            if (getActiveAccountPtr(&root)) |acct_ptr| {
+                const cur_rt = json_util.getString(Value{ .object = acct_ptr.* }, "refresh_token");
+                if (cur_rt != null and refresh_token_opt != null and std.mem.eql(u8, cur_rt.?, refresh_token_opt.?)) {
+                    clearTokens(acct_ptr);
+                    try self.saveAuthObj(aa, root);
+                }
+            }
         }
 
         return revoked;
@@ -1210,6 +1277,29 @@ const AttemptOutcome = enum {
     stop,
     retry,
 };
+
+fn uriPortDefault(uri: std.Uri) u16 {
+    return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else 80;
+}
+
+/// Validates that a discovered `revocation_endpoint` matches the auth issuer origin and uses
+/// `https://` (allowing `http://` only when BOTH issuer and endpoint target the exact same loopback origin).
+fn isValidRevocationEndpoint(auth_base: []const u8, rev_ep: []const u8) bool {
+    const base_uri = std.Uri.parse(auth_base) catch return false;
+    const rev_uri = std.Uri.parse(rev_ep) catch return false;
+    if (!std.ascii.eqlIgnoreCase(base_uri.scheme, rev_uri.scheme)) return false;
+
+    var base_host_buf: [Io.net.HostName.max_len + 2]u8 = undefined;
+    var rev_host_buf: [Io.net.HostName.max_len + 2]u8 = undefined;
+    const base_host = if (base_uri.host) |h| (h.toRaw(&base_host_buf) catch return false) else return false;
+    const rev_host = if (rev_uri.host) |h| (h.toRaw(&rev_host_buf) catch return false) else return false;
+    if (base_host.len == 0 or !std.ascii.eqlIgnoreCase(base_host, rev_host)) return false;
+    if (uriPortDefault(base_uri) != uriPortDefault(rev_uri)) return false;
+
+    if (std.ascii.eqlIgnoreCase(rev_uri.scheme, "https")) return true;
+    if (std.ascii.eqlIgnoreCase(rev_uri.scheme, "http") and net_util.isLoopbackHost(rev_host)) return true;
+    return false;
+}
 
 fn ensureChildObjectPtr(aa: Allocator, parent: *json_util.ObjectMap, key: []const u8) !*json_util.ObjectMap {
     if (parent.getPtr(key)) |existing| {
@@ -1338,8 +1428,10 @@ const CallbackServer = struct {
     io: Io,
     server: *Io.net.Server,
     expected_state: []const u8,
+    read_timeout_ms: u32 = CALLBACK_READ_TIMEOUT_MS,
     done: Io.Event = .unset,
     stop: std.atomic.Value(bool) = .init(false),
+    active_guard: http.SocketGuard = .{},
     code: ?[]u8 = null,
     client_id: ?[]u8 = null,
     err_code: ?[]u8 = null,
@@ -1351,6 +1443,12 @@ const CallbackServer = struct {
         self.code = null;
         self.client_id = null;
         self.err_code = null;
+    }
+
+    fn stopAndAbort(self: *CallbackServer, port: u16) void {
+        self.stop.store(true, .release);
+        self.active_guard.abort(self.io);
+        if (!self.done.isSet()) wakeLoopback(self.io, port);
     }
 
     fn serve(self: *CallbackServer) void {
@@ -1367,14 +1465,19 @@ const CallbackServer = struct {
     }
 
     fn handleConn(self: *CallbackServer, conn: Io.net.Stream) bool {
+        self.active_guard.track(self.io, conn.socket.handle) catch return false;
+        defer self.active_guard.clear(self.io);
+
+        var read_dl = net_util.DeadlineIo.init(self.io, self.read_timeout_ms);
         var rbuf: [4096]u8 = undefined;
-        var sr = conn.reader(self.io, &rbuf);
+        var sr = conn.reader(read_dl.io(), &rbuf);
         const r = &sr.interface;
 
         var req_buf: [16384]u8 = undefined;
         var req_len: usize = 0;
 
         while (req_len < req_buf.len) {
+            if (self.stop.load(.acquire)) return false;
             const avail = r.peekGreedy(1) catch break;
             const take = @min(avail.len, req_buf.len - req_len);
             @memcpy(req_buf[req_len .. req_len + take], avail[0..take]);
@@ -1386,7 +1489,7 @@ const CallbackServer = struct {
                 break;
             }
         }
-        if (req_len == 0) return false;
+        if (req_len == 0 or self.stop.load(.acquire)) return false;
 
         const req = req_buf[0..req_len];
         const line_end = std.mem.indexOfAny(u8, req, "\r\n") orelse req.len;
@@ -1481,8 +1584,9 @@ fn sendHtmlPage(io: Io, conn: Io.net.Stream, status: u16, reason: []const u8, te
         .{text},
     ) catch return;
 
+    var write_dl = net_util.DeadlineIo.init(io, CALLBACK_READ_TIMEOUT_MS);
     var wbuf: [1024]u8 = undefined;
-    var sw = conn.writer(io, &wbuf);
+    var sw = conn.writer(write_dl.io(), &wbuf);
     const w = &sw.interface;
     w.print(
         "HTTP/1.1 {d} {s}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
@@ -2563,5 +2667,85 @@ test "two-tier async OAuth refresh returns immediately for 180s TTL and updates 
         defer alloc.free(ft2);
         try std.testing.expectEqualStrings("existing-valid-tok", ft2);
         try std.testing.expect(!isAsyncRefreshInflight());
+    }
+}
+
+test "CallbackServer times out stalled speculative preconnects, aborts active clients on stop, and validates revocation_endpoint" {
+    if (comptime !build_options.enable_oauth) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. revocation_endpoint validation enforces https:// + same origin (loopback http allowed only if issuer is same loopback origin).
+    try std.testing.expect(isValidRevocationEndpoint("https://auth.openai.com", "https://auth.openai.com/oauth/revoke"));
+    try std.testing.expect(!isValidRevocationEndpoint("https://auth.openai.com", "http://auth.openai.com/oauth/revoke"));
+    try std.testing.expect(!isValidRevocationEndpoint("https://auth.openai.com", "https://evil.example.com/oauth/revoke"));
+    try std.testing.expect(!isValidRevocationEndpoint("https://auth.openai.com", "https://auth.openai.com:8443/oauth/revoke"));
+    try std.testing.expect(isValidRevocationEndpoint("http://127.0.0.1:9999", "http://127.0.0.1:9999/oauth/revoke"));
+    try std.testing.expect(!isValidRevocationEndpoint("http://127.0.0.1:9999", "http://127.0.0.1:8888/oauth/revoke"));
+
+    // 2. Speculative idle TCP preconnect times out after read_timeout_ms so real callback succeeds.
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.getPort();
+
+        var cb_ctx = CallbackServer{
+            .allocator = alloc,
+            .io = io,
+            .server = &server,
+            .expected_state = "st-ok",
+            .read_timeout_ms = 80,
+        };
+        defer cb_ctx.deinit();
+
+        var cb_fut = try io.concurrent(CallbackServer.serve, .{&cb_ctx});
+
+        // Open a stalled preconnect socket that sends nothing.
+        const connect_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        const preconn = try connect_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+        defer preconn.close(io);
+
+        // Real callback arrives right after preconnect; CallbackServer must drop preconnect after 80ms and accept this.
+        const tr = http.Transport.init(alloc, io, null);
+        const cb_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}{s}?code=good-code&state=st-ok&client_id=cid-1", .{ port, CALLBACK_PATH });
+        defer alloc.free(cb_url);
+        var resp = try tr.get(cb_url, &.{}, null);
+        defer resp.deinit(alloc);
+
+        cb_fut.await(io);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("good-code", cb_ctx.code.?);
+    }
+
+    // 3. stopAndAbort immediately unblocks a stalled preconnect without waiting for read_timeout_ms.
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.getPort();
+
+        var cb_ctx = CallbackServer{
+            .allocator = alloc,
+            .io = io,
+            .server = &server,
+            .expected_state = "st-abort",
+            .read_timeout_ms = 5_000,
+        };
+        defer cb_ctx.deinit();
+
+        var cb_fut = try io.concurrent(CallbackServer.serve, .{&cb_ctx});
+
+        const connect_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        const stalled = try connect_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+        defer stalled.close(io);
+
+        // Give server a moment to accept `stalled` and enter handleConn.
+        io.sleep(.fromMilliseconds(25), .awake) catch {};
+
+        const t0 = Io.Clock.awake.now(io);
+        cb_ctx.stopAndAbort(port);
+        cb_fut.await(io);
+        try std.testing.expect(t0.untilNow(io, .awake).toMilliseconds() < 1000);
     }
 }

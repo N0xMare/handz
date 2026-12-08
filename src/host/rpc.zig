@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
 const cli = @import("cli.zig");
+const signal_guard = @import("signal_guard.zig");
 const stdio_rpc = @import("stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
@@ -63,7 +64,17 @@ pub const RpcEngine = struct {
         };
     }
 
+    pub fn cancelAll(self: *RpcEngine) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var it = self.sessions.valueIterator();
+        while (it.next()) |sp| {
+            sp.*.control.cancel();
+        }
+    }
+
     pub fn deinit(self: *RpcEngine) void {
+        self.cancelAll();
         var it = self.sessions.iterator();
         while (it.next()) |e| {
             e.value_ptr.*.deinit(self.allocator);
@@ -125,7 +136,13 @@ pub const RpcEngine = struct {
 
         var overrides: cli.CliOverrides = .{};
         overrides.applyJson(req);
-        const cfg_json = try cli.buildSessionConfigJson(self.allocator, self.io, self.home, cwd, self.environ_map, overrides);
+        const cfg_json = cli.buildSessionConfigJson(self.allocator, self.io, self.home, cwd, self.environ_map, overrides) catch |err| switch (err) {
+            error.UnknownProvider => {
+                try self.emitError(id_val, "unknown provider");
+                return;
+            },
+            else => return err,
+        };
         defer self.allocator.free(cfg_json);
 
         const sdir = try store.createSessionDir(self.allocator, self.io, self.home, cwd, true, cfg_json);
@@ -214,6 +231,52 @@ pub const RpcEngine = struct {
         }
     };
 
+    fn buildWorkerCompletionJson(
+        allocator: Allocator,
+        id_json: ?[]const u8,
+        session_id: []const u8,
+        res_ok: ?*const runner.RunOutcome,
+        res_err: ?anyerror,
+    ) ![]u8 {
+        var aa = std.heap.ArenaAllocator.init(allocator);
+        defer aa.deinit();
+        const a = aa.allocator();
+        var o: json_util.ObjectMap = .empty;
+        if (id_json) |ij| {
+            const iv = try json_util.parseLeaky(a, ij);
+            try json_util.putValue(a, &o, "id", iv);
+        }
+        if (res_ok) |out| {
+            try json_util.putBool(a, &o, "ok", !out.status.isErrorExit());
+            try json_util.putString(a, &o, "session_id", session_id);
+            try json_util.putString(a, &o, "status", out.status.toString());
+            try json_util.putString(a, &o, "summary", out.summary);
+            var u: json_util.ObjectMap = .empty;
+            try json_util.putInt(a, &u, "model_calls", @intCast(out.meta.model_calls));
+            try json_util.putInt(a, &u, "tool_calls", @intCast(out.meta.tool_calls));
+            try json_util.putInt(a, &u, "input_tokens", @intCast(out.meta.input_tokens));
+            try json_util.putInt(a, &u, "output_tokens", @intCast(out.meta.output_tokens));
+            try json_util.putFloat(a, &u, "cost_usd", out.meta.cost_usd);
+            try json_util.putValue(a, &o, "usage", .{ .object = u });
+        } else if (res_err) |err| {
+            try json_util.putBool(a, &o, "ok", false);
+            try json_util.putString(a, &o, "session_id", session_id);
+            try json_util.putString(a, &o, "error", @errorName(err));
+        }
+        return json_util.stringify(allocator, Value{ .object = o });
+    }
+
+    fn emitWorkerOomFallback(writer: *stdio_rpc.LockedLineWriter, id_json: ?[]const u8) void {
+        var stack_buf: [512]u8 = undefined;
+        if (id_json) |ij| {
+            if (std.fmt.bufPrint(&stack_buf, "{{\"id\":{s},\"ok\":false,\"error\":\"out_of_memory\"}}", .{ij})) |line| {
+                writer.writeLineBestEffort(line);
+                return;
+            } else |_| {}
+        }
+        writer.writeLineBestEffort("{\"ok\":false,\"error\":\"out_of_memory\"}");
+    }
+
     fn workerMain(wctx: *WorkerCtx) void {
         const eng = wctx.engine;
         const sess = wctx.session;
@@ -245,15 +308,6 @@ pub const RpcEngine = struct {
             .service_tier_override = wctx.service_tier_override,
         });
 
-        var aa = std.heap.ArenaAllocator.init(eng.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-        var o: json_util.ObjectMap = .empty;
-        if (wctx.id_json) |ij| {
-            if (json_util.parseLeaky(a, ij)) |iv| {
-                json_util.putValue(a, &o, "id", iv) catch {};
-            } else |_| {}
-        }
         if (res) |out_val| {
             var out = out_val;
             defer out.deinit(eng.allocator);
@@ -264,28 +318,23 @@ pub const RpcEngine = struct {
                 if (sess.last_summary.len > 0) eng.allocator.free(sess.last_summary);
                 sess.last_summary = eng.allocator.dupe(u8, out.summary) catch &.{};
             }
-
-            json_util.putBool(a, &o, "ok", !out.status.isErrorExit()) catch {};
-            json_util.putString(a, &o, "session_id", sess.id) catch {};
-            json_util.putString(a, &o, "status", out.status.toString()) catch {};
-            json_util.putString(a, &o, "summary", out.summary) catch {};
-            var u: json_util.ObjectMap = .empty;
-            json_util.putInt(a, &u, "model_calls", @intCast(out.meta.model_calls)) catch {};
-            json_util.putInt(a, &u, "tool_calls", @intCast(out.meta.tool_calls)) catch {};
-            json_util.putInt(a, &u, "input_tokens", @intCast(out.meta.input_tokens)) catch {};
-            json_util.putInt(a, &u, "output_tokens", @intCast(out.meta.output_tokens)) catch {};
-            json_util.putFloat(a, &u, "cost_usd", out.meta.cost_usd) catch {};
-            json_util.putValue(a, &o, "usage", .{ .object = u }) catch {};
+            if (buildWorkerCompletionJson(eng.allocator, wctx.id_json, sess.id, &out, null)) |encoded| {
+                defer eng.allocator.free(encoded);
+                eng.writer.writeLineBestEffort(encoded);
+            } else |_| {
+                emitWorkerOomFallback(eng.writer, wctx.id_json);
+            }
         } else |err| {
             eng.mutex.lockUncancelable(eng.io);
             sess.last_status = .@"error";
             eng.mutex.unlock(eng.io);
-            json_util.putBool(a, &o, "ok", false) catch {};
-            json_util.putString(a, &o, "session_id", sess.id) catch {};
-            json_util.putString(a, &o, "error", @errorName(err)) catch {};
+            if (buildWorkerCompletionJson(eng.allocator, wctx.id_json, sess.id, null, err)) |encoded| {
+                defer eng.allocator.free(encoded);
+                eng.writer.writeLineBestEffort(encoded);
+            } else |_| {
+                emitWorkerOomFallback(eng.writer, wctx.id_json);
+            }
         }
-        const encoded = json_util.stringify(a, Value{ .object = o }) catch return;
-        eng.writer.writeLineBestEffort(encoded);
     }
 
     fn opSubmit(self: *RpcEngine, id_val: ?Value, req: Value) !void {
@@ -316,6 +365,11 @@ pub const RpcEngine = struct {
         if (sess.worker) |prev| {
             prev.join();
             sess.worker = null;
+        }
+        {
+            self.mutex.lockUncancelable(self.io);
+            sess.last_status = .running;
+            self.mutex.unlock(self.io);
         }
         sess.control.reset();
 
@@ -353,7 +407,9 @@ pub const RpcEngine = struct {
 
         if (id_val) |iv| wctx.id_json = try json_util.stringify(self.allocator, iv);
         wctx.text = try self.allocator.dupe(u8, text);
-        if (req.object.get("images")) |im| wctx.images_json = try json_util.stringify(self.allocator, im);
+        if (req.object.get("images")) |im| {
+            if (im != .null) wctx.images_json = try json_util.stringify(self.allocator, im);
+        }
         if (json_util.getString(req, "model")) |m| wctx.model_override = try self.allocator.dupe(u8, m);
         if (json_util.getString(req, "effort") orelse json_util.getString(req, "reasoning_effort")) |e| {
             wctx.effort_override = try self.allocator.dupe(u8, e);
@@ -411,6 +467,10 @@ pub const RpcEngine = struct {
         const sess = self.sessions.get(sid);
         self.mutex.unlock(self.io);
         if (sess) |s| {
+            if (!s.running.load(.seq_cst)) {
+                try self.emitError(id_val, "session is not running");
+                return;
+            }
             try s.control.steer(text);
             try self.emitOk(id_val, "{\"steered\":true}");
         } else {
@@ -439,9 +499,13 @@ pub const RpcEngine = struct {
             try self.emitError(id_val, "missing 'session_id'");
             return;
         };
-        try self.mutex.lock(self.io);
+        self.mutex.lockUncancelable(self.io);
         const sess = self.sessions.get(sid);
-        const status_str: ?[]const u8 = if (sess) |s| s.last_status.toString() else null;
+        const is_run: bool = if (sess) |s| s.running.load(.seq_cst) else false;
+        const status_str: ?[]const u8 = if (sess) |s|
+            (if (is_run) "running" else s.last_status.toString())
+        else
+            null;
         self.mutex.unlock(self.io);
         if (sess) |s| {
             var aa = std.heap.ArenaAllocator.init(self.allocator);
@@ -450,7 +514,7 @@ pub const RpcEngine = struct {
             if (id_val) |iv| try json_util.putValue(aa.allocator(), &o, "id", iv);
             try json_util.putBool(aa.allocator(), &o, "ok", true);
             try json_util.putString(aa.allocator(), &o, "session_id", s.id);
-            try json_util.putBool(aa.allocator(), &o, "running", s.running.load(.seq_cst));
+            try json_util.putBool(aa.allocator(), &o, "running", is_run);
             try json_util.putString(aa.allocator(), &o, "status", status_str.?);
             const encoded = try json_util.stringify(aa.allocator(), Value{ .object = o });
             self.writer.writeLineBestEffort(encoded);
@@ -492,11 +556,24 @@ pub const RpcEngine = struct {
     /// Lines exceeding `max_line_bytes` emit a JSON error response and drain cleanly
     /// so framing remains intact without unbounded memory allocation.
     pub fn serveReader(self: *RpcEngine, reader: *Io.Reader, max_line_bytes: usize) !void {
+        try self.serveReaderInterruptible(reader, max_line_bytes, null, null);
+    }
+
+    pub fn serveReaderInterruptible(
+        self: *RpcEngine,
+        reader: *Io.Reader,
+        max_line_bytes: usize,
+        stdin_fd: ?std.posix.fd_t,
+        stop: ?*const stdio_rpc.StopWakeup,
+    ) !void {
         var line_buf: std.ArrayList(u8) = .empty;
         defer line_buf.deinit(self.allocator);
 
-        while (!self.should_exit) {
-            const res = try stdio_rpc.readLineBounded(self.allocator, reader, &line_buf, max_line_bytes);
+        while (!self.should_exit and !self.writer.hasFailed()) {
+            if (stop) |st| {
+                if (st.isStopped()) break;
+            }
+            const res = try stdio_rpc.readLineBoundedInterruptible(self.allocator, reader, &line_buf, max_line_bytes, stdin_fd, stop);
             switch (res) {
                 .eof => break,
                 .too_long => {
@@ -515,6 +592,8 @@ pub fn cmdRpc(
     io: Io,
     environ_map: ?*const std.process.Environ.Map,
 ) !u8 {
+    signal_guard.ignoreSigPipe();
+
     const home = try store.homeDir(allocator, environ_map);
     defer allocator.free(home);
 
@@ -522,10 +601,37 @@ pub fn cmdRpc(
     var engine = try RpcEngine.init(allocator, io, home, environ_map, &writer);
     defer engine.deinit();
 
+    var stop_wakeup = stdio_rpc.StopWakeup.init();
+    defer stop_wakeup.deinit();
+
+    const StopBridge = struct {
+        engine: *RpcEngine,
+        wakeup: *stdio_rpc.StopWakeup,
+
+        fn onSignal(ctx: *anyopaque, _: u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.engine.cancelAll();
+            self.wakeup.trigger();
+        }
+    };
+    var bridge = StopBridge{ .engine = &engine, .wakeup = &stop_wakeup };
+    var sig_guard = signal_guard.SignalGuard.init(.{
+        .stop_flag = &stop_wakeup.stop_flag,
+        .on_signal = .{
+            .ctx = @ptrCast(&bridge),
+            .func = StopBridge.onSignal,
+        },
+    });
+    sig_guard.install();
+    defer sig_guard.deinit();
+
     var in_buf: [8192]u8 = undefined;
-    var stdin_r = Io.File.stdin().readerStreaming(io, &in_buf);
-    try engine.serveReader(&stdin_r.interface, stdio_rpc.MAX_LINE_BYTES);
-    return 0;
+    const stdin_file = Io.File.stdin();
+    var stdin_r = stdin_file.readerStreaming(io, &in_buf);
+    const stdin_fd: ?std.posix.fd_t = if (comptime stdio_rpc.is_posix_stdio) stdin_file.handle else null;
+    try engine.serveReaderInterruptible(&stdin_r.interface, stdio_rpc.MAX_LINE_BYTES, stdin_fd, &stop_wakeup);
+    const sig = sig_guard.triggeredSignal();
+    return if (sig != 0) signal_guard.signalExitCode(sig) else 0;
 }
 
 test {
@@ -812,4 +918,56 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
     try std.testing.expect(std.mem.indexOf(u8, captured_req, "\"effort\":\"low\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, captured_req, "\"service_tier\":\"priority\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"summary\":\"RPC OK\"") != null);
+}
+
+test "rpc: opStatus reports running while active, idle steer fails closed, and worker OOM fallback preserves id" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-rpc-hardening-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(gpa);
+    var writer = stdio_rpc.LockedLineWriter{ .io = io, .mem_buf = &out_buf, .mem_alloc = gpa };
+
+    var eng = try RpcEngine.init(gpa, io, home, null, &writer);
+    defer eng.deinit();
+
+    try eng.handleLine("{\"id\":1,\"op\":\"create\",\"model\":\"gpt-6-astra\"}");
+    var c_resp = try json_util.parse(gpa, std.mem.trim(u8, out_buf.items, " \t\r\n"));
+    defer c_resp.deinit();
+    const sid = json_util.getString(c_resp.value, "session_id").?;
+
+    // 1. Steer while idle -> ok:false
+    out_buf.clearRetainingCapacity();
+    const steer_cmd = try std.fmt.allocPrint(gpa, "{{\"id\":2,\"op\":\"steer\",\"session_id\":\"{s}\",\"text\":\"nope\"}}", .{sid});
+    defer gpa.free(steer_cmd);
+    try eng.handleLine(steer_cmd);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "not running") != null);
+
+    // 2. Status while running reports status:"running" even if last_status was idle
+    const sess = eng.sessions.get(sid).?;
+    sess.running.store(true, .seq_cst);
+    defer sess.running.store(false, .seq_cst);
+    out_buf.clearRetainingCapacity();
+    const st_cmd = try std.fmt.allocPrint(gpa, "{{\"id\":3,\"op\":\"status\",\"session_id\":\"{s}\"}}", .{sid});
+    defer gpa.free(st_cmd);
+    try eng.handleLine(st_cmd);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"running\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"status\":\"running\"") != null);
+
+    // 3. Worker completion OOM fails cleanly to stack fallback preserving raw id
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, RpcEngine.buildWorkerCompletionJson(failing.allocator(), "77", sid, null, error.Unexpected));
+    out_buf.clearRetainingCapacity();
+    RpcEngine.emitWorkerOomFallback(&writer, "77");
+    try std.testing.expectEqualStrings("{\"id\":77,\"ok\":false,\"error\":\"out_of_memory\"}\n", out_buf.items);
 }

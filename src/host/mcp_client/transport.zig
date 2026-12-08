@@ -47,7 +47,7 @@ pub const StdioTransport = struct {
             var map = try config.cloneOrFallbackEnv(allocator, io, environ_map);
             errdefer map.deinit();
             for (spec.env) |kv| {
-                const expanded = try config.expandEnvVars(allocator, kv.value, environ_map);
+                const expanded = try config.expandEnvVars(allocator, kv.value, &map);
                 defer allocator.free(expanded);
                 if (std.process.Environ.Map.validateKeyForPut(kv.key)) {
                     try map.put(kv.key, expanded);
@@ -226,7 +226,9 @@ pub const StdioTransport = struct {
 
             if (stderr_idx) |si| {
                 const rev = fds[si].revents;
-                if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                if ((rev & std.posix.POLL.NVAL) != 0) {
+                    self.stderr_eof = true;
+                } else if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
                     var tmp: [4096]u8 = undefined;
                     const n = std.posix.read(fds[si].fd, &tmp) catch 0;
                     if (n == 0) {
@@ -238,7 +240,9 @@ pub const StdioTransport = struct {
             }
 
             const out_rev = fds[0].revents;
-            if ((out_rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+            if ((out_rev & std.posix.POLL.NVAL) != 0) {
+                self.stdout_eof = true;
+            } else if ((out_rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
                 var tmp: [8192]u8 = undefined;
                 const n = std.posix.read(fds[0].fd, &tmp) catch 0;
                 if (n == 0) {
@@ -341,6 +345,16 @@ pub const StdioTransport = struct {
             f.close(self.io);
             self.child.stdin = null;
         }
+        // Close stdout/stderr BEFORE waiting so children writing shutdown logs into a full
+        // pipe get EPIPE immediately instead of deadlocking for the 1.5s grace window.
+        if (self.child.stdout) |f| {
+            f.close(self.io);
+            self.child.stdout = null;
+        }
+        if (self.child.stderr) |f| {
+            f.close(self.io);
+            self.child.stderr = null;
+        }
         const pid = self.child.id orelse {
             self.cleanupChildAfterReap();
             return;
@@ -390,6 +404,7 @@ pub const HttpTransport = struct {
     timeout_s: f64,
     socket_guard: ?*http_mod.SocketGuard = null,
     inbox: std.ArrayList([]u8) = .empty,
+    inbox_bytes: usize = 0,
     last_error: ?[]u8 = null,
 
     pub fn init(
@@ -409,10 +424,11 @@ pub const HttpTransport = struct {
             hdrs.deinit(allocator);
         }
         for (spec.headers) |kv| {
-            try hdrs.append(allocator, .{
-                .key = try allocator.dupe(u8, kv.key),
-                .value = try config.expandEnvVars(allocator, kv.value, environ_map),
-            });
+            try hdrs.ensureUnusedCapacity(allocator, 1);
+            const k = try allocator.dupe(u8, kv.key);
+            errdefer allocator.free(k);
+            const v = try config.expandEnvVars(allocator, kv.value, environ_map);
+            hdrs.appendAssumeCapacity(.{ .key = k, .value = v });
         }
 
         return .{
@@ -446,10 +462,11 @@ pub const HttpTransport = struct {
             hdrs.deinit(allocator);
         }
         for (expanded_headers) |kv| {
-            try hdrs.append(allocator, .{
-                .key = try allocator.dupe(u8, kv.key),
-                .value = try allocator.dupe(u8, kv.value),
-            });
+            try hdrs.ensureUnusedCapacity(allocator, 1);
+            const k = try allocator.dupe(u8, kv.key);
+            errdefer allocator.free(k);
+            const v = try allocator.dupe(u8, kv.value);
+            hdrs.appendAssumeCapacity(.{ .key = k, .value = v });
         }
 
         const sid_dup: ?[]u8 = if (session_id) |s| try allocator.dupe(u8, s) else null;
@@ -510,65 +527,31 @@ pub const HttpTransport = struct {
         self.session_id = dup;
     }
 
+    const MAX_AUX_SSE_REPLIES: usize = 64;
+
     const SseCollector = struct {
         transport: *HttpTransport,
         wanted_id: ?i64,
         found_wanted: bool = false,
+        events_seen: usize = 0,
+        aux_replies_sent: usize = 0,
 
         fn onEvent(self: *SseCollector, ev: core.sse.Event) !void {
             const trimmed = std.mem.trim(u8, ev.data, " \t\r\n");
             if (trimmed.len == 0) return;
-            const matched = try self.transport.enqueueJsonText(trimmed, self.wanted_id);
+            self.events_seen += 1;
+            if (self.events_seen > config.MAX_SKIPPED_MESSAGES) {
+                return error.McpProtocolError;
+            }
+            const matched = try self.transport.enqueueJsonText(trimmed, self.wanted_id, true, &self.aux_replies_sent);
             if (matched) self.found_wanted = true;
         }
     };
 
-    fn enqueueJsonText(self: *HttpTransport, text: []const u8, wanted_id: ?i64) !bool {
-        var parsed = json_util.parse(self.allocator, text) catch return false;
-        defer parsed.deinit();
-
-        var found = false;
-        switch (parsed.value) {
-            .object => {
-                if (isMatchingRpcResponse(parsed.value, wanted_id)) found = true;
-                try self.inbox.append(self.allocator, try self.allocator.dupe(u8, text));
-            },
-            .array => |arr| {
-                for (arr.items) |item| {
-                    if (item != .object) continue;
-                    if (isMatchingRpcResponse(item, wanted_id)) found = true;
-                    const encoded = try json_util.stringify(self.allocator, item);
-                    errdefer self.allocator.free(encoded);
-                    try self.inbox.append(self.allocator, encoded);
-                }
-            },
-            else => {},
-        }
-        return found;
-    }
-
-    const SseStreamCtx = struct {
-        parser: core.sse.Parser,
-        collector: SseCollector,
-
-        fn onChunk(ctx_ptr: *anyopaque, chunk: []const u8) anyerror!void {
-            const self: *SseStreamCtx = @ptrCast(@alignCast(ctx_ptr));
-            try self.parser.feed(chunk, &self.collector, SseCollector.onEvent);
-            if (self.collector.found_wanted) {
-                return http_mod.StreamControlError.StopStream;
-            }
-        }
-    };
-
-    pub fn send(self: *HttpTransport, message_json: []const u8, wanted_id: ?i64) !void {
-        if (comptime !build_options.enable_net) {
-            self.setError(try self.allocator.dupe(u8, "networking is disabled in this build"));
-            return error.NetDisabled;
-        }
-        try self.checkAborted();
-
-        var raw_headers: std.ArrayList(http_mod.RawHeader) = .empty;
-        defer raw_headers.deinit(self.allocator);
+    fn appendRequestHeaders(
+        self: *const HttpTransport,
+        raw_headers: *std.ArrayList(http_mod.RawHeader),
+    ) !void {
         try raw_headers.ensureTotalCapacity(self.allocator, self.headers.len + 6);
 
         var has_ct = false;
@@ -579,7 +562,9 @@ pub const HttpTransport = struct {
         var has_proto = false;
 
         for (self.headers) |h| {
-            if (!isValidHeaderName(h.key) or !isSafeHeaderValue(h.value)) continue;
+            if (!isValidHeaderName(h.key) or !isSafeHeaderValue(h.value)) {
+                return error.InvalidHeader;
+            }
             if (std.ascii.eqlIgnoreCase(h.key, "connection") or
                 std.ascii.eqlIgnoreCase(h.key, "content-length") or
                 std.ascii.eqlIgnoreCase(h.key, "transfer-encoding"))
@@ -623,6 +608,162 @@ pub const HttpTransport = struct {
                 try raw_headers.append(self.allocator, .{ .name = "MCP-Protocol-Version", .value = pv });
             }
         }
+    }
+
+    /// Sends an independent, short-bounded auxiliary POST reply to a server-initiated
+    /// JSON-RPC request received mid-SSE stream WITHOUT re-entering `self.send` or mutating `self`.
+    fn sendAuxiliaryReply(self: *const HttpTransport, reply_json: []const u8) void {
+        if (comptime !build_options.enable_net) return;
+        if (self.socket_guard) |g| {
+            if (g.isAborted()) return;
+        }
+        var raw_headers: std.ArrayList(http_mod.RawHeader) = .empty;
+        defer raw_headers.deinit(self.allocator);
+        self.appendRequestHeaders(&raw_headers) catch return;
+
+        const aux_timeout_ms: u32 = @min(native.net_util.timeoutSecondsToMs(self.timeout_s), 5_000);
+        const tr = http_mod.Transport.init(self.allocator, self.io, self.environ_map);
+        var resp = tr.request(.POST, self.url, .{
+            .headers = raw_headers.items,
+            .body = reply_json,
+            .expect_stream = false,
+            .guard = self.socket_guard,
+            .on_chunk = null,
+            .max_body_bytes = 64 * 1024,
+            .socket_timeout_ms = @max(aux_timeout_ms, 500),
+        }) catch return;
+        resp.deinit(self.allocator);
+    }
+
+    fn appendInboxBounded(self: *HttpTransport, owned_msg: []u8, is_wanted: bool) !void {
+        if (owned_msg.len > config.MAX_HTTP_INBOX_BYTES) {
+            self.allocator.free(owned_msg);
+            if (is_wanted) return error.ResponseBodyTooLarge;
+            return;
+        }
+        // Evict oldest buffered items when full; non-wanted items are dropped if still over cap.
+        while (self.inbox.items.len >= config.MAX_HTTP_INBOX_ITEMS or
+            self.inbox_bytes + owned_msg.len > config.MAX_HTTP_INBOX_BYTES)
+        {
+            if (self.inbox.items.len == 0) break;
+            if (!is_wanted) {
+                self.allocator.free(owned_msg);
+                return;
+            }
+            const dropped = self.inbox.orderedRemove(0);
+            self.inbox_bytes -|= dropped.len;
+            self.allocator.free(dropped);
+        }
+        self.inbox.append(self.allocator, owned_msg) catch |err| {
+            self.allocator.free(owned_msg);
+            return err;
+        };
+        self.inbox_bytes += owned_msg.len;
+    }
+
+    fn handleOneJsonObject(
+        self: *HttpTransport,
+        obj_val: Value,
+        raw_text_opt: ?[]const u8,
+        wanted_id: ?i64,
+        live_sse: bool,
+        aux_replies_sent: ?*usize,
+    ) !bool {
+        if (obj_val != .object) return false;
+
+        if (live_sse) {
+            // During an open SSE stream, answer server-initiated requests immediately via an
+            // independent auxiliary POST (preventing server/client deadlock) and drop pure
+            // notifications so endless SSE streams cannot grow `self.inbox` unbounded.
+            if (obj_val.object.get("method")) |mval| {
+                if (obj_val.object.get("id")) |srv_id| {
+                    if (srv_id != .null) {
+                        const can_send = if (aux_replies_sent) |cnt| blk: {
+                            if (cnt.* >= MAX_AUX_SSE_REPLIES) break :blk false;
+                            cnt.* += 1;
+                            break :blk true;
+                        } else true;
+                        if (can_send) {
+                            const srv_method = if (mval == .string) mval.string else "";
+                            if (config.encodeServerReply(self.allocator, srv_id, std.mem.eql(u8, srv_method, "ping"))) |reply_json| {
+                                defer self.allocator.free(reply_json);
+                                self.sendAuxiliaryReply(reply_json);
+                            } else |_| {}
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+
+        const matched = isMatchingRpcResponse(obj_val, wanted_id);
+        const owned = if (raw_text_opt) |rt|
+            try self.allocator.dupe(u8, rt)
+        else
+            try json_util.stringify(self.allocator, obj_val);
+        try self.appendInboxBounded(owned, matched);
+        return matched;
+    }
+
+    fn enqueueJsonText(
+        self: *HttpTransport,
+        text: []const u8,
+        wanted_id: ?i64,
+        live_sse: bool,
+        aux_replies_sent: ?*usize,
+    ) !bool {
+        var parsed = json_util.parse(self.allocator, text) catch return false;
+        defer parsed.deinit();
+
+        var found = false;
+        switch (parsed.value) {
+            .object => {
+                if (try self.handleOneJsonObject(parsed.value, text, wanted_id, live_sse, aux_replies_sent)) {
+                    found = true;
+                }
+            },
+            .array => |arr| {
+                for (arr.items) |item| {
+                    if (item != .object) continue;
+                    if (try self.handleOneJsonObject(item, null, wanted_id, live_sse, aux_replies_sent)) {
+                        found = true;
+                    }
+                }
+            },
+            else => {},
+        }
+        return found;
+    }
+
+    const SseStreamCtx = struct {
+        parser: core.sse.Parser,
+        collector: SseCollector,
+
+        fn onChunk(ctx_ptr: *anyopaque, chunk: []const u8) anyerror!void {
+            const self: *SseStreamCtx = @ptrCast(@alignCast(ctx_ptr));
+            try self.parser.feed(chunk, &self.collector, SseCollector.onEvent);
+            if (self.collector.found_wanted) {
+                return http_mod.StreamControlError.StopStream;
+            }
+        }
+    };
+
+    pub fn send(self: *HttpTransport, message_json: []const u8, wanted_id: ?i64) !void {
+        if (comptime !build_options.enable_net) {
+            self.setError(try self.allocator.dupe(u8, "networking is disabled in this build"));
+            return error.NetDisabled;
+        }
+        try self.checkAborted();
+
+        var raw_headers: std.ArrayList(http_mod.RawHeader) = .empty;
+        defer raw_headers.deinit(self.allocator);
+        self.appendRequestHeaders(&raw_headers) catch |err| switch (err) {
+            error.InvalidHeader => {
+                self.setError(try self.allocator.dupe(u8, "invalid or unsafe HTTP header name/value"));
+                return error.InvalidHeader;
+            },
+            else => return err,
+        };
 
         var sse_ctx = SseStreamCtx{
             .parser = core.sse.Parser.init(self.allocator),
@@ -664,6 +805,10 @@ pub const HttpTransport = struct {
                 error.TlsDisabled => {
                     self.setError(try self.allocator.dupe(u8, "TLS is disabled in this build"));
                     return error.TlsDisabled;
+                },
+                error.McpProtocolError => {
+                    self.setError(try self.allocator.dupe(u8, "server sent too many SSE events before replying"));
+                    return error.McpProtocolError;
                 },
                 error.ResponseBodyTooLarge => {
                     self.setError(try std.fmt.allocPrint(
@@ -713,7 +858,7 @@ pub const HttpTransport = struct {
         } else {
             const trimmed = std.mem.trim(u8, resp.body, " \t\r\n");
             if (trimmed.len > 0) {
-                _ = try self.enqueueJsonText(trimmed, wanted_id);
+                _ = try self.enqueueJsonText(trimmed, wanted_id, false, null);
             }
         }
     }
@@ -724,6 +869,7 @@ pub const HttpTransport = struct {
             return error.McpProtocolError;
         }
         const raw = self.inbox.orderedRemove(0);
+        self.inbox_bytes -|= raw.len;
         defer self.allocator.free(raw);
         return json_util.parse(allocator, raw) catch {
             self.setError(try self.allocator.dupe(u8, "invalid JSON message from HTTP server"));
@@ -843,9 +989,9 @@ pub const McpClient = struct {
         }
     }
 
-    fn transportReceive(self: *McpClient, allocator: Allocator) !std.json.Parsed(Value) {
+    fn transportReceiveWithTimeout(self: *McpClient, allocator: Allocator, timeout_s: f64) !std.json.Parsed(Value) {
         return switch (self.transport) {
-            .stdio => |*st| st.receive(allocator, self.timeout_s) catch |err| {
+            .stdio => |*st| st.receive(allocator, timeout_s) catch |err| {
                 self.syncTransportError();
                 return err;
             },
@@ -901,47 +1047,61 @@ pub const McpClient = struct {
 
         try self.transportSend(req_json, wanted);
 
+        const start_ts = Io.Clock.awake.now(self.io);
+        const timeout_ns: i96 = @intFromFloat(@max(0.01, self.timeout_s) * @as(f64, @floatFromInt(std.time.ns_per_s)));
+        var skipped: usize = 0;
+
         while (true) {
-            var msg = try self.transportReceive(self.allocator);
+            const elapsed_ns = start_ts.untilNow(self.io, .awake).nanoseconds;
+            if (elapsed_ns >= timeout_ns) {
+                self.setError(try std.fmt.allocPrint(self.allocator, "no answer from the server in {d:.1} seconds", .{self.timeout_s}));
+                return error.Timeout;
+            }
+            const rem_s: f64 = @as(f64, @floatFromInt(timeout_ns - elapsed_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
+            var msg = try self.transportReceiveWithTimeout(self.allocator, @max(0.01, rem_s));
             defer msg.deinit();
 
-            if (msg.value != .object) continue;
+            if (msg.value == .object) {
+                // Server-initiated request or notification
+                if (msg.value.object.get("method")) |mval| {
+                    if (msg.value.object.get("id")) |srv_id| {
+                        if (srv_id != .null) {
+                            const srv_method = if (mval == .string) mval.string else "";
+                            const reply_json = try config.encodeServerReply(self.allocator, srv_id, std.mem.eql(u8, srv_method, "ping"));
+                            defer self.allocator.free(reply_json);
+                            try self.transportSend(reply_json, null);
+                        }
+                    }
+                } else if (msg.value.object.get("id")) |id_val| {
+                    if (id_val == .integer and id_val.integer == wanted) {
+                        if (msg.value.object.get("error")) |err_val| {
+                            if (err_val != .null) {
+                                const err_msg = if (err_val == .object and json_util.getString(err_val, "message") != null)
+                                    try self.allocator.dupe(u8, json_util.getString(err_val, "message").?)
+                                else
+                                    try json_util.stringify(self.allocator, err_val);
+                                self.setError(err_msg);
+                                return error.McpServerError;
+                            }
+                        }
 
-            // Server-initiated request or notification
-            if (msg.value.object.get("method")) |mval| {
-                if (msg.value.object.get("id")) |srv_id| {
-                    if (srv_id != .null) {
-                        const srv_method = if (mval == .string) mval.string else "";
-                        const reply_json = try config.encodeServerReply(self.allocator, srv_id, std.mem.eql(u8, srv_method, "ping"));
-                        defer self.allocator.free(reply_json);
-                        try self.transportSend(reply_json, null);
+                        const res_val = msg.value.object.get("result") orelse json_util.newObject();
+                        const encoded = if (res_val == .object)
+                            try json_util.stringify(self.allocator, res_val)
+                        else
+                            try self.allocator.dupe(u8, "{}");
+                        defer self.allocator.free(encoded);
+
+                        return json_util.parse(allocator, encoded);
                     }
                 }
-                continue;
             }
 
-            const id_val = msg.value.object.get("id") orelse continue;
-            if (id_val != .integer or id_val.integer != wanted) continue;
-
-            if (msg.value.object.get("error")) |err_val| {
-                if (err_val != .null) {
-                    const err_msg = if (err_val == .object and json_util.getString(err_val, "message") != null)
-                        try self.allocator.dupe(u8, json_util.getString(err_val, "message").?)
-                    else
-                        try json_util.stringify(self.allocator, err_val);
-                    self.setError(err_msg);
-                    return error.McpServerError;
-                }
+            skipped += 1;
+            if (skipped >= config.MAX_SKIPPED_MESSAGES) {
+                self.setError(try self.allocator.dupe(u8, "server sent too many unrelated messages before replying"));
+                return error.McpProtocolError;
             }
-
-            const res_val = msg.value.object.get("result") orelse json_util.newObject();
-            const encoded = if (res_val == .object)
-                try json_util.stringify(self.allocator, res_val)
-            else
-                try self.allocator.dupe(u8, "{}");
-            defer self.allocator.free(encoded);
-
-            return json_util.parse(allocator, encoded);
         }
     }
 

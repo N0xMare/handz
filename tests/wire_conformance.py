@@ -2084,17 +2084,26 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
         assert r_miss.returncode == 2, f"expected rc=2 for missing --model value, got {r_miss.returncode}: {r_miss.stderr}"
         assert "--model" in r_miss.stderr
 
-        # 3. Invalid numeric / enum flag values fail closed with rc == 2
+        # 3. Invalid numeric / enum / provider flag values fail closed with rc == 2
         for bad_args, flag_name in [
             (["--max-turns", "abc", "hi"], "--max-turns"),
             (["--compaction", "bogus", "hi"], "--compaction"),
             (["--bash-timeout", "0", "hi"], "--bash-timeout"),
+            (["--provider", "anthropci", "hi"], "--provider"),
         ]:
             r_inv = run_hz(bad_args, env=env, cwd=work)
             assert r_inv.returncode == 2, (
                 f"expected rc=2 for {bad_args}, got {r_inv.returncode}: {r_inv.stderr}"
             )
             assert flag_name in r_inv.stderr, f"expected {flag_name} in stderr: {r_inv.stderr!r}"
+
+        # 3b. Empty HANDZ_SESSION env var must fail closed (not resolve to "")
+        env_empty_sess = dict(env)
+        env_empty_sess["HANDZ_SESSION"] = ""
+        r_empty_sess = run_hz(["run"], env=env_empty_sess, cwd=work)
+        assert r_empty_sess.returncode == 2, (
+            f"expected rc=2 for empty HANDZ_SESSION, got {r_empty_sess.returncode}: {r_empty_sess.stderr}"
+        )
 
         # 4. Corrupt config.json in --session <dir> exits cleanly with non-zero error status
         corrupt_dir = root / "corrupt_sess"
@@ -2112,8 +2121,11 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
         )
         assert r_corrupt.stderr.strip(), "expected diagnostic error output on stderr for corrupt config.json"
 
-        # 5. `hz sessions list`, `hz trace <id> --request 1`, `hz sessions --bogus`, `hz sessions rm <id>`
-        srv = mp.FakeResponses([[mp.say("Subcommand check done.")]])
+        # 5. `hz sessions list`, `hz --session DIR -p -`, `hz trace <id> --request 1`, `hz sessions --bogus`, `hz sessions rm <id>`
+        srv = mp.FakeResponses([
+            [mp.say("Subcommand check done.")],
+            [mp.say("Stdin follow-up done.")],
+        ])
         try:
             r_run = run_hz(
                 ["-p", "subcommand probe", "--json", "--provider", "openai-responses",
@@ -2122,10 +2134,34 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
                 cwd=work,
             )
             assert r_run.returncode == 0, f"setup session failed: {r_run.stderr}\n{r_run.stdout}"
+            sid = json.loads(r_run.stdout.splitlines()[0])["id"]
+            sess_dir = home / "sessions" / sid
+
+            # Regression: `hz --session DIR -p -` must read the follow-up task from stdin (NOT literal "-")
+            r_stdin = run_hz(
+                ["--session", str(sess_dir), "-p", "-"],
+                env=env,
+                cwd=work,
+                stdin_text="follow-up prompt from stdin\n",
+            )
+            assert r_stdin.returncode == 0, f"hz --session DIR -p - failed: {r_stdin.stderr}\n{r_stdin.stdout}"
+            assert "Stdin follow-up done." in r_stdin.stdout
+            assert len(srv.requests) == 2, f"expected 2 requests, got {len(srv.requests)}"
+            req2_inputs = srv.requests[1].get("input", [])
+            assert "follow-up prompt from stdin" in json.dumps(req2_inputs), (
+                f"stdin prompt missing from request 2: {req2_inputs}"
+            )
+            assert not any(
+                isinstance(it, dict)
+                and it.get("role") == "user"
+                and any(
+                    isinstance(p, dict) and p.get("text") == "-"
+                    for p in (it.get("content") if isinstance(it.get("content"), list) else [])
+                )
+                for it in req2_inputs
+            ), f"literal '-' was sent instead of stdin text: {req2_inputs}"
         finally:
             srv.close()
-
-        sid = json.loads(r_run.stdout.splitlines()[0])["id"]
 
         r_list = run_hz(["sessions", "list"], env=env, cwd=work)
         assert r_list.returncode == 0, f"hz sessions list failed: {r_list.stderr}"

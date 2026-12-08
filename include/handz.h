@@ -1,6 +1,7 @@
 #ifndef HANDZ_H
 #define HANDZ_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,6 +10,7 @@ extern "C" {
 #endif
 
 typedef struct hz_session hz_session_t;
+typedef hz_session_t HzSession;
 
 const char* hz_version_ptr(void);
 size_t hz_version_len(void);
@@ -100,6 +102,16 @@ int32_t hz_feed_transcript_disk(hz_session_t* sess, const char* data, size_t dat
  */
 int32_t hz_feed_transcript_unchanged(hz_session_t* sess);
 
+/*
+ * Records that the host has persisted `raw_ptr[0..raw_len]` as `transcript.json`.
+ * Updates the saved SHA-256, item count, byte length, and (when `is_good` is true
+ * and no edit/compaction is pending) the rollback snapshot used on HTTP 400 recovery.
+ * Hosts MUST call this after handling a "persist" action so subsequent
+ * hz_feed_transcript_disk calls do not re-adopt already-saved items.
+ * Returns 0 on success, -1 on invalid arguments, -3 on OOM.
+ */
+int32_t hz_mark_saved(HzSession* sess, const uint8_t* raw_ptr, size_t raw_len, bool is_good);
+
 int32_t hz_feed_http_response(
     hz_session_t* sess,
     int32_t status,
@@ -118,6 +130,19 @@ int32_t hz_feed_sse_eof(hz_session_t* sess);
  * Returns 0 on success, -1 on invalid arguments, -2 on session error.
  */
 int32_t hz_feed_ws_event(hz_session_t* sess, const char* json_ptr, size_t json_len);
+
+/*
+ * Reports a WebSocket handshake refusal (non-101 HTTP status) on an active
+ * WebSocket request. Routes 401/429/5xx through the normal HTTP retry/auth
+ * path and falls back to HTTP SSE for other statuses (e.g. 403/404/426).
+ * Returns 0 on success, -1 on invalid arguments, -2 on session error.
+ */
+int32_t hz_feed_ws_handshake_error(
+    HzSession* sess,
+    uint16_t status,
+    const uint8_t* body_ptr,
+    size_t body_len,
+    uint64_t now_ms);
 
 /*
  * Pops the oldest queued outbound WebSocket frame (e.g. response.steer produced by
@@ -150,6 +175,30 @@ int32_t hz_feed_auth_refreshed(
  */
 int32_t hz_feed_auth_error(hz_session_t* sess, const char* msg_ptr, size_t msg_len);
 
+/*
+ * Reports an authentication refresh failure in response to a "need_auth_refresh"
+ * action. When `need_login` is true, transitions to terminal error status; when
+ * false, schedules a retry backoff sleep that re-enters "need_auth_refresh".
+ * Returns 0 on success, -1 on invalid arguments, -2 on session error.
+ */
+int32_t hz_feed_auth_error_ex(
+    HzSession* sess,
+    const uint8_t* msg_ptr,
+    size_t msg_len,
+    bool need_login,
+    uint64_t now_ms);
+
+/*
+ * Reports a network or socket error for an in-flight HTTP or WebSocket request.
+ * `kind` enum values:
+ *   1 = connection_refused
+ *   2 = dns_error
+ *   3 = timeout
+ *   4 = tls_cert_error
+ *   5 = connection_reset
+ *   other (e.g. 0) = other
+ * Returns 0 on success, -1 on invalid arguments, -2 on session error.
+ */
 int32_t hz_feed_network_error(hz_session_t* sess, int32_t kind, const char* msg, size_t msg_len);
 int32_t hz_feed_sleep_done(hz_session_t* sess);
 int32_t hz_feed_tool_result(

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
@@ -22,6 +23,7 @@ pub const MAX_CONCURRENT_CONNS: usize = 64;
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SSE_WAIT_TIMEOUT_MS: i64 = 100;
+const SSE_KEEPALIVE_INTERVAL_MS: i64 = 15_000;
 const SOCKET_RECV_TIMEOUT_S: f64 = 30.0;
 const SERVER_BUSY_BODY = "{\"error\":\"server_busy\"}\n";
 const SERVER_BUSY_HTTP_RESPONSE = std.fmt.comptimePrint(
@@ -138,6 +140,7 @@ pub const ManagedSession = struct {
     io: Io,
     id: []u8,
     dir: []u8,
+    cwd: []u8 = &.{},
     running: std.atomic.Value(bool) = .init(false),
     control: runner.RunControl,
 
@@ -154,7 +157,7 @@ pub const ManagedSession = struct {
     last_summary: []u8 = &.{},
     worker: ?std.Thread = null,
 
-    pub fn init(allocator: Allocator, io: Io, id: []const u8, dir: []const u8) !*ManagedSession {
+    pub fn init(allocator: Allocator, io: Io, id: []const u8, dir: []const u8, cwd_opt: ?[]const u8) !*ManagedSession {
         const self = try allocator.create(ManagedSession);
         errdefer allocator.destroy(self);
 
@@ -162,15 +165,33 @@ pub const ManagedSession = struct {
         errdefer allocator.free(id_dup);
         const dir_dup = try allocator.dupe(u8, dir);
         errdefer allocator.free(dir_dup);
+        const cwd_dup: []u8 = if (cwd_opt) |c|
+            (if (c.len > 0) try allocator.dupe(u8, c) else &.{})
+        else
+            readSessionCwd(allocator, io, dir);
+        errdefer if (cwd_dup.len > 0) allocator.free(cwd_dup);
 
         self.* = .{
             .allocator = allocator,
             .io = io,
             .id = id_dup,
             .dir = dir_dup,
+            .cwd = cwd_dup,
             .control = runner.RunControl.init(allocator, io),
         };
         return self;
+    }
+
+    fn readSessionCwd(allocator: Allocator, io: Io, dir: []const u8) []u8 {
+        const sjson_path = std.fmt.allocPrint(allocator, "{s}/session.json", .{dir}) catch return &.{};
+        defer allocator.free(sjson_path);
+        const raw = store.readFileAllocAuto(allocator, io, sjson_path, 256 * 1024) catch return &.{};
+        defer allocator.free(raw);
+        var parsed = json_util.parse(allocator, raw) catch return &.{};
+        defer parsed.deinit();
+        const cwd_val = json_util.getString(parsed.value, "cwd") orelse return &.{};
+        if (cwd_val.len == 0) return &.{};
+        return allocator.dupe(u8, cwd_val) catch &.{};
     }
 
     pub fn deinit(self: *ManagedSession) void {
@@ -183,6 +204,7 @@ pub const ManagedSession = struct {
         for (self.events.items) |*ev| ev.deinit(self.allocator);
         self.events.deinit(self.allocator);
         if (self.last_summary.len > 0) self.allocator.free(self.last_summary);
+        if (self.cwd.len > 0) self.allocator.free(self.cwd);
         self.allocator.free(self.id);
         self.allocator.free(self.dir);
     }
@@ -610,7 +632,7 @@ pub const DaemonHub = struct {
         defer self.mutex.unlock(self.io);
         if (self.sessions.get(id)) |s| return s;
 
-        const managed = try ManagedSession.init(self.allocator, self.io, id, sdir);
+        const managed = try ManagedSession.init(self.allocator, self.io, id, sdir, null);
         errdefer {
             managed.deinit();
             self.allocator.destroy(managed);
@@ -647,7 +669,7 @@ pub const DaemonHub = struct {
         defer self.allocator.free(sdir);
 
         const sid = std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/"));
-        const managed = try ManagedSession.init(self.allocator, self.io, sid, sdir);
+        const managed = try ManagedSession.init(self.allocator, self.io, sid, sdir, cwd);
         errdefer {
             managed.deinit();
             self.allocator.destroy(managed);
@@ -860,6 +882,14 @@ pub const DaemonHub = struct {
 
     /// Handles a single HTTP request over `std.http.Server.Request` (works over both TCP and `AF_UNIX`).
     pub fn handleHttpRequest(self: *DaemonHub, req: *std.http.Server.Request) void {
+        self.handleHttpRequestWithFd(req, null);
+    }
+
+    pub fn handleHttpRequestWithFd(
+        self: *DaemonHub,
+        req: *std.http.Server.Request,
+        client_fd: ?std.posix.fd_t,
+    ) void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -962,7 +992,7 @@ pub const DaemonHub = struct {
                         return;
                     }
                     req.head.expect = null;
-                    self.routeEvents(req, sid, query, last_event_id);
+                    self.routeEvents(req, sid, query, last_event_id, client_fd);
                     return;
                 }
                 if (std.mem.eql(u8, sub, "transcript")) {
@@ -1000,12 +1030,28 @@ pub const DaemonHub = struct {
         http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"not found\"}");
     }
 
+    fn respondOom(req: *std.http.Server.Request) void {
+        http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"out of memory\"}");
+    }
+
     fn routeHealth(self: *DaemonHub, aa: Allocator, req: *std.http.Server.Request, keep_alive: bool) void {
         var o: json_util.ObjectMap = .empty;
-        json_util.putBool(aa, &o, "ok", true) catch return;
-        json_util.putString(aa, &o, "version", core.version) catch return;
-        json_util.putInt(aa, &o, "sessions", @intCast(self.sessionCount())) catch return;
-        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        json_util.putBool(aa, &o, "ok", true) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putString(aa, &o, "version", core.version) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putInt(aa, &o, "sessions", @intCast(self.sessionCount())) catch {
+            respondOom(req);
+            return;
+        };
+        const encoded = json_util.stringify(aa, Value{ .object = o }) catch {
+            respondOom(req);
+            return;
+        };
         http_server.respondJsonBestEffort(req, .ok, keep_alive, encoded);
     }
 
@@ -1049,7 +1095,7 @@ pub const DaemonHub = struct {
                         .name = e.key_ptr.*,
                         .value = e.value_ptr.string,
                     }) catch {
-                        http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"out of memory\"}");
+                        respondOom(req);
                         return;
                     };
                 }
@@ -1069,18 +1115,108 @@ pub const DaemonHub = struct {
         const interactive = json_util.getBool(parsed_val, "interactive") orelse true;
 
         const created = self.createSession(cwd, interactive, overrides) catch |err| {
+            if (err == error.UnknownProvider) {
+                http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"unknown provider\"}");
+                return;
+            }
             var eo: json_util.ObjectMap = .empty;
-            json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
-            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+            json_util.putString(aa, &eo, "error", @errorName(err)) catch {
+                respondOom(req);
+                return;
+            };
+            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
+                respondOom(req);
+                return;
+            };
             http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
             return;
         };
 
         var o: json_util.ObjectMap = .empty;
-        json_util.putString(aa, &o, "id", created.id) catch return;
-        json_util.putString(aa, &o, "path", created.path) catch return;
-        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        json_util.putString(aa, &o, "id", created.id) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putString(aa, &o, "path", created.path) catch {
+            respondOom(req);
+            return;
+        };
+        const encoded = json_util.stringify(aa, Value{ .object = o }) catch {
+            respondOom(req);
+            return;
+        };
         http_server.respondJsonBestEffort(req, .created, keep_alive, encoded);
+    }
+
+    fn buildListSessionsJson(
+        self: *DaemonHub,
+        aa: Allocator,
+        disk_list: []const store.SessionMetaSummary,
+        filter_cwd: ?[]const u8,
+    ) ![]u8 {
+        var seen = std.StringHashMap(void).init(aa);
+        var arr = json_util.Array.init(aa);
+
+        for (disk_list) |ds| {
+            try seen.put(ds.id, {});
+            var item: json_util.ObjectMap = .empty;
+            try json_util.putString(aa, &item, "id", ds.id);
+            try json_util.putString(aa, &item, "path", ds.path);
+            try json_util.putString(aa, &item, "cwd", ds.cwd);
+            try json_util.putString(aa, &item, "created", ds.created);
+            try json_util.putString(aa, &item, "title", ds.title);
+            try json_util.putString(aa, &item, "model", ds.model);
+            try json_util.putString(aa, &item, "provider", ds.provider);
+            try json_util.putInt(aa, &item, "turns", @intCast(ds.turns));
+            try json_util.putInt(aa, &item, "model_calls", @intCast(ds.model_calls));
+            try json_util.putInt(aa, &item, "input_tokens", @intCast(ds.input_tokens));
+            try json_util.putInt(aa, &item, "output_tokens", @intCast(ds.output_tokens));
+            try json_util.putFloat(aa, &item, "cost_usd", ds.cost_usd);
+            try json_util.putInt(aa, &item, "updated_s", ds.updated_s);
+
+            if (self.getManagedSession(ds.id)) |ms| {
+                ms.mutex.lockUncancelable(self.io);
+                const is_run = ms.running.load(.seq_cst);
+                const st_str = if (is_run) "running" else ms.last_status.toString();
+                ms.mutex.unlock(self.io);
+                try json_util.putBool(aa, &item, "running", is_run);
+                try json_util.putString(aa, &item, "status", st_str);
+            } else {
+                try json_util.putBool(aa, &item, "running", false);
+                try json_util.putString(aa, &item, "status", "idle");
+            }
+            try arr.append(.{ .object = item });
+        }
+
+        // Also include any in-memory managed sessions not returned by disk scan,
+        // respecting `filter_cwd` so filtered-out sessions are never re-added.
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            var mit = self.sessions.valueIterator();
+            while (mit.next()) |ms_ptr| {
+                const ms = ms_ptr.*;
+                if (seen.contains(ms.id)) continue;
+                if (filter_cwd) |fc| {
+                    if (!std.mem.eql(u8, ms.cwd, fc)) continue;
+                }
+                var item: json_util.ObjectMap = .empty;
+                try json_util.putString(aa, &item, "id", ms.id);
+                try json_util.putString(aa, &item, "path", ms.dir);
+                if (ms.cwd.len > 0) try json_util.putString(aa, &item, "cwd", ms.cwd);
+                ms.mutex.lockUncancelable(self.io);
+                const is_run = ms.running.load(.seq_cst);
+                const st_str = if (is_run) "running" else ms.last_status.toString();
+                ms.mutex.unlock(self.io);
+                try json_util.putBool(aa, &item, "running", is_run);
+                try json_util.putString(aa, &item, "status", st_str);
+                try arr.append(.{ .object = item });
+            }
+        }
+
+        var o: json_util.ObjectMap = .empty;
+        try json_util.putValue(aa, &o, "sessions", .{ .array = arr });
+        return json_util.stringify(aa, Value{ .object = o });
     }
 
     fn routeListSessions(
@@ -1091,14 +1227,20 @@ pub const DaemonHub = struct {
         keep_alive: bool,
     ) void {
         const filter_cwd = http_server.getQueryParamDecoded(aa, query, "cwd") catch {
-            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"out of memory\"}");
+            respondOom(req);
             return;
         };
 
         const disk_list = store.listSessions(self.allocator, self.io, self.home, filter_cwd) catch |err| {
             var eo: json_util.ObjectMap = .empty;
-            json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
-            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+            json_util.putString(aa, &eo, "error", @errorName(err)) catch {
+                respondOom(req);
+                return;
+            };
+            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
+                respondOom(req);
+                return;
+            };
             http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
             return;
         };
@@ -1107,65 +1249,10 @@ pub const DaemonHub = struct {
             self.allocator.free(disk_list);
         }
 
-        var seen = std.StringHashMap(void).init(aa);
-        var arr = json_util.Array.init(aa);
-
-        for (disk_list) |ds| {
-            seen.put(ds.id, {}) catch {
-                http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"out of memory\"}");
-                return;
-            };
-            var item: json_util.ObjectMap = .empty;
-            json_util.putString(aa, &item, "id", ds.id) catch continue;
-            json_util.putString(aa, &item, "path", ds.path) catch continue;
-            json_util.putString(aa, &item, "cwd", ds.cwd) catch continue;
-            json_util.putString(aa, &item, "created", ds.created) catch continue;
-            json_util.putString(aa, &item, "title", ds.title) catch continue;
-            json_util.putString(aa, &item, "model", ds.model) catch continue;
-            json_util.putString(aa, &item, "provider", ds.provider) catch continue;
-            json_util.putInt(aa, &item, "turns", @intCast(ds.turns)) catch continue;
-            json_util.putInt(aa, &item, "model_calls", @intCast(ds.model_calls)) catch continue;
-            json_util.putInt(aa, &item, "input_tokens", @intCast(ds.input_tokens)) catch continue;
-            json_util.putInt(aa, &item, "output_tokens", @intCast(ds.output_tokens)) catch continue;
-            json_util.putFloat(aa, &item, "cost_usd", ds.cost_usd) catch continue;
-            json_util.putInt(aa, &item, "updated_s", ds.updated_s) catch continue;
-
-            if (self.getManagedSession(ds.id)) |ms| {
-                ms.mutex.lockUncancelable(self.io);
-                const is_run = ms.running.load(.seq_cst);
-                const st_str = if (is_run) "running" else ms.last_status.toString();
-                ms.mutex.unlock(self.io);
-                json_util.putBool(aa, &item, "running", is_run) catch continue;
-                json_util.putString(aa, &item, "status", st_str) catch continue;
-            } else {
-                json_util.putBool(aa, &item, "running", false) catch continue;
-                json_util.putString(aa, &item, "status", "idle") catch continue;
-            }
-            arr.append(.{ .object = item }) catch continue;
-        }
-
-        // Also include any in-memory managed sessions not returned by disk scan.
-        self.mutex.lockUncancelable(self.io);
-        var mit = self.sessions.valueIterator();
-        while (mit.next()) |ms_ptr| {
-            const ms = ms_ptr.*;
-            if (seen.contains(ms.id)) continue;
-            var item: json_util.ObjectMap = .empty;
-            json_util.putString(aa, &item, "id", ms.id) catch continue;
-            json_util.putString(aa, &item, "path", ms.dir) catch continue;
-            ms.mutex.lockUncancelable(self.io);
-            const is_run = ms.running.load(.seq_cst);
-            const st_str = if (is_run) "running" else ms.last_status.toString();
-            ms.mutex.unlock(self.io);
-            json_util.putBool(aa, &item, "running", is_run) catch continue;
-            json_util.putString(aa, &item, "status", st_str) catch continue;
-            arr.append(.{ .object = item }) catch continue;
-        }
-        self.mutex.unlock(self.io);
-
-        var o: json_util.ObjectMap = .empty;
-        json_util.putValue(aa, &o, "sessions", .{ .array = arr }) catch return;
-        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        const encoded = self.buildListSessionsJson(aa, disk_list, filter_cwd) catch {
+            respondOom(req);
+            return;
+        };
         http_server.respondJsonBestEffort(req, .ok, keep_alive, encoded);
     }
 
@@ -1189,12 +1276,16 @@ pub const DaemonHub = struct {
         const status_str = if (is_run) "running" else sess.last_status.toString();
         const summary_dup = aa.dupe(u8, sess.last_summary) catch {
             sess.mutex.unlock(self.io);
+            respondOom(req);
             return;
         };
         sess.mutex.unlock(self.io);
 
         var meta_val: Value = .{ .object = .empty };
-        const meta_path = std.fmt.allocPrint(aa, "{s}/.state/meta.json", .{sess.dir}) catch return;
+        const meta_path = std.fmt.allocPrint(aa, "{s}/.state/meta.json", .{sess.dir}) catch {
+            respondOom(req);
+            return;
+        };
         if (store.readFileAllocAuto(aa, self.io, meta_path, 4 * 1024 * 1024)) |mraw| {
             if (json_util.parseLeaky(aa, mraw)) |mv| {
                 meta_val = mv;
@@ -1207,13 +1298,34 @@ pub const DaemonHub = struct {
         }
 
         var o: json_util.ObjectMap = .empty;
-        json_util.putString(aa, &o, "id", sess.id) catch return;
-        json_util.putString(aa, &o, "path", sess.dir) catch return;
-        json_util.putBool(aa, &o, "running", is_run) catch return;
-        json_util.putString(aa, &o, "status", status_str) catch return;
-        json_util.putString(aa, &o, "summary", summary_dup) catch return;
-        json_util.putValue(aa, &o, "meta", meta_val) catch return;
-        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        json_util.putString(aa, &o, "id", sess.id) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putString(aa, &o, "path", sess.dir) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putBool(aa, &o, "running", is_run) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putString(aa, &o, "status", status_str) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putString(aa, &o, "summary", summary_dup) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putValue(aa, &o, "meta", meta_val) catch {
+            respondOom(req);
+            return;
+        };
+        const encoded = json_util.stringify(aa, Value{ .object = o }) catch {
+            respondOom(req);
+            return;
+        };
         http_server.respondJsonBestEffort(req, .ok, keep_alive, encoded);
     }
 
@@ -1249,7 +1361,10 @@ pub const DaemonHub = struct {
         var images_json: ?[]const u8 = null;
         if (parsed.object.get("images")) |im| {
             if (im != .null) {
-                images_json = json_util.stringify(aa, im) catch null;
+                images_json = json_util.stringify(aa, im) catch {
+                    respondOom(req);
+                    return;
+                };
             }
         }
 
@@ -1289,18 +1404,36 @@ pub const DaemonHub = struct {
             },
             else => {
                 var eo: json_util.ObjectMap = .empty;
-                json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
-                const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+                json_util.putString(aa, &eo, "error", @errorName(err)) catch {
+                    respondOom(req);
+                    return;
+                };
+                const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
+                    respondOom(req);
+                    return;
+                };
                 http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
                 return;
             },
         };
 
         var o: json_util.ObjectMap = .empty;
-        json_util.putBool(aa, &o, "ok", true) catch return;
-        json_util.putString(aa, &o, "session_id", sess.id) catch return;
-        json_util.putString(aa, &o, "status", "running") catch return;
-        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        json_util.putBool(aa, &o, "ok", true) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putString(aa, &o, "session_id", sess.id) catch {
+            respondOom(req);
+            return;
+        };
+        json_util.putString(aa, &o, "status", "running") catch {
+            respondOom(req);
+            return;
+        };
+        const encoded = json_util.stringify(aa, Value{ .object = o }) catch {
+            respondOom(req);
+            return;
+        };
         http_server.respondJsonBestEffort(req, .accepted, keep_alive, encoded);
     }
 
@@ -1333,10 +1466,21 @@ pub const DaemonHub = struct {
             return;
         };
 
+        if (!sess.running.load(.seq_cst)) {
+            http_server.respondJsonBestEffort(req, .conflict, keep_alive, "{\"error\":\"session is not running\"}");
+            return;
+        }
+
         sess.control.steer(text) catch |err| {
             var eo: json_util.ObjectMap = .empty;
-            json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
-            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+            json_util.putString(aa, &eo, "error", @errorName(err)) catch {
+                respondOom(req);
+                return;
+            };
+            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
+                respondOom(req);
+                return;
+            };
             http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
             return;
         };
@@ -1362,12 +1506,40 @@ pub const DaemonHub = struct {
         http_server.respondJsonBestEffort(req, .ok, keep_alive, "{\"ok\":true}");
     }
 
+    fn isPeerDisconnected(fd: std.posix.fd_t) bool {
+        if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) {
+            return false;
+        }
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&pfd, 0) catch return true;
+        if (ready <= 0) return false;
+        if ((pfd[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+            return true;
+        }
+        if ((pfd[0].revents & std.posix.POLL.IN) != 0) {
+            var peek_byte: [1]u8 = undefined;
+            const flags: u32 = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
+            const rc = std.posix.system.recvfrom(fd, &peek_byte, 1, flags, null, null);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => return rc == 0,
+                .AGAIN, .INTR => return false,
+                else => return true,
+            }
+        }
+        return false;
+    }
+
     fn routeEvents(
         self: *DaemonHub,
         req: *std.http.Server.Request,
         sid: []const u8,
         query: []const u8,
         last_event_id: ?[]const u8,
+        client_fd: ?std.posix.fd_t,
     ) void {
         const sess = (self.getOrLoadSession(sid) catch {
             http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
@@ -1391,10 +1563,12 @@ pub const DaemonHub = struct {
             }
         }
 
-        // Send HTTP 200 SSE headers with manual complete-chunk framing so each event
-        // (including its trailing \r\n) is flushed immediately to the socket.
+        // Send HTTP 200 SSE headers with immediate per-event flushing.
         var body_buf: [1024]u8 = undefined;
-        var bw = http_server.beginSseStream(req, &body_buf) catch return;
+        var sse = http_server.beginSseStream(req, &body_buf) catch {
+            req.server.reader.state = .closing;
+            return;
+        };
 
         var last_sent_seq: u64 = since;
         var frame_buf: std.ArrayList(u8) = .empty;
@@ -1404,12 +1578,14 @@ pub const DaemonHub = struct {
         const min_terminal_gen: u64 = @max(@as(u64, 1), sess.turn_gen);
         sess.mutex.unlock(self.io);
 
-        const eliding = bw.isEliding();
+        const eliding = sse.isEliding();
         var write_failed = false;
+        var last_activity = Io.Clock.awake.now(self.io);
         while (true) {
             var next_turn_gen: u64 = 0;
             var next_is_terminal = false;
             var frame_oom = false;
+            var idle_wait = false;
             frame_buf.clearRetainingCapacity();
 
             {
@@ -1445,12 +1621,30 @@ pub const DaemonHub = struct {
                     if (self.shutting_down.load(.seq_cst)) break;
                     if (!follow and !sess.running.load(.seq_cst)) break;
 
-                    // Timeout wakes periodically so we re-check shutting_down and follow.
+                    // Timeout wakes periodically so we re-check shutting_down, follow, peer EOF, and keepalives.
                     sess.cond.waitTimeout(self.io, &sess.mutex, .{
                         .duration = .{ .raw = .fromMilliseconds(SSE_WAIT_TIMEOUT_MS), .clock = .awake },
                     }) catch {};
-                    continue;
+                    idle_wait = true;
                 }
+            }
+
+            if (idle_wait) {
+                if (client_fd) |cfd| {
+                    if (isPeerDisconnected(cfd)) {
+                        write_failed = true;
+                        break;
+                    }
+                }
+                const now = Io.Clock.awake.now(self.io);
+                if (!eliding and last_activity.durationTo(now).toMilliseconds() >= SSE_KEEPALIVE_INTERVAL_MS) {
+                    last_activity = now;
+                    http_server.writeSseChunk(&sse, ": keepalive\n\n") catch {
+                        write_failed = true;
+                        break;
+                    };
+                }
+                continue;
             }
 
             if (frame_oom) {
@@ -1459,10 +1653,11 @@ pub const DaemonHub = struct {
             }
 
             if (!eliding) {
-                http_server.writeSseChunk(&bw, frame_buf.items) catch {
+                http_server.writeSseChunk(&sse, frame_buf.items) catch {
                     write_failed = true;
                     break;
                 };
+                last_activity = Io.Clock.awake.now(self.io);
                 if (frame_buf.capacity > 64 * 1024) {
                     frame_buf.deinit(self.allocator);
                     frame_buf = .empty;
@@ -1475,7 +1670,7 @@ pub const DaemonHub = struct {
         }
 
         if (!write_failed) {
-            http_server.endSseStream(&bw) catch return;
+            http_server.endSseStream(&sse) catch return;
         }
     }
 
@@ -1494,7 +1689,10 @@ pub const DaemonHub = struct {
             return;
         };
 
-        const tr_path = std.fmt.allocPrint(aa, "{s}/transcript.json", .{sess.dir}) catch return;
+        const tr_path = std.fmt.allocPrint(aa, "{s}/transcript.json", .{sess.dir}) catch {
+            respondOom(req);
+            return;
+        };
         const raw = store.readFileAllocAuto(aa, self.io, tr_path, 64 * 1024 * 1024) catch |err| switch (err) {
             error.FileNotFound => {
                 http_server.respondJsonBestEffort(req, .ok, keep_alive, "{\"items\":[]}");
@@ -1549,8 +1747,14 @@ pub const DaemonHub = struct {
             },
             else => {
                 var eo: json_util.ObjectMap = .empty;
-                json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
-                const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+                json_util.putString(aa, &eo, "error", @errorName(err)) catch {
+                    respondOom(req);
+                    return;
+                };
+                const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
+                    respondOom(req);
+                    return;
+                };
                 http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
                 return;
             },
@@ -1602,7 +1806,11 @@ pub const DaemonServer = struct {
 
         switch (bind) {
             .tcp => |tcp| {
-                const resolved_host = if (std.ascii.eqlIgnoreCase(tcp.host, "localhost")) "127.0.0.1" else tcp.host;
+                const raw_host = if (tcp.host.len >= 2 and tcp.host[0] == '[' and tcp.host[tcp.host.len - 1] == ']')
+                    tcp.host[1 .. tcp.host.len - 1]
+                else
+                    tcp.host;
+                const resolved_host = if (std.ascii.eqlIgnoreCase(raw_host, "localhost")) "127.0.0.1" else raw_host;
                 const addr = try Io.net.IpAddress.parse(resolved_host, tcp.port);
                 var net_srv = try addr.listen(io, .{ .reuse_address = true });
                 errdefer net_srv.deinit(io);
@@ -1849,8 +2057,8 @@ pub const DaemonServer = struct {
         while (!srv.stopping.load(.seq_cst)) {
             read_deadline.reset(read_timeout_ms);
             var req = http_srv.receiveHead() catch break;
-            srv.hub.handleHttpRequest(&req);
-            if (http_srv.reader.state == .closing) break;
+            srv.hub.handleHttpRequestWithFd(&req, fd);
+            if (http_srv.reader.state != .ready) break;
         }
     }
 };
@@ -3125,4 +3333,128 @@ test "DaemonServer caps concurrent connections at max_concurrent_conns and repli
         try std.testing.expect(std.mem.indexOf(u8, resp_buf.items, "{\"error\":\"server_busy\"}\n") != null);
         try std.testing.expect(core.errors.containsIgnoreCase(resp_buf.items, "connection: close"));
     }
+}
+
+test "DaemonServer reclaims connection slot promptly when SSE client disconnects abruptly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-sse-disc");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const created = try hub.createSession(home, true, .{});
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    srv.max_concurrent_conns = 2;
+    try srv.startBackground();
+
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(srv.port()) };
+
+    // Open and abruptly close 4 SSE follow=true streams on an idle session (exceeding max_concurrent_conns=2).
+    for (0..4) |_| {
+        const s = try addr.connect(io, .{ .mode = .stream });
+        const req_str = try std.fmt.allocPrint(
+            gpa,
+            "GET /sessions/{s}/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            .{created.id},
+        );
+        defer gpa.free(req_str);
+        try http_server.writeAllStream(io, s, req_str);
+
+        // Read SSE headers so we know routeEvents entered the wait loop.
+        var hdr_buf: [512]u8 = undefined;
+        var slices = [_][]u8{&hdr_buf};
+        var dl = native.net_util.DeadlineIo.init(io, 5_000);
+        const n = try s.read(dl.io(), &slices);
+        try std.testing.expect(n > 0);
+        try std.testing.expect(std.mem.indexOf(u8, hdr_buf[0..n], "text/event-stream") != null);
+
+        // Abruptly close client TCP socket.
+        s.close(io);
+
+        // Connection slot must be reclaimed promptly (well within 2s).
+        var waited: usize = 0;
+        while (srv.active_conns.load(.seq_cst) > 0 and waited < 200) : (waited += 1) {
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+        try std.testing.expectEqual(@as(usize, 0), srv.active_conns.load(.seq_cst));
+    }
+}
+
+test "GET /sessions?cwd=... excludes non-matching in-memory sessions and POST /steer rejects idle session" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-cwd-steer");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const s_a = try hub.createSession("/tmp/proj-a", true, .{});
+    const s_b = try hub.createSession("/tmp/proj-b", true, .{});
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const transport = native.http.Transport.init(gpa, io, null);
+
+    // 1. GET /sessions?cwd=%2Ftmp%2Fproj-a must return ONLY s_a, NOT s_b.
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions?cwd=%2Ftmp%2Fproj-a", .{srv.url});
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, s_a.id) != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, s_b.id) == null);
+    }
+
+    // 2. POST /steer while idle must return 409 Conflict.
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/steer", .{ srv.url, s_a.id });
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, "{\"text\":\"stale steer\"}", false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 409), resp.status);
+    }
+}
+
+test "DaemonHub routes respond 500 with keep_alive=false on OOM instead of skipping req.respond" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-oom");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    // Use a 0-budget FailingAllocator for the per-route arena so routeHealth hits OOM.
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var in_r = Io.Reader.fixed("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var out_w: Io.Writer.Allocating = .init(gpa);
+    defer out_w.deinit();
+
+    var http_srv = std.http.Server.init(&in_r, &out_w.writer);
+    var req = try http_srv.receiveHead();
+    hub.routeHealth(failing.allocator(), &req, true);
+
+    try std.testing.expect(http_srv.reader.state == .closing);
+    try std.testing.expect(std.mem.startsWith(u8, out_w.written(), "HTTP/1.1 500"));
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "out of memory") != null);
 }

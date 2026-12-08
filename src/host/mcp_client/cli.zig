@@ -7,6 +7,7 @@ const transport = @import("transport.zig");
 const mux_mod = @import("mux.zig");
 const daemon = @import("daemon.zig");
 const batch = @import("batch.zig");
+const signal_guard = @import("../signal_guard.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -30,6 +31,8 @@ pub fn cmdMcp(
     environ_map: ?*const std.process.Environ.Map,
     args: []const []const u8,
 ) !u8 {
+    signal_guard.ignoreSigPipeExecSafe();
+
     if (args.len > 0 and (std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "--help"))) {
         printMcpUsage(io);
         return 0;
@@ -42,7 +45,7 @@ pub fn cmdMcp(
     defer allocator.free(home);
 
     if (std.mem.eql(u8, action, "list")) {
-        return cmdList(allocator, io, home);
+        return cmdList(allocator, io, home, sub_args);
     }
     if (std.mem.eql(u8, action, "add")) {
         return cmdAdd(allocator, io, home, sub_args);
@@ -118,7 +121,13 @@ fn loadConfigRootForWrite(aa: Allocator, io: Io, home: []const u8) !?json_util.O
     return parsed.object;
 }
 
-fn cmdList(allocator: Allocator, io: Io, home: []const u8) !u8 {
+fn cmdList(allocator: Allocator, io: Io, home: []const u8, args: []const []const u8) !u8 {
+    if (args.len > 0) {
+        const msg = try std.fmt.allocPrint(allocator, "Unexpected argument '{s}'. Usage: hz mcp [list]\n", .{args[0]});
+        defer allocator.free(msg);
+        config.writeStderr(io, msg);
+        return 2;
+    }
     const servers = try config.loadConfiguredServers(allocator, io, home);
     defer config.freeNamedServers(allocator, servers);
 
@@ -589,7 +598,13 @@ fn cmdCall(
 
     const args_text: []const u8 = if (raw_args_opt) |ra| blk: {
         if (std.mem.eql(u8, ra, "-")) {
-            owned_stdin = try config.readStdinAll(allocator, io);
+            owned_stdin = config.readStdinAll(allocator, io) catch |err| switch (err) {
+                error.StreamTooLong => {
+                    config.writeStderr(io, "Arguments read from stdin exceeded maximum allowed size.\n");
+                    return 2;
+                },
+                else => return err,
+            };
             break :blk owned_stdin.?;
         }
         break :blk ra;

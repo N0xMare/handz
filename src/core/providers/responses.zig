@@ -187,23 +187,38 @@ pub fn pairCalls(allocator: Allocator, items: *std.ArrayList(Value), text: []con
     return added;
 }
 
-/// Replace every image content part (`input_image`, `image`, `image_url`) in `items` with
-/// `{"type":"input_text","text":IMAGE_REMOVED}`.
+fn stripImagePartsInArray(allocator: Allocator, arr: *json_util.Array) Allocator.Error!usize {
+    var removed: usize = 0;
+    for (arr.items) |*part| {
+        if (part.* != .object) continue;
+        const t = json_util.getString(part.*, "type") orelse continue;
+        if (transcript.isImagePartType(t)) {
+            removed += 1;
+            var rep: json_util.ObjectMap = .empty;
+            try json_util.putString(allocator, &rep, "type", "input_text");
+            try json_util.putString(allocator, &rep, "text", transcript.IMAGE_REMOVED);
+            part.* = .{ .object = rep };
+        }
+    }
+    return removed;
+}
+
+/// Replace every image content part (`input_image`, `image`, `image_url`) in `items` (including
+/// inside `function_call_output.output` arrays) with `{"type":"input_text","text":IMAGE_REMOVED}`.
 pub fn stripImages(allocator: Allocator, items: *std.ArrayList(Value)) Allocator.Error!usize {
     var removed: usize = 0;
     for (items.items) |*it| {
         if (it.* != .object) continue;
-        const c_ptr = it.object.getPtr("content") orelse continue;
-        if (c_ptr.* != .array) continue;
-        for (c_ptr.array.items) |*part| {
-            if (part.* != .object) continue;
-            const t = json_util.getString(part.*, "type") orelse continue;
-            if (transcript.isImagePartType(t)) {
-                removed += 1;
-                var rep: json_util.ObjectMap = .empty;
-                try json_util.putString(allocator, &rep, "type", "input_text");
-                try json_util.putString(allocator, &rep, "text", transcript.IMAGE_REMOVED);
-                part.* = .{ .object = rep };
+        if (it.object.getPtr("content")) |c_ptr| {
+            if (c_ptr.* == .array) {
+                removed += try stripImagePartsInArray(allocator, &c_ptr.array);
+            }
+        }
+        if (std.mem.eql(u8, json_util.getString(it.*, "type") orelse "", "function_call_output")) {
+            if (it.object.getPtr("output")) |o_ptr| {
+                if (o_ptr.* == .array) {
+                    removed += try stripImagePartsInArray(allocator, &o_ptr.array);
+                }
             }
         }
     }
@@ -741,7 +756,7 @@ pub fn parseUsage(u_val: ?Value) meter.Usage {
         }
     }
     if (json_util.getFloat(u, "cost_usd")) |cost| {
-        if (std.math.isFinite(cost)) {
+        if (std.math.isFinite(cost) and cost >= 0.0) {
             usage.reported_cost_usd = cost;
         }
     }
@@ -750,22 +765,22 @@ pub fn parseUsage(u_val: ?Value) meter.Usage {
 
 /// Sum two `meter.Usage` structs (used to accumulate WebSocket chain totals).
 pub fn addUsage(a: meter.Usage, b: meter.Usage) meter.Usage {
-    const cost: ?f64 = if (a.reported_cost_usd != null and b.reported_cost_usd != null)
-        a.reported_cost_usd.? + b.reported_cost_usd.?
-    else
-        a.reported_cost_usd orelse b.reported_cost_usd;
+    const cost: ?f64 = if (a.reported_cost_usd != null and b.reported_cost_usd != null) blk: {
+        const s = a.reported_cost_usd.? + b.reported_cost_usd.?;
+        break :blk if (std.math.isFinite(s) and s >= 0.0) s else null;
+    } else a.reported_cost_usd orelse b.reported_cost_usd;
 
     const cached: ?u64 = if (a.cached_tokens == null and b.cached_tokens == null)
         null
     else
-        (a.cached_tokens orelse 0) + (b.cached_tokens orelse 0);
+        (a.cached_tokens orelse 0) +| (b.cached_tokens orelse 0);
 
     return .{
-        .input_tokens = a.input_tokens + b.input_tokens,
+        .input_tokens = a.input_tokens +| b.input_tokens,
         .cached_tokens = cached,
-        .cache_write_tokens = a.cache_write_tokens + b.cache_write_tokens,
-        .output_tokens = a.output_tokens + b.output_tokens,
-        .reasoning_tokens = a.reasoning_tokens + b.reasoning_tokens,
+        .cache_write_tokens = a.cache_write_tokens +| b.cache_write_tokens,
+        .output_tokens = a.output_tokens +| b.output_tokens,
+        .reasoning_tokens = a.reasoning_tokens +| b.reasoning_tokens,
         .reported_cost_usd = cost,
     };
 }
@@ -1383,11 +1398,12 @@ pub const WsChain = struct {
 
     /// Queue a mid-turn steer message.
     /// - If the chain is closed, returns `null` without queuing.
-    /// - If `current_id != null`, records in `pending` and returns the JSON `response.steer` frame to send.
-    /// - If `current_id == null`, buffers in `early` (to be flushed on `response.created`) and returns `null`.
+    /// - If actively streaming with `current_id != null`, records in `pending` and returns the JSON `response.steer` frame to send.
+    /// - Otherwise (before `response.created` or during an inter-response gap), buffers in `early` (to be flushed on `response.created`) and returns `null`.
     pub fn queueSteer(self: *WsChain, text: []const u8) Allocator.Error!?[]u8 {
         if (!self.open) return null;
-        if (self.current_id) |cid| {
+        if (self.streaming and self.current_id != null) {
+            const cid = self.current_id.?;
             const frame = try makeSteerFrame(self.gpa, cid, text);
             errdefer self.gpa.free(frame);
             const dup = try self.gpa.dupe(u8, text);
@@ -2656,4 +2672,78 @@ test "responses request_extra top-level merge, header deduplication, and BuiltRe
     }
     try std.testing.expectEqual(@as(usize, 1), auth_count);
     try std.testing.expectEqual(@as(usize, 1), ua_count);
+}
+
+test "responses P0/P1 fixes: WsChain inter-response steer buffers in early, stripImages strips function_call_output arrays, negative cost rejected" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // 1. WsChain.queueSteer during inter-response gap (streaming=false, current_id="resp1") buffers in early and flushes on resp2
+    {
+        var chain = WsChain.init(gpa);
+        defer chain.deinit();
+        _ = try chain.feedServerJson("{\"type\":\"response.created\",\"response\":{\"id\":\"resp1\",\"status\":\"in_progress\"}}", null);
+        const f1 = (try chain.queueSteer("steer1")).?;
+        gpa.free(f1);
+        _ = try chain.feedServerJson("{\"type\":\"response.steer.accepted\"}", null);
+        // resp1 completes while waiting for continuation resp2 -> streaming=false, open=true, current_id="resp1"
+        const s1 = try chain.feedServerJson(
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}",
+            null,
+        );
+        try std.testing.expect(s1 == .keep_going);
+        try std.testing.expect(!chain.streaming and chain.open);
+
+        // Steer arriving in the inter-response gap MUST buffer in `early` (return null), NOT send against completed resp1!
+        try std.testing.expect((try chain.queueSteer("gap-steer")) == null);
+        try std.testing.expectEqual(@as(usize, 0), chain.pending.items.len);
+        try std.testing.expectEqual(@as(usize, 1), chain.early.items.len);
+
+        // Continuation resp2 response.created flushes gap-steer targeting resp2!
+        const s2 = try chain.feedServerJson("{\"type\":\"response.created\",\"response\":{\"id\":\"resp2\",\"status\":\"in_progress\"}}", null);
+        try std.testing.expect(s2 == .send_frames);
+        defer {
+            for (s2.send_frames) |f| gpa.free(f);
+            gpa.free(s2.send_frames);
+        }
+        try std.testing.expectEqual(@as(usize, 1), s2.send_frames.len);
+        try std.testing.expect(std.mem.indexOf(u8, s2.send_frames[0], "\"resp2\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s2.send_frames[0], "gap-steer") != null);
+    }
+
+    // 2. stripImages strips images inside function_call_output.output arrays
+    {
+        const raw = try json_util.parseLeaky(aa,
+            \\[
+            \\ {"type":"function_call_output","call_id":"c1","output":[
+            \\   {"type":"input_text","text":"screenshot"},
+            \\   {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+            \\ ]}
+            \\]
+        );
+        var items: std.ArrayList(Value) = .empty;
+        defer items.deinit(aa);
+        try items.appendSlice(aa, raw.array.items);
+        const removed = try stripImages(aa, &items);
+        try std.testing.expectEqual(@as(usize, 1), removed);
+        const out_arr = json_util.getArray(items.items[0], "output").?;
+        try std.testing.expectEqualStrings("input_text", json_util.getString(out_arr[1], "type").?);
+        try std.testing.expectEqualStrings(transcript.IMAGE_REMOVED, json_util.getString(out_arr[1], "text").?);
+    }
+
+    // 3. parseUsage rejects negative cost_usd and addUsage saturates u64 totals
+    {
+        const bad_u = try json_util.parseLeaky(aa, "{\"input_tokens\":10,\"output_tokens\":5,\"cost_usd\":-2.5}");
+        const parsed = parseUsage(bad_u);
+        try std.testing.expect(parsed.reported_cost_usd == null);
+
+        const sum = addUsage(
+            .{ .input_tokens = std.math.maxInt(u64) - 1, .output_tokens = 10 },
+            .{ .input_tokens = 100, .output_tokens = std.math.maxInt(u64) },
+        );
+        try std.testing.expectEqual(std.math.maxInt(u64), sum.input_tokens);
+        try std.testing.expectEqual(std.math.maxInt(u64), sum.output_tokens);
+    }
 }

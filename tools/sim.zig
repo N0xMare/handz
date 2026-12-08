@@ -39,6 +39,10 @@ const SimStats = struct {
     edits: u64 = 0,
     steers: u64 = 0,
     cancels: u64 = 0,
+    api_switches: u64 = 0,
+    wire_checks: u64 = 0,
+    trace_verified: u64 = 0,
+    ladder_recoveries: u64 = 0,
 
     fn add(self: *SimStats, other: SimStats) void {
         self.calls += other.calls;
@@ -50,6 +54,10 @@ const SimStats = struct {
         self.edits += other.edits;
         self.steers += other.steers;
         self.cancels += other.cancels;
+        self.api_switches += other.api_switches;
+        self.wire_checks += other.wire_checks;
+        self.trace_verified += other.trace_verified;
+        self.ladder_recoveries += other.ladder_recoveries;
     }
 };
 
@@ -173,7 +181,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const elapsed_ms = @max(@as(i64, 0), std.Io.Clock.real.now(io).toMilliseconds() - t0_ms);
     try stdout_w.interface.print(
-        "VOPR sim PASS: {d} seeds | calls={d} tools={d} faults={d} masks={d} compactions={d} attachments={d} edits={d} steers={d} cancels={d} | {d}ms\n",
+        "VOPR sim PASS: {d} seeds | calls={d} tools={d} faults={d} masks={d} compactions={d} attachments={d} edits={d} steers={d} cancels={d} switches={d} wire_ok={d} trace_ok={d} ladder={d} | {d}ms\n",
         .{
             opts.seeds,
             total_stats.calls,
@@ -185,6 +193,10 @@ pub fn main(init: std.process.Init) !u8 {
             total_stats.edits,
             total_stats.steers,
             total_stats.cancels,
+            total_stats.api_switches,
+            total_stats.wire_checks,
+            total_stats.trace_verified,
+            total_stats.ladder_recoveries,
             elapsed_ms,
         },
     );
@@ -342,8 +354,9 @@ fn runSeedWithAllocator(
         },
         .chat_http => {
             cfg.provider = .openai_chat;
-            cfg.model = if (rng.boolean()) "qwen3.8-max" else "gpt-6-sol";
-            cfg.api_base = "https://openrouter.ai/api/v1";
+            const chat_host = pickChatHostAndModel(rng);
+            cfg.api_base = chat_host.api_base;
+            cfg.model = chat_host.model;
             cfg.stream = rng.uintLessThan(u8, 100) < 70;
             cfg.steerable = false;
         },
@@ -393,11 +406,15 @@ fn runSeedWithAllocator(
     var sess = try harness.Session.init(gpa, cfg, now_ms);
     defer sess.deinit();
 
-    // Virtual filesystem state for transcript.json & last_good_json.
+    // Virtual filesystem state for transcript.json, last_good_json, and calltrace logs.
     var disk_bytes: ?[]u8 = null;
     defer if (disk_bytes) |d| gpa.free(d);
     var sim_last_good: ?[]u8 = null;
     defer if (sim_last_good) |lg| gpa.free(lg);
+    var trace_blobs_buf: std.ArrayList(u8) = .empty;
+    defer trace_blobs_buf.deinit(gpa);
+    var trace_reqs_buf: std.ArrayList(u8) = .empty;
+    defer trace_reqs_buf.deinit(gpa);
 
     // Submit initial task (occasionally larger when compaction is enabled so compaction triggers often).
     if (compaction_enabled and rng.uintLessThan(u8, 100) < 65) {
@@ -414,6 +431,13 @@ fn runSeedWithAllocator(
     var fault_streak: u32 = 0;
     var edits_injected: u32 = 0;
     var expect_reject_bad_edit = false;
+    var expect_unpaired_400 = false;
+    var injected_orphan = false;
+    var injected_image_400 = false;
+    var injected_reasoning_400 = false;
+    var switched_api = false;
+    var exercised_overrides = false;
+    var exercised_proactive_compact = false;
     var just_finished_compaction_req = false;
     var call_seq: u64 = 0;
 
@@ -422,10 +446,35 @@ fn runSeedWithAllocator(
 
     while (steps < MAX_SIM_STEPS) : (steps += 1) {
         const act = try sess.step(now_ms);
-        try drainSessionOutputs(gpa, &sess, &stats);
+        try drainSessionOutputs(gpa, &sess, &stats, &trace_blobs_buf, &trace_reqs_buf);
 
         switch (act) {
-            .idle, .done => {
+            .idle => {
+                reached_terminal = true;
+                break;
+            },
+            .done => {
+                // Exercise cross-provider switchApi() + follow-up turn on interactive `.replied` sessions!
+                if (comptime pmod.enabled_provider_count >= 2) {
+                    if (sess.status == .replied and !switched_api and steps < MAX_SIM_STEPS / 2 and rng.uintLessThan(u8, 100) < 42) {
+                        const next_target = pickAlternateProviderTarget(sess.cfg.provider, rng);
+                        sess.cfg.api_base = next_target.api_base;
+                        try sess.switchApi(next_target.model, next_target.provider, now_ms);
+                        const conv_raw = try sess.transcript.serialize(gpa);
+                        if (disk_bytes) |old| gpa.free(old);
+                        disk_bytes = conv_raw;
+                        try sess.transcript.markSaved(conv_raw, false);
+                        if (sim_last_good) |old| {
+                            gpa.free(old);
+                            sim_last_good = null;
+                        }
+                        try sess.submit("Continue verifying after API switch.", null, now_ms);
+                        switched_api = true;
+                        stats.api_switches += 1;
+                        try drainSessionOutputs(gpa, &sess, &stats, &trace_blobs_buf, &trace_reqs_buf);
+                        continue;
+                    }
+                }
                 reached_terminal = true;
                 break;
             },
@@ -440,7 +489,7 @@ fn runSeedWithAllocator(
                     disk_bytes = raw;
                     try sess.transcript.markSaved(raw, p.save_last_good);
 
-                    if (p.save_last_good and !sess.transcript.edited_pending) {
+                    if (p.save_last_good and !sess.transcript.hasPendingEdit()) {
                         if (sim_last_good) |old| gpa.free(old);
                         sim_last_good = try gpa.dupe(u8, raw);
                     }
@@ -460,8 +509,9 @@ fn runSeedWithAllocator(
                     just_finished_compaction_req = false;
                     if (rng.uintLessThan(u8, 100) < 25) {
                         // (d) Concurrent external edit while compaction summary was running!
-                        const base = if (isValidTranscriptJson(gpa, disk_bytes.?)) disk_bytes.? else (sim_last_good orelse disk_bytes.?);
-                        const edited = try mutateTranscriptAppendUser(gpa, base, cfg.provider, "concurrent edit during compaction");
+                        const base = try validBaseTranscriptForEdit(gpa, disk_bytes, sim_last_good, &sess);
+                        defer gpa.free(base);
+                        const edited = try mutateTranscriptAppendUser(gpa, base, sess.cfg.provider, "concurrent edit during compaction");
                         gpa.free(disk_bytes.?);
                         disk_bytes = edited;
                         stats.faults += 1;
@@ -471,19 +521,24 @@ fn runSeedWithAllocator(
                 } else if (disk_bytes != null and edits_injected < 3) {
                     const roll = rng.uintLessThan(u8, 100);
                     if (roll < 72) {
-                        // (a) No change
-                        try sess.feedTranscriptDisk(disk_bytes, now_ms);
+                        // (a) No change (exercise both feedTranscriptUnchanged fast path and disk byte hash check)
+                        if (rng.boolean()) {
+                            try sess.feedTranscriptUnchanged(now_ms);
+                        } else {
+                            try sess.feedTranscriptDisk(disk_bytes, now_ms);
+                        }
                     } else if (roll < 86) {
                         // (b) Valid external edit (modify/append safe user text or inject API-rejected item)
                         edits_injected += 1;
-                        const base = if (isValidTranscriptJson(gpa, disk_bytes.?)) disk_bytes.? else (sim_last_good orelse disk_bytes.?);
+                        const base = try validBaseTranscriptForEdit(gpa, disk_bytes, sim_last_good, &sess);
+                        defer gpa.free(base);
                         if (when != .between_turns and sim_last_good != null and rng.uintLessThan(u8, 100) < 35) {
                             const bad_item = try mutateTranscriptAppendBrokenItem(gpa, base);
                             gpa.free(disk_bytes.?);
                             disk_bytes = bad_item;
                             expect_reject_bad_edit = true;
                         } else {
-                            const edited = try mutateTranscriptValidUserEdit(gpa, base, cfg.provider, rng, edits_injected);
+                            const edited = try mutateTranscriptValidUserEdit(gpa, base, sess.cfg.provider, rng, edits_injected);
                             gpa.free(disk_bytes.?);
                             disk_bytes = edited;
                         }
@@ -510,7 +565,46 @@ fn runSeedWithAllocator(
                         }
                     }
                 } else {
-                    try sess.feedTranscriptDisk(disk_bytes, now_ms);
+                    if (disk_bytes != null and rng.boolean()) {
+                        try sess.feedTranscriptUnchanged(now_ms);
+                    } else {
+                        try sess.feedTranscriptDisk(disk_bytes, now_ms);
+                    }
+                }
+
+                // Occasionally exercise turn overrides, harness notes, proactive compaction, or unpaired-call 400 setup
+                if (when == .before_call and !sess.compaction.active) {
+                    if (!exercised_overrides and rng.uintLessThan(u8, 100) < 10) {
+                        exercised_overrides = true;
+                        try sess.applyTurnOverrides(null, if (rng.boolean()) "medium" else "low", null, null);
+                        try sess.injectHarnessNote("[sim] focus on invariants");
+                    } else if (!exercised_proactive_compact and
+                        sess.cfg.compaction.isEnabled() and
+                        sess.cfg.compaction.mode != .mask_only and
+                        sess.transcript.items.items.len >= 4 and
+                        rng.uintLessThan(u8, 100) < 8)
+                    {
+                        exercised_proactive_compact = true;
+                        _ = try sess.triggerProactiveCompaction(now_ms);
+                    } else if (!injected_orphan and
+                        !sess.transcript.hasPendingEdit() and
+                        !sess.cfg.compaction.isEnabled() and
+                        sess.cfg.max_cost_usd == null and
+                        successful_turns >= 1 and
+                        steps + 30 < MAX_SIM_STEPS and
+                        rng.uintLessThan(u8, 100) < 25)
+                    {
+                        // Simulate a pre-existing unpaired tool call (without edited_pending) to exercise Step 4 pairCalls!
+                        injected_orphan = true;
+                        try appendOrphanToolCallToTranscript(gpa, &sess);
+                        const orphan_raw = try sess.transcript.serialize(gpa);
+                        if (disk_bytes) |old| gpa.free(old);
+                        disk_bytes = orphan_raw;
+                        try sess.transcript.markSaved(orphan_raw, false);
+                        expect_unpaired_400 = true;
+                    } else if (successful_turns >= 2 and rng.uintLessThan(u8, 100) < 2) {
+                        try sess.stopWith(.stopped_max_turns, "sim policy stopWith", now_ms);
+                    }
                 }
             },
 
@@ -558,11 +652,33 @@ fn runSeedWithAllocator(
                     }
                 }
 
-                if (req.is_compaction and cfg.compaction.mode == .mask_only) {
+                // Differential WireCache oracle: cross-check cached buildRequest against an uncached
+                // rebuild from a freshly serialized/parsed Transcript (catches stale cache entries!).
+                if (!req.is_compaction) {
+                    try verifyWireCacheOracle(gpa, &sess, req.body_json);
+                    stats.wire_checks += 1;
+                }
+
+                if (req.is_compaction and sess.cfg.compaction.mode == .mask_only) {
                     return error.UnexpectedSummaryInMaskOnlyMode;
                 }
 
-                if (expect_reject_bad_edit and !req.is_compaction and sess.transcript.edited_pending) {
+                if (expect_unpaired_400 and !req.is_compaction and !sess.transcript.edited_pending) {
+                    stats.faults += 1;
+                    const body = switch (sess.cfg.provider) {
+                        .anthropic => "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"`tool_use` ids were found without `tool_result` blocks immediately after\"}}",
+                        .openai_chat => "{\"error\":{\"message\":\"An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'.\"}}",
+                        .openai_responses => "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"No tool output found for function call sim_orphan\"}}",
+                    };
+                    if (req.use_ws) {
+                        // Fall back to HTTP SSE while keeping `expect_unpaired_400 = true` for the HTTP call.
+                        try sess.feedWsHandshakeError(400, null, body, now_ms);
+                    } else {
+                        expect_unpaired_400 = false;
+                        stats.ladder_recoveries += 1;
+                        try sess.feedHttpResponse(400, null, body, now_ms);
+                    }
+                } else if (expect_reject_bad_edit and !req.is_compaction and sess.transcript.edited_pending) {
                     expect_reject_bad_edit = false;
                     stats.faults += 1;
                     if (req.use_ws) {
@@ -578,12 +694,38 @@ fn runSeedWithAllocator(
                             now_ms,
                         );
                     }
+                } else if (!req.is_compaction and !req.use_ws and !sess.transcript.edited_pending and
+                    !injected_image_400 and transcriptHasImages(sess.transcript.items.items) and rng.uintLessThan(u8, 100) < 35)
+                {
+                    // Step 5 image-strip recovery (also runs if compacted_pending == true -> fuzzes P0 #3!)
+                    injected_image_400 = true;
+                    stats.faults += 1;
+                    stats.ladder_recoveries += 1;
+                    try sess.feedHttpResponse(
+                        400,
+                        null,
+                        "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Could not process image: invalid image data\"}}",
+                        now_ms,
+                    );
+                } else if (!req.is_compaction and !req.use_ws and !sess.transcript.edited_pending and
+                    !injected_reasoning_400 and transcriptHasReasoning(sess.transcript.items.items) and rng.uintLessThan(u8, 100) < 25)
+                {
+                    // Step 6 reasoning-strip recovery (also runs if compacted_pending == true -> fuzzes P0 #3!)
+                    injected_reasoning_400 = true;
+                    stats.faults += 1;
+                    stats.ladder_recoveries += 1;
+                    try sess.feedHttpResponse(
+                        400,
+                        null,
+                        "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid thinking signature in reasoning item\"}}",
+                        now_ms,
+                    );
                 } else if (req.is_compaction) {
                     try handleCompactionRequest(
                         gpa,
                         &sess,
-                        cfg.provider,
-                        cfg.model,
+                        sess.cfg.provider,
+                        sess.cfg.model,
                         req.is_stream,
                         rng,
                         &now_ms,
@@ -596,7 +738,7 @@ fn runSeedWithAllocator(
                     try handleWsRequest(
                         gpa,
                         &sess,
-                        cfg.model,
+                        sess.cfg.model,
                         rng,
                         &now_ms,
                         &fault_streak,
@@ -610,8 +752,8 @@ fn runSeedWithAllocator(
                     try handleHttpRequest(
                         gpa,
                         &sess,
-                        cfg.provider,
-                        cfg.model,
+                        sess.cfg.provider,
+                        sess.cfg.model,
                         req.is_stream,
                         rng,
                         &now_ms,
@@ -672,7 +814,7 @@ fn runSeedWithAllocator(
                 }
             },
         }
-        try drainSessionOutputs(gpa, &sess, &stats);
+        try drainSessionOutputs(gpa, &sess, &stats, &trace_blobs_buf, &trace_reqs_buf);
     }
 
     // ---- Post-run invariants checked on EVERY seed ----
@@ -689,7 +831,7 @@ fn runSeedWithAllocator(
         return error.InvalidUtf8Transcript;
     }
     try validateTranscriptJson(gpa, final_json);
-    if (cfg.ephemeral) {
+    if (sess.cfg.ephemeral) {
         if (std.mem.indexOf(u8, final_json, "[Immutable raw log:") != null or
             std.mem.indexOf(u8, final_json, "/tmp/sim_log/outputs/") != null or
             std.mem.indexOf(u8, final_json, "/tmp/sim_ephemeral_unused") != null)
@@ -701,8 +843,10 @@ fn runSeedWithAllocator(
 
     // 3. Verify ZERO unpaired tool calls BEFORE repairToolPairs() so bugs in markInterrupted()
     //    or turn completion are never masked, and confirm repairToolPairs() is a no-op (added == 0).
+    //    (If an intentional simulated pre-existing orphan remained because the turn ended before
+    //    reaching the 400 recovery, e.g. cancelled before HTTP, markInterrupted already paired it.)
     {
-        const open_before = try providerOpenCalls(gpa, cfg.provider, sess.transcript.items.items);
+        const open_before = try providerOpenCalls(gpa, sess.cfg.provider, sess.transcript.items.items);
         defer {
             for (open_before) |cid| gpa.free(cid);
             gpa.free(open_before);
@@ -721,7 +865,18 @@ fn runSeedWithAllocator(
     defer gpa.free(repaired_json);
     try validateTranscriptJson(gpa, repaired_json);
 
-    try drainSessionOutputs(gpa, &sess, &stats);
+    try drainSessionOutputs(gpa, &sess, &stats, &trace_blobs_buf, &trace_reqs_buf);
+
+    // 4. Calltrace replay oracle: rebuild every recorded request and verify SHA-256 matches wire bytes!
+    if (trace_reqs_buf.items.len > 0) {
+        var reader = try core.calltrace.TraceReader.parse(gpa, trace_blobs_buf.items, trace_reqs_buf.items);
+        defer reader.deinit();
+        for (reader.requests.keys()) |req_n| {
+            const ok = try reader.verify(gpa, req_n);
+            if (!ok) return error.CalltraceVerifyFailed;
+            stats.trace_verified += 1;
+        }
+    }
 
     return .{
         .status = sess.status,
@@ -733,7 +888,13 @@ fn runSeedWithAllocator(
     };
 }
 
-fn drainSessionOutputs(gpa: Allocator, sess: *harness.Session, stats: *SimStats) !void {
+fn drainSessionOutputs(
+    gpa: Allocator,
+    sess: *harness.Session,
+    stats: *SimStats,
+    trace_blobs_buf: *std.ArrayList(u8),
+    trace_reqs_buf: *std.ArrayList(u8),
+) !void {
     for (sess.pending_events.items) |ev| {
         switch (ev.kind) {
             .compaction => {
@@ -758,16 +919,228 @@ fn drainSessionOutputs(gpa: Allocator, sess: *harness.Session, stats: *SimStats)
         if (trimmed.len == 0) continue;
         var parsed = try json_util.parse(gpa, trimmed);
         parsed.deinit();
+        try trace_blobs_buf.appendSlice(gpa, line);
     }
     for (sess.trace.pending_requests.items) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) continue;
         var parsed = try json_util.parse(gpa, trimmed);
         parsed.deinit();
+        try trace_reqs_buf.appendSlice(gpa, line);
     }
     sess.clearEvents();
     sess.clearJournal();
     sess.trace.clearPending();
+}
+
+const HostModel = struct {
+    api_base: []const u8,
+    model: []const u8,
+};
+
+fn pickChatHostAndModel(rng: std.Random) HostModel {
+    const hosts = [_]HostModel{
+        .{ .api_base = "https://openrouter.ai/api/v1", .model = "qwen3.8-max" },
+        .{ .api_base = "https://openrouter.ai/api/v1", .model = "anthropic/claude-opus-5-5" },
+        .{ .api_base = "https://api.cerebras.ai/v1", .model = "qwen-3.8-27b" },
+        .{ .api_base = "https://api.cerebras.ai/v1", .model = "gpt-oss-120b" },
+        .{ .api_base = "https://api.mistral.ai/v1", .model = "mistral-large-4" },
+        .{ .api_base = "https://api.mistral.ai/v1", .model = "devstral-small" },
+        .{ .api_base = "https://generativelanguage.googleapis.com/v1beta/openai", .model = "gemini-4-neon" },
+        .{ .api_base = "https://api.deepseek.com/v1", .model = "deepseek-v4-pro" },
+    };
+    return hosts[rng.uintLessThan(usize, hosts.len)];
+}
+
+const ProviderTarget = struct {
+    provider: pmod.ProviderKind,
+    api_base: []const u8,
+    model: []const u8,
+};
+
+fn pickAlternateProviderTarget(cur: pmod.ProviderKind, rng: std.Random) ProviderTarget {
+    var candidates: [3]pmod.ProviderKind = undefined;
+    var n: usize = 0;
+    if (build_options.enable_responses and cur != .openai_responses) {
+        candidates[n] = .openai_responses;
+        n += 1;
+    }
+    if (build_options.enable_anthropic and cur != .anthropic) {
+        candidates[n] = .anthropic;
+        n += 1;
+    }
+    if (build_options.enable_chat and cur != .openai_chat) {
+        candidates[n] = .openai_chat;
+        n += 1;
+    }
+    const chosen = candidates[rng.uintLessThan(usize, n)];
+    return switch (chosen) {
+        .openai_responses => .{
+            .provider = .openai_responses,
+            .api_base = "https://api.openai.com/v1",
+            .model = "gpt-6.1-sol",
+        },
+        .anthropic => .{
+            .provider = .anthropic,
+            .api_base = "https://api.anthropic.com",
+            .model = "claude-opus-5-5",
+        },
+        .openai_chat => blk: {
+            const ch = pickChatHostAndModel(rng);
+            break :blk .{
+                .provider = .openai_chat,
+                .api_base = ch.api_base,
+                .model = ch.model,
+            };
+        },
+    };
+}
+
+/// Differential WireCache oracle: rebuilds the wire HTTP body from scratch using a fresh
+/// `Transcript` (serialized & re-parsed) with `wire_cache = null`, asserting byte-for-byte
+/// identity against `Session`'s cached `buildRequest`.
+fn verifyWireCacheOracle(gpa: Allocator, sess: *harness.Session, cached_body_json: []const u8) !void {
+    const serialized = try sess.transcript.serialize(gpa);
+    defer gpa.free(serialized);
+
+    var parsed = try json_util.parse(gpa, serialized);
+    defer parsed.deinit();
+    const items_arr = json_util.getArray(parsed.value, "items") orelse return error.InvalidTranscriptItems;
+
+    var fresh_tr = core.transcript.Transcript.init(gpa);
+    defer fresh_tr.deinit();
+    try fresh_tr.replaceItemsClone(items_arr);
+
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const aa = scratch.allocator();
+
+    const tools_spec = try core.prompt.bashToolSpecsWithTimeout(
+        aa,
+        sess.cfg.user_name,
+        sess.cfg.shell_mode,
+        sess.cfg.bash_timeout_s,
+    );
+
+    const req_ctx = pmod.RequestContext{
+        .provider = sess.cfg.provider,
+        .model = sess.cfg.model,
+        .api_base = sess.cfg.effectiveApiBase(),
+        .system_prompt = sess.rendered_prompt,
+        .tools_spec = tools_spec,
+        .items = fresh_tr.items.items,
+        .session_id = sess.cfg.session_id,
+        .stream = sess.cfg.stream,
+        .is_chatgpt_plan = sess.cfg.is_chatgpt_plan,
+        .prompt_cache_key = sess.cfg.prompt_cache_key,
+        .reasoning_effort = sess.cfg.reasoning_effort,
+        .reasoning_summary = sess.cfg.reasoning_summary,
+        .service_tier = sess.cfg.service_tier,
+        .speed = sess.cfg.speed,
+        .max_output_tokens = sess.cfg.max_output_tokens,
+        .parallel_tool_calls = sess.cfg.parallel_tool_calls,
+        .send_reasoning = sess.cfg.send_reasoning,
+        .mid_turn_steering = sess.cfg.mid_turn_steering,
+        .no_stream_options = sess.no_stream_options,
+        .accounts = sess.cfg.accounts,
+        .request_ends = sess.request_ends[0..sess.request_ends_len],
+        .token = sess.cfg.token,
+        .user_agent = sess.cfg.user_agent,
+        .extra_headers = sess.cfg.extra_headers,
+        .image_loader_ctx = sess.cfg.image_loader_ctx,
+        .image_loader_fn = sess.cfg.image_loader_fn,
+        .wire_cache = null,
+    };
+
+    var uncached = switch (sess.cfg.provider) {
+        .openai_responses => if (comptime build_options.enable_responses)
+            try core.providers.responses.buildRequest(gpa, req_ctx)
+        else
+            return error.ProviderDisabled,
+        .anthropic => if (comptime build_options.enable_anthropic)
+            try core.providers.anthropic.buildRequest(gpa, req_ctx)
+        else
+            return error.ProviderDisabled,
+        .openai_chat => if (comptime build_options.enable_chat)
+            try core.providers.chat.buildRequest(gpa, req_ctx)
+        else
+            return error.ProviderDisabled,
+    };
+    defer uncached.deinit();
+
+    if (!std.mem.eql(u8, uncached.body_json, cached_body_json)) {
+        return error.WireCacheDivergence;
+    }
+}
+
+fn transcriptHasImages(items: []const json_util.Value) bool {
+    for (items) |it| {
+        if (it != .object) continue;
+        if (json_util.getArray(it, "content")) |parts| {
+            for (parts) |p| {
+                if (p == .object) {
+                    if (json_util.getString(p, "type")) |t| {
+                        if (core.transcript.isImagePartType(t)) return true;
+                    }
+                }
+            }
+        }
+        if (json_util.getArray(it, "output")) |parts| {
+            for (parts) |p| {
+                if (p == .object) {
+                    if (json_util.getString(p, "type")) |t| {
+                        if (core.transcript.isImagePartType(t)) return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn transcriptHasReasoning(items: []const json_util.Value) bool {
+    for (items) |it| {
+        if (it != .object) continue;
+        if (std.mem.eql(u8, json_util.getString(it, "type") orelse "", "reasoning")) return true;
+        if (it.object.contains("reasoning_content") or it.object.contains("reasoning") or it.object.contains("reasoning_details")) return true;
+        if (json_util.getArray(it, "content")) |parts| {
+            for (parts) |p| {
+                if (p == .object) {
+                    const pt = json_util.getString(p, "type") orelse "";
+                    if (std.mem.eql(u8, pt, "thinking") or std.mem.eql(u8, pt, "redacted_thinking")) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn appendOrphanToolCallToTranscript(gpa: Allocator, sess: *harness.Session) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const raw = switch (sess.cfg.provider) {
+        .openai_responses => "{\"type\":\"function_call\",\"id\":\"fc_orphan\",\"call_id\":\"sim_orphan\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo orphan\\\"}\"}",
+        .anthropic => "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_orphan\",\"name\":\"bash\",\"input\":{\"command\":\"echo orphan\"}}]}",
+        .openai_chat => "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_orphan\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo orphan\\\"}\"}}]}",
+    };
+    const val = try json_util.parseLeaky(aa, raw);
+    try sess.transcript.appendClone(val);
+}
+
+fn validBaseTranscriptForEdit(
+    gpa: Allocator,
+    disk_bytes: ?[]const u8,
+    sim_last_good: ?[]const u8,
+    sess: *harness.Session,
+) ![]u8 {
+    if (disk_bytes) |d| {
+        if (isValidTranscriptJson(gpa, d)) return gpa.dupe(u8, d);
+    }
+    if (sim_last_good) |lg| {
+        if (isValidTranscriptJson(gpa, lg)) return gpa.dupe(u8, lg);
+    }
+    return sess.transcript.serialize(gpa);
 }
 
 fn isValidTranscriptJson(gpa: Allocator, raw: []const u8) bool {
@@ -1179,11 +1552,19 @@ fn handleHttpRequest(
     const roll = if (fault_streak.* >= 3) 95 else rng.uintLessThan(u8, 100);
 
     if (roll < 7) {
-        // HTTP 429 with numeric Retry-After or missing
+        // HTTP 429 with numeric Retry-After, HTTP-date Retry-After, quota code, or missing header
         fault_streak.* += 1;
         stats.faults += 1;
-        const ra: ?[]const u8 = if (rng.boolean()) "1" else null;
-        const body = if (provider == .anthropic)
+        const ra_pick = rng.uintLessThan(u8, 4);
+        const ra: ?[]const u8 = switch (ra_pick) {
+            0 => "1",
+            1 => "Tue, 14 Nov 2023 22:13:21 GMT",
+            2 => "Thu, 01 Jan 1970 00:00:00 GMT",
+            else => null,
+        };
+        const body = if (rng.uintLessThan(u8, 25) == 0)
+            "{\"error\":{\"code\":\"" ++ core.errors.USAGE_LIMIT_CODE ++ "\",\"message\":\"plan usage limit reached\"}}"
+        else if (provider == .anthropic)
             "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate limit exceeded\"}}"
         else
             "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"too many requests\"}}";

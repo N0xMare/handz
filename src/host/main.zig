@@ -106,7 +106,9 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
         if (flags.session_dir == null) {
-            flags.session_dir = environ_map.get("HANDZ_SESSION");
+            if (environ_map.get("HANDZ_SESSION")) |v| {
+                if (v.len > 0) flags.session_dir = v;
+            }
         }
         if (flags.session_dir == null) {
             var buf: [256]u8 = undefined;
@@ -244,7 +246,11 @@ fn parseRunFlagsDetailed(
             if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
                 flags.show_help = true;
             } else if (std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--print")) {
-                flags.task = try requireFlagValue(arena, args, &i, a, err_msg_out);
+                const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
+                if (flags.task != null) {
+                    return failParse(arena, err_msg_out, error.UnexpectedPositional, "option '{s}' conflicts with already-specified task", .{a});
+                }
+                flags.task = val;
             } else if (std.mem.eql(u8, a, "--json")) {
                 flags.as_json = true;
             } else if (std.mem.eql(u8, a, "-c") or std.mem.eql(u8, a, "--continue")) {
@@ -278,7 +284,11 @@ fn parseRunFlagsDetailed(
             } else if (std.mem.eql(u8, a, "--service-tier")) {
                 flags.overrides.service_tier = try requireFlagValue(arena, args, &i, a, err_msg_out);
             } else if (std.mem.eql(u8, a, "--provider")) {
-                flags.overrides.provider = try requireFlagValue(arena, args, &i, a, err_msg_out);
+                const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
+                if (!cli.isKnownProviderName(val)) {
+                    return failParse(arena, err_msg_out, error.InvalidValue, "unknown --provider value '{s}' (expected openai-responses|anthropic|openai-chat|openai|openrouter|gemini|google|cerebras)", .{val});
+                }
+                flags.overrides.provider = val;
             } else if (std.mem.eql(u8, a, "--api-base")) {
                 flags.overrides.api_base = try requireFlagValue(arena, args, &i, a, err_msg_out);
             } else if (std.mem.eql(u8, a, "--api-key-env")) {
@@ -642,10 +652,16 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
         try std.testing.expectEqualStrings("-dash-task", f4.task.?);
     }
 
-    // 8. Extra unexpected positional arguments fail closed
+    // 8. Extra unexpected positional arguments and conflicting duplicate tasks fail closed
     try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "first", "second" }));
     try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "-p", "first", "second" }));
+    try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "first", "-p", "second" }));
+    try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "-p", "first", "-p", "second" }));
     try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "--", "-a", "-b" }));
+
+    // 9. Unknown --provider fails closed during CLI flag parsing
+    try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--provider", "anthropci" }));
+    try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--provider", "" }));
 }
 
 test "cli flag parsing handles cross-provider --resume flags cleanly" {

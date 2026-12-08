@@ -53,10 +53,11 @@ const HttpMuxState = struct {
             hdrs.deinit(allocator);
         }
         for (spec.headers) |kv| {
-            try hdrs.append(allocator, .{
-                .key = try allocator.dupe(u8, kv.key),
-                .value = try config.expandEnvVars(allocator, kv.value, environ_map),
-            });
+            try hdrs.ensureUnusedCapacity(allocator, 1);
+            const k = try allocator.dupe(u8, kv.key);
+            errdefer allocator.free(k);
+            const v = try config.expandEnvVars(allocator, kv.value, environ_map);
+            hdrs.appendAssumeCapacity(.{ .key = k, .value = v });
         }
 
         return .{
@@ -180,6 +181,9 @@ pub const DaemonMux = struct {
     upstream_dead: std.atomic.Value(bool) = .init(false),
 
     send_mutex: Io.Mutex = .init,
+    in_flight_reply: ?[]u8 = null,
+    in_flight_offset: usize = 0,
+    has_in_flight_reply: std.atomic.Value(bool) = .init(false),
     pending_replies_mutex: Io.Mutex = .init,
     pending_server_replies: std.ArrayList([]u8) = .empty,
     pending_reply_count: std.atomic.Value(usize) = .init(0),
@@ -234,6 +238,11 @@ pub const DaemonMux = struct {
         errdefer self.destroy();
 
         if (self.upstream == .stdio) {
+            if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
+                if (self.upstream.stdio.child.stdin) |f| {
+                    native.exec.process.setNonBlocking(f.handle) catch {};
+                }
+            }
             self.reader_thread = try std.Thread.spawn(.{}, readerThreadMain, .{self});
         }
 
@@ -288,8 +297,14 @@ pub const DaemonMux = struct {
             self.reader_thread = null;
         }
 
-        // Defensively free any remaining queued server replies and pending slot buffers
+        // Defensively free any remaining queued/in-flight server replies and pending slot buffers
         // (reader thread and all workers are already joined).
+        if (self.in_flight_reply) |r| {
+            self.allocator.free(r);
+            self.in_flight_reply = null;
+            self.in_flight_offset = 0;
+            self.has_in_flight_reply.store(false, .release);
+        }
         for (self.pending_server_replies.items) |item| self.allocator.free(item);
         self.pending_server_replies.deinit(self.allocator);
         self.pending_reply_count.store(0, .release);
@@ -336,7 +351,7 @@ pub const DaemonMux = struct {
             .http => |*hs| {
                 const pv = json_util.getString(hello.value, "protocolVersion") orelse config.PROTOCOL_VERSION;
                 try hs.setProtocolVersion(self.allocator, self.io, if (pv.len > 0) pv else config.PROTOCOL_VERSION);
-                try self.notifyHttp(init_notif, timeout_s, err_detail);
+                try self.notifyHttp(self.allocator, init_notif, timeout_s, err_detail);
             },
             .stdio => {
                 try self.sendStdioRaw(init_notif);
@@ -441,6 +456,58 @@ pub const DaemonMux = struct {
         return self.request(allocator, "tools/call", .{ .object = params }, timeout_s, err_detail);
     }
 
+    const NonBlockWriteResult = union(enum) {
+        wrote: usize,
+        would_block,
+        broken,
+    };
+
+    fn writeNonBlockingOnce(fd: std.posix.fd_t, data: []const u8) NonBlockWriteResult {
+        while (true) {
+            const rc = std.posix.system.write(fd, data.ptr, data.len);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rc);
+                    return if (n == 0) .broken else .{ .wrote = n };
+                },
+                .INTR => continue,
+                .AGAIN => return .would_block,
+                else => return .broken,
+            }
+        }
+    }
+
+    fn writeAllWithPollLocked(self: *DaemonMux, stdin_file: Io.File, data: []const u8) !void {
+        if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) {
+            stdin_file.writeStreamingAll(self.io, data) catch return error.ServerExited;
+            return;
+        }
+        var written: usize = 0;
+        while (written < data.len) {
+            if (self.shutting_down.load(.seq_cst)) return error.ServerExited;
+            switch (writeNonBlockingOnce(stdin_file.handle, data[written..])) {
+                .wrote => |n| written += n,
+                .would_block => {
+                    var pfds = [_]std.posix.pollfd{.{
+                        .fd = stdin_file.handle,
+                        .events = std.posix.POLL.OUT,
+                        .revents = 0,
+                    }};
+                    const ready = std.posix.poll(&pfds, 50) catch return error.ServerExited;
+                    if (ready == 0) continue;
+                    if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
+                        return error.ServerExited;
+                    }
+                },
+                .broken => return error.ServerExited,
+            }
+        }
+    }
+
+    fn hasPendingReplies(self: *const DaemonMux) bool {
+        return self.has_in_flight_reply.load(.acquire) or self.pending_reply_count.load(.acquire) > 0;
+    }
+
     fn sendStdioRaw(self: *DaemonMux, message_json: []const u8) !void {
         const line = try std.fmt.allocPrint(self.allocator, "{s}\n", .{message_json});
         defer self.allocator.free(line);
@@ -451,7 +518,7 @@ pub const DaemonMux = struct {
         if (self.shutting_down.load(.seq_cst)) return error.ServerExited;
         const stdin_file = self.upstream.stdio.child.stdin orelse return error.ServerExited;
         try self.drainPendingServerRepliesLocked(stdin_file);
-        stdin_file.writeStreamingAll(self.io, line) catch return error.ServerExited;
+        try self.writeAllWithPollLocked(stdin_file, line);
         try self.drainPendingServerRepliesLocked(stdin_file);
     }
 
@@ -481,7 +548,26 @@ pub const DaemonMux = struct {
         self.pending_reply_count.store(0, .release);
     }
 
+    fn clearInFlightReplyLocked(self: *DaemonMux) void {
+        if (self.in_flight_reply) |r| {
+            self.allocator.free(r);
+            self.in_flight_reply = null;
+        }
+        self.in_flight_offset = 0;
+        self.has_in_flight_reply.store(false, .release);
+    }
+
     fn drainPendingServerRepliesLocked(self: *DaemonMux, stdin_file: Io.File) !void {
+        // First finish any partially-written reply line to preserve JSON-RPC line framing.
+        if (self.in_flight_reply) |rem_line| {
+            self.writeAllWithPollLocked(stdin_file, rem_line[self.in_flight_offset..]) catch |err| {
+                self.clearInFlightReplyLocked();
+                self.clearPendingServerReplies();
+                return err;
+            };
+            self.clearInFlightReplyLocked();
+        }
+
         var batch: std.ArrayList([]u8) = .empty;
         {
             self.pending_replies_mutex.lockUncancelable(self.io);
@@ -496,14 +582,15 @@ pub const DaemonMux = struct {
             batch.deinit(self.allocator);
         }
         for (batch.items) |item| {
-            stdin_file.writeStreamingAll(self.io, item) catch return error.ServerExited;
+            try self.writeAllWithPollLocked(stdin_file, item);
         }
     }
 
     /// Non-blocking flush invoked by `readerThreadMain` so replies to server-initiated
     /// `ping` / unsupported requests NEVER block `readerThreadMain` on `send_mutex` or a full stdin pipe.
+    /// Uses `O_NONBLOCK` + partial-write offset tracking (`in_flight_reply`/`in_flight_offset`).
     fn tryFlushPendingServerReplies(self: *DaemonMux) void {
-        if (self.pending_reply_count.load(.acquire) == 0) return;
+        if (!self.hasPendingReplies()) return;
         if (self.shutting_down.load(.seq_cst)) return;
         if (!self.send_mutex.tryLock()) return;
         defer self.send_mutex.unlock(self.io);
@@ -511,39 +598,52 @@ pub const DaemonMux = struct {
         if (self.shutting_down.load(.seq_cst)) return;
         const stdin_file = self.upstream.stdio.child.stdin orelse return;
 
-        while (self.pending_reply_count.load(.acquire) > 0) {
-            if (builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
-                var pfds = [_]std.posix.pollfd{.{
-                    .fd = stdin_file.handle,
-                    .events = std.posix.POLL.OUT,
-                    .revents = 0,
-                }};
-                const ready = std.posix.poll(&pfds, 0) catch return;
-                if (ready == 0) return;
-                if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
-                    self.clearPendingServerReplies();
-                    return;
-                }
-                if ((pfds[0].revents & std.posix.POLL.OUT) == 0) return;
-            }
-
-            const next_line: []u8 = blk: {
+        while (true) {
+            if (self.in_flight_reply == null) {
                 self.pending_replies_mutex.lockUncancelable(self.io);
-                defer self.pending_replies_mutex.unlock(self.io);
                 if (self.pending_server_replies.items.len == 0) {
                     self.pending_reply_count.store(0, .release);
+                    self.pending_replies_mutex.unlock(self.io);
                     return;
                 }
                 const item = self.pending_server_replies.orderedRemove(0);
                 self.pending_reply_count.store(self.pending_server_replies.items.len, .release);
-                break :blk item;
-            };
-            defer self.allocator.free(next_line);
+                self.pending_replies_mutex.unlock(self.io);
 
-            stdin_file.writeStreamingAll(self.io, next_line) catch {
-                self.clearPendingServerReplies();
-                return;
-            };
+                self.in_flight_reply = item;
+                self.in_flight_offset = 0;
+                self.has_in_flight_reply.store(true, .release);
+            }
+
+            const active = self.in_flight_reply.?;
+            if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) {
+                stdin_file.writeStreamingAll(self.io, active[self.in_flight_offset..]) catch {
+                    self.clearInFlightReplyLocked();
+                    self.clearPendingServerReplies();
+                    return;
+                };
+                self.clearInFlightReplyLocked();
+                continue;
+            }
+
+            switch (writeNonBlockingOnce(stdin_file.handle, active[self.in_flight_offset..])) {
+                .wrote => |n| {
+                    self.in_flight_offset += n;
+                    if (self.in_flight_offset >= active.len) {
+                        self.clearInFlightReplyLocked();
+                    }
+                },
+                .would_block => {
+                    // Pipe buffer is full right now; keep `in_flight_reply` & `in_flight_offset`
+                    // and return immediately so `readerThreadMain` keeps draining stdout.
+                    return;
+                },
+                .broken => {
+                    self.clearInFlightReplyLocked();
+                    self.clearPendingServerReplies();
+                    return;
+                },
+            }
         }
     }
 
@@ -663,10 +763,10 @@ pub const DaemonMux = struct {
         return config.parseJsonRpcResult(allocator, raw, err_detail);
     }
 
-    fn notifyHttp(self: *DaemonMux, notif_json: []const u8, timeout_s: f64, err_detail: ?*?[]u8) !void {
+    fn notifyHttp(self: *DaemonMux, allocator: Allocator, notif_json: []const u8, timeout_s: f64, err_detail: ?*?[]u8) !void {
         var guard: http_mod.SocketGuard = .{};
         self.upstream.http.registerGuard(self.allocator, self.io, &guard) catch |err| {
-            if (err == error.ServerExited) config.setErrDetail(self.allocator, err_detail, "daemon shutting down");
+            if (err == error.ServerExited) config.setErrDetail(allocator, err_detail, "daemon shutting down");
             return err;
         };
         defer self.upstream.http.unregisterGuard(self.io, &guard);
@@ -676,7 +776,7 @@ pub const DaemonMux = struct {
         ht.socket_guard = &guard;
 
         ht.send(notif_json, null) catch |err| {
-            if (ht.last_error) |e| config.setErrDetail(self.allocator, err_detail, e);
+            if (ht.last_error) |e| config.setErrDetail(allocator, err_detail, e);
             return err;
         };
         if (ht.session_id) |sid| {
@@ -692,6 +792,9 @@ pub const DaemonMux = struct {
         timeout_s: f64,
         err_detail: ?*?[]u8,
     ) !std.json.Parsed(Value) {
+        const start_ts = Io.Clock.awake.now(self.io);
+        const timeout_ns: i96 = @intFromFloat(@max(0.01, timeout_s) * @as(f64, @floatFromInt(std.time.ns_per_s)));
+
         const wanted_id = self.next_id.fetchAdd(1, .monotonic) + 1;
         const req_json = try config.encodeJsonRpcRequest(allocator, wanted_id, method, params);
         defer allocator.free(req_json);
@@ -715,10 +818,15 @@ pub const DaemonMux = struct {
             self.upstream.http.updateSessionId(self.allocator, self.io, sid);
         }
 
+        var skipped: usize = 0;
         while (true) {
             if (self.shutting_down.load(.seq_cst)) {
                 config.setErrDetail(allocator, err_detail, "daemon shutting down");
                 return error.Cancelled;
+            }
+            if (start_ts.untilNow(self.io, .awake).nanoseconds >= timeout_ns) {
+                config.setErrDetail(allocator, err_detail, "no answer from the server before deadline");
+                return error.Timeout;
             }
             var msg = ht.receive(allocator) catch |err| {
                 if (ht.last_error) |e| config.setErrDetail(allocator, err_detail, e);
@@ -726,30 +834,34 @@ pub const DaemonMux = struct {
             };
             defer msg.deinit();
 
-            if (msg.value != .object) continue;
-
-            if (msg.value.object.get("method")) |mval| {
-                if (msg.value.object.get("id")) |srv_id| {
-                    if (srv_id != .null) {
-                        const srv_method = if (mval == .string) mval.string else "";
-                        const reply_json = try config.encodeServerReply(allocator, srv_id, std.mem.eql(u8, srv_method, "ping"));
-                        defer allocator.free(reply_json);
-                        ht.send(reply_json, null) catch |err| {
-                            if (ht.last_error) |e| config.setErrDetail(allocator, err_detail, e);
-                            return err;
-                        };
-                        if (ht.session_id) |sid| {
-                            self.upstream.http.updateSessionId(self.allocator, self.io, sid);
+            if (msg.value == .object) {
+                if (msg.value.object.get("method")) |mval| {
+                    if (msg.value.object.get("id")) |srv_id| {
+                        if (srv_id != .null) {
+                            const srv_method = if (mval == .string) mval.string else "";
+                            const reply_json = try config.encodeServerReply(allocator, srv_id, std.mem.eql(u8, srv_method, "ping"));
+                            defer allocator.free(reply_json);
+                            ht.send(reply_json, null) catch |err| {
+                                if (ht.last_error) |e| config.setErrDetail(allocator, err_detail, e);
+                                return err;
+                            };
+                            if (ht.session_id) |sid| {
+                                self.upstream.http.updateSessionId(self.allocator, self.io, sid);
+                            }
                         }
                     }
+                } else if (msg.value.object.get("id")) |id_val| {
+                    if (id_val == .integer and id_val.integer == wanted_id) {
+                        return config.extractJsonRpcResult(allocator, msg.value, err_detail);
+                    }
                 }
-                continue;
             }
 
-            const id_val = msg.value.object.get("id") orelse continue;
-            if (id_val != .integer or id_val.integer != wanted_id) continue;
-
-            return config.extractJsonRpcResult(allocator, msg.value, err_detail);
+            skipped += 1;
+            if (skipped >= config.MAX_SKIPPED_MESSAGES) {
+                config.setErrDetail(allocator, err_detail, "server sent too many unrelated messages before replying");
+                return error.McpProtocolError;
+            }
         }
     }
 
@@ -758,7 +870,7 @@ pub const DaemonMux = struct {
         var line_overflow = false;
 
         while (!self.shutting_down.load(.seq_cst)) {
-            if (self.pending_reply_count.load(.acquire) > 0) {
+            if (self.hasPendingReplies()) {
                 self.tryFlushPendingServerReplies();
             }
             if (st.stdout_eof) break;
@@ -790,13 +902,15 @@ pub const DaemonMux = struct {
                 }
             }
 
-            const poll_ms: i32 = if (self.pending_reply_count.load(.acquire) > 0) 2 else 25;
+            const poll_ms: i32 = if (self.hasPendingReplies()) 2 else 25;
             const ready = std.posix.poll(fds[0..nfds], poll_ms) catch 0;
             if (ready == 0) continue;
 
             if (stderr_idx) |si| {
                 const rev = fds[si].revents;
-                if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                if ((rev & std.posix.POLL.NVAL) != 0) {
+                    st.stderr_eof = true;
+                } else if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
                     var tmp: [4096]u8 = undefined;
                     const n = std.posix.read(fds[si].fd, &tmp) catch 0;
                     if (n == 0) {
@@ -808,6 +922,10 @@ pub const DaemonMux = struct {
             }
 
             const out_rev = fds[0].revents;
+            if ((out_rev & std.posix.POLL.NVAL) != 0) {
+                st.stdout_eof = true;
+                break;
+            }
             if ((out_rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
                 var tmp: [8192]u8 = undefined;
                 const n = std.posix.read(fds[0].fd, &tmp) catch 0;

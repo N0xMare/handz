@@ -95,12 +95,15 @@ pub const EnginePlugin = struct {
 };
 
 /// Long-lived loaded engine plugin instance shareable across sessions (e.g. inside `hz serve`).
-/// `mutex` serializes `generate_fn` calls when needed while `cancel()` remains strictly lock-free
-/// so `RunControl.cancel()` never deadlocks waiting on an in-flight generation.
+/// Serializes `generate_fn` calls with a cancelable wait (`acquireGenerate` / `releaseGenerate`)
+/// while `cancel()` remains strictly lock-free so `RunControl.cancel()` never deadlocks waiting
+/// on an in-flight generation.
 pub const SharedEngine = struct {
     plugin: EnginePlugin,
     handle: HzEngineHandle,
     mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    busy: bool = false,
 
     pub fn init(path: []const u8, config_json: []const u8) !SharedEngine {
         var plugin = try EnginePlugin.load(path);
@@ -115,6 +118,44 @@ pub const SharedEngine = struct {
     pub fn deinit(self: *SharedEngine) void {
         self.plugin.destroy_fn(self.handle);
         self.plugin.close();
+    }
+
+    /// Acquires exclusive `generate_fn` access while allowing a waiting caller to abort
+    /// promptly if `is_cancelled_fn(cancel_ctx)` becomes true.
+    pub fn acquireGenerate(
+        self: *SharedEngine,
+        io: std.Io,
+        cancel_ctx: ?*anyopaque,
+        is_cancelled_fn: ?*const fn (?*anyopaque) bool,
+    ) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.busy) {
+            if (is_cancelled_fn) |cb| {
+                if (cb(cancel_ctx)) return false;
+            }
+            self.cond.waitTimeout(io, &self.mutex, .{
+                .duration = .{ .raw = .fromMilliseconds(25), .clock = .awake },
+            }) catch {};
+        }
+        if (is_cancelled_fn) |cb| {
+            if (cb(cancel_ctx)) return false;
+        }
+        self.busy = true;
+        return true;
+    }
+
+    pub fn releaseGenerate(self: *SharedEngine, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        self.busy = false;
+        self.mutex.unlock(io);
+        self.cond.signal(io);
+    }
+
+    pub fn wakeWaiters(self: *SharedEngine, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        self.mutex.unlock(io);
+        self.cond.broadcast(io);
     }
 
     pub fn cancel(self: *SharedEngine) void {

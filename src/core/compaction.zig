@@ -232,12 +232,24 @@ pub fn effectiveThreshold(
     context_window: ?u64,
     resolved: Settings,
 ) u64 {
-    return meter.effectiveCompactionThreshold(
+    return effectiveThresholdWithPricing(api_base, model, context_window, resolved, null);
+}
+
+/// Unified 3-rule effective compaction threshold honoring configured `pricing_override`.
+pub fn effectiveThresholdWithPricing(
+    api_base: []const u8,
+    model: []const u8,
+    context_window: ?u64,
+    resolved: Settings,
+    pricing_override: ?meter.ModelPricing,
+) u64 {
+    return meter.effectiveCompactionThresholdWithPricing(
         api_base,
         model,
         context_window,
         resolved.threshold_tokens,
         resolved.reserve_tokens,
+        pricing_override,
     );
 }
 

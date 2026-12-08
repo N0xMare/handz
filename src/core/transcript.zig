@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json_util = @import("json_util.zig");
+const output = @import("output.zig");
 
 pub const Value = json_util.Value;
 
@@ -233,7 +234,7 @@ pub fn invalidArguments(allocator: Allocator, name: []const u8, args: Value) !?[
             return try std.fmt.allocPrint(
                 allocator,
                 "{s}: missing or invalid argument(s) command; nothing was run. Received: {s}",
-                .{ name, raw[0..@min(raw.len, 500)] },
+                .{ name, raw[0..output.utf8FloorBoundary(raw, @min(raw.len, 500))] },
             );
         }
         if (args.object.get("timeout_s")) |tv| {
@@ -300,7 +301,7 @@ pub fn resolveBashTimeout(allocator: Allocator, args: Value, default_timeout_s: 
             return .{ .err_msg = try std.fmt.allocPrint(
                 allocator,
                 "bash: timeout_s must be a number of seconds, got {s}; the command was not run",
-                .{raw[0..@min(raw.len, 200)]},
+                .{raw[0..output.utf8FloorBoundary(raw, @min(raw.len, 200))]},
             ) };
         },
         .out_of_range_float => |f| {
@@ -499,7 +500,12 @@ pub const Transcript = struct {
     saved_len: usize = 0,
     saved_bytes: usize = 0,
     edited_pending: bool = false,
+    compacted_pending: bool = false,
     last_good_json: ?[]u8 = null,
+
+    pub fn hasPendingEdit(self: *const Transcript) bool {
+        return self.edited_pending or self.compacted_pending;
+    }
 
     pub fn init(gpa: Allocator) Transcript {
         return .{
@@ -728,10 +734,10 @@ pub const Transcript = struct {
     }
 
     /// Replaces transcript items with compacted history, advancing generation/prefix counters
-    /// and marking the edit pending until the next accepted model call.
+    /// and marking compaction pending until the next accepted model call.
     pub fn markCompacted(self: *Transcript, new_items: []const Value) !void {
         try self.replaceItemsClone(new_items);
-        self.edited_pending = true;
+        self.compacted_pending = true;
         self.assertValidItems();
     }
 
@@ -783,7 +789,7 @@ pub const Transcript = struct {
         self.has_saved_sha = true;
         self.saved_len = self.items.items.len;
         self.saved_bytes = raw_bytes.len;
-        if (good and !self.edited_pending and raw_bytes.len > 0) {
+        if (good and !self.hasPendingEdit() and raw_bytes.len > 0) {
             if (self.last_good_json) |old| self.gpa.free(old);
             self.last_good_json = try self.gpa.dupe(u8, raw_bytes);
         }
@@ -881,6 +887,8 @@ pub const Transcript = struct {
         self.append_only_count = self.items.items.len;
         self.saved_sha = disk_sha;
         self.has_saved_sha = true;
+        self.saved_len = items_val.array.items.len;
+        self.saved_bytes = raw.len;
         self.edited_pending = true;
         std.debug.assert(self.has_saved_sha and self.edited_pending);
         std.debug.assert(self.items.items.len == items_val.array.items.len + tail.len);
@@ -919,7 +927,8 @@ pub const Transcript = struct {
         if (items_val != .array) return false;
         try self.replaceItemsClone(items_val.array.items);
         self.edited_pending = false;
-        std.debug.assert(!self.edited_pending);
+        self.compacted_pending = false;
+        std.debug.assert(!self.hasPendingEdit());
         self.assertValidItems();
         return true;
     }
@@ -1184,11 +1193,13 @@ test "transcript imageDimsFromBytes, generation/prefix stamps, item masking, and
     try std.testing.expectEqual(@as(usize, 3), tr.items.items.len);
     try std.testing.expect(!tr.isPrefixUnchanged(stamp2));
 
-    // markCompacted advances generation and sets edited_pending
+    // markCompacted advances generation and sets compacted_pending (distinct from user edited_pending)
     const gen_before = tr.generation;
     try tr.markCompacted(tr.items.items[0..1]);
     try std.testing.expect(tr.generation != gen_before);
-    try std.testing.expect(tr.edited_pending);
+    try std.testing.expect(tr.compacted_pending);
+    try std.testing.expect(!tr.edited_pending);
+    try std.testing.expect(tr.hasPendingEdit());
 }
 
 test "resolveBashTimeout bounds huge, negative, zero, NaN, and Inf floats without panicking" {
@@ -1237,4 +1248,96 @@ test "resolveBashTimeout bounds huge, negative, zero, NaN, and Inf floats withou
         try json_util.putString(aa, &o2, "timeout_s", "86400");
         try std.testing.expectEqual(@as(u32, 86_400), (try resolveBashTimeout(gpa, .{ .object = o2 }, 120)).ok);
     }
+}
+
+test "adoptDiskBytes updates saved_len and saved_bytes across chained edits without dropping or duplicating tail" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Case A: before_call edit shrinks transcript (3 -> 1), turn appends 2 items, mid_turn edit replaces disk (1 -> 2)
+    {
+        var tr = Transcript.init(gpa);
+        defer tr.deinit();
+        try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"a\"}"));
+        try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"assistant\",\"content\":\"b\"}"));
+        try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"c\"}"));
+        const s0 = try tr.serialize(gpa);
+        defer gpa.free(s0);
+        try tr.markSaved(s0, true);
+        try std.testing.expectEqual(@as(usize, 3), tr.saved_len);
+
+        const shrink_disk = "{\"items\":[{\"role\":\"user\",\"content\":\"shrunk\"}]}\n";
+        const out1 = try tr.adoptDiskBytes(aa, shrink_disk);
+        try std.testing.expect(out1 == .adopted);
+        try std.testing.expectEqual(@as(usize, 1), tr.saved_len);
+        try std.testing.expectEqual(shrink_disk.len, tr.saved_bytes);
+        try std.testing.expectEqual(@as(usize, 1), tr.items.items.len);
+
+        // Current turn appends 2 items without persisting yet
+        try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"assistant\",\"content\":\"turn_call\"}"));
+        try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"tool\",\"content\":\"turn_res\"}"));
+        try std.testing.expectEqual(@as(usize, 3), tr.items.items.len);
+
+        // Second mid-turn edit on disk (1 -> 2 items): must keep BOTH current-turn tail items!
+        const mid_disk = "{\"items\":[{\"role\":\"user\",\"content\":\"mid1\"},{\"role\":\"user\",\"content\":\"mid2\"}]}\n";
+        const out2 = try tr.adoptDiskBytes(aa, mid_disk);
+        try std.testing.expect(out2 == .adopted);
+        try std.testing.expectEqual(@as(usize, 2), out2.adopted.tail_len);
+        try std.testing.expectEqual(@as(usize, 4), tr.items.items.len);
+        try std.testing.expectEqualStrings("mid1", json_util.getString(tr.items.items[0], "content").?);
+        try std.testing.expectEqualStrings("mid2", json_util.getString(tr.items.items[1], "content").?);
+        try std.testing.expectEqualStrings("turn_call", json_util.getString(tr.items.items[2], "content").?);
+        try std.testing.expectEqualStrings("turn_res", json_util.getString(tr.items.items[3], "content").?);
+    }
+
+    // Case B: before_call edit grows transcript (1 -> 3), turn appends 1 item, mid_turn edit runs -> no duplication
+    {
+        var tr = Transcript.init(gpa);
+        defer tr.deinit();
+        try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"u0\"}"));
+        const s0 = try tr.serialize(gpa);
+        defer gpa.free(s0);
+        try tr.markSaved(s0, true);
+
+        const grow_disk = "{\"items\":[{\"role\":\"user\",\"content\":\"g1\"},{\"role\":\"user\",\"content\":\"g2\"},{\"role\":\"user\",\"content\":\"g3\"}]}\n";
+        const out1 = try tr.adoptDiskBytes(aa, grow_disk);
+        try std.testing.expect(out1 == .adopted);
+        try std.testing.expectEqual(@as(usize, 3), tr.saved_len);
+
+        try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"assistant\",\"content\":\"t_only\"}"));
+        const mid_disk = "{\"items\":[{\"role\":\"user\",\"content\":\"m1\"}]}\n";
+        const out2 = try tr.adoptDiskBytes(aa, mid_disk);
+        try std.testing.expect(out2 == .adopted);
+        try std.testing.expectEqual(@as(usize, 1), out2.adopted.tail_len);
+        try std.testing.expectEqual(@as(usize, 2), tr.items.items.len);
+        try std.testing.expectEqualStrings("m1", json_util.getString(tr.items.items[0], "content").?);
+        try std.testing.expectEqualStrings("t_only", json_util.getString(tr.items.items[1], "content").?);
+    }
+}
+
+test "invalidArguments and resolveBashTimeout preserve valid UTF-8 when truncating multi-byte payloads" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // 4-byte emoji repeated so byte 200 and byte 500 land mid-codepoint
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(gpa);
+    for (0..200) |_| try payload.appendSlice(gpa, "\xF0\x9F\x98\x80");
+
+    var bad_cmd: json_util.ObjectMap = .empty;
+    try json_util.putString(aa, &bad_cmd, "other", payload.items);
+    const inv_msg = (try invalidArguments(gpa, "bash", .{ .object = bad_cmd })).?;
+    defer gpa.free(inv_msg);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(inv_msg));
+
+    var bad_to: json_util.ObjectMap = .empty;
+    try json_util.putString(aa, &bad_to, "timeout_s", payload.items);
+    const to_res = try resolveBashTimeout(gpa, .{ .object = bad_to }, 120);
+    try std.testing.expect(to_res == .err_msg);
+    defer gpa.free(to_res.err_msg);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(to_res.err_msg));
 }

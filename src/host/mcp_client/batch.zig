@@ -33,6 +33,19 @@ const BatchQueue = struct {
     max_queued: usize,
     eof: bool = false,
 
+    fn compactLocked(self: *BatchQueue) void {
+        if (self.head == 0) return;
+        if (self.head >= self.items.items.len) {
+            self.items.clearRetainingCapacity();
+            self.head = 0;
+        } else if (self.head >= self.max_queued) {
+            const remaining = self.items.items.len - self.head;
+            std.mem.copyForwards([]u8, self.items.items[0..remaining], self.items.items[self.head..]);
+            self.items.items.len = remaining;
+            self.head = 0;
+        }
+    }
+
     fn pushLine(self: *BatchQueue, owned_line: []u8) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -40,10 +53,7 @@ const BatchQueue = struct {
         while (self.items.items.len - self.head >= self.max_queued) {
             self.not_full.waitUncancelable(self.io, &self.mutex);
         }
-        if (self.head > 0 and self.head == self.items.items.len) {
-            self.items.clearRetainingCapacity();
-            self.head = 0;
-        }
+        self.compactLocked();
         try self.items.append(self.allocator, owned_line);
         self.not_empty.signal(self.io);
     }
@@ -73,10 +83,7 @@ fn batchWorkerMain(q: *BatchQueue) void {
         }
         const line = q.items.items[q.head];
         q.head += 1;
-        if (q.head == q.items.items.len) {
-            q.items.clearRetainingCapacity();
-            q.head = 0;
-        }
+        q.compactLocked();
         q.not_full.signal(q.io);
         q.mutex.unlock(q.io);
 

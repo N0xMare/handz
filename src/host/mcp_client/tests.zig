@@ -950,4 +950,185 @@ test "encodeDaemonError escapes quotes/newlines and cmdMcp add refuses to overwr
     const still_raw = (try store.loadSettingsRaw(gpa, io, tmp_home)).?;
     defer gpa.free(still_raw);
     try std.testing.expectEqualStrings("{corrupt json", still_raw);
+
+    // 3. cmdMcp list rejects unexpected extra arguments with exit 2.
+    try std.testing.expectEqual(@as(u8, 2), try cli.cmdMcp(gpa, io, &env_map, &.{ "list", "--bogus" }));
+}
+
+test "HttpTransport rejects CRLF header injection and answers mid-SSE server-initiated ping without deadlock" {
+    const build_options = @import("build_options");
+    if (comptime !build_options.enable_net) return;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Unsafe CRLF header value fails closed with error.InvalidHeader.
+    {
+        var hdrs = try gpa.alloc(KV, 1);
+        hdrs[0] = .{
+            .key = try gpa.dupe(u8, "X-Test"),
+            .value = try gpa.dupe(u8, "good\r\nX-Injected: evil"),
+        };
+        var spec = ServerSpec{
+            .url = try gpa.dupe(u8, "http://127.0.0.1:1/mcp"),
+            .headers = hdrs,
+        };
+        defer spec.deinit(gpa);
+
+        var ht = try transport.HttpTransport.init(gpa, io, &spec, null, 2.0);
+        defer ht.deinit();
+        try std.testing.expectError(error.InvalidHeader, ht.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", 1));
+    }
+
+    // 2. Server sends a server-initiated `ping` over an open POST SSE stream and BLOCKS
+    //    sending the `wanted_id` reply until it receives the client's auxiliary POST reply.
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const MidSsePingSrv = struct {
+        alloc: Allocator,
+        io: Io,
+        srv: *Io.net.Server,
+        got_ping_reply: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) !void {
+            // Connection 1: original client POST -> respond with SSE stream emitting server-initiated ping.
+            const c1 = try ctx.srv.accept(ctx.io);
+            defer c1.close(ctx.io);
+            var req1 = try TestHttpReq.read(ctx.alloc, ctx.io, c1);
+            defer req1.deinit(ctx.alloc);
+
+            const ping_ev = "data: {\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"ping\"}\n\n";
+            var wbuf: [1024]u8 = undefined;
+            var sw = c1.writer(ctx.io, &wbuf);
+            try sw.interface.writeAll(
+                "HTTP/1.1 200 OK\r\n" ++
+                    "Content-Type: text/event-stream\r\n" ++
+                    "Transfer-Encoding: chunked\r\n" ++
+                    "Connection: close\r\n\r\n",
+            );
+            try sw.interface.print("{x}\r\n{s}\r\n", .{ ping_ev.len, ping_ev });
+            try sw.interface.flush();
+
+            // Connection 2: auxiliary POST reply to ping id=999 MUST arrive while c1 is still open.
+            const c2 = try ctx.srv.accept(ctx.io);
+            defer c2.close(ctx.io);
+            var req2 = try TestHttpReq.read(ctx.alloc, ctx.io, c2);
+            defer req2.deinit(ctx.alloc);
+            if (std.mem.indexOf(u8, req2.body, "\"id\":999") != null and
+                std.mem.indexOf(u8, req2.body, "\"result\":{}") != null)
+            {
+                ctx.got_ping_reply.store(true, .seq_cst);
+            }
+            try http_server.writeAllStream(ctx.io, c2, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+            // Now send the actual wanted_id=7 reply on c1 and finish the stream.
+            const reply_ev = "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
+            try sw.interface.print("{x}\r\n{s}\r\n0\r\n\r\n", .{ reply_ev.len, reply_ev });
+            try sw.interface.flush();
+        }
+    };
+
+    var sctx = MidSsePingSrv{ .alloc = gpa, .io = io, .srv = &listener };
+    var fut = try io.concurrent(MidSsePingSrv.run, .{&sctx});
+
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/mcp", .{port});
+    defer gpa.free(url);
+    const spec = ServerSpec{ .url = url };
+    var ht = try transport.HttpTransport.init(gpa, io, &spec, null, 5.0);
+    defer ht.deinit();
+
+    try ht.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}", 7);
+    try fut.await(io);
+
+    try std.testing.expect(sctx.got_ping_reply.load(.acquire));
+    var msg = try ht.receive(gpa);
+    defer msg.deinit();
+    try std.testing.expectEqual(@as(i64, 7), json_util.getInt(msg.value, "id").?);
+}
+
+test "serveDaemon lifetime exclusive lock prevents concurrent second daemon from clobbering live socket" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_home = try std.fmt.allocPrint(gpa, "/tmp/hz-dlock-{s}", .{&hex});
+    defer {
+        store.deleteTreeAuto(io, tmp_home);
+        gpa.free(tmp_home);
+    }
+
+    const warm_script =
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    var env_map = try std.testing.environ.createMap(gpa);
+    defer env_map.deinit();
+
+    var spec = ServerSpec{
+        .command = try gpa.dupe(u8, "/bin/sh"),
+        .args = blk: {
+            var a = try gpa.alloc([]u8, 2);
+            a[0] = try gpa.dupe(u8, "-c");
+            a[1] = try gpa.dupe(u8, warm_script);
+            break :blk a;
+        },
+        .persistent = true,
+    };
+    defer spec.deinit(gpa);
+
+    const spath = try daemon.socketPath(gpa, io, tmp_home, "locktest", &spec, &env_map);
+    defer gpa.free(spath);
+
+    const Runner = struct {
+        alloc: Allocator,
+        io: Io,
+        home: []const u8,
+        spec: *const ServerSpec,
+        env: *const std.process.Environ.Map,
+        fn run(self: *@This()) !u8 {
+            return daemon.serveDaemon(self.alloc, self.io, self.home, "locktest", self.spec, self.env, 10.0);
+        }
+    };
+
+    var r1 = Runner{ .alloc = gpa, .io = io, .home = tmp_home, .spec = &spec, .env = &env_map };
+    var f1 = try io.concurrent(Runner.run, .{&r1});
+
+    var ready = false;
+    var tries: usize = 0;
+    while (tries < 60) : (tries += 1) {
+        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2.0, null)) |p_val| {
+            var p = p_val;
+            p.deinit();
+            ready = true;
+            break;
+        } else |_| {
+            io.sleep(.fromMilliseconds(25), .awake) catch {};
+        }
+    }
+    try std.testing.expect(ready);
+
+    const ino_before = (try Io.Dir.cwd().statFile(io, spath, .{})).inode;
+
+    // Starting a second daemon for the same server must exit 0 immediately without touching the live socket.
+    const rc2 = try daemon.serveDaemon(gpa, io, tmp_home, "locktest", &spec, &env_map, 10.0);
+    try std.testing.expectEqual(@as(u8, 0), rc2);
+
+    const ino_after = (try Io.Dir.cwd().statFile(io, spath, .{})).inode;
+    try std.testing.expectEqual(ino_before, ino_after);
+
+    var stop_resp = try daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2.0, null);
+    stop_resp.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try f1.await(io));
 }

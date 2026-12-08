@@ -2607,3 +2607,540 @@ test "harness caches tools_spec, request_sha, and prompt_tools_tokens per turn a
     _ = try sess.buildUsageCheckpoint();
     try std.testing.expectEqual(rebuilds_before_rerender + 1, sess.tools_stats_rebuilds);
 }
+
+test "harness P0/P1 fixes: compaction vs 400 ladder no-loop, transient OAuth retry, flushNotes OOM, provider default api_base, inbox drain, switchApi, refusal steer, call_id mismatch, cancelLastPendingSteer" {
+    const gpa = std.testing.allocator;
+
+    // 1. P0 #3: Threshold compaction -> HTTP 400 bad image runs Step 5 stripImages without reverting/looping;
+    //    unrepairable HTTP 400 after compaction reverts ONCE via Step 6b and guards against re-compacting.
+    if (comptime build_options.enable_responses) {
+        // 1a. Compaction followed by image 400 -> strips image in compacted transcript, zero revert loop
+        {
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6-astra",
+                .stream = false,
+                .ws_mode = .off,
+                .retry_delay_base_ms = 1,
+                .context_window = 4096,
+                .compaction = .{ .mode = .summarize, .enabled = true, .threshold_tokens = 1200, .reserve_tokens = 256, .keep_recent_tokens = 200 },
+            }, 1000);
+            defer sess.deinit();
+
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            const pad = try aa.alloc(u8, 1600);
+            @memset(pad, 'a');
+            const big_msg = try std.fmt.allocPrint(
+                aa,
+                "{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{s}\"}}]}}",
+                .{pad},
+            );
+            for (0..4) |_| try sess.transcript.appendClone(try json_util.parseLeaky(aa, big_msg));
+            // Keep an attached image in the kept tail so it survives compaction
+            try sess.transcript.appendClone(try json_util.parseLeaky(
+                aa,
+                "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AAAA\"}]}",
+            ));
+            const s0 = try sess.transcript.serialize(gpa);
+            defer gpa.free(s0);
+            try sess.transcript.markSaved(s0, true);
+
+            try sess.submit("continue", null, 1000);
+            var comp_calls: usize = 0;
+            var main_calls: usize = 0;
+            var done = false;
+            for (0..40) |_| {
+                const act = try sess.step(1100);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                    .persist => |p| {
+                        if (p.save_transcript) {
+                            const raw = try sess.transcript.serialize(gpa);
+                            defer gpa.free(raw);
+                            try sess.transcript.markSaved(raw, p.save_last_good);
+                        }
+                    },
+                    .http_request => |req| {
+                        if (req.is_compaction) {
+                            comp_calls += 1;
+                            try sess.feedHttpResponse(
+                                200,
+                                null,
+                                "{\"id\":\"c1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Summary\\nShort.\"}]}],\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}",
+                                1200,
+                            );
+                        } else {
+                            main_calls += 1;
+                            if (main_calls == 1) {
+                                try std.testing.expect(sess.transcript.compacted_pending);
+                                try std.testing.expect(!sess.transcript.edited_pending);
+                                try sess.feedHttpResponse(
+                                    400,
+                                    null,
+                                    "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Could not process image: invalid image data\"}}",
+                                    1300,
+                                );
+                            } else {
+                                try sess.feedHttpResponse(
+                                    200,
+                                    null,
+                                    "{\"id\":\"m1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"image stripped ok\"}]}],\"usage\":{\"input_tokens\":60,\"output_tokens\":5}}",
+                                    1400,
+                                );
+                            }
+                        }
+                    },
+                    .done => |d| {
+                        try std.testing.expectEqual(SessionStatus.done, d.status);
+                        try std.testing.expectEqualStrings("image stripped ok", d.summary);
+                        done = true;
+                        break;
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+            try std.testing.expect(done);
+            try std.testing.expectEqual(@as(usize, 1), comp_calls);
+            try std.testing.expectEqual(@as(usize, 2), main_calls);
+        }
+
+        // 1b. Compaction followed by unrepairable structural 400 -> Step 6b reverts ONCE and does NOT re-compact!
+        {
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6-astra",
+                .stream = false,
+                .ws_mode = .off,
+                .retry_delay_base_ms = 1,
+                .context_window = 4096,
+                .compaction = .{ .mode = .summarize, .enabled = true, .threshold_tokens = 1200, .reserve_tokens = 256, .keep_recent_tokens = 40 },
+            }, 1000);
+            defer sess.deinit();
+
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            const pad = try aa.alloc(u8, 1600);
+            @memset(pad, 'b');
+            const big_msg = try std.fmt.allocPrint(
+                aa,
+                "{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{s}\"}}]}}",
+                .{pad},
+            );
+            for (0..4) |_| try sess.transcript.appendClone(try json_util.parseLeaky(aa, big_msg));
+            const s0 = try sess.transcript.serialize(gpa);
+            defer gpa.free(s0);
+            try sess.transcript.markSaved(s0, true);
+
+            try sess.submit("continue", null, 1000);
+            var comp_calls: usize = 0;
+            var main_calls: usize = 0;
+            var done = false;
+            for (0..40) |_| {
+                const act = try sess.step(1100);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                    .persist => |p| {
+                        if (p.save_transcript) {
+                            const raw = try sess.transcript.serialize(gpa);
+                            defer gpa.free(raw);
+                            try sess.transcript.markSaved(raw, p.save_last_good);
+                        }
+                    },
+                    .http_request => |req| {
+                        if (req.is_compaction) {
+                            comp_calls += 1;
+                            try sess.feedHttpResponse(
+                                200,
+                                null,
+                                "{\"id\":\"c1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Summary\\nShort.\"}]}],\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}",
+                                1200,
+                            );
+                        } else {
+                            main_calls += 1;
+                            if (main_calls == 1) {
+                                try sess.feedHttpResponse(
+                                    400,
+                                    null,
+                                    "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad compacted payload\"}}",
+                                    1300,
+                                );
+                            } else {
+                                try sess.feedHttpResponse(
+                                    200,
+                                    null,
+                                    "{\"id\":\"m2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"reverted ok\"}]}],\"usage\":{\"input_tokens\":250,\"output_tokens\":5}}",
+                                    1400,
+                                );
+                            }
+                        }
+                    },
+                    .done => |d| {
+                        try std.testing.expectEqual(SessionStatus.done, d.status);
+                        try std.testing.expectEqualStrings("reverted ok", d.summary);
+                        done = true;
+                        break;
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+            try std.testing.expect(done);
+            try std.testing.expectEqual(@as(usize, 1), comp_calls);
+            try std.testing.expectEqual(@as(usize, 2), main_calls);
+        }
+    }
+
+    // 2. P0 #4: Transient OAuth refresh error sleeps and re-enters .need_auth_refresh (NOT .prepare_call)
+    if (comptime build_options.enable_responses) {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .stream = false,
+            .ws_mode = .off,
+            .auth_mode = .chatgpt,
+            .auth_kind = "chatgpt",
+            .token = "expired-tok",
+            .retry_delay_base_ms = 1,
+        }, 1000);
+        defer sess.deinit();
+
+        try sess.submit("hello", null, 1000);
+        var refresh_prompts: usize = 0;
+        var http_calls: usize = 0;
+        var slept = false;
+        var done = false;
+        for (0..25) |_| {
+            const act = try sess.step(1100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                .persist => {},
+                .http_request => |req| {
+                    http_calls += 1;
+                    if (http_calls == 1) {
+                        try sess.feedHttpResponse(401, null, "{\"error\":{\"message\":\"expired\"}}", 1200);
+                    } else {
+                        var saw_fresh = false;
+                        for (req.headers) |h| {
+                            if (std.ascii.eqlIgnoreCase(h.name, "Authorization") and std.mem.eql(u8, h.value, "Bearer fresh-tok")) {
+                                saw_fresh = true;
+                            }
+                        }
+                        try std.testing.expect(saw_fresh);
+                        try sess.feedHttpResponse(
+                            200,
+                            null,
+                            "{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"oauth ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}",
+                            1300,
+                        );
+                    }
+                },
+                .need_auth_refresh => {
+                    refresh_prompts += 1;
+                    if (refresh_prompts == 1) {
+                        try sess.feedAuthError("transient network timeout", false, 1250);
+                    } else {
+                        sess.feedAuthRefreshed("fresh-tok", "chatgpt");
+                    }
+                },
+                .sleep => {
+                    slept = true;
+                    sess.feedSleepDone();
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("oauth ok", d.summary);
+                    done = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(done and slept);
+        try std.testing.expectEqual(@as(usize, 2), refresh_prompts);
+        try std.testing.expectEqual(@as(usize, 2), http_calls);
+    }
+
+    // 3. P0 #5 (FailingAllocator OOM): flushNotes with multiple notes never UAFs/double-frees on OOM
+    if (comptime build_options.enable_responses) {
+        var saw_oom = false;
+        for (0..12) |k| {
+            var fa = std.testing.FailingAllocator.init(gpa, .{});
+            var sess = try Session.init(fa.allocator(), .{
+                .provider = .openai_responses,
+                .model = "gpt-6-astra",
+                .stream = false,
+                .ws_mode = .off,
+            }, 1000);
+            defer {
+                fa.fail_index = std.math.maxInt(usize);
+                fa.resize_fail_index = std.math.maxInt(usize);
+                sess.deinit();
+            }
+
+            try sess.injectHarnessNote("first note");
+            const big_note = try gpa.alloc(u8, 2048);
+            defer gpa.free(big_note);
+            @memset(big_note, 'Z');
+            try sess.injectHarnessNote(big_note);
+            try sess.injectHarnessNote(big_note);
+
+            // Induce OOM at allocation offset `k` during flushNotes (first call inside triggerProactiveCompaction)
+            fa.fail_index = fa.alloc_index + k;
+            fa.resize_fail_index = fa.resize_index;
+            if (sess.triggerProactiveCompaction(1000)) |_| {
+                // Succeeded without hitting OOM; notes must now be flushed
+                try std.testing.expectEqual(@as(usize, 0), sess.notes.items.len);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                saw_oom = true;
+                // Notes must still be intact (not freed/dangling) and flush cleanly once memory recovers
+                fa.fail_index = std.math.maxInt(usize);
+                fa.resize_fail_index = std.math.maxInt(usize);
+                if (sess.notes.items.len > 0) {
+                    try std.testing.expectEqual(@as(usize, 3), sess.notes.items.len);
+                    _ = try sess.triggerProactiveCompaction(1000);
+                    try std.testing.expectEqual(@as(usize, 0), sess.notes.items.len);
+                }
+            }
+        }
+        try std.testing.expect(saw_oom);
+    }
+
+    // 4. P0 #6: Anthropic session without explicit api_base routes to api.anthropic.com and references ANTHROPIC_API_KEY
+    if (comptime build_options.enable_anthropic) {
+        var sess = try Session.init(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-5",
+            .stream = false,
+        }, 1000);
+        defer sess.deinit();
+        try sess.submit("hi", null, 1000);
+        var saw_url = false;
+        var saw_401_msg = false;
+        for (0..12) |_| {
+            const act = try sess.step(1100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                .persist => {},
+                .http_request => |req| {
+                    try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages", req.url);
+                    saw_url = true;
+                    try sess.feedHttpResponse(401, null, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}", 1200);
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.@"error", d.status);
+                    try std.testing.expect(std.mem.indexOf(u8, d.summary, "ANTHROPIC_API_KEY") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, d.summary, "api.anthropic.com") != null);
+                    saw_401_msg = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_url and saw_401_msg);
+    }
+
+    // 5. P1 #12, #15, #16, P2 #25, #26, cancelLastPendingSteer, and saturating conn_retries
+    if (comptime build_options.enable_responses) {
+        // 5a. Mid-turn steer queued on non-WS reply without tool calls is NOT dropped
+        {
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6-astra",
+                .stream = false,
+                .ws_mode = .off,
+            }, 1000);
+            defer sess.deinit();
+            try sess.submit("first", null, 1000);
+            var calls: usize = 0;
+            var done = false;
+            for (0..25) |_| {
+                const act = try sess.step(1100);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                    .persist => {},
+                    .http_request => |req| {
+                        calls += 1;
+                        if (calls == 1) {
+                            try sess.queueMessage("follow-up steer while non-WS running", null);
+                            try sess.feedHttpResponse(
+                                200,
+                                null,
+                                "{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"reply1\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}",
+                                1200,
+                            );
+                        } else {
+                            try std.testing.expect(std.mem.indexOf(u8, req.body_json, "follow-up steer while non-WS running") != null);
+                            try sess.feedHttpResponse(
+                                200,
+                                null,
+                                "{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"reply2\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":3}}",
+                                1300,
+                            );
+                        }
+                    },
+                    .done => |d| {
+                        try std.testing.expectEqualStrings("reply2", d.summary);
+                        done = true;
+                        break;
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+            try std.testing.expect(done);
+            try std.testing.expectEqual(@as(usize, 2), calls);
+        }
+
+        // 5b. Late feedNetworkError after WS completion is ignored (doesn't clobber phase/ws_off);
+        //     cancelLastPendingSteer rolls back pending WS steer; refusal does NOT consume steered message;
+        //     mismatched call_id returns error.ToolCallIdMismatch; saturating conn_retries never panics.
+        {
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .stream = true,
+                .ws_mode = .on,
+                .steerable = true,
+                .retry_delay_base_ms = 1,
+                .connection_retry_base_ms = 1,
+                .request_max_retries = 0,
+            }, 1000);
+            defer sess.deinit();
+
+            try sess.submit("ws checks", null, 1000);
+            for (0..10) |_| {
+                const act = try sess.step(1100);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                    .persist => {},
+                    .http_request => |req| {
+                        try std.testing.expect(req.use_ws);
+                        _ = try sess.feedWsTextFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"r_ws1\",\"status\":\"in_progress\"}}", 1150);
+                        const frame = (try sess.queueSteer("failed-send-steer", null)).?;
+                        gpa.free(frame);
+                        try std.testing.expectEqual(@as(usize, 1), sess.active_stream.ws.pending.items.len);
+                        sess.cancelLastPendingSteer();
+                        try std.testing.expectEqual(@as(usize, 0), sess.active_stream.ws.pending.items.len);
+
+                        // Complete with a tool call
+                        _ = try sess.feedWsTextFrame(
+                            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"cid_expected\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}",
+                            1160,
+                        );
+                        _ = try sess.feedWsTextFrame(
+                            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r_ws1\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}}",
+                            1170,
+                        );
+                        // Late feedNetworkError after WS already moved to .executing_tools MUST be a no-op!
+                        try sess.feedNetworkError(.connection_reset, "late close", 1180);
+                        try std.testing.expect(!sess.ws_off);
+                        break;
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+
+            // Next step yields tool_exec; mismatched call_id MUST return error.ToolCallIdMismatch
+            const tool_act = try sess.step(1200);
+            try std.testing.expect(tool_act == .tool_exec);
+            try std.testing.expectError(
+                error.ToolCallIdMismatch,
+                sess.feedToolResult("wrong_call_id", "out", 0, false, 0.1, null, 1210),
+            );
+            try std.testing.expectError(
+                error.ToolCallIdMismatch,
+                sess.feedToolRawResult("wrong_call_id", "raw"),
+            );
+            try sess.feedToolResult("cid_expected", "ok\n", 0, false, 0.1, null, 1220);
+
+            // stopWith clears active/pending/compaction cleanly; subsequent submit starts fresh
+            try sess.stopWith(.stopped_max_turns, "halted", 1230);
+            try sess.submit("after stop", null, 1240);
+            try std.testing.expect(!sess.compaction.active);
+            try std.testing.expectEqual(@as(usize, 0), sess.pending_calls.items.len);
+
+            // Saturating conn_retries near maxInt(u32)
+            for (0..8) |_| {
+                const a = try sess.step(1250);
+                switch (a) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(1250),
+                    .persist => {},
+                    .http_request => {
+                        try sess.feedWsHandshakeError(403, null, "no ws", 1260);
+                    },
+                    else => {},
+                }
+                if (sess.ws_off) break;
+            }
+            // Now on HTTP with request_max_retries=0 and unbounded_connection_retries=true
+            const http_a = try sess.step(1270);
+            try std.testing.expect(http_a == .http_request);
+            sess.conn_retries = std.math.maxInt(u32);
+            try sess.feedNetworkError(.connection_reset, "down", 1280);
+            try std.testing.expectEqual(std.math.maxInt(u32), sess.conn_retries);
+            const sl_a = try sess.step(1290);
+            try std.testing.expect(sl_a == .sleep);
+            try std.testing.expectEqual(std.math.maxInt(u32), sl_a.sleep.attempt);
+        }
+
+        // 5c. WS chained response ending in refusal does NOT consume steered message from inbox
+        {
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .stream = true,
+                .ws_mode = .on,
+                .steerable = true,
+            }, 1000);
+            defer sess.deinit();
+            try sess.submit("start", null, 1000);
+            for (0..10) |_| {
+                const act = try sess.step(1100);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                    .persist => {},
+                    .http_request => {
+                        _ = try sess.feedWsTextFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}", 1110);
+                        const sf = (try sess.queueSteer("keep-me-in-inbox", null)).?;
+                        gpa.free(sf);
+                        _ = try sess.feedWsTextFrame("{\"type\":\"response.steer.accepted\"}", 1120);
+                        _ = try sess.feedWsTextFrame("{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}", 1130);
+                        _ = try sess.feedWsTextFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"r2\",\"status\":\"in_progress\"}}", 1140);
+                        _ = try sess.feedWsTextFrame("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"no\"}]}}", 1150);
+                        _ = try sess.feedWsTextFrame("{\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}", 1160);
+                        break;
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+            try std.testing.expectEqual(SessionStatus.stopped_refusal, sess.status);
+            try std.testing.expectEqual(@as(usize, 1), sess.inbox.items.len);
+            try std.testing.expectEqualStrings("keep-me-in-inbox", sess.inbox.items[0].text);
+        }
+
+        // 5d. switchApi dupes new_model (no UAF), clears last_good_json, and resets ws_off / no_stream_options
+        if (comptime build_options.enable_anthropic) {
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6-astra",
+            }, 1000);
+            defer sess.deinit();
+            const raw0 = try sess.transcript.serialize(gpa);
+            defer gpa.free(raw0);
+            try sess.transcript.markSaved(raw0, true);
+            try std.testing.expect(sess.transcript.last_good_json != null);
+            sess.ws_off = true;
+            sess.no_stream_options = true;
+
+            var model_buf: [15]u8 = "claude-opus-5-5".*;
+            try sess.switchApi(&model_buf, .anthropic, 1050);
+            @memset(&model_buf, 'X');
+            try std.testing.expectEqualStrings("claude-opus-5-5", sess.cfg.model);
+            try std.testing.expect(sess.transcript.last_good_json == null);
+            try std.testing.expect(!sess.ws_off);
+            try std.testing.expect(!sess.no_stream_options);
+        }
+    }
+}

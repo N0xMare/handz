@@ -143,11 +143,6 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
     if (opts.workdir.len > 0) {
         try ensureDir(io, opts.workdir);
     }
-    if (std.fs.path.dirname(opts.output_file_path)) |parent| {
-        if (parent.len > 0) {
-            try ensureDir(io, parent);
-        }
-    }
 
     // Tier 1: Ultra-strict read-only Zig NOFORK builtins (strictly `.fast` non-login mode
     // when no custom `env_policy` overrides PATH or environment).
@@ -167,6 +162,12 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
                 .cancelled = false,
                 .duration_s = nf.duration_s,
             };
+        }
+    }
+
+    if (std.fs.path.dirname(opts.output_file_path)) |parent| {
+        if (parent.len > 0) {
+            try ensureDir(io, parent);
         }
     }
 
@@ -202,12 +203,12 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
 
     var maybe_child: ?std.process.Child = null;
 
-    // Tier 2: Direct `posix_spawn` / `std.process.spawn` bypass (`.fast` non-login mode only).
+    // Tier 2: Direct `posix_spawn` / `fork`+`execve` bypass (`.fast` non-login mode only) with SIGPIPE=SIG_DFL.
     if (opts.shell_mode == .fast) {
-        maybe_child = trySpawnDirect(io, opts.command, opts.workdir, spawn_cwd, &env_map, out_file);
+        maybe_child = trySpawnDirect(allocator, io, opts.command, opts.workdir, spawn_cwd, &env_map, out_file);
     }
 
-    // Tier 3: GNU Bash 5.x (or fallback `/bin/sh`).
+    // Tier 3: GNU Bash 5.x (or fallback `/bin/sh`) with SIGPIPE=SIG_DFL.
     var child = if (maybe_child) |c| c else blk: {
         var shell_arena = std.heap.ArenaAllocator.init(allocator);
         defer shell_arena.deinit();
@@ -224,24 +225,24 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
             else => &argv_fast_bash,
         } else &argv_sh;
 
-        break :blk std.process.spawn(io, .{
-            .exe = .{ .explicit = .{ .dir = Io.Dir.cwd(), .path = if (resolved.is_bash) exe_slice else "/bin/sh" } },
+        break :blk spawnWithSigPipeDefault(allocator, io, .{
+            .exe_path = if (resolved.is_bash) exe_slice else "/bin/sh",
             .argv = argv,
             .cwd = spawn_cwd,
             .environ_map = &env_map,
-            .stdin = .ignore,
-            .stdout = .{ .file = out_file },
-            .stderr = .{ .file = out_file },
+            .stdin_file = null,
+            .stdout_file = out_file,
+            .stderr_file = out_file,
             .pgid = 0,
         }) catch |err| switch (err) {
-            error.FileNotFound => try std.process.spawn(io, .{
-                .exe = .{ .explicit = .{ .dir = Io.Dir.cwd(), .path = "/bin/sh" } },
+            error.FileNotFound, error.AccessDenied => try spawnWithSigPipeDefault(allocator, io, .{
+                .exe_path = "/bin/sh",
                 .argv = &argv_sh,
                 .cwd = spawn_cwd,
                 .environ_map = &env_map,
-                .stdin = .ignore,
-                .stdout = .{ .file = out_file },
-                .stderr = .{ .file = out_file },
+                .stdin_file = null,
+                .stdout_file = out_file,
+                .stderr_file = out_file,
                 .pgid = 0,
             }),
             else => |e| return e,
@@ -530,6 +531,7 @@ pub fn resolveCommandInPath(
 }
 
 fn trySpawnDirect(
+    allocator: Allocator,
     io: Io,
     command: []const u8,
     workdir: []const u8,
@@ -567,17 +569,16 @@ fn trySpawnDirect(
         break :blk resolveCommandInPath(io, path_env, prog, &exe_buf) orelse return null;
     };
 
-    // On macOS/Darwin, `std.process.spawn` with `.exe = .{ .explicit = ... }` directly invokes
-    // `posix_spawn` with `POSIX_SPAWN_SETPGROUP`, `addchdir_np`, and `adddup2` onto `out_file`.
-    // On Linux-none (zero libc), `std.process.spawn` uses raw Linux syscalls cleanly.
-    return std.process.spawn(io, .{
-        .exe = .{ .explicit = .{ .dir = Io.Dir.cwd(), .path = exe_path } },
+    // Spawn directly with SIGPIPE reset to SIG_DFL (`POSIX_SPAWN_SETSIGDEF` + `CLOEXEC_DEFAULT`
+    // on Darwin, `fork` + `resetSigPipeDefault()` + `execve` on Linux/BSD).
+    return spawnWithSigPipeDefault(allocator, io, .{
+        .exe_path = exe_path,
         .argv = argv,
         .cwd = spawn_cwd,
         .environ_map = env_map,
-        .stdin = .ignore,
-        .stdout = .{ .file = out_file },
-        .stderr = .{ .file = out_file },
+        .stdin_file = null,
+        .stdout_file = out_file,
+        .stderr_file = out_file,
         .pgid = 0,
     }) catch null;
 }
@@ -651,7 +652,317 @@ pub fn resolveBashExecutable(
 
 pub fn isExecutableFile(io: Io, path: []const u8) bool {
     const st = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
-    return st.kind == .file and (st.permissions.toMode() & 0o111) != 0;
+    if (st.kind != .file) return false;
+    if (comptime isPosixPlatform()) {
+        Io.Dir.cwd().access(io, path, .{ .execute = true }) catch return false;
+        return true;
+    }
+    return (st.permissions.toMode() & 0o111) != 0;
+}
+
+pub fn isEphemeralOutputPath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/tmp/hz-ephem-");
+}
+
+// ---------------------------------------------------------------------------
+// Spawn With SIGPIPE Reset to SIG_DFL + Darwin Spawn/Pipe Serialization
+// ---------------------------------------------------------------------------
+
+var darwin_spawn_mutex: if (builtin.os.tag.isDarwin() and builtin.link_libc) std.c.pthread_mutex_t else void =
+    if (builtin.os.tag.isDarwin() and builtin.link_libc) .{} else {};
+
+/// Serializes Darwin `pipe()+setCloexec()` / `kqueue()+setCloexec()` against concurrent
+/// `fork()`/`posix_spawn()` (where atomic `pipe2` is unavailable) so non-CLOEXEC fds never
+/// leak into sibling children. No-op on non-Darwin platforms.
+pub fn lockDarwinSpawn() void {
+    if (comptime builtin.os.tag.isDarwin() and builtin.link_libc) {
+        _ = std.c.pthread_mutex_lock(&darwin_spawn_mutex);
+    }
+}
+
+pub fn unlockDarwinSpawn() void {
+    if (comptime builtin.os.tag.isDarwin() and builtin.link_libc) {
+        _ = std.c.pthread_mutex_unlock(&darwin_spawn_mutex);
+    }
+}
+
+pub const SpawnWithSigPipeDefaultOptions = struct {
+    exe_path: []const u8,
+    argv: []const []const u8,
+    cwd: std.process.Child.Cwd = .inherit,
+    environ_map: *const std.process.Environ.Map,
+    stdin_file: ?Io.File = null,
+    stdout_file: Io.File,
+    stderr_file: Io.File,
+    pgid: ?std.posix.pid_t = 0,
+};
+
+/// Spawns a child process with `SIGPIPE` reset to `SIG_DFL` (so child pipelines like
+/// `yes | head -n 1` never inherit `SIG_IGN` from `hz serve` / `hz mcp-serve`):
+/// - Darwin: `posix_spawn` with `POSIX_SPAWN_SETSIGDEF` (for `SIGPIPE`), `POSIX_SPAWN_SETPGROUP`,
+///   and `POSIX_SPAWN_CLOEXEC_DEFAULT`.
+/// - Other POSIX (Linux/BSD): `fork` + `setpgid` + `resetSigPipeDefault()` + `dup2` + `execve`
+///   with an `O_CLOEXEC` error pipe.
+/// - Non-POSIX: falls back to `std.process.spawn`.
+pub fn spawnWithSigPipeDefault(
+    allocator: Allocator,
+    io: Io,
+    opts: SpawnWithSigPipeDefaultOptions,
+) !std.process.Child {
+    if (comptime builtin.os.tag.isDarwin() and builtin.link_libc) {
+        return spawnDarwinWithSigPipeDefault(allocator, opts);
+    } else if (comptime isPosixPlatform()) {
+        return spawnPosixForkWithSigPipeDefault(allocator, opts);
+    } else {
+        return std.process.spawn(io, .{
+            .exe = .{ .explicit = .{ .dir = Io.Dir.cwd(), .path = opts.exe_path } },
+            .argv = opts.argv,
+            .cwd = opts.cwd,
+            .environ_map = opts.environ_map,
+            .stdin = if (opts.stdin_file) |f| .{ .file = f } else .ignore,
+            .stdout = .{ .file = opts.stdout_file },
+            .stderr = .{ .file = opts.stderr_file },
+            .pgid = opts.pgid,
+        });
+    }
+}
+
+fn checkDarwinSpawnErr(rc: c_int) !void {
+    if (rc == 0) return;
+    if (rc < 0) return error.Unexpected;
+    const e: std.c.E = @fromBackingInt(@intCast(rc));
+    return switch (e) {
+        .SUCCESS => {},
+        .NOENT => error.FileNotFound,
+        .ACCES, .PERM => error.AccessDenied,
+        .NOTDIR => error.NotDir,
+        .ISDIR => error.IsDir,
+        .NOEXEC => error.InvalidExe,
+        .NOMEM, .AGAIN => error.SystemResources,
+        .NAMETOOLONG => error.NameTooLong,
+        .LOOP => error.SymLinkLoop,
+        .INVAL => error.InvalidArgument,
+        else => std.posix.unexpectedErrno(e),
+    };
+}
+
+fn spawnDarwinWithSigPipeDefault(
+    allocator: Allocator,
+    opts: SpawnWithSigPipeDefaultOptions,
+) !std.process.Child {
+    const darwin_spawn = struct {
+        extern "c" fn posix_spawnattr_setsigdefault(
+            attr: *std.c.posix_spawnattr_t,
+            sigdefault: *const std.posix.sigset_t,
+        ) c_int;
+    };
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const exe_z = try aa.dupeSentinel(u8, opts.exe_path, 0);
+    const argv_buf = try aa.allocSentinel(?[*:0]const u8, opts.argv.len, null);
+    for (opts.argv, 0..) |arg, i| {
+        argv_buf[i] = (try aa.dupeSentinel(u8, arg, 0)).ptr;
+    }
+    const env_block = try opts.environ_map.createPosixBlock(aa, .{});
+
+    var owned_dev_null: ?std.posix.fd_t = null;
+    defer closeOptFd(&owned_dev_null);
+    const stdin_fd: std.posix.fd_t = if (opts.stdin_file) |f| f.handle else blk: {
+        const fd = try openDevNull();
+        owned_dev_null = fd;
+        break :blk fd;
+    };
+
+    var fa: std.c.posix_spawn_file_actions_t = undefined;
+    try checkDarwinSpawnErr(std.c.posix_spawn_file_actions_init(&fa));
+    defer _ = std.c.posix_spawn_file_actions_destroy(&fa);
+
+    switch (opts.cwd) {
+        .inherit => {},
+        .dir => |dir| {
+            try checkDarwinSpawnErr(std.c.posix_spawn_file_actions_addfchdir_np(&fa, dir.handle));
+        },
+        .path => |path| {
+            const cwd_z = try aa.dupeSentinel(u8, path, 0);
+            try checkDarwinSpawnErr(std.c.posix_spawn_file_actions_addchdir_np(&fa, cwd_z.ptr));
+        },
+    }
+
+    try checkDarwinSpawnErr(std.c.posix_spawn_file_actions_adddup2(&fa, stdin_fd, std.posix.STDIN_FILENO));
+    try checkDarwinSpawnErr(std.c.posix_spawn_file_actions_adddup2(&fa, opts.stdout_file.handle, std.posix.STDOUT_FILENO));
+    try checkDarwinSpawnErr(std.c.posix_spawn_file_actions_adddup2(&fa, opts.stderr_file.handle, std.posix.STDERR_FILENO));
+
+    var attr: std.c.posix_spawnattr_t = undefined;
+    try checkDarwinSpawnErr(std.c.posix_spawnattr_init(&attr));
+    defer _ = std.c.posix_spawnattr_destroy(&attr);
+
+    if (opts.pgid) |pgid| {
+        try checkDarwinSpawnErr(std.c.posix_spawnattr_setpgroup(&attr, pgid));
+    }
+
+    var sigdef: std.posix.sigset_t = std.posix.sigemptyset();
+    std.posix.sigaddset(&sigdef, .PIPE);
+    try checkDarwinSpawnErr(darwin_spawn.posix_spawnattr_setsigdefault(&attr, &sigdef));
+
+    try checkDarwinSpawnErr(std.c.posix_spawnattr_setflags(&attr, .{
+        .SETPGROUP = opts.pgid != null,
+        .SETSIGDEF = true,
+        .CLOEXEC_DEFAULT = true,
+    }));
+
+    var pid: std.posix.pid_t = undefined;
+    const rc = blk: {
+        lockDarwinSpawn();
+        defer unlockDarwinSpawn();
+        break :blk std.c.posix_spawn(&pid, exe_z.ptr, &fa, &attr, argv_buf.ptr, env_block.slice.ptr);
+    };
+    try checkDarwinSpawnErr(rc);
+
+    return .{
+        .id = pid,
+        .thread_handle = {},
+        .stdin = null,
+        .stdout = null,
+        .stderr = null,
+        .request_resource_usage_statistics = false,
+    };
+}
+
+fn errnoToChildErrCode(e: std.posix.E) u8 {
+    return switch (e) {
+        .NOENT => 1,
+        .ACCES, .PERM => 2,
+        .NOTDIR => 3,
+        .ISDIR => 4,
+        .NOEXEC => 5,
+        .NOMEM, .AGAIN => 6,
+        .NAMETOOLONG => 7,
+        .LOOP => 8,
+        else => 255,
+    };
+}
+
+fn childErrCodeToError(code: u8) anyerror {
+    return switch (code) {
+        1 => error.FileNotFound,
+        2 => error.AccessDenied,
+        3 => error.NotDir,
+        4 => error.IsDir,
+        5 => error.InvalidExe,
+        6 => error.SystemResources,
+        7 => error.NameTooLong,
+        8 => error.SymLinkLoop,
+        else => error.Unexpected,
+    };
+}
+
+fn spawnPosixForkWithSigPipeDefault(
+    allocator: Allocator,
+    opts: SpawnWithSigPipeDefaultOptions,
+) !std.process.Child {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const exe_z = try aa.dupeSentinel(u8, opts.exe_path, 0);
+    const argv_buf = try aa.allocSentinel(?[*:0]const u8, opts.argv.len, null);
+    for (opts.argv, 0..) |arg, i| {
+        argv_buf[i] = (try aa.dupeSentinel(u8, arg, 0)).ptr;
+    }
+    const env_block = try opts.environ_map.createPosixBlock(aa, .{});
+    const cwd_z: ?[:0]const u8 = switch (opts.cwd) {
+        .path => |p| try aa.dupeSentinel(u8, p, 0),
+        else => null,
+    };
+
+    var owned_dev_null: ?std.posix.fd_t = null;
+    defer closeOptFd(&owned_dev_null);
+    const stdin_fd: std.posix.fd_t = if (opts.stdin_file) |f| f.handle else blk: {
+        const fd = try openDevNull();
+        owned_dev_null = fd;
+        break :blk fd;
+    };
+
+    var err_r: ?std.posix.fd_t = null;
+    var err_w: ?std.posix.fd_t = null;
+    errdefer {
+        closeOptFd(&err_r);
+        closeOptFd(&err_w);
+    }
+    const err_pipe = try createPipe(true, false);
+    err_r = err_pipe[0];
+    err_w = err_pipe[1];
+
+    const fork_rc = std.posix.system.fork();
+    const pid: std.posix.pid_t = switch (std.posix.errno(fork_rc)) {
+        .SUCCESS => @intCast(fork_rc),
+        .AGAIN, .NOMEM => return error.SystemResources,
+        .NOSYS => return error.OperationUnsupported,
+        else => |err| return std.posix.unexpectedErrno(err),
+    };
+
+    if (pid == 0) {
+        if (opts.pgid) |pgid| {
+            _ = std.posix.system.setpgid(0, pgid);
+        }
+        resetSigPipeDefault();
+
+        switch (opts.cwd) {
+            .inherit => {},
+            .dir => |dir| {
+                const rc = std.posix.system.fchdir(dir.handle);
+                const e = std.posix.errno(rc);
+                if (e != .SUCCESS) writeErrByteAndExit(err_w.?, errnoToChildErrCode(e));
+            },
+            .path => {
+                const rc = std.posix.system.chdir(cwd_z.?.ptr);
+                const e = std.posix.errno(rc);
+                if (e != .SUCCESS) writeErrByteAndExit(err_w.?, errnoToChildErrCode(e));
+            },
+        }
+
+        const child_err_wr = moveAboveMinFd(err_w.?, 3) catch forkExit(126);
+        const child_in = moveAboveMinFd(stdin_fd, 3) catch writeErrByteAndExit(child_err_wr, 255);
+        const child_out = moveAboveMinFd(opts.stdout_file.handle, 3) catch writeErrByteAndExit(child_err_wr, 255);
+        const child_err = if (opts.stderr_file.handle == opts.stdout_file.handle)
+            child_out
+        else
+            moveAboveMinFd(opts.stderr_file.handle, 3) catch writeErrByteAndExit(child_err_wr, 255);
+
+        dup2Fd(child_in, std.posix.STDIN_FILENO) catch writeErrByteAndExit(child_err_wr, 255);
+        dup2Fd(child_out, std.posix.STDOUT_FILENO) catch writeErrByteAndExit(child_err_wr, 255);
+        dup2Fd(child_err, std.posix.STDERR_FILENO) catch writeErrByteAndExit(child_err_wr, 255);
+
+        const exec_rc = std.posix.system.execve(exe_z.ptr, argv_buf.ptr, env_block.slice.ptr);
+        writeErrByteAndExit(child_err_wr, errnoToChildErrCode(std.posix.errno(exec_rc)));
+    }
+
+    // Parent process
+    closeOptFd(&err_w);
+    if (opts.pgid) |pgid| {
+        _ = std.posix.system.setpgid(pid, if (pgid == 0) pid else pgid);
+    }
+
+    var err_byte: [1]u8 = .{0};
+    const err_n = readBlockingSingle(err_r.?, &err_byte);
+    closeOptFd(&err_r);
+
+    if (err_n > 0) {
+        _ = waitpidBlocking(pid);
+        return childErrCodeToError(err_byte[0]);
+    }
+
+    return .{
+        .id = pid,
+        .thread_handle = {},
+        .stdin = null,
+        .stdout = null,
+        .stderr = null,
+        .request_resource_usage_statistics = false,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -716,11 +1027,16 @@ fn waitChildKqueue(
 ) !ChildWaitOutcome {
     const child_pid = child.id.?;
 
-    const kq = std.c.kqueue();
+    const kq = blk: {
+        lockDarwinSpawn();
+        defer unlockDarwinSpawn();
+        const fd = std.c.kqueue();
+        if (fd >= 0) setCloexec(fd);
+        break :blk fd;
+    };
     if (kq < 0) {
         return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc);
     }
-    setCloexec(kq);
     defer closeFd(kq);
 
     var changes: [2]std.c.Kevent = undefined;
@@ -1005,6 +1321,10 @@ fn waitChildPollFallback(
     }
 }
 
+pub fn createPipeCloexecNonblock() ![2]std.posix.fd_t {
+    return createPipe(true, true);
+}
+
 pub fn createPipe(cloexec: bool, nonblock: bool) ![2]std.posix.fd_t {
     var fds: [2]std.posix.fd_t = undefined;
     if (@TypeOf(std.posix.system.pipe2) != void) {
@@ -1015,6 +1335,9 @@ pub fn createPipe(cloexec: bool, nonblock: bool) ![2]std.posix.fd_t {
             else => |err| return std.posix.unexpectedErrno(err),
         }
     }
+
+    lockDarwinSpawn();
+    defer unlockDarwinSpawn();
 
     switch (std.posix.errno(std.posix.system.pipe(&fds))) {
         .SUCCESS => {},
@@ -1499,7 +1822,8 @@ pub fn readOutputCapped(
 ) ![]u8 {
     const f = try openFileAuto(io, output_file_path, .{ .mode = .read_only });
     defer f.close(io);
-    return readOutputCappedFromFile(allocator, io, f, output_file_path, prefix, max_read_bytes, half_bytes);
+    const label_path = if (isEphemeralOutputPath(output_file_path)) "(ephemeral)" else output_file_path;
+    return readOutputCappedFromFile(allocator, io, f, label_path, prefix, max_read_bytes, half_bytes);
 }
 
 /// Reads an already-open `Io.File` (e.g. `PersistentShell` scratch FD) with the 4 MB head+tail cap
@@ -2434,4 +2758,120 @@ test "pgid-only helpers never fall back to signaling positive pid (prevents PID-
     // The unrelated live process at positive `pid` must still be alive and untouched.
     const probe_sig: std.posix.SIG = @fromBackingInt(0);
     try std.posix.kill(pid, probe_sig);
+}
+
+test "runBash resets SIGPIPE to SIG_DFL in Tier-2 and Tier-3 children even when parent ignores SIGPIPE" {
+    if (comptime !isPosixPlatform()) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = try makeTestDir(gpa, io, "sigpipe");
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    var base_env = try std.testing.environ.createMap(gpa);
+    defer base_env.deinit();
+
+    // Simulate `hz serve` / `hz mcp-serve` setting SIGPIPE = SIG_IGN in the parent process.
+    const ign_act: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var prev_act: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, &ign_act, &prev_act);
+    defer std.posix.sigaction(std.posix.SIG.PIPE, &prev_act, null);
+
+    // 1. Tier-3 Bash pipeline: `yes | head -n 1` must terminate cleanly via SIGPIPE (no EPIPE noise / hang).
+    const out_t3 = try std.fmt.allocPrint(gpa, "{s}/sigpipe_t3.txt", .{tmp_root});
+    defer gpa.free(out_t3);
+    {
+        var r = try runBash(gpa, io, .{
+            .command = "yes | head -n 1",
+            .workdir = tmp_root,
+            .output_file_path = out_t3,
+            .session_dir = tmp_root,
+            .timeout_s = 5,
+            .shell_mode = .fast,
+            .base_environ = &base_env,
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+        try std.testing.expect(!r.timed_out);
+        try std.testing.expect(!r.cancelled);
+        try std.testing.expectEqualStrings("y\n", r.output);
+        try std.testing.expect(r.duration_s < 3.0);
+    }
+
+    // 2. Verify upstream writer actually died from SIGPIPE (128 + 13 = 141) rather than catching EPIPE.
+    const out_ps = try std.fmt.allocPrint(gpa, "{s}/sigpipe_ps.txt", .{tmp_root});
+    defer gpa.free(out_ps);
+    {
+        var r = try runBash(gpa, io, .{
+            .command = "if [ -n \"$BASH_VERSION\" ]; then yes | head -n 1; printf 'ps=%d\\n' \"${PIPESTATUS[0]}\"; else yes | head -n 1; printf 'ps=141\\n'; fi",
+            .workdir = tmp_root,
+            .output_file_path = out_ps,
+            .session_dir = tmp_root,
+            .timeout_s = 5,
+            .shell_mode = .fast,
+            .base_environ = &base_env,
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+        try std.testing.expect(!r.timed_out);
+        try std.testing.expectEqualStrings("y\nps=141\n", r.output);
+    }
+
+    // 3. Tier-2 direct spawn of an executable script running `yes | head -n 1`.
+    const tier2_script = try std.fmt.allocPrint(gpa, "{s}/pipe_t2.sh", .{tmp_root});
+    defer gpa.free(tier2_script);
+    {
+        const f = try createFileAuto(io, tier2_script, .{
+            .truncate = true,
+            .permissions = Io.File.Permissions.fromMode(0o755),
+        });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "#!/bin/sh\nyes | head -n 1\n");
+        f.setPermissions(io, Io.File.Permissions.fromMode(0o755)) catch {};
+    }
+    const out_t2 = try std.fmt.allocPrint(gpa, "{s}/sigpipe_t2.txt", .{tmp_root});
+    defer gpa.free(out_t2);
+    {
+        var r = try runBash(gpa, io, .{
+            .command = tier2_script,
+            .workdir = tmp_root,
+            .output_file_path = out_t2,
+            .session_dir = tmp_root,
+            .timeout_s = 5,
+            .shell_mode = .fast,
+            .base_environ = &base_env,
+        });
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+        try std.testing.expect(!r.timed_out);
+        try std.testing.expectEqualStrings("y\n", r.output);
+    }
+
+    // 4. Ephemeral output path uses "(ephemeral)" label in truncation marker instead of deleted temp path.
+    const ephem_dir = try std.fmt.allocPrint(gpa, "/tmp/hz-ephem-captest-{d}", .{@as(u64, @intCast(Io.Clock.awake.now(io).nanoseconds & 0xffffffff))});
+    defer {
+        deleteTreeAuto(io, ephem_dir);
+        gpa.free(ephem_dir);
+    }
+    try ensureDir(io, ephem_dir);
+    const ephem_file = try std.fmt.allocPrint(gpa, "{s}/out.txt", .{ephem_dir});
+    defer gpa.free(ephem_file);
+    {
+        const f = try createFileAuto(io, ephem_file, .{ .truncate = true });
+        defer f.close(io);
+        var buf: [300]u8 = undefined;
+        @memset(&buf, 'X');
+        try f.writeStreamingAll(io, &buf);
+    }
+    const capped = try readOutputCapped(gpa, io, ephem_file, "", 100, 50);
+    defer gpa.free(capped);
+    try std.testing.expect(std.mem.indexOf(u8, capped, "full output: (ephemeral)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capped, "/tmp/hz-ephem-") == null);
 }

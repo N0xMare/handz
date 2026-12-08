@@ -47,8 +47,11 @@ pub const HookDecisionKind = hooks.HookDecisionKind;
 pub const HookDecision = hooks.HookDecision;
 pub const HookConfig = hooks.HookConfig;
 pub const HookTransport = hooks.HookTransport;
+pub const HookSocketGuard = hooks.HookSocketGuard;
+pub const HookRunContext = hooks.HookRunContext;
 pub const expandEnvVars = hooks.expandEnvVars;
 pub const runHookEventStructured = hooks.runHookEventStructured;
+pub const runHookEventStructuredWithContext = hooks.runHookEventStructuredWithContext;
 
 test "3-tier microbenchmark: Tier-1 NOFORK vs Tier-3 PersistentShell vs cold bash" {
     const gpa = std.testing.allocator;

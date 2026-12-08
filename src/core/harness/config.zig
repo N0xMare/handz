@@ -87,11 +87,16 @@ pub const SessionStatus = enum {
     }
 };
 
+pub const ConfigError = Allocator.Error || error{
+    UnknownProvider,
+    InvalidCompactionConfig,
+};
+
 pub const SessionConfig = struct {
     provider: pmod.ProviderKind = pmod.defaultEnabledProvider(),
     model: []const u8 = "gpt-6.2-sol",
-    api_base: []const u8 = "https://api.openai.com/v1",
-    api_key_env: ?[]const u8 = "OPENAI_API_KEY",
+    api_base: []const u8 = "",
+    api_key_env: ?[]const u8 = null,
     auth_mode: AuthMode = .auto,
     stream: bool = true,
     is_chatgpt_plan: bool = false,
@@ -143,6 +148,17 @@ pub const SessionConfig = struct {
     /// Optional image materializer hook for local image paths.
     image_loader_ctx: ?*anyopaque = null,
     image_loader_fn: ?*const fn (ctx: *anyopaque, allocator: Allocator, path: []const u8) pmod.ImageLoadResult = null,
+
+    pub fn effectiveApiBase(self: *const SessionConfig) []const u8 {
+        return if (self.api_base.len > 0) self.api_base else self.provider.defaultApiBase();
+    }
+
+    pub fn effectiveApiKeyEnv(self: *const SessionConfig) []const u8 {
+        if (self.api_key_env) |k| {
+            if (k.len > 0) return k;
+        }
+        return self.provider.defaultApiKeyEnv();
+    }
 };
 
 fn nonNegFiniteFloat(val: Value, key: []const u8) ?f64 {
@@ -197,12 +213,13 @@ fn applyOptStringField(aa: Allocator, obj: json_util.ObjectMap, key: []const u8,
 /// Pricing override keys:
 /// - `"pricing"` / `"pricing_per_million"`: USD per 1M tokens (divided by `1e6`, matching `docs/user-guide.md`).
 /// - `"pricing_per_token"`: raw USD per token (backwards compatibility).
-pub fn applySessionConfigJson(aa: Allocator, cfg: *SessionConfig, val: Value) Allocator.Error!void {
+pub fn applySessionConfigJson(aa: Allocator, cfg: *SessionConfig, val: Value) ConfigError!void {
     if (val != .object) return;
     const obj = val.object;
 
-    if (json_util.getString(val, "provider")) |s| {
-        if (pmod.ProviderKind.fromString(s)) |pk| cfg.provider = pk;
+    if (obj.get("provider")) |pv| {
+        if (pv != .string) return error.UnknownProvider;
+        cfg.provider = pmod.ProviderKind.fromString(pv.string) orelse return error.UnknownProvider;
     }
     if (json_util.getString(val, "model")) |s| cfg.model = try aa.dupe(u8, s);
     if (json_util.getString(val, "api_base")) |s| cfg.api_base = try aa.dupe(u8, s);
@@ -411,9 +428,9 @@ pub fn applySessionConfigJson(aa: Allocator, cfg: *SessionConfig, val: Value) Al
     }
 
     if (obj.get("compaction")) |comp_v| {
-        if (compaction_mod.parseSettings(comp_v, cfg.provider.toString(), cfg.model)) |cs| {
-            cfg.compaction = cs;
-        } else |_| {}
+        if (comp_v != .null) {
+            cfg.compaction = try compaction_mod.parseSettings(comp_v, cfg.provider.toString(), cfg.model);
+        }
     }
 }
 
@@ -502,5 +519,24 @@ test "applySessionConfigJson: full schema, bool/string modes, pricing per millio
         try std.testing.expectApproxEqAbs(@as(f64, 5e-7), p.standard.cached_input, 1e-12);
         try std.testing.expectApproxEqAbs(@as(f64, 2e-6), p.standard.cache_write, 1e-12);
         try std.testing.expectApproxEqAbs(@as(f64, 8e-6), p.standard.output, 1e-12);
+    }
+
+    // 3. Default api_base="" & api_key_env=null resolve per provider, and unknown provider/bad compaction fail closed
+    {
+        var cfg = SessionConfig{};
+        try std.testing.expectEqualStrings("", cfg.api_base);
+        try std.testing.expect(cfg.api_key_env == null);
+
+        const ant_doc = try json_util.parseLeaky(aa, "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\"}");
+        try applySessionConfigJson(aa, &cfg, ant_doc);
+        try std.testing.expectEqual(pmod.ProviderKind.anthropic, cfg.provider);
+        try std.testing.expectEqualStrings("https://api.anthropic.com", cfg.effectiveApiBase());
+        try std.testing.expectEqualStrings("ANTHROPIC_API_KEY", cfg.effectiveApiKeyEnv());
+
+        const bad_prov = try json_util.parseLeaky(aa, "{\"provider\":\"bogus_provider\"}");
+        try std.testing.expectError(error.UnknownProvider, applySessionConfigJson(aa, &cfg, bad_prov));
+
+        const bad_comp = try json_util.parseLeaky(aa, "{\"compaction\":{\"mode\":\"typo\"}}");
+        try std.testing.expectError(error.InvalidCompactionConfig, applySessionConfigJson(aa, &cfg, bad_comp));
     }
 }

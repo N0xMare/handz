@@ -25,6 +25,7 @@ pub const Parser = struct {
     data_buf: std.ArrayList(u8) = .empty,
     has_data: bool = false,
     pending_cr: bool = false,
+    bom_state: enum(u2) { start, seen_ef, seen_ef_bb, done } = .start,
     max_line_bytes: usize = MAX_SSE_LINE_BYTES,
     max_data_bytes: usize = MAX_SSE_DATA_BYTES,
 
@@ -45,6 +46,7 @@ pub const Parser = struct {
         self.data_buf.clearRetainingCapacity();
         self.has_data = false;
         self.pending_cr = false;
+        self.bom_state = .start;
     }
 
     pub fn feed(
@@ -53,11 +55,55 @@ pub const Parser = struct {
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), Event) anyerror!void,
     ) !void {
+        if (chunk.len == 0) return;
+
         var i: usize = 0;
+        while (self.bom_state != .done and i < chunk.len) {
+            const b = chunk[i];
+            switch (self.bom_state) {
+                .start => {
+                    if (b == 0xEF) {
+                        self.bom_state = .seen_ef;
+                        i += 1;
+                    } else {
+                        self.bom_state = .done;
+                    }
+                },
+                .seen_ef => {
+                    if (b == 0xBB) {
+                        self.bom_state = .seen_ef_bb;
+                        i += 1;
+                    } else {
+                        self.bom_state = .done;
+                        if (1 > self.max_line_bytes) {
+                            self.reset();
+                            return error.LineTooLong;
+                        }
+                        try self.line_buf.append(self.allocator, 0xEF);
+                    }
+                },
+                .seen_ef_bb => {
+                    if (b == 0xBF) {
+                        self.bom_state = .done;
+                        i += 1;
+                    } else {
+                        self.bom_state = .done;
+                        if (2 > self.max_line_bytes) {
+                            self.reset();
+                            return error.LineTooLong;
+                        }
+                        try self.line_buf.appendSlice(self.allocator, &.{ 0xEF, 0xBB });
+                    }
+                },
+                .done => unreachable,
+            }
+        }
+        if (i >= chunk.len) return;
+
         if (self.pending_cr) {
             self.pending_cr = false;
-            if (chunk.len > 0 and chunk[0] == '\n') {
-                i = 1;
+            if (chunk[i] == '\n') {
+                i += 1;
             }
         }
         while (i < chunk.len) {
@@ -107,6 +153,27 @@ pub const Parser = struct {
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), Event) anyerror!void,
     ) !void {
+        switch (self.bom_state) {
+            .seen_ef => {
+                self.bom_state = .done;
+                if (1 > self.max_line_bytes) {
+                    self.reset();
+                    return error.LineTooLong;
+                }
+                try self.line_buf.append(self.allocator, 0xEF);
+            },
+            .seen_ef_bb => {
+                self.bom_state = .done;
+                if (2 > self.max_line_bytes) {
+                    self.reset();
+                    return error.LineTooLong;
+                }
+                try self.line_buf.appendSlice(self.allocator, &.{ 0xEF, 0xBB });
+            },
+            .start, .done => {
+                self.bom_state = .done;
+            },
+        }
         if (self.line_buf.items.len > 0) {
             try self.processLine(ctx, callback);
         }
@@ -168,6 +235,12 @@ pub const Parser = struct {
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), Event) anyerror!void,
     ) !void {
+        defer {
+            self.event_name.clearRetainingCapacity();
+            self.has_event_name = false;
+            self.data_buf.clearRetainingCapacity();
+            self.has_data = false;
+        }
         if (self.has_data) {
             const ev = Event{
                 .event = if (self.has_event_name) self.event_name.items else null,
@@ -175,10 +248,6 @@ pub const Parser = struct {
             };
             try callback(ctx, ev);
         }
-        self.event_name.clearRetainingCapacity();
-        self.has_event_name = false;
-        self.data_buf.clearRetainingCapacity();
-        self.has_data = false;
     }
 };
 
@@ -277,4 +346,77 @@ test "sse parser enforces max_line_bytes and max_data_bytes bounds cleanly" {
     try p.feed("data: 0123456789\n", &sink, Sink.onEvent);
     try std.testing.expectError(error.DataTooLong, p.feed("data: 0123456789\n", &sink, Sink.onEvent));
     try std.testing.expectEqual(@as(usize, 0), sink.count);
+}
+
+test "sse parser preserves CRLF across 0-byte chunk, strips split leading UTF-8 BOM, and clears buffers on callback error" {
+    const gpa = std.testing.allocator;
+    const Rec = struct { event: ?[]u8, data: []u8 };
+    const Col = struct {
+        alloc: Allocator,
+        fail_first: bool = false,
+        items: std.ArrayList(Rec) = .empty,
+
+        fn onEvent(self: *@This(), ev: Event) !void {
+            if (self.fail_first) {
+                self.fail_first = false;
+                return error.CallbackBoom;
+            }
+            try self.items.append(self.alloc, .{
+                .event = if (ev.event) |e| try self.alloc.dupe(u8, e) else null,
+                .data = try self.alloc.dupe(u8, ev.data),
+            });
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.items.items) |it| {
+                if (it.event) |e| self.alloc.free(e);
+                self.alloc.free(it.data);
+            }
+            self.items.deinit(self.alloc);
+        }
+    };
+
+    // 1. 0-byte chunk between \r and \n does not flush prematurely
+    {
+        var col = Col{ .alloc = gpa };
+        defer col.deinit();
+        var p = Parser.init(gpa);
+        defer p.deinit();
+        try p.feed("event: msg\r", &col, Col.onEvent);
+        try p.feed("", &col, Col.onEvent);
+        try p.feed("\ndata: hello\r", &col, Col.onEvent);
+        try p.feed("", &col, Col.onEvent);
+        try p.feed("\n\r\n", &col, Col.onEvent);
+        try std.testing.expectEqual(@as(usize, 1), col.items.items.len);
+        try std.testing.expectEqualStrings("msg", col.items.items[0].event.?);
+        try std.testing.expectEqualStrings("hello", col.items.items[0].data);
+    }
+
+    // 2. Leading UTF-8 BOM split 1 byte at a time is stripped so first `data:` line parses
+    {
+        var col = Col{ .alloc = gpa };
+        defer col.deinit();
+        var p = Parser.init(gpa);
+        defer p.deinit();
+        const with_bom = "\xEF\xBB\xBFdata: bom_ok\n\n";
+        for (with_bom) |b| {
+            try p.feed(&.{b}, &col, Col.onEvent);
+            try p.feed("", &col, Col.onEvent);
+        }
+        try std.testing.expectEqual(@as(usize, 1), col.items.items.len);
+        try std.testing.expectEqualStrings("bom_ok", col.items.items[0].data);
+    }
+
+    // 3. Callback error in flushEvent still clears event/data buffers via defer
+    {
+        var col = Col{ .alloc = gpa, .fail_first = true };
+        defer col.deinit();
+        var p = Parser.init(gpa);
+        defer p.deinit();
+        try std.testing.expectError(error.CallbackBoom, p.feed("event: first\ndata: boom\n\n", &col, Col.onEvent));
+        try p.feed("data: second\n\n", &col, Col.onEvent);
+        try std.testing.expectEqual(@as(usize, 1), col.items.items.len);
+        try std.testing.expect(col.items.items[0].event == null);
+        try std.testing.expectEqualStrings("second", col.items.items[0].data);
+    }
 }

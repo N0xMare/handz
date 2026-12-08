@@ -182,15 +182,48 @@ pub const FileStatSig = struct {
     }
 };
 
-pub fn statFileSig(io: Io, path: []const u8) ?FileStatSig {
-    const f = openFileAuto(io, path, .{ .mode = .read_only }) catch return null;
-    defer f.close(io);
+pub fn statFromFile(io: Io, f: Io.File) ?FileStatSig {
     const st = f.stat(io) catch return null;
     return .{
         .inode = @intCast(st.inode),
         .size = st.size,
         .mtime_ns = st.mtime.nanoseconds,
         .ctime_ns = st.ctime.nanoseconds,
+    };
+}
+
+pub fn statFileSig(io: Io, path: []const u8) ?FileStatSig {
+    const f = openFileAuto(io, path, .{ .mode = .read_only }) catch return null;
+    defer f.close(io);
+    return statFromFile(io, f);
+}
+
+pub const FileBytesWithStat = struct {
+    bytes: []u8,
+    stat: ?FileStatSig,
+};
+
+/// Single-open `fstat` + read of `path` (up to `max_bytes`), eliminating double-open TOCTOU windows.
+pub fn readFileWithStatSig(allocator: Allocator, io: Io, path: []const u8, max_bytes: usize) !FileBytesWithStat {
+    const f = try openFileAuto(io, path, .{ .mode = .read_only });
+    defer f.close(io);
+    const sig = statFromFile(io, f);
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var tmp: [8192]u8 = undefined;
+    while (true) {
+        var slices = [_][]u8{&tmp};
+        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        if (n == 0) break;
+        if (buf.items.len + n > max_bytes) return error.StreamTooLong;
+        try buf.appendSlice(allocator, tmp[0..n]);
+    }
+    return .{
+        .bytes = try buf.toOwnedSlice(allocator),
+        .stat = sig,
     };
 }
 
@@ -276,6 +309,138 @@ pub const AppendHandle = struct {
     }
 };
 
+fn isBenignFsyncErrno(err: std.posix.E) bool {
+    return switch (err) {
+        .INVAL, .BADF, .OPNOTSUPP => true,
+        else => (@hasField(std.posix.E, "NOTSUP") and err == .NOTSUP),
+    };
+}
+
+fn syncFdDurable(fd: std.posix.fd_t) !void {
+    while (true) {
+        const rc = std.posix.system.fsync(fd);
+        const e = std.posix.errno(rc);
+        switch (e) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .IO => return error.InputOutput,
+            .NOSPC => return error.NoSpaceLeft,
+            .DQUOT => return error.DiskQuota,
+            .ROFS => return error.ReadOnlyFileSystem,
+            else => {
+                if (isBenignFsyncErrno(e)) return;
+                return std.posix.unexpectedErrno(e);
+            },
+        }
+    }
+}
+
+fn syncParentDirDurable(path: []const u8) !void {
+    if (comptime !isPosixFs()) return;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const dir_fd = std.posix.openat(
+        std.posix.AT.FDCWD,
+        parent,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+        0,
+    ) catch |err| switch (err) {
+        error.AccessDenied, error.FileNotFound, error.NotDir => return,
+        else => return err,
+    };
+    defer _ = std.posix.system.close(dir_fd);
+    try syncFdDurable(dir_fd);
+}
+
+/// Atomic file write (`O_EXCL` tmp -> write -> optional durable `fsync` -> `rename` -> `fstat` open fd
+/// -> optional parent-dir `fsync`), returning the exact `FileStatSig` of the written inode without
+/// a post-rename double-open TOCTOU window.
+pub fn writeFileAtomicWithStat(
+    allocator: Allocator,
+    io: Io,
+    path: []const u8,
+    data: []const u8,
+    private: bool,
+    do_fsync: bool,
+) !?FileStatSig {
+    if (std.fs.path.dirname(path)) |parent| {
+        try ensureDir(io, parent);
+    }
+
+    var tmp_path: []u8 = &.{};
+    defer if (tmp_path.len > 0) allocator.free(tmp_path);
+
+    var f: Io.File = undefined;
+    var created = false;
+    var attempt: u8 = 0;
+    while (attempt < 8) : (attempt += 1) {
+        var rand_bytes: [6]u8 = undefined;
+        io.random(&rand_bytes);
+        const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+        const candidate = try std.fmt.allocPrint(allocator, "{s}.{s}.tmp", .{ path, &rand_hex });
+        const file_res = createFileAuto(io, candidate, .{
+            .exclusive = true,
+            .truncate = true,
+            .permissions = if (private) Io.File.Permissions.fromMode(0o600) else .default_file,
+        });
+        if (file_res) |opened| {
+            tmp_path = candidate;
+            f = opened;
+            created = true;
+            break;
+        } else |err| {
+            allocator.free(candidate);
+            if (err == error.PathAlreadyExists and attempt + 1 < 8) continue;
+            return err;
+        }
+    }
+    if (!created) return error.PathAlreadyExists;
+
+    var file_open = true;
+    var renamed = false;
+    errdefer {
+        if (file_open) f.close(io);
+        if (!renamed) deleteFileAuto(io, tmp_path);
+    }
+
+    try f.writeStreamingAll(io, data);
+    if (do_fsync) {
+        if (comptime isPosixFs()) {
+            try syncFdDurable(f.handle);
+        } else {
+            f.sync(io) catch |err| switch (err) {
+                error.AccessDenied => {},
+                else => return err,
+            };
+        }
+    }
+    if (private) {
+        // Mode 0600 was already passed at creation; keep setPermissions tolerant of FUSE/FAT ENOTSUP.
+        f.setPermissions(io, Io.File.Permissions.fromMode(0o600)) catch {};
+    }
+
+    var sig: ?FileStatSig = null;
+    if (comptime isPosixFs()) {
+        // Rename while fd stays open so `fstat(f)` observes the exact post-rename ctime/inode of
+        // OUR file even if an external writer replaces `path` immediately after `rename`.
+        try renameAuto(io, tmp_path, path);
+        renamed = true;
+        sig = statFromFile(io, f);
+        f.close(io);
+        file_open = false;
+        if (do_fsync) {
+            try syncParentDirDurable(path);
+        }
+    } else {
+        sig = statFromFile(io, f);
+        f.close(io);
+        file_open = false;
+        try renameAuto(io, tmp_path, path);
+        renamed = true;
+    }
+
+    return sig;
+}
+
 /// Atomic file write (`tmp` -> write -> optional `sync` -> `rename`), optionally enforcing `0600` permissions.
 pub fn writeFileAtomicOpts(
     allocator: Allocator,
@@ -285,38 +450,7 @@ pub fn writeFileAtomicOpts(
     private: bool,
     do_fsync: bool,
 ) !void {
-    if (std.fs.path.dirname(path)) |parent| {
-        try ensureDir(io, parent);
-    }
-    var rand_bytes: [6]u8 = undefined;
-    io.random(&rand_bytes);
-    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.{s}.tmp", .{ path, &rand_hex });
-    defer allocator.free(tmp_path);
-
-    {
-        const f = try createFileAuto(io, tmp_path, .{
-            .truncate = true,
-            .permissions = if (private) Io.File.Permissions.fromMode(0o600) else .default_file,
-        });
-        errdefer {
-            f.close(io);
-            deleteFileAuto(io, tmp_path);
-        }
-        try f.writeStreamingAll(io, data);
-        if (do_fsync) {
-            f.sync(io) catch {};
-        }
-        if (private) {
-            f.setPermissions(io, Io.File.Permissions.fromMode(0o600)) catch {};
-        }
-        f.close(io);
-    }
-
-    renameAuto(io, tmp_path, path) catch |err| {
-        deleteFileAuto(io, tmp_path);
-        return err;
-    };
+    _ = try writeFileAtomicWithStat(allocator, io, path, data, private, do_fsync);
 }
 
 /// Atomic file write (`tmp` -> write -> `sync` -> `rename`), optionally enforcing `0600` permissions.
@@ -709,12 +843,22 @@ pub fn discoverSkills(
                 existing.path = new_path;
             } else {
                 const k = try allocator.dupe(u8, name);
-                try map.put(k, .{
+                errdefer allocator.free(k);
+                var sk = OwnedSkill{
                     .name = try allocator.dupe(u8, name),
-                    .description = try allocator.dupe(u8, desc),
-                    .path = try allocator.dupe(u8, skill_path),
-                });
-                try order.append(allocator, k);
+                    .description = &.{},
+                    .path = &.{},
+                };
+                errdefer {
+                    if (sk.name.len > 0) allocator.free(sk.name);
+                    if (sk.description.len > 0) allocator.free(sk.description);
+                    if (sk.path.len > 0) allocator.free(sk.path);
+                }
+                sk.description = try allocator.dupe(u8, desc);
+                sk.path = try allocator.dupe(u8, skill_path);
+                try order.ensureUnusedCapacity(allocator, 1);
+                try map.put(k, sk);
+                order.appendAssumeCapacity(k);
             }
         }
     }
@@ -926,6 +1070,7 @@ pub fn createSessionDir(
     errdefer allocator.free(sdir);
 
     try ensureDir(io, sdir);
+    errdefer deleteTreeAuto(io, sdir);
     const log_dir = try std.fmt.allocPrint(allocator, "{s}/log/outputs", .{sdir});
     defer allocator.free(log_dir);
     try ensureDir(io, log_dir);
@@ -1106,9 +1251,33 @@ fn ensurePrivateDir(io: Io, path: []const u8) !void {
             else => return err,
         };
     } else {
-        try ensureDir(io, path);
+        Io.Dir.cwd().createDir(io, path, Io.File.Permissions.fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
     }
     Io.Dir.cwd().setFilePermissions(io, path, Io.File.Permissions.fromMode(0o700), .{}) catch {};
+}
+
+fn openSubdirNoFollow(io: Io, base_fd: std.posix.fd_t, name: []const u8) !std.posix.fd_t {
+    return std.posix.openat(
+        base_fd,
+        name,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    ) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymLinkLoop,
+        error.NotDir => {
+            // On Darwin/macOS, `openat(..., O_DIRECTORY | O_NOFOLLOW)` on a symlink returns
+            // `ENOTDIR` instead of `ELOOP`. Disambiguate with `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
+            const base_dir: Io.Dir = .{ .handle = base_fd };
+            if (base_dir.statFile(io, name, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return error.SymLinkLoop;
+            } else |_| {}
+            return error.NotDir;
+        },
+        else => return err,
+    };
 }
 
 fn copySessionBlobs(
@@ -1126,13 +1295,19 @@ fn copySessionBlobs(
     if (!isPathWithinDir(real_blobs, real_session)) return 0;
 
     var src_dir: Io.Dir = if (comptime isPosixFs()) blk: {
-        const dir_fd = std.posix.openat(
+        // Traverse `src_session_dir` -> `.state` -> `blobs` with `O_NOFOLLOW` on BOTH components
+        // so neither `.state` nor `blobs` can be swapped to a symlink outside `src_session_dir`.
+        const sess_fd = std.posix.openat(
             std.posix.AT.FDCWD,
-            src_blobs_dir,
-            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            real_session,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
             0,
         ) catch return 0;
-        break :blk .{ .handle = dir_fd };
+        defer _ = std.posix.system.close(sess_fd);
+        const state_fd = openSubdirNoFollow(io, sess_fd, ".state") catch return 0;
+        defer _ = std.posix.system.close(state_fd);
+        const blobs_fd = openSubdirNoFollow(io, state_fd, "blobs") catch return 0;
+        break :blk .{ .handle = blobs_fd };
     } else (if (std.fs.path.isAbsolute(src_blobs_dir))
         Io.Dir.openDirAbsolute(io, src_blobs_dir, .{ .iterate = true })
     else
@@ -1335,7 +1510,10 @@ pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []co
     } else |_| {}
 
     const new_dir = try createSessionDir(allocator, io, home, cwd_buf, interactive, cfg_raw);
-    errdefer allocator.free(new_dir);
+    errdefer {
+        deleteTreeAuto(io, new_dir);
+        allocator.free(new_dir);
+    }
 
     const clean_dst = std.mem.trimEnd(u8, new_dir, "/");
     const src_blobs_dir = try std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{clean_src});
@@ -1418,7 +1596,10 @@ pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []co
                 }
             }
             try writeFileAtomic(allocator, io, dp, bytes, false);
-        } else |_| {}
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
     }
     return new_dir;
 }
@@ -1465,40 +1646,12 @@ fn isPathStrictlyWithinDir(path: []const u8, root: []const u8) bool {
         path[clean_root.len] == '/';
 }
 
-/// Opens `abs_path` non-blockingly (`O_RDONLY | O_NONBLOCK | O_CLOEXEC` on POSIX so FIFOs never
-/// deadlock), verifies `fstat` reports a regular file on that single open descriptor (zero TOCTOU
-/// double-open), checks `max_bytes`, pre-sniffs the first 12 bytes via `core.transcript.imageMime`
-/// before reading the remainder, and returns the validated image bytes + MIME type.
-pub fn readRegularImageNonBlocking(
+fn readRegularImageFromFile(
     allocator: Allocator,
     io: Io,
-    abs_path: []const u8,
+    f: Io.File,
     max_bytes: usize,
 ) !RegularImage {
-    if (abs_path.len == 0 or std.mem.indexOfScalar(u8, abs_path, 0) != null) {
-        return error.InvalidPath;
-    }
-
-    const f: Io.File = if (comptime isPosixFs()) blk: {
-        const fd = std.posix.openat(
-            std.posix.AT.FDCWD,
-            abs_path,
-            .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true },
-            0,
-        ) catch |err| switch (err) {
-            error.IsDir => return error.NotRegularFile,
-            else => return err,
-        };
-        break :blk .{
-            .handle = fd,
-            .flags = .{ .nonblocking = true },
-        };
-    } else openFileAuto(io, abs_path, .{ .mode = .read_only }) catch |err| switch (err) {
-        error.IsDir => return error.NotRegularFile,
-        else => return err,
-    };
-    defer f.close(io);
-
     const st = try f.stat(io);
     if (st.kind != .file) return error.NotRegularFile;
     if (st.size > max_bytes) return error.ImageTooLarge;
@@ -1541,6 +1694,140 @@ pub fn readRegularImageNonBlocking(
     };
 }
 
+/// Opens `abs_path` non-blockingly (`O_RDONLY | O_NONBLOCK | O_CLOEXEC` on POSIX so FIFOs never
+/// deadlock), verifies `fstat` reports a regular file on that single open descriptor (zero TOCTOU
+/// double-open), checks `max_bytes`, pre-sniffs the first 12 bytes via `core.transcript.imageMime`
+/// before reading the remainder, and returns the validated image bytes + MIME type.
+pub fn readRegularImageNonBlocking(
+    allocator: Allocator,
+    io: Io,
+    abs_path: []const u8,
+    max_bytes: usize,
+) !RegularImage {
+    if (abs_path.len == 0 or std.mem.indexOfScalar(u8, abs_path, 0) != null) {
+        return error.InvalidPath;
+    }
+
+    const f: Io.File = if (comptime isPosixFs()) blk: {
+        const fd = std.posix.openat(
+            std.posix.AT.FDCWD,
+            abs_path,
+            .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true },
+            0,
+        ) catch |err| switch (err) {
+            error.IsDir => return error.NotRegularFile,
+            else => return err,
+        };
+        break :blk .{
+            .handle = fd,
+            .flags = .{ .nonblocking = true },
+        };
+    } else openFileAuto(io, abs_path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.IsDir => return error.NotRegularFile,
+        else => return err,
+    };
+    defer f.close(io);
+
+    return readRegularImageFromFile(allocator, io, f, max_bytes);
+}
+
+/// Lexically normalizes a path under a confined root into its relative component list.
+/// Returns `error.OutsideRoot` if `..` would traverse above the root, or `error.NotRegularFile`
+/// if the resulting path refers to the root directory itself.
+fn collectConfinedComponents(allocator: Allocator, rel_path: []const u8) !std.ArrayList([]const u8) {
+    var comps: std.ArrayList([]const u8) = .empty;
+    errdefer comps.deinit(allocator);
+    var it = std.mem.splitScalar(u8, rel_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (comps.items.len == 0) return error.OutsideRoot;
+            _ = comps.pop();
+            continue;
+        }
+        try comps.append(allocator, seg);
+    }
+    if (comps.items.len == 0) return error.NotRegularFile;
+    return comps;
+}
+
+/// Strips `root` prefix from `abs_path` on a `/` boundary, returning the relative tail or `null`.
+fn stripDirPrefix(abs_path: []const u8, root: []const u8) ?[]const u8 {
+    if (root.len == 0) return null;
+    const clean_root = std.mem.trimEnd(u8, root, "/");
+    if (clean_root.len == 0) {
+        if (abs_path.len > 1 and abs_path[0] == '/') return abs_path[1..];
+        return null;
+    }
+    if (abs_path.len <= clean_root.len + 1) return null;
+    if (!std.mem.startsWith(u8, abs_path, clean_root)) return null;
+    if (abs_path[clean_root.len] != '/') return null;
+    return abs_path[clean_root.len + 1 ..];
+}
+
+/// Lexically normalizes an absolute path (`/`-prefixed), collapsing `.`, `//`, and `..` without
+/// touching the filesystem.
+fn normalizeAbsPathLexical(allocator: Allocator, abs_path: []const u8) ![]u8 {
+    var comps: std.ArrayList([]const u8) = .empty;
+    defer comps.deinit(allocator);
+    var it = std.mem.splitScalar(u8, abs_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (comps.items.len > 0) _ = comps.pop();
+            continue;
+        }
+        try comps.append(allocator, seg);
+    }
+    if (comps.items.len == 0) return allocator.dupe(u8, "/");
+    var total: usize = 0;
+    for (comps.items) |c| total += 1 + c.len;
+    var out = try allocator.alloc(u8, total);
+    var pos: usize = 0;
+    for (comps.items) |c| {
+        out[pos] = '/';
+        pos += 1;
+        @memcpy(out[pos .. pos + c.len], c);
+        pos += c.len;
+    }
+    return out;
+}
+
+/// Opens a file strictly underneath `root_fd` by walking each path component via
+/// `openat(..., O_NOFOLLOW | O_CLOEXEC)` so neither intermediate directories nor the leaf
+/// can be swapped to a symlink escaping the confined root (race-free on macOS and Linux).
+fn openConfinedImageFd(io: Io, root_fd: std.posix.fd_t, comps: []const []const u8) !std.posix.fd_t {
+    if (comps.len == 0) return error.NotRegularFile;
+    var cur_fd = root_fd;
+    var owned_cur = false;
+    defer if (owned_cur) {
+        _ = std.posix.system.close(cur_fd);
+    };
+
+    for (comps[0 .. comps.len - 1]) |dir_comp| {
+        const next_fd = openSubdirNoFollow(io, cur_fd, dir_comp) catch |err| switch (err) {
+            error.SymLinkLoop => return error.SymlinkRejected,
+            error.NotDir => return error.NotRegularFile,
+            else => return err,
+        };
+        if (owned_cur) _ = std.posix.system.close(cur_fd);
+        cur_fd = next_fd;
+        owned_cur = true;
+    }
+
+    const leaf = comps[comps.len - 1];
+    return std.posix.openat(
+        cur_fd,
+        leaf,
+        .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    ) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkRejected,
+        error.IsDir => return error.NotRegularFile,
+        else => return err,
+    };
+}
+
 /// Local image path materialization hook (`materialize_images` on wire across all providers).
 pub const ImageLoaderCtx = struct {
     io: Io,
@@ -1552,6 +1839,137 @@ pub fn loadImageBlob(ctx_ptr: *anyopaque, allocator: Allocator, raw_path: []cons
     const ctx: *const ImageLoaderCtx = @ptrCast(@alignCast(ctx_ptr));
     if (raw_path.len == 0) return .{ .unavailable = "missing or invalid source and no local image path." };
     if (std.mem.indexOfScalar(u8, raw_path, 0) != null) return .{ .unavailable = "local image path contains a NUL byte." };
+
+    if (comptime isPosixFs()) {
+        const workdir_real: ?[:0]u8 = if (ctx.workdir.len > 0 and std.mem.indexOfScalar(u8, ctx.workdir, 0) == null)
+            Io.Dir.cwd().realPathFileAlloc(ctx.io, ctx.workdir, allocator) catch null
+        else
+            null;
+        defer if (workdir_real) |p| allocator.free(p);
+
+        const session_real: ?[:0]u8 = if (ctx.session_dir.len > 0 and std.mem.indexOfScalar(u8, ctx.session_dir, 0) == null)
+            Io.Dir.cwd().realPathFileAlloc(ctx.io, ctx.session_dir, allocator) catch null
+        else
+            null;
+        defer if (session_real) |p| allocator.free(p);
+
+        const blobs_logical: ?[]u8 = if (ctx.session_dir.len > 0 and std.mem.indexOfScalar(u8, ctx.session_dir, 0) == null)
+            std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{std.mem.trimEnd(u8, ctx.session_dir, "/")}) catch return .{ .unavailable = "out of memory" }
+        else
+            null;
+        defer if (blobs_logical) |p| allocator.free(p);
+
+        const blobs_real: ?[:0]u8 = if (blobs_logical) |bd|
+            Io.Dir.cwd().realPathFileAlloc(ctx.io, bd, allocator) catch null
+        else
+            null;
+        defer if (blobs_real) |p| allocator.free(p);
+
+        var in_blobs = false;
+        var norm_abs: ?[]u8 = null;
+        defer if (norm_abs) |p| allocator.free(p);
+
+        const rel_subpath: []const u8 = if (std.fs.path.isAbsolute(raw_path)) blk: {
+            const norm = normalizeAbsPathLexical(allocator, raw_path) catch return .{ .unavailable = "out of memory" };
+            norm_abs = norm;
+
+            if (blobs_real) |br| {
+                if (stripDirPrefix(norm, br)) |rel| {
+                    in_blobs = true;
+                    break :blk rel;
+                }
+            }
+            if (blobs_logical) |bl| {
+                const bl_norm = normalizeAbsPathLexical(allocator, bl) catch return .{ .unavailable = "out of memory" };
+                defer allocator.free(bl_norm);
+                if (stripDirPrefix(norm, bl_norm)) |rel| {
+                    in_blobs = true;
+                    break :blk rel;
+                }
+            }
+            if (workdir_real) |wr| {
+                if (stripDirPrefix(norm, wr)) |rel| {
+                    break :blk rel;
+                }
+            }
+            if (ctx.workdir.len > 0 and std.fs.path.isAbsolute(ctx.workdir)) {
+                const wd_norm = normalizeAbsPathLexical(allocator, ctx.workdir) catch return .{ .unavailable = "out of memory" };
+                defer allocator.free(wd_norm);
+                if (stripDirPrefix(norm, wd_norm)) |rel| {
+                    break :blk rel;
+                }
+            }
+            return .{ .unavailable = "image path is outside workdir and session blobs." };
+        } else blk: {
+            if (ctx.workdir.len == 0) {
+                return .{ .unavailable = "image path is outside workdir and session blobs." };
+            }
+            break :blk raw_path;
+        };
+
+        var comps = collectConfinedComponents(allocator, rel_subpath) catch |err| switch (err) {
+            error.OutsideRoot => return .{ .unavailable = "image path is outside workdir and session blobs." },
+            error.NotRegularFile => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or is not a regular file.", .{raw_path}) catch "not a regular file" },
+            error.OutOfMemory => return .{ .unavailable = "out of memory" },
+        };
+        defer comps.deinit(allocator);
+
+        const root_fd: std.posix.fd_t = if (in_blobs) blk: {
+            const s_root = session_real orelse return .{ .unavailable = "image path is outside workdir and session blobs." };
+            const sess_fd = std.posix.openat(
+                std.posix.AT.FDCWD,
+                s_root,
+                .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+                0,
+            ) catch return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or could not be opened.", .{raw_path}) catch "unreadable image" };
+            defer _ = std.posix.system.close(sess_fd);
+            const state_fd = openSubdirNoFollow(ctx.io, sess_fd, ".state") catch |err| switch (err) {
+                error.SymLinkLoop => return .{ .unavailable = "image path contains a symlink or is outside workdir and session blobs." },
+                else => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or could not be opened.", .{raw_path}) catch "unreadable image" },
+            };
+            defer _ = std.posix.system.close(state_fd);
+            break :blk openSubdirNoFollow(ctx.io, state_fd, "blobs") catch |err| switch (err) {
+                error.SymLinkLoop => return .{ .unavailable = "image path contains a symlink or is outside workdir and session blobs." },
+                else => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or could not be opened.", .{raw_path}) catch "unreadable image" },
+            };
+        } else blk: {
+            const w_root = workdir_real orelse return .{ .unavailable = "image path is outside workdir and session blobs." };
+            break :blk std.posix.openat(
+                std.posix.AT.FDCWD,
+                w_root,
+                .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+                0,
+            ) catch return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or could not be opened.", .{raw_path}) catch "unreadable image" };
+        };
+        defer _ = std.posix.system.close(root_fd);
+
+        const file_fd = openConfinedImageFd(ctx.io, root_fd, comps.items) catch |err| switch (err) {
+            error.SymlinkRejected => return .{ .unavailable = "image path contains a symlink or is outside workdir and session blobs." },
+            error.FileNotFound => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or could not be opened.", .{raw_path}) catch "unreadable image" },
+            error.NotRegularFile => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or is not a regular file.", .{raw_path}) catch "not a regular file" },
+            else => return .{ .unavailable = "could not read image file" },
+        };
+        const f: Io.File = .{ .handle = file_fd, .flags = .{ .nonblocking = true } };
+        defer f.close(ctx.io);
+
+        var img = readRegularImageFromFile(allocator, ctx.io, f, 32 * 1024 * 1024) catch |err| switch (err) {
+            error.NotRegularFile => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' does not exist or is not a regular file.", .{raw_path}) catch "not a regular file" },
+            error.ImageTooLarge => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' exceeds the maximum image size (32 MiB).", .{raw_path}) catch "image too large" },
+            error.UnsupportedImageFormat => return .{ .unavailable = std.fmt.allocPrint(allocator, "'{s}' is not a supported PNG, JPEG, GIF or WEBP image.", .{raw_path}) catch "unsupported image" },
+            error.OutOfMemory => return .{ .unavailable = "out of memory" },
+            else => return .{ .unavailable = "could not read image file" },
+        };
+        defer img.deinit(allocator);
+
+        const enc_len = std.base64.standard.Encoder.calcSize(img.bytes.len);
+        const b64 = allocator.alloc(u8, enc_len) catch return .{ .unavailable = "out of memory" };
+        _ = std.base64.standard.Encoder.encode(b64, img.bytes);
+        return .{ .ok = .{
+            .media_type = img.media_type,
+            .base64_data = b64,
+            .is_immutable_blob = in_blobs,
+        } };
+    }
 
     const full_path = if (std.fs.path.isAbsolute(raw_path))
         allocator.dupe(u8, raw_path) catch return .{ .unavailable = "out of memory" }
@@ -1764,7 +2182,14 @@ pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []cons
         error.FileNotFound => return allocator.alloc(PendingAttachment, 0),
         else => return err,
     };
-    defer deleteFileAuto(io, drain_path);
+    // Only delete `drain_path` once the queue has been fully read & parsed. On read/OOM error,
+    // restore `drain_path` back to `qpath` (best-effort) so pending attachments are never lost.
+    var drained_ok = false;
+    errdefer if (!drained_ok) {
+        if (!fileExists(io, qpath)) {
+            renameAuto(io, drain_path, qpath) catch {};
+        }
+    };
 
     const raw = readFileAllocAuto(allocator, io, drain_path, 4 * 1024 * 1024) catch |err| switch (err) {
         error.FileNotFound => return allocator.alloc(PendingAttachment, 0),
@@ -1783,13 +2208,21 @@ pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []cons
         out.deinit(allocator);
     }
 
-    const expected_blobs_root = blobs_real orelse return out.toOwnedSlice(allocator);
+    const expected_blobs_root = blobs_real orelse {
+        const empty = try out.toOwnedSlice(allocator);
+        drained_ok = true;
+        deleteFileAuto(io, drain_path);
+        return empty;
+    };
 
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
-        var parsed = json_util.parse(allocator, line) catch continue;
+        var parsed = json_util.parse(allocator, line) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) continue;
 
@@ -1816,7 +2249,10 @@ pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []cons
         });
     }
 
-    return out.toOwnedSlice(allocator);
+    const result = try out.toOwnedSlice(allocator);
+    drained_ok = true;
+    deleteFileAuto(io, drain_path);
+    return result;
 }
 
 test "store traceDir, atomic write, AGENTS.md-only discovery (ignoring CLAUDE.md), and session lock" {
@@ -2647,4 +3083,90 @@ test "forkSession rejects symlinks and non-image files inside .state/blobs" {
     try std.testing.expect(fileExists(io, dst_valid));
     try std.testing.expect(!fileExists(io, dst_non_img));
     try std.testing.expect(!fileExists(io, dst_sym));
+}
+
+test "forkSession propagates non-FileNotFound transcript errors, writeFileAtomicWithStat/readFileWithStatSig match, and loadImageBlob rejects intermediate/leaf symlinks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [4]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const root = try std.fmt.allocPrint(gpa, "/tmp/hz-store-p1-{s}", .{&hex});
+    defer {
+        deleteTreeAuto(io, root);
+        gpa.free(root);
+    }
+    const home = try std.fmt.allocPrint(gpa, "{s}/home", .{root});
+    defer gpa.free(home);
+    const work = try std.fmt.allocPrint(gpa, "{s}/work", .{root});
+    defer gpa.free(work);
+    const outside = try std.fmt.allocPrint(gpa, "{s}/outside", .{root});
+    defer gpa.free(outside);
+    try ensureDir(io, work);
+    try ensureDir(io, outside);
+
+    // 1. writeFileAtomicWithStat and readFileWithStatSig return matching single-open fstat signatures.
+    const fpath = try std.fmt.allocPrint(gpa, "{s}/atomic.json", .{work});
+    defer gpa.free(fpath);
+    const wsig = (try writeFileAtomicWithStat(gpa, io, fpath, "{\"ok\":1}\n", false, true)).?;
+    const rres = try readFileWithStatSig(gpa, io, fpath, 4096);
+    defer gpa.free(rres.bytes);
+    try std.testing.expectEqualStrings("{\"ok\":1}\n", rres.bytes);
+    try std.testing.expect(rres.stat != null);
+    try std.testing.expect(wsig.eql(rres.stat.?));
+
+    // 2. forkSession propagates non-FileNotFound error on transcript.json (e.g. IsDir) and cleans up partial dir.
+    const src_sdir = try createSessionDir(gpa, io, home, work, false, "{}");
+    defer gpa.free(src_sdir);
+    const bad_tr_dir = try std.fmt.allocPrint(gpa, "{s}/transcript.json", .{src_sdir});
+    defer gpa.free(bad_tr_dir);
+    try ensureDir(io, bad_tr_dir);
+    try std.testing.expectError(error.IsDir, forkSession(gpa, io, home, src_sdir));
+
+    // 3. loadImageBlob rejects intermediate directory symlinks and leaf symlinks via O_NOFOLLOW.
+    if (comptime isPosixFs()) {
+        const png_bytes = [_]u8{
+            0x89, 'P',  'N',  'G',  0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 'I',  'H',  'D',  'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE,
+        };
+        const out_png = try std.fmt.allocPrint(gpa, "{s}/secret.png", .{outside});
+        defer gpa.free(out_png);
+        try writeFileAtomicOpts(gpa, io, out_png, &png_bytes, false, false);
+
+        const real_sub = try std.fmt.allocPrint(gpa, "{s}/sub", .{work});
+        defer gpa.free(real_sub);
+        try ensureDir(io, real_sub);
+        const inside_png = try std.fmt.allocPrint(gpa, "{s}/ok.png", .{real_sub});
+        defer gpa.free(inside_png);
+        try writeFileAtomicOpts(gpa, io, inside_png, &png_bytes, false, false);
+
+        // Directory symlink inside workdir pointing outside.
+        const dir_link = try std.fmt.allocPrint(gpa, "{s}/linked_dir", .{work});
+        defer gpa.free(dir_link);
+        try Io.Dir.symLinkAbsolute(io, outside, dir_link, .{});
+
+        // Leaf symlink inside workdir pointing to another file inside workdir (also rejected by O_NOFOLLOW).
+        const in_link = try std.fmt.allocPrint(gpa, "{s}/alias.png", .{work});
+        defer gpa.free(in_link);
+        try Io.Dir.symLinkAbsolute(io, inside_png, in_link, .{});
+
+        var ctx = ImageLoaderCtx{ .io = io, .workdir = work, .session_dir = src_sdir };
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+
+        const res_ok = loadImageBlob(@ptrCast(&ctx), arena.allocator(), "sub/ok.png");
+        try std.testing.expect(res_ok == .ok);
+
+        const res_dir_sym = loadImageBlob(@ptrCast(&ctx), arena.allocator(), "linked_dir/secret.png");
+        try std.testing.expect(res_dir_sym == .unavailable);
+        try std.testing.expect(std.mem.indexOf(u8, res_dir_sym.unavailable, "outside workdir") != null);
+
+        const res_leaf_sym = loadImageBlob(@ptrCast(&ctx), arena.allocator(), "alias.png");
+        try std.testing.expect(res_leaf_sym == .unavailable);
+        try std.testing.expect(std.mem.indexOf(u8, res_leaf_sym.unavailable, "outside workdir") != null);
+    }
 }

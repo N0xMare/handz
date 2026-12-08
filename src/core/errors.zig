@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json_util = @import("json_util.zig");
+const output = @import("output.zig");
 
 pub const USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
 pub const USAGE_URL = "https://chatgpt.com/settings/usage";
@@ -316,7 +317,7 @@ fn errorDetailDepth(allocator: Allocator, body: []const u8, depth: u8) Allocator
     // Check HTML <title>...</title>
     if (extractHtmlTitle(trimmed)) |title| {
         const clean = std.mem.trim(u8, title, " \t\r\n");
-        return allocator.dupe(u8, clean[0..@min(clean.len, 200)]);
+        return allocator.dupe(u8, clean[0..output.utf8FloorBoundary(clean, @min(clean.len, 200))]);
     }
 
     // Strip HTML tags and collapse whitespace.
@@ -412,12 +413,16 @@ fn stripHtmlAndCollapse(allocator: Allocator, s: []const u8, max_len: usize) ![]
                 prev_space = true;
             }
         } else {
-            if (out.items.len >= max_len) break;
+            if (out.items.len > max_len) break;
             try out.append(allocator, c);
             prev_space = false;
         }
     }
-    const trimmed = std.mem.trim(u8, out.items, " ");
+    const bounded = if (out.items.len > max_len)
+        out.items[0..output.utf8FloorBoundary(out.items, max_len)]
+    else
+        out.items;
+    const trimmed = std.mem.trim(u8, bounded, " ");
     if (trimmed.len == 0) {
         out.deinit(allocator);
         return allocator.dupe(u8, "no details");
@@ -438,12 +443,16 @@ fn collapseWhitespace(allocator: Allocator, s: []const u8, max_len: usize) ![]u8
                 prev_space = true;
             }
         } else {
-            if (out.items.len >= max_len) break;
+            if (out.items.len > max_len) break;
             try out.append(allocator, c);
             prev_space = false;
         }
     }
-    const trimmed = std.mem.trim(u8, out.items, " ");
+    const bounded = if (out.items.len > max_len)
+        out.items[0..output.utf8FloorBoundary(out.items, max_len)]
+    else
+        out.items;
+    const trimmed = std.mem.trim(u8, bounded, " ");
     const res = try allocator.dupe(u8, trimmed);
     out.deinit(allocator);
     return res;
@@ -481,7 +490,7 @@ fn parseHttpDateEpoch(s: []const u8) ?i64 {
     const day = std.fmt.parseInt(u32, day_s, 10) catch return null;
     const year = std.fmt.parseInt(i64, year_s, 10) catch return null;
     const month: u32 = parseMonth(mon_s) orelse return null;
-    if (day < 1 or day > 31 or year < 1970) return null;
+    if (day < 1 or day > 31 or year < 1970 or year > 9999) return null;
 
     var tit = std.mem.splitScalar(u8, time_s, ':');
     const hh = std.fmt.parseInt(u32, tit.next() orelse return null, 10) catch return null;
@@ -686,4 +695,36 @@ test "errors scanners classify provider failures" {
         "api.openai.com is limiting requests from this account (HTTP 429), still after retrying for 13s: Slow down.",
         retried_txt,
     );
+
+    // Retry-After HTTP-date rejects huge year > 9999 without i64 overflow panic
+    try std.testing.expectEqual(@as(?f64, null), parseRetryAfter("Sun, 06 Nov 999999999999999999 08:49:37 GMT", 1000.0));
+    try std.testing.expectEqual(@as(?f64, null), parseRetryAfter("Sun, 06 Nov 10000 08:49:37 GMT", 1000.0));
+    try std.testing.expect(parseRetryAfter("Sun, 06 Nov 9999 08:49:37 GMT", 1000.0) != null);
+
+    // UTF-8 safe truncation on HTML title, HTML body, and JSON message straddling 200/400 bytes
+    var emojis: std.ArrayList(u8) = .empty;
+    defer emojis.deinit(gpa);
+    try emojis.append(gpa, 'x'); // shift by 1 so 200 and 400 land inside 4-byte emoji
+    for (0..120) |_| try emojis.appendSlice(gpa, "\xF0\x9F\x98\x80");
+
+    const html_title = try std.fmt.allocPrint(gpa, "<html><title>{s}</title></html>", .{emojis.items});
+    defer gpa.free(html_title);
+    const d_title = try errorDetail(gpa, html_title);
+    defer gpa.free(d_title);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(d_title));
+    try std.testing.expect(d_title.len <= 200);
+
+    const html_body = try std.fmt.allocPrint(gpa, "<div>{s}</div>", .{emojis.items});
+    defer gpa.free(html_body);
+    const d_html = try errorDetail(gpa, html_body);
+    defer gpa.free(d_html);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(d_html));
+    try std.testing.expect(d_html.len <= 400);
+
+    const json_body = try std.fmt.allocPrint(gpa, "{{\"error\":{{\"message\":\"{s}\"}}}}", .{emojis.items});
+    defer gpa.free(json_body);
+    const d_json = try errorDetail(gpa, json_body);
+    defer gpa.free(d_json);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(d_json));
+    try std.testing.expect(d_json.len <= 400);
 }

@@ -44,6 +44,10 @@ pub const Action = events.Action;
 
 const StreamUnion = provider_dispatch.StreamUnion;
 
+fn clampI64(v: u64) i64 {
+    return @intCast(@min(v, @as(u64, std.math.maxInt(i64))));
+}
+
 fn retryAfterToMs(ra_s: f64) u64 {
     if (std.math.isNan(ra_s) or ra_s <= 0.0) return 0;
     if (!std.math.isFinite(ra_s)) return MAX_RETRY_AFTER_MS;
@@ -285,7 +289,7 @@ pub const Session = struct {
     pending_sleep_layer: RetryLayer = .stream,
     pending_sleep_attempt: u32 = 0,
     pending_sleep_max: ?u32 = null,
-    pending_sleep_is_empty: bool = false,
+    pending_sleep_next_phase: Phase = .prepare_call,
 
     // Tool execution queue for current turn
     pending_calls: std.ArrayList(PendingToolCall) = .empty,
@@ -331,7 +335,7 @@ pub const Session = struct {
             .prng = std.Random.DefaultPrng.init(@bitCast(now_ms ^ 0x517cc1b727220a95)),
         };
         if (s.cfg.context_window == null) {
-            s.cfg.context_window = meter.lookupContextWindowForHost(s.cfg.api_base, s.cfg.model);
+            s.cfg.context_window = meter.lookupContextWindowForHost(s.cfg.effectiveApiBase(), s.cfg.model);
         }
         return s;
     }
@@ -418,6 +422,7 @@ pub const Session = struct {
         self.active_stream.deinit();
         self.active_req_num = null;
         self.active_response_started = false;
+        self.active_last_transport_ws = false;
     }
 
     fn resetRetryCounters(self: *Session) void {
@@ -474,32 +479,45 @@ pub const Session = struct {
 
     /// Submit a user prompt (or initial task) to run until completion / stop condition.
     pub fn submit(self: *Session, text: []const u8, images_json: ?[]const u8, now_ms: i64) !void {
+        const next_text = try self.gpa.dupe(u8, text);
+        errdefer self.gpa.free(next_text);
+        const next_images: ?[]u8 = if (images_json) |im| try self.gpa.dupe(u8, im) else null;
+        errdefer if (next_images) |im| self.gpa.free(im);
+
+        self.clearActiveRequest();
+        self.clearPendingCalls();
+        self.compaction.reset(self.gpa);
         self.cancelled = false;
         self.status = .running;
         self.start_turn = self.meta.turn;
         self.empty_replies = 0;
         self.overflow_compacted = false;
         self.overflow_masked = false;
+        self.pending_sleep_next_phase = .prepare_call;
         self.progress_reminder = if (self.cfg.progress_updates) prompt_mod.ProgressReminder.init(now_ms) else null;
         if (self.finish_summary.len > 0) {
             self.gpa.free(self.finish_summary);
             self.finish_summary = &.{};
         }
         if (self.pending_submit_text) |old| self.gpa.free(old);
-        self.pending_submit_text = try self.gpa.dupe(u8, text);
+        self.pending_submit_text = next_text;
         if (self.pending_submit_images) |old| self.gpa.free(old);
-        self.pending_submit_images = if (images_json) |im| try self.gpa.dupe(u8, im) else null;
+        self.pending_submit_images = next_images;
         self.phase = .submit_check_edit;
     }
 
     /// Resume a headless session whose `transcript.json` already contains items (no new user message).
     pub fn startHeadlessResume(self: *Session, now_ms: i64) !void {
+        self.clearActiveRequest();
+        self.clearPendingCalls();
+        self.compaction.reset(self.gpa);
         self.cancelled = false;
         self.status = .running;
         self.start_turn = self.meta.turn;
         self.empty_replies = 0;
         self.overflow_compacted = false;
         self.overflow_masked = false;
+        self.pending_sleep_next_phase = .prepare_call;
         self.progress_reminder = if (self.cfg.progress_updates) prompt_mod.ProgressReminder.init(now_ms) else null;
         _ = try self.repairToolPairs(now_ms);
         self.phase = .turn_start;
@@ -553,6 +571,15 @@ pub const Session = struct {
         return null;
     }
 
+    /// Roll back the most recently queued pending WebSocket steer when writing its frame failed.
+    pub fn cancelLastPendingSteer(self: *Session) void {
+        if (comptime build_options.enable_responses) {
+            if (self.cfg.provider == .openai_responses and self.active_stream == .ws) {
+                self.active_stream.ws.cancelLastPendingSteer();
+            }
+        }
+    }
+
     pub fn unqueueSteer(self: *Session, text: []const u8) bool {
         var idx = self.inbox.items.len;
         while (idx > 0) {
@@ -598,7 +625,7 @@ pub const Session = struct {
         try self.appendJournal(now_ms, "interrupt", "{}");
         self.status = .interrupted;
         self.cancelled = false;
-        self.setFinishSummary("interrupted by the user") catch {};
+        try self.setFinishSummary("interrupted by the user");
         self.schedulePersist(.done, true, true, true);
         self.phase = .done;
 
@@ -614,8 +641,11 @@ pub const Session = struct {
     /// Switch provider/model between turns (`Agent.switch_api`).
     pub fn switchApi(self: *Session, new_model: []const u8, new_provider: pmod.ProviderKind, now_ms: i64) !void {
         const old_provider = self.cfg.provider;
-        const old_model = self.cfg.model;
         if (!old_provider.isEnabled() or !new_provider.isEnabled()) return error.ProviderDisabled;
+        const old_model = try self.gpa.dupe(u8, self.cfg.model);
+        defer self.gpa.free(old_model);
+        var owned_model: ?[]u8 = try self.gpa.dupe(u8, new_model);
+        errdefer if (owned_model) |m| self.gpa.free(m);
         const before_len = self.transcript.items.items.len;
 
         if (old_provider != new_provider) {
@@ -630,28 +660,41 @@ pub const Session = struct {
         }
 
         self.cfg.provider = new_provider;
-        self.cfg.model = new_model;
-        self.cfg.context_window = meter.lookupContextWindowForHost(self.cfg.api_base, new_model);
+        if (self.override_model) |old| self.gpa.free(old);
+        self.override_model = owned_model.?;
+        self.cfg.model = owned_model.?;
+        owned_model = null;
+        self.cfg.context_window = meter.lookupContextWindowForHost(self.cfg.effectiveApiBase(), self.cfg.model);
         try self.rerenderPrompt();
         self.request_ends_len = 0;
         self.transcript.edited_pending = false;
+        self.transcript.compacted_pending = false;
+        if (old_provider != new_provider) {
+            if (self.transcript.last_good_json) |lg| {
+                self.transcript.gpa.free(lg);
+                self.transcript.last_good_json = null;
+            }
+            self.ws_off = false;
+            self.no_stream_options = false;
+            self.context_est = null;
+        }
 
         if (before_len > 0) {
             const note = try std.fmt.allocPrint(
                 self.gpa,
                 "[harness] the person switched the model from {s} to {s}. {s} was converted to the {s} API format; earlier reasoning could not be carried over.",
-                .{ old_model, new_model, self.cfg.transcript_path, new_provider.formatName() },
+                .{ old_model, self.cfg.model, self.cfg.transcript_path, new_provider.formatName() },
             );
             try self.notes.append(self.gpa, note);
             var j_arena = std.heap.ArenaAllocator.init(self.gpa);
             defer j_arena.deinit();
             const ja = j_arena.allocator();
             var j_obj: json_util.ObjectMap = .empty;
-            try json_util.putString(ja, &j_obj, "model", new_model);
+            try json_util.putString(ja, &j_obj, "model", self.cfg.model);
             try json_util.putString(ja, &j_obj, "before", old_provider.toString());
             try json_util.putString(ja, &j_obj, "after", new_provider.toString());
-            try json_util.putInt(ja, &j_obj, "items_before", @intCast(before_len));
-            try json_util.putInt(ja, &j_obj, "items_after", @intCast(self.transcript.items.items.len));
+            try json_util.putInt(ja, &j_obj, "items_before", clampI64(@intCast(before_len)));
+            try json_util.putInt(ja, &j_obj, "items_after", clampI64(@intCast(self.transcript.items.items.len)));
             const jdata = try json_util.stringify(self.gpa, Value{ .object = j_obj });
             defer self.gpa.free(jdata);
             try self.appendJournal(now_ms, "api_switch", jdata);
@@ -719,6 +762,30 @@ pub const Session = struct {
         return .idle;
     }
 
+    /// Restores state if a caller/ABI fails to serialize or deliver an `Action` returned by `step()`
+    /// (for example on OOM while encoding the action JSON), so retrying `step()` emits the same action.
+    pub fn restoreUnemittedAction(self: *Session, act: Action) void {
+        switch (act) {
+            .persist => |p| {
+                self.persist_save_transcript = self.persist_save_transcript or p.save_transcript;
+                self.persist_save_last_good = self.persist_save_last_good or p.save_last_good;
+                self.persist_save_meta = self.persist_save_meta or p.save_meta;
+            },
+            .check_transcript_edit => |when| {
+                switch (when) {
+                    .before_call => if (self.phase == .before_call_check_edit) {
+                        self.phase = .turn_start;
+                    },
+                    .mid_turn => if (self.phase == .mid_turn_check_edit) {
+                        self.phase = .executing_tools;
+                    },
+                    .between_turns => {},
+                }
+            },
+            else => {},
+        }
+    }
+
     fn drainPersistAction(self: *Session) ?Action {
         if (!self.persist_save_transcript and !self.persist_save_meta) return null;
         std.debug.assert(!self.persist_save_last_good or self.persist_save_transcript);
@@ -764,7 +831,7 @@ pub const Session = struct {
         // Already checked by feedTranscriptDisk; flush notes & pending inbox
         try self.flushNotes();
         try self.drainInbox(now_ms);
-        self.meta.turn += 1;
+        self.meta.turn +|= 1;
 
         // Proactive compaction already triggered externally (e.g. via hook)
         if (self.compaction.active) {
@@ -815,7 +882,7 @@ pub const Session = struct {
                 const jdata = try std.fmt.allocPrint(self.gpa, "{{\"count\":{d}}}", .{rem.sent});
                 defer self.gpa.free(jdata);
                 try self.appendJournal(now_ms, "progress_reminder", jdata);
-                self.schedulePersist(.prepare_call, true, !self.transcript.edited_pending, false);
+                self.schedulePersist(.prepare_call, true, !self.transcript.hasPendingEdit(), false);
             }
         }
 
@@ -870,7 +937,7 @@ pub const Session = struct {
         if (idx < self.started_call_idx) return;
         const call = &self.pending_calls.items[idx];
         const tool_num: u32 = @intCast(idx + 1);
-        self.meta.tool_calls += 1;
+        self.meta.tool_calls +|= 1;
 
         {
             var aa_arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -882,12 +949,19 @@ pub const Session = struct {
             try self.appendJournal(now_ms, "tool_call", js);
         }
 
+        const name_dup = try self.gpa.dupe(u8, call.name);
+        errdefer self.gpa.free(name_dup);
+        const args_dup = try self.gpa.dupe(u8, call.arguments);
+        errdefer self.gpa.free(args_dup);
+        const cid_dup = try self.gpa.dupe(u8, call.call_id);
+        errdefer self.gpa.free(cid_dup);
+
         try self.emitEvent(.{
             .kind = .tool_start,
             .turn = self.meta.turn,
-            .tool_name = try self.gpa.dupe(u8, call.name),
-            .tool_args_json = try self.gpa.dupe(u8, call.arguments),
-            .tool_call_id = try self.gpa.dupe(u8, call.call_id),
+            .tool_name = name_dup,
+            .tool_args_json = args_dup,
+            .tool_call_id = cid_dup,
             .tool_index = tool_num,
         });
         self.started_call_idx = idx + 1;
@@ -964,7 +1038,7 @@ pub const Session = struct {
         const had_calls = self.pending_calls.items.len > 0;
         const incomplete = self.current_turn_incomplete;
         self.clearPendingCalls();
-        if (!had_calls and !incomplete) {
+        if (!had_calls and !incomplete and self.inbox.items.len == 0) {
             const final_status: SessionStatus = if (self.cfg.interactive) .replied else .done;
             try self.finishWith(final_status, self.current_turn_reply, now_ms);
             return;
@@ -982,7 +1056,7 @@ pub const Session = struct {
             .before_call_check_edit => .before_call,
             .mid_turn_check_edit => .mid_turn,
             .compaction_check_concurrent_edit => .before_call,
-            else => .before_call,
+            else => return,
         };
 
         if (disk_bytes) |raw| {
@@ -1002,7 +1076,7 @@ pub const Session = struct {
                         ad.old_items,
                         ad.new_items,
                     );
-                    self.meta.transcript_edits += 1;
+                    self.meta.transcript_edits +|= 1;
                     try self.notes.append(self.gpa, try self.gpa.dupe(u8, ad.note));
 
                     const t0 = self.context_est orelse self.meta.last_context_tokens;
@@ -1081,7 +1155,7 @@ pub const Session = struct {
                 self.override_model = dup;
                 self.cfg.model = dup;
                 if (model_changed or self.cfg.context_window == null) {
-                    self.cfg.context_window = meter.lookupContextWindowForHost(self.cfg.api_base, dup);
+                    self.cfg.context_window = meter.lookupContextWindowForHost(self.cfg.effectiveApiBase(), dup);
                 }
             }
         }
@@ -1135,7 +1209,7 @@ pub const Session = struct {
         if (self.compaction.active) return false;
         try self.flushNotes();
         const opts = self.cfg.compaction;
-        const eff_api_base = if (self.cfg.api_base.len > 0) self.cfg.api_base else self.cfg.provider.defaultApiBase();
+        const eff_api_base = self.cfg.effectiveApiBase();
         const stats = try self.computePromptAndToolsStats();
         const before = try compaction_mod.contextTokensFast(
             &self.transcript,
@@ -1143,7 +1217,13 @@ pub const Session = struct {
             stats.sha,
             stats.tokens,
         );
-        const trigger = compaction_mod.effectiveThreshold(eff_api_base, self.cfg.model, self.cfg.context_window, opts);
+        const trigger = compaction_mod.effectiveThresholdWithPricing(
+            eff_api_base,
+            self.cfg.model,
+            self.cfg.context_window,
+            opts,
+            self.cfg.pricing_override,
+        );
         const eff_keep = meter.effectiveKeepRecent(opts.keep_recent_tokens, trigger);
         const started = try self.beginSummaryCompaction(false, "proactive", before, eff_keep, false, now_ms);
         if (started and self.phase == .awaiting_http) {
@@ -1222,10 +1302,13 @@ pub const Session = struct {
     pub fn feedAuthRefreshed(self: *Session, new_token: ?[]const u8, auth_kind: []const u8) void {
         self.cfg.token = new_token;
         self.cfg.auth_kind = auth_kind;
-        self.phase = .prepare_call;
+        if (self.phase == .awaiting_auth_refresh) {
+            self.phase = .prepare_call;
+        }
     }
 
     pub fn feedAuthError(self: *Session, message: []const u8, need_login: bool, now_ms: i64) !void {
+        if (self.phase != .awaiting_auth_refresh) return;
         const err_msg = if (message.len > 0) message else "authentication error";
         if (need_login) {
             try self.finishWith(.@"error", err_msg, now_ms);
@@ -1243,18 +1326,16 @@ pub const Session = struct {
         }
         const reason = try std.fmt.allocPrint(self.gpa, "sign-in refresh: {s}", .{err_msg});
         defer self.gpa.free(reason);
-        try self.scheduleSleep(wait_ms, reason, .stream, self.stream_retries, limit, null, err_msg, false);
+        try self.scheduleSleep(wait_ms, reason, .stream, self.stream_retries, limit, null, err_msg, .awaiting_auth_refresh);
         self.stream_retries += 1;
     }
 
     pub fn feedSleepDone(self: *Session) void {
+        if (self.phase != .awaiting_sleep) return;
         self.retry_waited_s += @as(f64, @floatFromInt(self.pending_sleep_ms)) / 1000.0;
-        if (self.pending_sleep_is_empty) {
-            self.pending_sleep_is_empty = false;
-            self.phase = .turn_start;
-        } else {
-            self.phase = .prepare_call;
-        }
+        const next = self.pending_sleep_next_phase;
+        self.pending_sleep_next_phase = .prepare_call;
+        self.phase = next;
     }
 
     /// Feed HTTP status + headers + full body (non-streaming JSON reply or HTTP error >= 400).
@@ -1265,6 +1346,7 @@ pub const Session = struct {
         body: []const u8,
         now_ms: i64,
     ) !void {
+        if (self.phase != .awaiting_http) return;
         self.active_response_started = true;
         const latency_s = @as(f64, @floatFromInt(@max(@as(i64, 0), now_ms - self.active_req_start_ms))) / 1000.0;
         const ts_s = @as(f64, @floatFromInt(now_ms)) / 1000.0;
@@ -1304,6 +1386,7 @@ pub const Session = struct {
 
     /// Feed incremental SSE bytes when HTTP 200 `text/event-stream` is streaming.
     pub fn feedSseChunk(self: *Session, chunk: []const u8, now_ms: i64) !void {
+        if (self.phase != .awaiting_http) return;
         self.active_response_started = true;
         const cb = pmod.StreamCallback{
             .ctx = @ptrCast(self),
@@ -1326,6 +1409,7 @@ pub const Session = struct {
 
     /// Signal EOF on an active SSE HTTP 200 response stream.
     pub fn feedSseEof(self: *Session, retry_after_header: ?[]const u8, now_ms: i64) !void {
+        if (self.phase != .awaiting_http) return;
         const latency_s = @as(f64, @floatFromInt(@max(@as(i64, 0), now_ms - self.active_req_start_ms))) / 1000.0;
         const cb = pmod.StreamCallback{
             .ctx = @ptrCast(self),
@@ -1358,8 +1442,8 @@ pub const Session = struct {
     /// propagating a fatal error.
     pub fn feedWsTextFrame(self: *Session, raw_json: []const u8, now_ms: i64) !?[][]u8 {
         if (comptime !build_options.enable_responses) return null;
+        if (self.phase != .awaiting_http or self.active_stream != .ws) return null;
         self.active_response_started = true;
-        if (self.active_stream != .ws) return null;
         const cb = pmod.StreamCallback{
             .ctx = @ptrCast(self),
             .func = onStreamEventTrampoline,
@@ -1396,6 +1480,7 @@ pub const Session = struct {
 
     /// Signal WebSocket handshake refusal (non-101 HTTP status) or pre-stream WS failure.
     pub fn feedWsHandshakeError(self: *Session, status: u16, retry_after_header: ?[]const u8, body: []const u8, now_ms: i64) !void {
+        if (self.phase != .awaiting_http) return;
         if (status == 401 or status == 429 or status >= 500) {
             try self.feedHttpResponse(status, retry_after_header, body, now_ms);
             return;
@@ -1409,6 +1494,7 @@ pub const Session = struct {
 
     /// Signal network / socket error during request connect, WS connect, or streaming read.
     pub fn feedNetworkError(self: *Session, kind: NetworkErrorKind, message: []const u8, now_ms: i64) !void {
+        if (self.phase != .awaiting_http) return;
         const latency_s = @as(f64, @floatFromInt(@max(@as(i64, 0), now_ms - self.active_req_start_ms))) / 1000.0;
         const ts_s = @as(f64, @floatFromInt(now_ms)) / 1000.0;
         if (self.active_req_num) |n| {
@@ -1476,6 +1562,7 @@ pub const Session = struct {
     ) !void {
         if (self.phase != .executing_tools or self.next_call_idx >= self.pending_calls.items.len) return;
         const call = &self.pending_calls.items[self.next_call_idx];
+        if (!std.mem.eql(u8, call_id, call.call_id)) return error.ToolCallIdMismatch;
 
         const effective_full_path: ?[]const u8 = if (!self.cfg.ephemeral) blk: {
             if (full_output_path) |p| {
@@ -1519,7 +1606,7 @@ pub const Session = struct {
             try self.gpa.dupe(u8, tail);
         defer self.gpa.free(formatted);
 
-        self.meta.bash_calls += 1;
+        self.meta.bash_calls +|= 1;
         {
             var aa = std.heap.ArenaAllocator.init(self.gpa);
             defer aa.deinit();
@@ -1529,7 +1616,7 @@ pub const Session = struct {
             try json_util.putInt(aa.allocator(), &jo, "exit_code", exit_code);
             try json_util.putBool(aa.allocator(), &jo, "killed", timed_out);
             try json_util.putFloat(aa.allocator(), &jo, "duration_s", meter.round1(duration_s));
-            try json_util.putInt(aa.allocator(), &jo, "chars", @intCast(output_text.len));
+            try json_util.putInt(aa.allocator(), &jo, "chars", clampI64(@intCast(output_text.len)));
             if (effective_full_path) |p| try json_util.putString(aa.allocator(), &jo, "output", p);
             const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
             try self.appendJournal(now_ms, "tool_result", js);
@@ -1543,6 +1630,7 @@ pub const Session = struct {
     pub fn feedToolRawResult(self: *Session, call_id: []const u8, result_text: []const u8) !void {
         if (self.phase != .executing_tools or self.next_call_idx >= self.pending_calls.items.len) return;
         const call = &self.pending_calls.items[self.next_call_idx];
+        if (!std.mem.eql(u8, call_id, call.call_id)) return error.ToolCallIdMismatch;
         try self.recordToolResultInternal(call_id, call.name, result_text);
         self.next_call_idx += 1;
     }
@@ -1600,7 +1688,7 @@ pub const Session = struct {
         var req_ctx = pmod.RequestContext{
             .provider = self.cfg.provider,
             .model = self.cfg.model,
-            .api_base = if (self.cfg.api_base.len > 0) self.cfg.api_base else self.cfg.provider.defaultApiBase(),
+            .api_base = self.cfg.effectiveApiBase(),
             .system_prompt = self.rendered_prompt,
             .tools_spec = tools_spec,
             .items = self.transcript.items.items,
@@ -1847,7 +1935,7 @@ pub const Session = struct {
                 defer self.gpa.free(detail);
                 const reason = try std.fmt.allocPrint(self.gpa, "HTTP {d}", .{fail.status});
                 defer self.gpa.free(reason);
-                try self.scheduleSleep(wait_ms, reason, .request, self.req_retries, req_limit, fail.status, detail, false);
+                try self.scheduleSleep(wait_ms, reason, .request, self.req_retries, req_limit, fail.status, detail, .prepare_call);
                 self.req_retries += 1;
                 return;
             }
@@ -1860,7 +1948,7 @@ pub const Session = struct {
                 try self.onModelCallExhausted(fail, false, now_ms);
                 return;
             }
-            const local = fail.net_kind == .connection_refused and errors.isLocalHost(self.cfg.api_base);
+            const local = fail.net_kind == .connection_refused and errors.isLocalHost(self.cfg.effectiveApiBase());
             if (local and self.req_retries >= 2) {
                 try self.onModelCallExhausted(fail, true, now_ms);
                 return;
@@ -1869,7 +1957,7 @@ pub const Session = struct {
                 const wait_ms = self.backoffDelayMs(self.req_retries);
                 if (self.canWaitBudget(wait_ms)) {
                     const max_r: u32 = if (local) @min(req_limit, 2) else req_limit;
-                    try self.scheduleSleep(wait_ms, fail.body, .request, self.req_retries, max_r, null, fail.body, false);
+                    try self.scheduleSleep(wait_ms, fail.body, .request, self.req_retries, max_r, null, fail.body, .prepare_call);
                     self.req_retries += 1;
                     return;
                 }
@@ -1887,8 +1975,8 @@ pub const Session = struct {
                 const shift: u6 = @intCast(@min(self.conn_retries, MAX_CONN_BACKOFF_SHIFT));
                 const wait_ms = @min(self.cfg.connection_retry_base_ms <<| shift, MAX_CONN_RETRY_CAP_MS);
                 if (self.canWaitBudget(wait_ms)) {
-                    try self.scheduleSleep(wait_ms, fail.body, .connection, self.conn_retries, null, null, fail.body, false);
-                    self.conn_retries += 1;
+                    try self.scheduleSleep(wait_ms, fail.body, .connection, self.conn_retries, null, null, fail.body, .prepare_call);
+                    self.conn_retries +|= 1;
                     return;
                 }
                 try self.onModelCallExhausted(fail, false, now_ms);
@@ -1911,7 +1999,7 @@ pub const Session = struct {
         } else if (fail.is_stream_failure) {
             const non_ret = errors.isNonRetryableCode(fail.code) or
                 errors.isImageInputError(fail.body) or
-                (self.transcript.edited_pending and errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body)) or
+                (self.transcript.hasPendingEdit() and errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body)) or
                 ((fail.code != null and (std.mem.eql(u8, fail.code.?, "server_overloaded") or
                     std.mem.eql(u8, fail.code.?, "policy_capacity_unavailable"))) and fail.retry_after_s == null);
             if (!non_ret) {
@@ -1959,7 +2047,7 @@ pub const Session = struct {
             if (self.canWaitBudget(wait_ms)) {
                 const detail = if (fail.status != 0) try errors.errorDetail(self.gpa, fail.body) else try self.gpa.dupe(u8, fail.body);
                 defer self.gpa.free(detail);
-                try self.scheduleSleep(wait_ms, reason_slice, .stream, self.stream_retries, stream_limit, status_for_event, detail, false);
+                try self.scheduleSleep(wait_ms, reason_slice, .stream, self.stream_retries, stream_limit, status_for_event, detail, .prepare_call);
                 self.stream_retries += 1;
                 return;
             }
@@ -1973,18 +2061,19 @@ pub const Session = struct {
     fn onModelCallExhausted(self: *Session, fail: *const ModelCallFailure, local_refused: bool, now_ms: i64) !void {
         self.clearActiveRequest();
 
+        const eff_api_base = self.cfg.effectiveApiBase();
         const failure_msg = if (local_refused)
             try std.fmt.allocPrint(
                 self.gpa,
                 "nothing is listening at {s} (the connection was refused). Start the local server or check api_base.",
-                .{self.cfg.api_base},
+                .{eff_api_base},
             )
         else
             try errors.formatFailureText(self.gpa, .{
-                .api_base = self.cfg.api_base,
+                .api_base = eff_api_base,
                 .model = self.cfg.model,
                 .auth_kind = self.cfg.auth_kind,
-                .api_key_env = self.cfg.api_key_env orelse self.cfg.provider.defaultApiKeyEnv(),
+                .api_key_env = self.cfg.effectiveApiKeyEnv(),
                 .status = fail.status,
                 .code = fail.code,
                 .body = fail.body,
@@ -2062,7 +2151,7 @@ pub const Session = struct {
         // 4. Unpaired tool call repair
         if (fail.status == 400 and errors.isUnpairedToolError(fail.body)) {
             if ((try self.repairToolPairs(now_ms)) > 0) {
-                self.schedulePersist(.turn_start, true, true, true);
+                self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
                 self.phase = .turn_start;
                 return;
             }
@@ -2082,7 +2171,7 @@ pub const Session = struct {
                     try self.providerAddNote(note);
                 }
                 try self.appendJournalError(now_ms, "image_strip", body_trunc);
-                self.schedulePersist(.turn_start, true, true, true);
+                self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
                 self.phase = .turn_start;
                 return;
             }
@@ -2100,6 +2189,34 @@ pub const Session = struct {
                 defer self.gpa.free(note);
                 try self.providerAddNote(note);
                 try self.appendJournalError(now_ms, "reasoning_strip", body_trunc);
+                self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
+                self.phase = .turn_start;
+                return;
+            }
+        }
+
+        // 6b. Compaction rollback to last_good (runs after Steps 4-6 so repairable items in the
+        // kept tail are fixed without reverting compaction; marks overflow_compacted to avoid re-compacting).
+        if (self.transcript.compacted_pending and
+            errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body) and
+            self.transcript.last_good_json != null)
+        {
+            if (try self.transcript.revertToLastGood()) {
+                self.overflow_compacted = true;
+                var rbuf: [32]u8 = undefined;
+                const reason = if (fail.status == 400 or fail.status == 422)
+                    std.fmt.bufPrint(&rbuf, "HTTP {d}", .{fail.status}) catch "HTTP error"
+                else
+                    "stream validation";
+                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1500)];
+                const note = try std.fmt.allocPrint(
+                    self.gpa,
+                    "[harness] the API rejected the compacted transcript ({s}); the pre-compaction transcript was restored. Error: {s}",
+                    .{ reason, body_trunc },
+                );
+                defer self.gpa.free(note);
+                try self.providerAddNote(note);
+                try self.appendJournalError(now_ms, "compaction_revert", body_trunc);
                 self.schedulePersist(.turn_start, true, true, true);
                 self.phase = .turn_start;
                 return;
@@ -2136,7 +2253,7 @@ pub const Session = struct {
         try self.recordModelResponseTrace(resp, latency_s, now_ms);
         self.clearActiveRequest();
 
-        const eff_api_base = if (self.cfg.api_base.len > 0) self.cfg.api_base else self.cfg.provider.defaultApiBase();
+        const eff_api_base = self.cfg.effectiveApiBase();
         for (earlier_usages) |eu| {
             _ = self.meta.accountForHost(eu, eff_api_base, self.cfg.model, self.cfg.pricing_override, 0.0);
         }
@@ -2151,6 +2268,7 @@ pub const Session = struct {
 
         // Main turn accepted!
         self.transcript.edited_pending = false;
+        self.transcript.compacted_pending = false;
         self.overflow_compacted = false;
         self.overflow_masked = false;
 
@@ -2163,13 +2281,14 @@ pub const Session = struct {
             self.compaction_checkpoint = updated;
             self.pending_checkpoint = null;
         }
-        if (resp.steered.len > 0) {
-            try self.markSteeredConsumed(resp.steered, now_ms);
-        }
 
         if (self.detectRefusal(resp)) |category| {
             try self.handleRefusalResponse(category, now_ms);
             return;
+        }
+
+        if (resp.steered.len > 0) {
+            try self.markSteeredConsumed(resp.steered, now_ms);
         }
 
         var d = try self.providerDigest(resp, self.cfg.keep_reasoning_items);
@@ -2195,8 +2314,8 @@ pub const Session = struct {
         var ua = std.heap.ArenaAllocator.init(self.gpa);
         defer ua.deinit();
         var uo: json_util.ObjectMap = .empty;
-        try json_util.putInt(ua.allocator(), &uo, "input_tokens", @intCast(resp.usage.input_tokens));
-        try json_util.putInt(ua.allocator(), &uo, "output_tokens", @intCast(resp.usage.output_tokens));
+        try json_util.putInt(ua.allocator(), &uo, "input_tokens", clampI64(resp.usage.input_tokens));
+        try json_util.putInt(ua.allocator(), &uo, "output_tokens", clampI64(resp.usage.output_tokens));
         try self.trace.recordResponseOk(
             n,
             ts_s,
@@ -2231,11 +2350,11 @@ pub const Session = struct {
         if (resp.model) |rm| try json_util.putString(aa.allocator(), &jo, "model", rm);
         if (self.compaction.active) try json_util.putString(aa.allocator(), &jo, "purpose", "compaction");
         try json_util.putString(aa.allocator(), &jo, "status", if (resp.status == .incomplete) "incomplete" else "completed");
-        try json_util.putInt(aa.allocator(), &jo, "input_tokens", @intCast(resp.usage.input_tokens));
-        try json_util.putInt(aa.allocator(), &jo, "cached_tokens", @intCast(resp.usage.cachedTokensOrZero()));
-        try json_util.putInt(aa.allocator(), &jo, "cache_write_tokens", @intCast(resp.usage.cache_write_tokens));
-        try json_util.putInt(aa.allocator(), &jo, "output_tokens", @intCast(resp.usage.output_tokens));
-        try json_util.putInt(aa.allocator(), &jo, "reasoning_tokens", @intCast(resp.usage.reasoning_tokens));
+        try json_util.putInt(aa.allocator(), &jo, "input_tokens", clampI64(resp.usage.input_tokens));
+        try json_util.putInt(aa.allocator(), &jo, "cached_tokens", clampI64(resp.usage.cachedTokensOrZero()));
+        try json_util.putInt(aa.allocator(), &jo, "cache_write_tokens", clampI64(resp.usage.cache_write_tokens));
+        try json_util.putInt(aa.allocator(), &jo, "output_tokens", clampI64(resp.usage.output_tokens));
+        try json_util.putInt(aa.allocator(), &jo, "reasoning_tokens", clampI64(resp.usage.reasoning_tokens));
         if (cost_opt) |c| try json_util.putFloat(aa.allocator(), &jo, "cost_usd", c);
         try json_util.putFloat(aa.allocator(), &jo, "latency_s", meter.round1(latency_s));
         const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
@@ -2316,7 +2435,7 @@ pub const Session = struct {
             2,
             null,
             "",
-            true,
+            .turn_start,
         );
         self.schedulePersist(.awaiting_sleep, true, true, true);
     }
@@ -2350,8 +2469,9 @@ pub const Session = struct {
             try self.appendJournal(now_ms, "assistant", js);
         }
 
+        const reply_dup = try self.gpa.dupe(u8, d.reply_text);
         if (self.current_turn_reply.len > 0) self.gpa.free(self.current_turn_reply);
-        self.current_turn_reply = try self.gpa.dupe(u8, d.reply_text);
+        self.current_turn_reply = reply_dup;
         self.current_turn_incomplete = resp.status == .incomplete;
 
         self.clearPendingCalls();
@@ -2368,8 +2488,11 @@ pub const Session = struct {
         defer if (parsed_args) |*p| p.deinit();
 
         var immediate_err: ?[]u8 = null;
+        errdefer if (immediate_err) |v| self.gpa.free(v);
         var cmd: []u8 = &.{};
+        errdefer if (cmd.len > 0) self.gpa.free(cmd);
         var desc: ?[]u8 = null;
+        errdefer if (desc) |v| self.gpa.free(v);
         var timeout_s: u32 = self.cfg.bash_timeout_s;
 
         if (tc.invalid) |inv| {
@@ -2397,11 +2520,20 @@ pub const Session = struct {
             }
         }
 
+        const call_id_dup = try self.gpa.dupe(u8, tc.call_id);
+        errdefer self.gpa.free(call_id_dup);
+        const name_dup = try self.gpa.dupe(u8, tc.name);
+        errdefer self.gpa.free(name_dup);
+        const args_dup = try self.gpa.dupe(u8, tc.arguments);
+        errdefer self.gpa.free(args_dup);
+        const inv_dup: ?[]u8 = if (tc.invalid) |v| try self.gpa.dupe(u8, v) else null;
+        errdefer if (inv_dup) |v| self.gpa.free(v);
+
         try self.pending_calls.append(self.gpa, .{
-            .call_id = try self.gpa.dupe(u8, tc.call_id),
-            .name = try self.gpa.dupe(u8, tc.name),
-            .arguments = try self.gpa.dupe(u8, tc.arguments),
-            .invalid = if (tc.invalid) |v| try self.gpa.dupe(u8, v) else null,
+            .call_id = call_id_dup,
+            .name = name_dup,
+            .arguments = args_dup,
+            .invalid = inv_dup,
             .command = cmd,
             .description = desc,
             .timeout_s = timeout_s,
@@ -2412,12 +2544,18 @@ pub const Session = struct {
     fn recordToolResultInternal(self: *Session, call_id: []const u8, tool_name: []const u8, result_text: []const u8) !void {
         const item = try self.providerToolResult(self.transcript.allocator(), call_id, result_text);
         try self.transcript.appendOwned(item);
+        const name_dup = try self.gpa.dupe(u8, tool_name);
+        errdefer self.gpa.free(name_dup);
+        const cid_dup = try self.gpa.dupe(u8, call_id);
+        errdefer self.gpa.free(cid_dup);
+        const txt_dup = try self.gpa.dupe(u8, result_text);
+        errdefer self.gpa.free(txt_dup);
         try self.emitEvent(.{
             .kind = .tool_end,
             .turn = self.meta.turn,
-            .tool_name = try self.gpa.dupe(u8, tool_name),
-            .tool_call_id = try self.gpa.dupe(u8, call_id),
-            .text = try self.gpa.dupe(u8, result_text),
+            .tool_name = name_dup,
+            .tool_call_id = cid_dup,
+            .text = txt_dup,
         });
     }
 
@@ -2531,9 +2669,15 @@ pub const Session = struct {
         const opts = self.cfg.compaction;
         if (!opts.isEnabled()) return .none;
 
-        const eff_api_base = if (self.cfg.api_base.len > 0) self.cfg.api_base else self.cfg.provider.defaultApiBase();
+        const eff_api_base = self.cfg.effectiveApiBase();
         const stats = try self.computePromptAndToolsStats();
-        const trigger = compaction_mod.effectiveThreshold(eff_api_base, self.cfg.model, self.cfg.context_window, opts);
+        const trigger = compaction_mod.effectiveThresholdWithPricing(
+            eff_api_base,
+            self.cfg.model,
+            self.cfg.context_window,
+            opts,
+            self.cfg.pricing_override,
+        );
         const before = try compaction_mod.contextTokensFast(
             &self.transcript,
             self.compaction_checkpoint,
@@ -2933,10 +3077,10 @@ pub const Session = struct {
         for (self.notes.items, 0..) |n, i| {
             if (i > 0) try joined.append(self.gpa, '\n');
             try joined.appendSlice(self.gpa, n);
-            self.gpa.free(n);
         }
-        self.notes.clearRetainingCapacity();
         try self.providerAddNote(joined.items);
+        for (self.notes.items) |n| self.gpa.free(n);
+        self.notes.clearRetainingCapacity();
     }
 
     pub fn fallbackHttp(self: *Session, detail: []const u8) !void {
@@ -2972,32 +3116,36 @@ pub const Session = struct {
         max_retries: ?u32,
         status: ?u16,
         detail: []const u8,
-        is_empty: bool,
+        next_phase: Phase,
     ) !void {
         self.clearActiveRequest();
-        if (self.pending_sleep_reason.len > 0) self.gpa.free(self.pending_sleep_reason);
-        self.pending_sleep_reason = try self.gpa.dupe(u8, reason);
-        self.pending_sleep_ms = wait_ms;
-        self.pending_sleep_layer = layer;
-        self.pending_sleep_attempt = attempt + 1;
-        self.pending_sleep_max = max_retries;
-        self.pending_sleep_is_empty = is_empty;
-        if (status) |st| {
-            if (st == 429 or st >= 500) {
-                self.meta.throttle_waits += 1;
-                self.meta.throttle_wait_s += @as(f64, @floatFromInt(wait_ms)) / 1000.0;
-            }
-        }
+        const next_reason = try self.gpa.dupe(u8, reason);
+        errdefer self.gpa.free(next_reason);
+        const ev_text = try self.gpa.dupe(u8, if (detail.len > 0) detail[0..prompt_mod.utf8FloorBoundary(detail, 2000)] else reason);
+        errdefer self.gpa.free(ev_text);
         try self.emitEvent(.{
             .kind = .retry,
             .turn = self.meta.turn,
-            .text = try self.gpa.dupe(u8, if (detail.len > 0) detail[0..prompt_mod.utf8FloorBoundary(detail, 2000)] else reason),
+            .text = ev_text,
             .wait_ms = wait_ms,
-            .attempt = attempt + 1,
+            .attempt = attempt +| 1,
             .max_retries = max_retries,
             .status_code = status,
             .layer = layer,
         });
+        if (self.pending_sleep_reason.len > 0) self.gpa.free(self.pending_sleep_reason);
+        self.pending_sleep_reason = next_reason;
+        self.pending_sleep_ms = wait_ms;
+        self.pending_sleep_layer = layer;
+        self.pending_sleep_attempt = attempt +| 1;
+        self.pending_sleep_max = max_retries;
+        self.pending_sleep_next_phase = next_phase;
+        if (status) |st| {
+            if (st == 429 or st >= 500) {
+                self.meta.throttle_waits +|= 1;
+                self.meta.throttle_wait_s += @as(f64, @floatFromInt(wait_ms)) / 1000.0;
+            }
+        }
         self.phase = .awaiting_sleep;
     }
 
@@ -3014,12 +3162,16 @@ pub const Session = struct {
     }
 
     fn setFinishSummary(self: *Session, s: []const u8) !void {
+        const dup = try self.gpa.dupe(u8, s);
         if (self.finish_summary.len > 0) self.gpa.free(self.finish_summary);
-        self.finish_summary = try self.gpa.dupe(u8, s);
+        self.finish_summary = dup;
     }
 
     fn finishWith(self: *Session, st: SessionStatus, summary: []const u8, now_ms: i64) !void {
         std.debug.assert(st != .idle and st != .running);
+        self.clearActiveRequest();
+        self.clearPendingCalls();
+        self.compaction.reset(self.gpa);
         self.status = st;
         try self.setFinishSummary(summary);
         {
@@ -3112,7 +3264,7 @@ pub const Session = struct {
         const a = aa.allocator();
 
         var m: json_util.ObjectMap = .empty;
-        try json_util.putInt(a, &m, "turn", @intCast(self.meta.turn));
+        try json_util.putInt(a, &m, "turn", clampI64(self.meta.turn));
         try json_util.putFloat(a, &m, "t0", @as(f64, @floatFromInt(self.meta.t0_ms)) / 1000.0);
         try json_util.putFloat(a, &m, "elapsed_s", meter.round1(@as(f64, @floatFromInt(@max(@as(i64, 0), now_ms - self.meta.t0_ms))) / 1000.0));
         try json_util.putString(a, &m, "status", self.status.toString());
@@ -3121,24 +3273,24 @@ pub const Session = struct {
         } else {
             try json_util.putValue(a, &m, "finish_summary", .null);
         }
-        try json_util.putInt(a, &m, "model_calls", @intCast(self.meta.model_calls));
-        try json_util.putInt(a, &m, "input_tokens", @intCast(self.meta.input_tokens));
-        try json_util.putInt(a, &m, "cached_tokens", @intCast(self.meta.cached_tokens));
-        try json_util.putInt(a, &m, "cache_write_tokens", @intCast(self.meta.cache_write_tokens));
-        try json_util.putInt(a, &m, "output_tokens", @intCast(self.meta.output_tokens));
-        try json_util.putInt(a, &m, "reasoning_tokens", @intCast(self.meta.reasoning_tokens));
+        try json_util.putInt(a, &m, "model_calls", clampI64(self.meta.model_calls));
+        try json_util.putInt(a, &m, "input_tokens", clampI64(self.meta.input_tokens));
+        try json_util.putInt(a, &m, "cached_tokens", clampI64(self.meta.cached_tokens));
+        try json_util.putInt(a, &m, "cache_write_tokens", clampI64(self.meta.cache_write_tokens));
+        try json_util.putInt(a, &m, "output_tokens", clampI64(self.meta.output_tokens));
+        try json_util.putInt(a, &m, "reasoning_tokens", clampI64(self.meta.reasoning_tokens));
         try json_util.putFloat(a, &m, "cost_usd", self.meta.cost_usd);
         try json_util.putBool(a, &m, "cost_known", self.meta.cost_known);
-        try json_util.putInt(a, &m, "last_context_tokens", @intCast(self.meta.last_context_tokens));
+        try json_util.putInt(a, &m, "last_context_tokens", clampI64(self.meta.last_context_tokens));
         if (self.meta.last_cached_tokens) |lct| {
-            try json_util.putInt(a, &m, "last_cached_tokens", @intCast(lct));
+            try json_util.putInt(a, &m, "last_cached_tokens", clampI64(lct));
         }
         try json_util.putFloat(a, &m, "model_latency_s", self.meta.model_latency_s);
-        try json_util.putInt(a, &m, "throttle_waits", @intCast(self.meta.throttle_waits));
+        try json_util.putInt(a, &m, "throttle_waits", clampI64(self.meta.throttle_waits));
         try json_util.putFloat(a, &m, "throttle_wait_s", self.meta.throttle_wait_s);
-        try json_util.putInt(a, &m, "tool_calls", @intCast(self.meta.tool_calls));
-        try json_util.putInt(a, &m, "bash_calls", @intCast(self.meta.bash_calls));
-        try json_util.putInt(a, &m, "transcript_edits", @intCast(self.meta.transcript_edits));
+        try json_util.putInt(a, &m, "tool_calls", clampI64(self.meta.tool_calls));
+        try json_util.putInt(a, &m, "bash_calls", clampI64(self.meta.bash_calls));
+        try json_util.putInt(a, &m, "transcript_edits", clampI64(self.meta.transcript_edits));
         try json_util.putBool(a, &m, "transcript_edit_pending", self.transcript.edited_pending);
         if (self.transcript.has_saved_sha) {
             try json_util.putString(a, &m, "transcript_sha", &self.transcript.saved_sha);

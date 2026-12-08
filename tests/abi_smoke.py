@@ -103,16 +103,25 @@ int main(void) {
     /* Null handle safety */
     CHECK(hz_step(NULL, NULL, 0) == -1, "hz_step(NULL) must return -1");
     CHECK(hz_feed_transcript_unchanged(NULL) == -1, "hz_feed_transcript_unchanged(NULL) == -1");
+    CHECK(hz_mark_saved(NULL, NULL, 0, true) == -1, "hz_mark_saved(NULL) == -1");
     CHECK(hz_apply_turn_overrides(NULL, "{}", 2) == -1, "hz_apply_turn_overrides(NULL) == -1");
     CHECK(hz_inject_note(NULL, "hi", 2) == -1, "hz_inject_note(NULL) == -1");
     CHECK(hz_trigger_compaction(NULL, 1) == -1, "hz_trigger_compaction(NULL) == -1");
     CHECK(hz_stop_with(NULL, "done", 4, NULL, 0) == -1, "hz_stop_with(NULL) == -1");
     CHECK(hz_feed_ws_event(NULL, "{}", 2) == -1, "hz_feed_ws_event(NULL) == -1");
+    CHECK(hz_feed_ws_handshake_error(NULL, 426, NULL, 0, (uint64_t)1000) == -1,
+          "hz_feed_ws_handshake_error(NULL) == -1");
     CHECK(hz_take_ws_frame(NULL, NULL, 0) == -1, "hz_take_ws_frame(NULL) == -1");
     CHECK(hz_feed_auth_refreshed(NULL, NULL, 0, NULL, 0) == -1, "hz_feed_auth_refreshed(NULL) == -1");
     CHECK(hz_feed_auth_error(NULL, NULL, 0) == -1, "hz_feed_auth_error(NULL) == -1");
+    CHECK(hz_feed_auth_error_ex(NULL, NULL, 0, false, (uint64_t)1000) == -1,
+          "hz_feed_auth_error_ex(NULL) == -1");
     CHECK(hz_drain_events(NULL, NULL, 0) == -1, "hz_drain_events(NULL) == -1");
     CHECK(hz_drain_journal(NULL, NULL, 0) == -1, "hz_drain_journal(NULL) == -1");
+    {
+        const char* bad_cfg = "{\"provider\":\"not_a_provider\"}";
+        CHECK(hz_create(bad_cfg, strlen(bad_cfg)) == NULL, "unknown provider must fail closed");
+    }
 
     /* Session 1: complete multi-turn flow with overrides, note, tool call, transcript & meta */
     const char* cfg1 =
@@ -414,11 +423,281 @@ int main(void) {
     CHECK(strstr(j_buf, "\"kind\":\"finish\"") != NULL, "s5 journal missing finish entry");
     CHECK(hz_drain_journal(s5, NULL, 0) == 0, "s5 subsequent hz_drain_journal must return 0");
 
+    /* Session 6: persist + hz_mark_saved + hz_feed_transcript_disk (no duplication + HTTP 400 rollback) */
+    const char* cfg6 =
+        "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\","
+        "\"stream\":false,\"ws_mode\":\"off\",\"now_ms\":2000}";
+    hz_session_t* s6 = hz_create(cfg6, strlen(cfg6));
+    CHECK(s6 != NULL, "hz_create(cfg6) failed");
+    CHECK(hz_mark_saved(s6, NULL, 4, true) == -1, "hz_mark_saved(NULL, nonzero) must return -1");
+    CHECK(hz_submit(s6, "persist once", 12) == 0, "hz_submit(s6 turn 1) failed");
+
+    char* s6_disk = NULL;
+    int s6_t1_done = 0;
+    for (int i = 0; i < 24; ++i) {
+        char* act = step_alloc(s6, NULL);
+        CHECK(act != NULL, "s6 t1 step_alloc failed");
+        if (strstr(act, "\"action\":\"persist\"") != NULL) {
+            bool save_good = strstr(act, "\"save_last_good\":true") != NULL;
+            char* tr = get_transcript_alloc(s6);
+            CHECK(tr != NULL, "s6 t1 get_transcript_alloc failed");
+            CHECK(hz_mark_saved(s6, (const uint8_t*)tr, strlen(tr), save_good) == 0,
+                  "s6 t1 hz_mark_saved failed");
+            free(s6_disk);
+            s6_disk = tr;
+        } else if (strstr(act, "\"action\":\"check_transcript_edit\"") != NULL) {
+            if (s6_disk != NULL) {
+                int32_t before_probe = hz_get_transcript(s6, NULL, 0);
+                CHECK(before_probe < 0, "s6 t1 before_probe failed");
+                CHECK(hz_feed_transcript_disk(s6, s6_disk, strlen(s6_disk)) == 0,
+                      "s6 t1 hz_feed_transcript_disk failed");
+                int32_t after_probe = hz_get_transcript(s6, NULL, 0);
+                CHECK(after_probe == before_probe,
+                      "s6 t1 feeding saved disk transcript duplicated items");
+            } else {
+                CHECK(hz_feed_transcript_unchanged(s6) == 0, "s6 t1 unchanged failed");
+            }
+        } else if (strstr(act, "\"action\":\"http_request\"") != NULL) {
+            const char* r1 =
+                "{\"id\":\"r6_1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\","
+                "\"output\":[{\"type\":\"message\",\"role\":\"assistant\","
+                "\"content\":[{\"type\":\"output_text\",\"text\":\"reply one\"}]}],"
+                "\"usage\":{\"input_tokens\":20,\"output_tokens\":4}}";
+            CHECK(hz_feed_http_response(s6, 200, NULL, 0, r1, strlen(r1)) == 0, "s6 t1 resp failed");
+        } else if (strstr(act, "\"action\":\"done\"") != NULL) {
+            CHECK(strstr(act, "\"summary\":\"reply one\"") != NULL, "s6 t1 unexpected summary");
+            s6_t1_done = 1;
+            free(act);
+            break;
+        }
+        free(act);
+    }
+    CHECK(s6_t1_done == 1 && s6_disk != NULL, "s6 turn 1 did not complete");
+    /* Verify "persist once" appears exactly once in saved transcript */
+    {
+        const char* first_occ = strstr(s6_disk, "persist once");
+        CHECK(first_occ != NULL, "s6_disk missing persist once");
+        CHECK(strstr(first_occ + 12, "persist once") == NULL, "s6_disk duplicated persist once");
+    }
+
+    /* Turn 2: feed a corrupted disk edit -> HTTP 400 -> verify rollback to last_good saved by hz_mark_saved */
+    CHECK(hz_submit(s6, "turn two", 8) == 0, "hz_submit(s6 turn 2) failed");
+    int s6_injected_bad = 0;
+    int s6_t2_http = 0;
+    int s6_t2_done = 0;
+    for (int i = 0; i < 32; ++i) {
+        char* act = step_alloc(s6, NULL);
+        CHECK(act != NULL, "s6 t2 step_alloc failed");
+        if (strstr(act, "\"action\":\"persist\"") != NULL) {
+            bool save_good = strstr(act, "\"save_last_good\":true") != NULL;
+            char* tr = get_transcript_alloc(s6);
+            CHECK(tr != NULL, "s6 t2 get_transcript_alloc failed");
+            CHECK(hz_mark_saved(s6, (const uint8_t*)tr, strlen(tr), save_good) == 0,
+                  "s6 t2 hz_mark_saved failed");
+            free(s6_disk);
+            s6_disk = tr;
+        } else if (strstr(act, "\"action\":\"check_transcript_edit\"") != NULL) {
+            if (!s6_injected_bad && strstr(act, "\"when\":\"before the call\"") != NULL) {
+                const char* bad_disk =
+                    "{\"items\":[{\"type\":\"message\",\"role\":\"user\","
+                    "\"content\":[{\"type\":\"input_text\",\"text\":\"CORRUPT_EDIT_MARKER\"}]}]}";
+                CHECK(hz_feed_transcript_disk(s6, bad_disk, strlen(bad_disk)) == 0,
+                      "s6 t2 feed bad_disk failed");
+                s6_injected_bad = 1;
+            } else {
+                CHECK(hz_feed_transcript_disk(s6, s6_disk, strlen(s6_disk)) == 0,
+                      "s6 t2 feed saved disk failed");
+            }
+        } else if (strstr(act, "\"action\":\"http_request\"") != NULL) {
+            s6_t2_http++;
+            if (s6_t2_http == 1) {
+                CHECK(strstr(act, "CORRUPT_EDIT_MARKER") != NULL,
+                      "s6 t2 first request should carry edited transcript");
+                const char* e400 = "{\"error\":{\"message\":\"invalid message format\"}}";
+                CHECK(hz_feed_http_response(s6, 400, NULL, 0, e400, strlen(e400)) == 0,
+                      "s6 t2 feed 400 failed");
+            } else {
+                CHECK(strstr(act, "CORRUPT_EDIT_MARKER") == NULL,
+                      "s6 t2 rolled-back request must not contain CORRUPT_EDIT_MARKER");
+                CHECK(strstr(act, "the last accepted transcript was restored") != NULL,
+                      "s6 t2 rolled-back request missing restore note");
+                CHECK(strstr(act, "reply one") != NULL,
+                      "s6 t2 rolled-back request missing last_good reply one");
+                const char* r2 =
+                    "{\"id\":\"r6_2\",\"status\":\"completed\",\"model\":\"gpt-6-astra\","
+                    "\"output\":[{\"type\":\"message\",\"role\":\"assistant\","
+                    "\"content\":[{\"type\":\"output_text\",\"text\":\"recovered after rollback\"}]}],"
+                    "\"usage\":{\"input_tokens\":30,\"output_tokens\":5}}";
+                CHECK(hz_feed_http_response(s6, 200, NULL, 0, r2, strlen(r2)) == 0,
+                      "s6 t2 recovery resp failed");
+            }
+        } else if (strstr(act, "\"action\":\"done\"") != NULL) {
+            CHECK(strstr(act, "\"status\":\"done\"") != NULL, "s6 t2 expected status=done");
+            CHECK(strstr(act, "\"summary\":\"recovered after rollback\"") != NULL,
+                  "s6 t2 unexpected recovery summary");
+            s6_t2_done = 1;
+            free(act);
+            break;
+        }
+        free(act);
+    }
+    CHECK(s6_t2_done == 1 && s6_t2_http == 2, "s6 rollback flow did not complete cleanly");
+
+    /* Session 7: Anthropic Messages provider smoke (tool_use + final text) */
+    const char* cfg7 =
+        "{\"provider\":\"anthropic\",\"model\":\"claude-opus-4-6\","
+        "\"stream\":false,\"now_ms\":3000}";
+    hz_session_t* s7 = hz_create(cfg7, strlen(cfg7));
+    CHECK(s7 != NULL, "hz_create(cfg7 anthropic) failed");
+    CHECK(hz_submit(s7, "run anth tool", 13) == 0, "hz_submit(s7) failed");
+    int s7_http = 0;
+    int s7_tool = 0;
+    int s7_done = 0;
+    for (int i = 0; i < 24; ++i) {
+        char* act = step_alloc(s7, NULL);
+        CHECK(act != NULL, "s7 step_alloc failed");
+        if (strstr(act, "\"action\":\"check_transcript_edit\"") != NULL) {
+            CHECK(hz_feed_transcript_unchanged(s7) == 0, "s7 unchanged failed");
+        } else if (strstr(act, "\"action\":\"http_request\"") != NULL) {
+            s7_http++;
+            CHECK(strstr(act, "/messages") != NULL, "s7 expected /messages URL");
+            if (s7_http == 1) {
+                const char* ar1 =
+                    "{\"id\":\"msg_a1\",\"type\":\"message\",\"role\":\"assistant\","
+                    "\"model\":\"claude-opus-4-6\",\"stop_reason\":\"tool_use\","
+                    "\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_c_1\",\"name\":\"bash\","
+                    "\"input\":{\"command\":\"echo anth\"}}],"
+                    "\"usage\":{\"input_tokens\":50,\"output_tokens\":12}}";
+                CHECK(hz_feed_http_response(s7, 200, NULL, 0, ar1, strlen(ar1)) == 0, "s7 ar1 failed");
+            } else {
+                CHECK(strstr(act, "anth\\\\n[exit 0") != NULL, "s7 missing tool output");
+                const char* ar2 =
+                    "{\"id\":\"msg_a2\",\"type\":\"message\",\"role\":\"assistant\","
+                    "\"model\":\"claude-opus-4-6\",\"stop_reason\":\"end_turn\","
+                    "\"content\":[{\"type\":\"text\",\"text\":\"anthropic c ok\"}],"
+                    "\"usage\":{\"input_tokens\":75,\"output_tokens\":7}}";
+                CHECK(hz_feed_http_response(s7, 200, NULL, 0, ar2, strlen(ar2)) == 0, "s7 ar2 failed");
+            }
+        } else if (strstr(act, "\"action\":\"tool_exec\"") != NULL) {
+            s7_tool++;
+            CHECK(strstr(act, "\"call_id\":\"toolu_c_1\"") != NULL, "s7 wrong call_id");
+            CHECK(hz_feed_tool_result(s7, "toolu_c_1", 9, "anth\n", 5, 0, 0) == 0,
+                  "s7 tool_result failed");
+        } else if (strstr(act, "\"action\":\"done\"") != NULL) {
+            CHECK(strstr(act, "\"summary\":\"anthropic c ok\"") != NULL, "s7 wrong summary");
+            s7_done = 1;
+            free(act);
+            break;
+        }
+        free(act);
+    }
+    CHECK(s7_done == 1 && s7_http == 2 && s7_tool == 1, "s7 anthropic smoke failed");
+
+    /* Session 8: OpenAI Chat Completions provider smoke (tool_calls + final text) */
+    const char* cfg8 =
+        "{\"provider\":\"openai-chat\",\"model\":\"qwen4\","
+        "\"api_base\":\"http://127.0.0.1:9999/v1\",\"stream\":false,\"now_ms\":4000}";
+    hz_session_t* s8 = hz_create(cfg8, strlen(cfg8));
+    CHECK(s8 != NULL, "hz_create(cfg8 chat) failed");
+    CHECK(hz_submit(s8, "run chat tool", 13) == 0, "hz_submit(s8) failed");
+    int s8_http = 0;
+    int s8_tool = 0;
+    int s8_done = 0;
+    for (int i = 0; i < 24; ++i) {
+        char* act = step_alloc(s8, NULL);
+        CHECK(act != NULL, "s8 step_alloc failed");
+        if (strstr(act, "\"action\":\"check_transcript_edit\"") != NULL) {
+            CHECK(hz_feed_transcript_unchanged(s8) == 0, "s8 unchanged failed");
+        } else if (strstr(act, "\"action\":\"http_request\"") != NULL) {
+            s8_http++;
+            CHECK(strstr(act, "/chat/completions") != NULL, "s8 expected /chat/completions URL");
+            if (s8_http == 1) {
+                const char* cr1 =
+                    "{\"model\":\"qwen4\",\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10},"
+                    "\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\","
+                    "\"message\":{\"role\":\"assistant\",\"content\":null,"
+                    "\"tool_calls\":[{\"id\":\"call_chat_c1\",\"type\":\"function\","
+                    "\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo chat\\\"}\"}}]}}]}";
+                CHECK(hz_feed_http_response(s8, 200, NULL, 0, cr1, strlen(cr1)) == 0, "s8 cr1 failed");
+            } else {
+                CHECK(strstr(act, "chat\\\\n[exit 0") != NULL, "s8 missing tool output");
+                const char* cr2 =
+                    "{\"model\":\"qwen4\",\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":6},"
+                    "\"choices\":[{\"index\":0,\"finish_reason\":\"stop\","
+                    "\"message\":{\"role\":\"assistant\",\"content\":\"chat c ok\"}}]}";
+                CHECK(hz_feed_http_response(s8, 200, NULL, 0, cr2, strlen(cr2)) == 0, "s8 cr2 failed");
+            }
+        } else if (strstr(act, "\"action\":\"tool_exec\"") != NULL) {
+            s8_tool++;
+            CHECK(strstr(act, "\"call_id\":\"call_chat_c1\"") != NULL, "s8 wrong call_id");
+            CHECK(hz_feed_tool_result(s8, "call_chat_c1", 12, "chat\n", 5, 0, 0) == 0,
+                  "s8 tool_result failed");
+        } else if (strstr(act, "\"action\":\"done\"") != NULL) {
+            CHECK(strstr(act, "\"summary\":\"chat c ok\"") != NULL, "s8 wrong summary");
+            s8_done = 1;
+            free(act);
+            break;
+        }
+        free(act);
+    }
+    CHECK(s8_done == 1 && s8_http == 2 && s8_tool == 1, "s8 chat smoke failed");
+
+    /* Session 9: hz_feed_ws_handshake_error (426 -> HTTP fallback) & hz_feed_auth_error_ex (transient sleep) */
+    const char* cfg9 =
+        "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.2-sol\","
+        "\"stream\":true,\"ws_mode\":\"on\",\"auth_kind\":\"chatgpt\","
+        "\"token\":\"tok_old\",\"retry_delay_base_ms\":1,\"now_ms\":5000}";
+    hz_session_t* s9 = hz_create(cfg9, strlen(cfg9));
+    CHECK(s9 != NULL, "hz_create(cfg9) failed");
+    CHECK(hz_submit(s9, "ws+auth", 7) == 0, "hz_submit(s9) failed");
+    int s9_saw_ws = 0;
+    int s9_saw_http_fb = 0;
+    int s9_auth_prompts = 0;
+    int s9_saw_sleep = 0;
+    for (int i = 0; i < 24; ++i) {
+        char* act = step_alloc(s9, NULL);
+        CHECK(act != NULL, "s9 step_alloc failed");
+        if (strstr(act, "\"action\":\"check_transcript_edit\"") != NULL) {
+            CHECK(hz_feed_transcript_unchanged(s9) == 0, "s9 unchanged failed");
+        } else if (strstr(act, "\"action\":\"http_request\"") != NULL) {
+            if (!s9_saw_ws) {
+                CHECK(strstr(act, "\"use_ws\":true") != NULL, "s9 expected initial WS request");
+                s9_saw_ws = 1;
+                const char* refuse = "upgrade refused";
+                CHECK(hz_feed_ws_handshake_error(s9, 426, (const uint8_t*)refuse, strlen(refuse), (uint64_t)5100) == 0,
+                      "s9 hz_feed_ws_handshake_error failed");
+            } else {
+                CHECK(strstr(act, "\"use_ws\":false") != NULL, "s9 expected HTTP fallback after 426");
+                s9_saw_http_fb = 1;
+                const char* e401 = "{\"error\":{\"message\":\"expired\"}}";
+                CHECK(hz_feed_http_response(s9, 401, NULL, 0, e401, strlen(e401)) == 0, "s9 401 failed");
+            }
+        } else if (strstr(act, "\"action\":\"need_auth_refresh\"") != NULL) {
+            s9_auth_prompts++;
+            if (s9_auth_prompts == 1) {
+                const char* msg = "transient refresh timeout";
+                CHECK(hz_feed_auth_error_ex(s9, (const uint8_t*)msg, strlen(msg), false, (uint64_t)5200) == 0,
+                      "s9 hz_feed_auth_error_ex(need_login=false) failed");
+            } else {
+                free(act);
+                break;
+            }
+        } else if (strstr(act, "\"action\":\"sleep\"") != NULL) {
+            s9_saw_sleep = 1;
+            CHECK(hz_feed_sleep_done(s9) == 0, "s9 sleep_done failed");
+        }
+        free(act);
+    }
+    CHECK(s9_saw_ws == 1 && s9_saw_http_fb == 1 && s9_saw_sleep == 1 && s9_auth_prompts == 2,
+          "s9 ws handshake fallback + transient auth retry failed");
+
     /* Emit JSON payload so Python harness also parses transcript, meta & streamed events */
     printf("{\"version\":\"%.*s\",\"transcript\":%s,\"meta1\":%s,\"meta2\":%s,"
-           "\"stream_events\":%s,\"journal_ok\":true}\n",
+           "\"stream_events\":%s,\"journal_ok\":true,\"mark_saved_rollback_ok\":true,"
+           "\"anthropic_ok\":true,\"chat_ok\":true,\"ws_auth_ex_ok\":true}\n",
            (int)vlen, vptr, tr1, meta1, meta2, s5_delta_events);
 
+    free(s6_disk);
     free(j_buf);
     free(s5_delta_events);
     free(tr1);
@@ -429,6 +708,10 @@ int main(void) {
     hz_destroy(s3);
     hz_destroy(s4);
     hz_destroy(s5);
+    hz_destroy(s6);
+    hz_destroy(s7);
+    hz_destroy(s8);
+    hz_destroy(s9);
     return 0;
 }
 """
@@ -487,13 +770,17 @@ async function main() {
     // Null handle checks
     assert.strictEqual(ex.hz_step(0, 0, 0), -1);
     assert.strictEqual(ex.hz_feed_transcript_unchanged(0), -1);
+    assert.strictEqual(ex.hz_mark_saved(0, 0, 0, 1), -1);
     assert.strictEqual(ex.hz_trigger_compaction(0, 1), -1);
     assert.strictEqual(ex.hz_stop_with(0, 0, 0, 0, 0), -1);
+    assert.strictEqual(ex.hz_feed_ws_handshake_error(0, 426, 0, 0, 1000n), -1);
     assert.strictEqual(ex.hz_take_ws_frame(0, 0, 0), -1);
     assert.strictEqual(ex.hz_feed_auth_refreshed(0, 0, 0, 0, 0), -1);
     assert.strictEqual(ex.hz_feed_auth_error(0, 0, 0), -1);
+    assert.strictEqual(ex.hz_feed_auth_error_ex(0, 0, 0, 0, 1000n), -1);
     assert.strictEqual(ex.hz_drain_events(0, 0, 0), -1);
     assert.strictEqual(ex.hz_drain_journal(0, 0, 0), -1);
+    assert.strictEqual(withBytes(JSON.stringify({ provider: 'not_a_provider' }), (p, n) => ex.hz_create(p, n)), 0);
 
     // Session 1: full multi-turn + overrides + note + tool_exec + transcript + meta
     const cfg1 = JSON.stringify({
@@ -810,6 +1097,289 @@ async function main() {
     assert.strictEqual(ex.hz_drain_journal(s5, 0, 0), 0);
     ex.hz_destroy(s5);
 
+    // Session 6: persist + hz_mark_saved + hz_feed_transcript_disk (no duplication + HTTP 400 rollback)
+    const cfg6 = JSON.stringify({
+        provider: 'openai-responses',
+        model: 'gpt-6-astra',
+        stream: false,
+        ws_mode: 'off',
+        now_ms: 2000,
+    });
+    const s6 = withBytes(cfg6, (p, n) => ex.hz_create(p, n));
+    assert(s6 !== 0, 'hz_create(cfg6) failed');
+    assert.strictEqual(ex.hz_mark_saved(s6, 0, 4, 1), -1);
+    assert.strictEqual(withBytes('persist once', (p, n) => ex.hz_submit(s6, p, n)), 0);
+
+    let s6Disk = null;
+    let s6T1Done = false;
+    for (let i = 0; i < 24; i++) {
+        const act = JSON.parse(readSized((p, cap) => ex.hz_step(s6, p, cap)));
+        if (act.action === 'persist') {
+            const tr = readSized((p, cap) => ex.hz_get_transcript(s6, p, cap));
+            const saveGood = act.save_last_good ? 1 : 0;
+            assert.strictEqual(withBytes(tr, (p, n) => ex.hz_mark_saved(s6, p, n, saveGood)), 0);
+            s6Disk = tr;
+        } else if (act.action === 'check_transcript_edit') {
+            if (s6Disk !== null) {
+                const trBefore = readSized((p, cap) => ex.hz_get_transcript(s6, p, cap));
+                assert.strictEqual(withBytes(s6Disk, (p, n) => ex.hz_feed_transcript_disk(s6, p, n)), 0);
+                const trAfter = readSized((p, cap) => ex.hz_get_transcript(s6, p, cap));
+                assert.strictEqual(trAfter.length, trBefore.length, 'feeding saved disk transcript duplicated items');
+            } else {
+                assert.strictEqual(ex.hz_feed_transcript_unchanged(s6), 0);
+            }
+        } else if (act.action === 'http_request') {
+            const resp = JSON.stringify({
+                id: 'r6_1',
+                status: 'completed',
+                model: 'gpt-6-astra',
+                output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'reply one' }] }],
+                usage: { input_tokens: 20, output_tokens: 4 },
+            });
+            assert.strictEqual(withBytes(resp, (p, n) => ex.hz_feed_http_response(s6, 200, 0, 0, p, n)), 0);
+        } else if (act.action === 'done') {
+            assert.strictEqual(act.summary, 'reply one');
+            s6T1Done = true;
+            break;
+        }
+    }
+    assert(s6T1Done && s6Disk !== null, 'WASM s6 turn 1 did not finish');
+    const s6ParsedT1 = JSON.parse(s6Disk);
+    const persistOnceCount = s6ParsedT1.items.filter((it) => JSON.stringify(it).includes('persist once')).length;
+    assert.strictEqual(persistOnceCount, 1, `expected 'persist once' once after turn 1, got ${persistOnceCount}`);
+    assert(s6ParsedT1.items.length >= 2 && s6ParsedT1.items.length <= 3,
+        `expected 2-3 items after turn 1, got ${s6ParsedT1.items.length}`);
+
+    // Turn 2: feed corrupted disk edit -> HTTP 400 -> verify rollback to last_good
+    assert.strictEqual(withBytes('turn two', (p, n) => ex.hz_submit(s6, p, n)), 0);
+    let s6InjectedBad = false;
+    let s6T2Http = 0;
+    let s6T2Done = false;
+    for (let i = 0; i < 32; i++) {
+        const act = JSON.parse(readSized((p, cap) => ex.hz_step(s6, p, cap)));
+        if (act.action === 'persist') {
+            const tr = readSized((p, cap) => ex.hz_get_transcript(s6, p, cap));
+            const saveGood = act.save_last_good ? 1 : 0;
+            assert.strictEqual(withBytes(tr, (p, n) => ex.hz_mark_saved(s6, p, n, saveGood)), 0);
+            s6Disk = tr;
+        } else if (act.action === 'check_transcript_edit') {
+            if (!s6InjectedBad && act.when === 'before the call') {
+                const badDisk = JSON.stringify({
+                    items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'CORRUPT_EDIT_MARKER' }] }],
+                });
+                assert.strictEqual(withBytes(badDisk, (p, n) => ex.hz_feed_transcript_disk(s6, p, n)), 0);
+                s6InjectedBad = true;
+            } else {
+                assert.strictEqual(withBytes(s6Disk, (p, n) => ex.hz_feed_transcript_disk(s6, p, n)), 0);
+            }
+        } else if (act.action === 'http_request') {
+            s6T2Http++;
+            if (s6T2Http === 1) {
+                assert(act.body.includes('CORRUPT_EDIT_MARKER'), 'expected edited transcript on 1st call');
+                const err400 = JSON.stringify({ error: { message: 'invalid message format' } });
+                assert.strictEqual(withBytes(err400, (p, n) => ex.hz_feed_http_response(s6, 400, 0, 0, p, n)), 0);
+            } else {
+                assert(!act.body.includes('CORRUPT_EDIT_MARKER'), 'rolled-back call must not include bad edit');
+                assert(act.body.includes('the last accepted transcript was restored'), 'missing restore note');
+                assert(act.body.includes('reply one'), 'missing last_good item');
+                const resp = JSON.stringify({
+                    id: 'r6_2',
+                    status: 'completed',
+                    model: 'gpt-6-astra',
+                    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'recovered after rollback' }] }],
+                    usage: { input_tokens: 30, output_tokens: 5 },
+                });
+                assert.strictEqual(withBytes(resp, (p, n) => ex.hz_feed_http_response(s6, 200, 0, 0, p, n)), 0);
+            }
+        } else if (act.action === 'done') {
+            assert.strictEqual(act.status, 'done');
+            assert.strictEqual(act.summary, 'recovered after rollback');
+            s6T2Done = true;
+            break;
+        }
+    }
+    assert(s6T2Done && s6T2Http === 2, 'WASM s6 rollback did not complete');
+    ex.hz_destroy(s6);
+
+    // Session 7: Anthropic Messages provider smoke
+    const cfg7 = JSON.stringify({
+        provider: 'anthropic',
+        model: 'claude-opus-4-6',
+        stream: false,
+        now_ms: 3000,
+    });
+    const s7 = withBytes(cfg7, (p, n) => ex.hz_create(p, n));
+    assert(s7 !== 0, 'hz_create(cfg7 anthropic) failed');
+    assert.strictEqual(withBytes('run anth tool', (p, n) => ex.hz_submit(s7, p, n)), 0);
+    let s7Http = 0;
+    let s7Tool = 0;
+    let s7Done = false;
+    for (let i = 0; i < 24; i++) {
+        const act = JSON.parse(readSized((p, cap) => ex.hz_step(s7, p, cap)));
+        if (act.action === 'check_transcript_edit') {
+            assert.strictEqual(ex.hz_feed_transcript_unchanged(s7), 0);
+        } else if (act.action === 'http_request') {
+            s7Http++;
+            assert(act.url.includes('/messages'), `unexpected anthropic URL: ${act.url}`);
+            if (s7Http === 1) {
+                const ar1 = JSON.stringify({
+                    id: 'msg_w1',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-opus-4-6',
+                    stop_reason: 'tool_use',
+                    content: [{ type: 'tool_use', id: 'toolu_w_1', name: 'bash', input: { command: 'echo anth' } }],
+                    usage: { input_tokens: 50, output_tokens: 12 },
+                });
+                assert.strictEqual(withBytes(ar1, (p, n) => ex.hz_feed_http_response(s7, 200, 0, 0, p, n)), 0);
+            } else {
+                assert(act.body.includes('anth\\n[exit 0'), 'missing tool output in anthropic req 2');
+                const ar2 = JSON.stringify({
+                    id: 'msg_w2',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-opus-4-6',
+                    stop_reason: 'end_turn',
+                    content: [{ type: 'text', text: 'anthropic wasm ok' }],
+                    usage: { input_tokens: 75, output_tokens: 7 },
+                });
+                assert.strictEqual(withBytes(ar2, (p, n) => ex.hz_feed_http_response(s7, 200, 0, 0, p, n)), 0);
+            }
+        } else if (act.action === 'tool_exec') {
+            s7Tool++;
+            assert.strictEqual(act.call_id, 'toolu_w_1');
+            const rc = withBytes('toolu_w_1', (cp, cn) =>
+                withBytes('anth\n', (op, on) => ex.hz_feed_tool_result(s7, cp, cn, op, on, 0, 0))
+            );
+            assert.strictEqual(rc, 0);
+        } else if (act.action === 'done') {
+            assert.strictEqual(act.summary, 'anthropic wasm ok');
+            s7Done = true;
+            break;
+        }
+    }
+    assert(s7Done && s7Http === 2 && s7Tool === 1, 'WASM anthropic smoke failed');
+    ex.hz_destroy(s7);
+
+    // Session 8: OpenAI Chat Completions provider smoke
+    const cfg8 = JSON.stringify({
+        provider: 'openai-chat',
+        model: 'qwen4',
+        api_base: 'http://127.0.0.1:9999/v1',
+        stream: false,
+        now_ms: 4000,
+    });
+    const s8 = withBytes(cfg8, (p, n) => ex.hz_create(p, n));
+    assert(s8 !== 0, 'hz_create(cfg8 chat) failed');
+    assert.strictEqual(withBytes('run chat tool', (p, n) => ex.hz_submit(s8, p, n)), 0);
+    let s8Http = 0;
+    let s8Tool = 0;
+    let s8Done = false;
+    for (let i = 0; i < 24; i++) {
+        const act = JSON.parse(readSized((p, cap) => ex.hz_step(s8, p, cap)));
+        if (act.action === 'check_transcript_edit') {
+            assert.strictEqual(ex.hz_feed_transcript_unchanged(s8), 0);
+        } else if (act.action === 'http_request') {
+            s8Http++;
+            assert(act.url.includes('/chat/completions'), `unexpected chat URL: ${act.url}`);
+            if (s8Http === 1) {
+                const cr1 = JSON.stringify({
+                    model: 'qwen4',
+                    usage: { prompt_tokens: 40, completion_tokens: 10 },
+                    choices: [{
+                        index: 0,
+                        finish_reason: 'tool_calls',
+                        message: {
+                            role: 'assistant',
+                            content: null,
+                            tool_calls: [{
+                                id: 'call_chat_w1',
+                                type: 'function',
+                                function: { name: 'bash', arguments: JSON.stringify({ command: 'echo chat' }) },
+                            }],
+                        },
+                    }],
+                });
+                assert.strictEqual(withBytes(cr1, (p, n) => ex.hz_feed_http_response(s8, 200, 0, 0, p, n)), 0);
+            } else {
+                assert(act.body.includes('chat\\n[exit 0'), 'missing tool output in chat req 2');
+                const cr2 = JSON.stringify({
+                    model: 'qwen4',
+                    usage: { prompt_tokens: 60, completion_tokens: 6 },
+                    choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'chat wasm ok' } }],
+                });
+                assert.strictEqual(withBytes(cr2, (p, n) => ex.hz_feed_http_response(s8, 200, 0, 0, p, n)), 0);
+            }
+        } else if (act.action === 'tool_exec') {
+            s8Tool++;
+            assert.strictEqual(act.call_id, 'call_chat_w1');
+            const rc = withBytes('call_chat_w1', (cp, cn) =>
+                withBytes('chat\n', (op, on) => ex.hz_feed_tool_result(s8, cp, cn, op, on, 0, 0))
+            );
+            assert.strictEqual(rc, 0);
+        } else if (act.action === 'done') {
+            assert.strictEqual(act.summary, 'chat wasm ok');
+            s8Done = true;
+            break;
+        }
+    }
+    assert(s8Done && s8Http === 2 && s8Tool === 1, 'WASM chat smoke failed');
+    ex.hz_destroy(s8);
+
+    // Session 9: hz_feed_ws_handshake_error + hz_feed_auth_error_ex(need_login=false)
+    const cfg9 = JSON.stringify({
+        provider: 'openai-responses',
+        model: 'gpt-6.2-sol',
+        stream: true,
+        ws_mode: 'on',
+        auth_kind: 'chatgpt',
+        token: 'tok_old',
+        retry_delay_base_ms: 1,
+        now_ms: 5000,
+    });
+    const s9 = withBytes(cfg9, (p, n) => ex.hz_create(p, n));
+    assert(s9 !== 0, 'hz_create(cfg9) failed');
+    assert.strictEqual(withBytes('ws+auth', (p, n) => ex.hz_submit(s9, p, n)), 0);
+    let s9SawWs = false;
+    let s9SawHttpFb = false;
+    let s9AuthPrompts = 0;
+    let s9SawSleep = false;
+    for (let i = 0; i < 24; i++) {
+        const act = JSON.parse(readSized((p, cap) => ex.hz_step(s9, p, cap)));
+        if (act.action === 'check_transcript_edit') {
+            assert.strictEqual(ex.hz_feed_transcript_unchanged(s9), 0);
+        } else if (act.action === 'http_request') {
+            if (!s9SawWs) {
+                assert.strictEqual(act.use_ws, true);
+                s9SawWs = true;
+                assert.strictEqual(
+                    withBytes('upgrade refused', (p, n) => ex.hz_feed_ws_handshake_error(s9, 426, p, n, 5100n)),
+                    0
+                );
+            } else {
+                assert.strictEqual(act.use_ws, false);
+                s9SawHttpFb = true;
+                const e401 = JSON.stringify({ error: { message: 'expired' } });
+                assert.strictEqual(withBytes(e401, (p, n) => ex.hz_feed_http_response(s9, 401, 0, 0, p, n)), 0);
+            }
+        } else if (act.action === 'need_auth_refresh') {
+            s9AuthPrompts++;
+            if (s9AuthPrompts === 1) {
+                assert.strictEqual(
+                    withBytes('transient timeout', (p, n) => ex.hz_feed_auth_error_ex(s9, p, n, 0, 5200n)),
+                    0
+                );
+            } else {
+                break;
+            }
+        } else if (act.action === 'sleep') {
+            s9SawSleep = true;
+            assert.strictEqual(ex.hz_feed_sleep_done(s9), 0);
+        }
+    }
+    assert(s9SawWs && s9SawHttpFb && s9SawSleep && s9AuthPrompts === 2, 'WASM s9 ws+auth_ex failed');
+    ex.hz_destroy(s9);
+
     console.log(JSON.stringify({
         version,
         wasm_bytes: bytes.length,
@@ -818,6 +1388,10 @@ async function main() {
         meta2_status: meta2.status,
         stream_deltas: streamDeltas,
         journal_lines: journalEntries.length,
+        mark_saved_rollback_ok: true,
+        anthropic_ok: true,
+        chat_ok: true,
+        ws_auth_ex_ok: true,
     }));
 }
 
@@ -884,6 +1458,10 @@ def test_c_consumer() -> None:
         assert payload["meta2"]["finish_summary"] == "halted by C policy"
         assert [e["text"] for e in payload["stream_events"] if e.get("kind") == "stream_text_delta"] == ["Hel", "lo!"]
         assert payload["journal_ok"] is True
+        assert payload["mark_saved_rollback_ok"] is True
+        assert payload["anthropic_ok"] is True
+        assert payload["chat_ok"] is True
+        assert payload["ws_auth_ex_ok"] is True
         print(
             f"[PASS] C ABI consumer ({SHARED_LIB.name}, version={payload['version']}, "
             f"transcript_items={len(payload['transcript']['items'])})"
@@ -918,6 +1496,10 @@ def test_wasm_node_consumer() -> None:
         assert summary["meta2_status"] == "stopped_max_cost"
         assert summary["stream_deltas"] == ["Hel", "lo!"]
         assert summary["journal_lines"] >= 3
+        assert summary["mark_saved_rollback_ok"] is True
+        assert summary["anthropic_ok"] is True
+        assert summary["chat_ok"] is True
+        assert summary["ws_auth_ex_ok"] is True
         kib = summary["wasm_bytes"] / 1024.0
         print(
             f"[PASS] WASM32-freestanding Node consumer ({WASM_PATH.name}, "
@@ -925,14 +1507,156 @@ def test_wasm_node_consumer() -> None:
         )
 
 
+NODE_WASI_SCRIPT = r"""
+const fs = require('fs');
+const assert = require('assert');
+const { WASI } = require('node:wasi');
+
+const wasiPath = process.argv[2];
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+async function main() {
+    const bytes = fs.readFileSync(wasiPath);
+    const wasi = new WASI({ version: 'preview1' });
+    const { instance } = await WebAssembly.instantiate(bytes, wasi.getImportObject());
+    wasi.initialize(instance);
+    const ex = instance.exports;
+    const mem = ex.memory;
+
+    function readStr(ptr, len) {
+        return dec.decode(new Uint8Array(mem.buffer, ptr, len));
+    }
+    function withBytes(str, fn) {
+        const encoded = enc.encode(str);
+        if (encoded.length === 0) return fn(0, 0);
+        const ptr = ex.hz_alloc(encoded.length);
+        assert(ptr !== 0, 'hz_alloc returned 0');
+        try {
+            new Uint8Array(mem.buffer, ptr, encoded.length).set(encoded);
+            return fn(ptr, encoded.length);
+        } finally {
+            ex.hz_free(ptr, encoded.length);
+        }
+    }
+    function readSized(callFn) {
+        const probe = callFn(0, 0);
+        assert(probe < 0, `expected negative required length, got ${probe}`);
+        const need = -probe;
+        const ptr = ex.hz_alloc(need);
+        assert(ptr !== 0, 'hz_alloc for output returned 0');
+        try {
+            const n = callFn(ptr, need);
+            assert.strictEqual(n, need);
+            return readStr(ptr, n);
+        } finally {
+            ex.hz_free(ptr, need);
+        }
+    }
+
+    const version = readStr(ex.hz_version_ptr(), ex.hz_version_len());
+    assert.strictEqual(version, '0.0.1');
+
+    const cfg = JSON.stringify({
+        provider: 'openai-responses',
+        model: 'gpt-6-astra',
+        stream: false,
+        ws_mode: 'off',
+        now_ms: 1000,
+    });
+    const s = withBytes(cfg, (p, n) => ex.hz_create(p, n));
+    assert(s !== 0, 'WASI hz_create failed');
+    try {
+        assert.strictEqual(withBytes('wasi lifecycle', (p, n) => ex.hz_submit(s, p, n)), 0);
+        let disk = null;
+        let done = false;
+        let steps = 0;
+        for (let i = 0; i < 24; i++) {
+            const act = JSON.parse(readSized((p, cap) => ex.hz_step(s, p, cap)));
+            steps++;
+            if (act.action === 'persist') {
+                const tr = readSized((p, cap) => ex.hz_get_transcript(s, p, cap));
+                assert.strictEqual(
+                    withBytes(tr, (p, n) => ex.hz_mark_saved(s, p, n, act.save_last_good ? 1 : 0)),
+                    0
+                );
+                disk = tr;
+            } else if (act.action === 'check_transcript_edit') {
+                if (disk !== null) {
+                    assert.strictEqual(withBytes(disk, (p, n) => ex.hz_feed_transcript_disk(s, p, n)), 0);
+                } else {
+                    assert.strictEqual(ex.hz_feed_transcript_unchanged(s), 0);
+                }
+            } else if (act.action === 'http_request') {
+                const resp = JSON.stringify({
+                    id: 'r_wasi',
+                    status: 'completed',
+                    model: 'gpt-6-astra',
+                    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'wasi ok' }] }],
+                    usage: { input_tokens: 15, output_tokens: 3 },
+                });
+                assert.strictEqual(withBytes(resp, (p, n) => ex.hz_feed_http_response(s, 200, 0, 0, p, n)), 0);
+            } else if (act.action === 'done') {
+                assert.strictEqual(act.status, 'done');
+                assert.strictEqual(act.summary, 'wasi ok');
+                done = true;
+                break;
+            }
+        }
+        assert(done, 'WASI session did not reach done');
+        const meta = JSON.parse(readSized((p, cap) => ex.hz_get_meta(s, p, cap)));
+        assert.strictEqual(meta.status, 'done');
+        assert.strictEqual(meta.model_calls, 1);
+        console.log(JSON.stringify({ version, steps, meta_status: meta.status }));
+    } finally {
+        ex.hz_destroy(s);
+    }
+}
+
+main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
+"""
+
+
 def test_wasi_wasmtime() -> None:
     if not WASI_PATH.exists():
         raise FileNotFoundError(
             f"Missing {WASI_PATH}; run `zig build wasi -Doptimize=ReleaseSmall` first"
         )
+    kib = WASI_PATH.stat().st_size / 1024.0
+
+    # 1. Full create -> submit -> step -> persist/mark_saved -> http_response -> done -> destroy via node:wasi
+    node = shutil.which("node")
+    if node:
+        with tempfile.TemporaryDirectory(prefix="handz_wasi_smoke_") as td:
+            script = pathlib.Path(td) / "wasi_smoke.js"
+            script.write_text(NODE_WASI_SCRIPT, encoding="utf-8")
+            nres = subprocess.run(
+                [node, str(script), str(WASI_PATH)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if nres.returncode != 0:
+                raise RuntimeError(
+                    f"Node WASI lifecycle smoke failed ({nres.returncode}):\n"
+                    f"STDOUT:\n{nres.stdout}\nSTDERR:\n{nres.stderr}"
+                )
+            nsum = json.loads(nres.stdout.strip())
+            assert nsum["version"] == "0.0.1"
+            assert nsum["meta_status"] == "done"
+            assert nsum["steps"] >= 4
+            print(
+                f"[PASS] WASM32-WASI lifecycle ({WASI_PATH.name}, "
+                f"{WASI_PATH.stat().st_size} bytes / {kib:.1f} KiB, steps={nsum['steps']})"
+            )
+
+    # 2. Direct wasmtime CLI invocation checks (when wasmtime is installed)
     wasmtime = shutil.which("wasmtime")
     if not wasmtime:
-        print(f"[SKIP] wasmtime not installed; skipped {WASI_PATH.name} instantiation check")
+        print(f"[SKIP] wasmtime not installed; skipped {WASI_PATH.name} wasmtime CLI check")
         return
 
     res = subprocess.run(
@@ -962,9 +1686,22 @@ def test_wasi_wasmtime() -> None:
         )
     handle = int(res2.stdout.strip())
     assert handle > 0, f"expected non-zero session pointer from wasmtime hz_create, got {handle}"
-    kib = WASI_PATH.stat().st_size / 1024.0
+
+    res3 = subprocess.run(
+        [wasmtime, "run", "--invoke", "hz_step", str(WASI_PATH), "0", "0", "0"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res3.returncode != 0:
+        raise RuntimeError(
+            f"wasmtime invoke hz_step(NULL) failed ({res3.returncode}):\n"
+            f"STDOUT:\n{res3.stdout}\nSTDERR:\n{res3.stderr}"
+        )
+    assert int(res3.stdout.strip()) == -1, f"expected -1 from hz_step(0, 0, 0), got {res3.stdout!r}"
+
     print(
-        f"[PASS] WASM32-WASI wasmtime instantiation ({WASI_PATH.name}, "
+        f"[PASS] WASM32-WASI wasmtime CLI ({WASI_PATH.name}, "
         f"{WASI_PATH.stat().st_size} bytes / {kib:.1f} KiB, hz_version_len={vlen}, handle={handle})"
     )
 

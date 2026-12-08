@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
 const cli = @import("cli.zig");
+const signal_guard = @import("signal_guard.zig");
 const stdio_rpc = @import("stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
@@ -151,23 +152,27 @@ const AcpSession = struct {
     control: runner.RunControl,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     running: std.atomic.Value(bool) = .init(false),
+    worker_mutex: Io.Mutex = .init,
     worker: ?std.Thread = null,
 
-    fn joinWorker(self: *AcpSession) void {
-        if (self.worker) |w| {
+    fn joinWorker(self: *AcpSession, io: Io) void {
+        self.worker_mutex.lockUncancelable(io);
+        const w_opt = self.worker;
+        self.worker = null;
+        self.worker_mutex.unlock(io);
+        if (w_opt) |w| {
             w.join();
-            self.worker = null;
         }
     }
 
-    fn cancelAndJoin(self: *AcpSession) void {
+    fn cancelAndJoin(self: *AcpSession, io: Io) void {
         self.cancel_requested.store(true, .seq_cst);
         self.control.cancel();
-        self.joinWorker();
+        self.joinWorker(io);
     }
 
-    fn deinit(self: *AcpSession, allocator: Allocator) void {
-        self.cancelAndJoin();
+    fn deinit(self: *AcpSession, allocator: Allocator, io: Io) void {
+        self.cancelAndJoin(io);
         self.control.deinit();
         allocator.free(self.id);
         allocator.free(self.dir);
@@ -184,6 +189,7 @@ pub const AcpServer = struct {
     environ_map: ?*const std.process.Environ.Map,
     writer: *Io.Writer,
     write_mutex: Io.Mutex = .init,
+    write_failed: std.atomic.Value(bool) = .init(false),
     sessions_mutex: Io.Mutex = .init,
     sessions: std.StringHashMap(*AcpSession),
     default_overrides: cli.CliOverrides,
@@ -250,11 +256,9 @@ pub const AcpServer = struct {
         }
     }
 
-    /// Cancels and joins all active session worker threads. Safe to call multiple times.
-    pub fn shutdown(self: *AcpServer) void {
-        var list: std.ArrayList(*AcpSession) = .empty;
-        defer list.deinit(self.allocator);
-
+    /// Cancels all active sessions and any shared engine without joining threads.
+    /// Safe to invoke from the signal watcher thread.
+    pub fn cancelAll(self: *AcpServer) void {
         {
             self.sessions_mutex.lockUncancelable(self.io);
             defer self.sessions_mutex.unlock(self.io);
@@ -262,40 +266,58 @@ pub const AcpServer = struct {
             while (it.next()) |sp| {
                 sp.*.cancel_requested.store(true, .seq_cst);
                 sp.*.control.cancel();
-                list.append(self.allocator, sp.*) catch {};
             }
         }
-
         // Cancel any shared engine after sessions are marked cancelled so in-flight generations unwind immediately.
         if (self.shared_engine) |eng| {
             eng.cancel();
         }
+    }
 
-        for (list.items) |s| s.joinWorker();
+    /// Zero-allocation join loop matching `DaemonHub.joinAllWorkers()` so OOM can never skip joins.
+    fn joinAllWorkers(self: *AcpServer) void {
+        while (true) {
+            var next_worker: ?std.Thread = null;
+            {
+                self.sessions_mutex.lockUncancelable(self.io);
+                defer self.sessions_mutex.unlock(self.io);
+                var it = self.sessions.valueIterator();
+                while (it.next()) |sp| {
+                    const s = sp.*;
+                    s.worker_mutex.lockUncancelable(self.io);
+                    if (s.worker) |w| {
+                        next_worker = w;
+                        s.worker = null;
+                        s.worker_mutex.unlock(self.io);
+                        break;
+                    }
+                    s.worker_mutex.unlock(self.io);
+                }
+            }
+            if (next_worker) |w| {
+                w.join();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Cancels and joins all active session worker threads. Safe to call multiple times.
+    pub fn shutdown(self: *AcpServer) void {
+        self.cancelAll();
+        self.joinAllWorkers();
     }
 
     /// Waits for all active session worker threads to complete without cancelling them.
     pub fn waitAll(self: *AcpServer) void {
-        var list: std.ArrayList(*AcpSession) = .empty;
-        defer list.deinit(self.allocator);
-
-        {
-            self.sessions_mutex.lockUncancelable(self.io);
-            defer self.sessions_mutex.unlock(self.io);
-            var it = self.sessions.valueIterator();
-            while (it.next()) |sp| {
-                list.append(self.allocator, sp.*) catch {};
-            }
-        }
-
-        for (list.items) |s| s.joinWorker();
+        self.joinAllWorkers();
     }
 
     pub fn deinit(self: *AcpServer) void {
         self.shutdown();
         var it = self.sessions.iterator();
         while (it.next()) |e| {
-            e.value_ptr.*.deinit(self.allocator);
+            e.value_ptr.*.deinit(self.allocator, self.io);
             self.allocator.destroy(e.value_ptr.*);
             self.allocator.free(e.key_ptr.*);
         }
@@ -307,13 +329,25 @@ pub const AcpServer = struct {
     /// Reads NDJSON JSON-RPC 2.0 messages from `reader` until EOF, cancelling and joining
     /// any active worker threads cleanly on exit.
     pub fn serve(self: *AcpServer, reader: *Io.Reader) !void {
+        try self.serveInterruptible(reader, null, null);
+    }
+
+    pub fn serveInterruptible(
+        self: *AcpServer,
+        reader: *Io.Reader,
+        stdin_fd: ?std.posix.fd_t,
+        stop: ?*const stdio_rpc.StopWakeup,
+    ) !void {
         defer self.shutdown();
 
         var line_buf: std.ArrayList(u8) = .empty;
         defer line_buf.deinit(self.allocator);
 
-        while (true) {
-            switch (try stdio_rpc.readLineBounded(self.allocator, reader, &line_buf, MAX_LINE_BYTES)) {
+        while (!self.write_failed.load(.acquire)) {
+            if (stop) |st| {
+                if (st.isStopped()) break;
+            }
+            switch (try stdio_rpc.readLineBoundedInterruptible(self.allocator, reader, &line_buf, MAX_LINE_BYTES, stdin_fd, stop)) {
                 .line => |line| try self.handleLine(line),
                 .too_long => try self.emitError(.null, ERR_INVALID_REQUEST, "JSON-RPC line exceeds maximum size"),
                 .eof => break,
@@ -758,7 +792,7 @@ pub const AcpServer = struct {
         errdefer sess.running.store(false, .seq_cst);
 
         // Join any completed previous worker thread handle before spawning a new one.
-        sess.joinWorker();
+        sess.joinWorker(self.io);
 
         var parsed_prompt = try parsePromptBlocks(self.allocator, prompt_blocks);
         errdefer parsed_prompt.deinit(self.allocator);
@@ -805,6 +839,8 @@ pub const AcpServer = struct {
         sess.cancel_requested.store(false, .seq_cst);
         sess.control.reset();
 
+        sess.worker_mutex.lockUncancelable(self.io);
+        defer sess.worker_mutex.unlock(self.io);
         sess.worker = try std.Thread.spawn(.{}, workerMain, .{wctx});
         // Ownership of `wctx`, `final_text`, `images_json`, `id_json`, and `client_sid` now belongs to workerMain.
         sess.needs_context = false;
@@ -833,7 +869,8 @@ pub const AcpServer = struct {
     }
 
     fn findLoadedSession(self: *AcpServer, sid: []const u8) ?*AcpSession {
-        self.sessions_mutex.lock(self.io) catch return null;
+        if (sid.len == 0) return null;
+        self.sessions_mutex.lockUncancelable(self.io);
         defer self.sessions_mutex.unlock(self.io);
 
         if (self.sessions.get(sid)) |exact| return exact;
@@ -857,12 +894,20 @@ pub const AcpServer = struct {
     // ---- Thread-safe NDJSON JSON-RPC 2.0 emission ----
 
     fn emitJsonLine(self: *AcpServer, line: []const u8) void {
-        self.write_mutex.lock(self.io) catch return;
+        if (self.write_failed.load(.acquire)) return;
+        self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
+        if (self.write_failed.load(.acquire)) return;
 
-        self.writer.writeAll(line) catch return;
-        self.writer.writeByte('\n') catch return;
-        self.writer.flush() catch {};
+        var bufs = [_][]const u8{ line, "\n" };
+        self.writer.writeVecAll(&bufs) catch {
+            self.write_failed.store(true, .release);
+            return;
+        };
+        self.writer.flush() catch {
+            self.write_failed.store(true, .release);
+            return;
+        };
     }
 
     fn emitResult(self: *AcpServer, id_val: Value, result: Value) !void {
@@ -917,24 +962,59 @@ pub const AcpServer = struct {
 
     fn emitPromptStopReason(self: *AcpServer, id_json: ?[]const u8, stop_reason: []const u8) void {
         const ij = id_json orelse return;
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
+        var stack_buf: [512]u8 = undefined;
+        if (std.fmt.bufPrint(
+            &stack_buf,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"stopReason\":\"{s}\"}}}}",
+            .{ ij, stop_reason },
+        )) |line| {
+            self.emitJsonLine(line);
+            return;
+        } else |_| {}
 
-        const id_val = json_util.parseLeaky(a, ij) catch .null;
-        var res: json_util.ObjectMap = .empty;
-        json_util.putString(a, &res, "stopReason", stop_reason) catch return;
-        self.emitResult(id_val, .{ .object = res }) catch {};
+        if (std.fmt.allocPrint(
+            self.allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"stopReason\":\"{s}\"}}}}",
+            .{ ij, stop_reason },
+        )) |line| {
+            defer self.allocator.free(line);
+            self.emitJsonLine(line);
+        } else |_| {
+            self.emitJsonLine("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Out of memory\"}}");
+        }
     }
 
     fn emitPromptError(self: *AcpServer, id_json: ?[]const u8, code: i64, message: []const u8) void {
         const ij = id_json orelse return;
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        const id_val = json_util.parseLeaky(a, ij) catch .null;
-        self.emitError(id_val, code, message) catch {};
+        const built: ?[]u8 = blk: {
+            var aa = std.heap.ArenaAllocator.init(self.allocator);
+            defer aa.deinit();
+            const a = aa.allocator();
+            const id_val = json_util.parseLeaky(a, ij) catch break :blk null;
+            var err_obj: json_util.ObjectMap = .empty;
+            json_util.putInt(a, &err_obj, "code", code) catch break :blk null;
+            json_util.putString(a, &err_obj, "message", message) catch break :blk null;
+            var o: json_util.ObjectMap = .empty;
+            json_util.putString(a, &o, "jsonrpc", "2.0") catch break :blk null;
+            json_util.putValue(a, &o, "id", id_val) catch break :blk null;
+            json_util.putValue(a, &o, "error", .{ .object = err_obj }) catch break :blk null;
+            break :blk json_util.stringify(self.allocator, Value{ .object = o }) catch null;
+        };
+        if (built) |line| {
+            defer self.allocator.free(line);
+            self.emitJsonLine(line);
+            return;
+        }
+        var stack_buf: [512]u8 = undefined;
+        if (std.fmt.bufPrint(
+            &stack_buf,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"Out of memory\"}}}}",
+            .{ ij, code },
+        )) |line| {
+            self.emitJsonLine(line);
+        } else |_| {
+            self.emitJsonLine("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Out of memory\"}}");
+        }
     }
 };
 
@@ -1053,7 +1133,14 @@ pub const AcpCliOptions = struct {
     show_help: bool = false,
 };
 
-pub fn parseAcpArgs(arena: Allocator, args: []const []const u8) !AcpCliOptions {
+pub const ParseAcpArgsError = error{
+    UnknownFlag,
+    MissingValue,
+    InvalidValue,
+    OutOfMemory,
+};
+
+pub fn parseAcpArgs(arena: Allocator, args: []const []const u8) ParseAcpArgsError!AcpCliOptions {
     var overrides = cli.CliOverrides{};
     var headers: std.ArrayList(cli.HeaderKV) = .empty;
     var show_help = false;
@@ -1063,53 +1150,69 @@ pub fn parseAcpArgs(arena: Allocator, args: []const []const u8) !AcpCliOptions {
         const a = args[i];
         if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             show_help = true;
-        } else if (std.mem.eql(u8, a, "--model") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--model")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
             overrides.model = args[i];
-        } else if (std.mem.eql(u8, a, "--effort") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--effort")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
             overrides.effort = args[i];
-        } else if (std.mem.eql(u8, a, "--provider") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--provider")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
+            if (!cli.isKnownProviderName(args[i])) return error.InvalidValue;
             overrides.provider = args[i];
-        } else if (std.mem.eql(u8, a, "--api-base") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--api-base")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
             overrides.api_base = args[i];
-        } else if (std.mem.eql(u8, a, "--api-key-env") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--api-key-env")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
             overrides.api_key_env = args[i];
-        } else if (std.mem.eql(u8, a, "--auth") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--auth")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
             overrides.auth_mode = args[i];
-        } else if (std.mem.eql(u8, a, "--shell-mode") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--shell-mode")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
             overrides.shell_mode = args[i];
-        } else if (std.mem.eql(u8, a, "--engine-plugin") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--engine-plugin")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
+            if (args[i].len == 0) return error.InvalidValue;
             overrides.engine_plugin = args[i];
         } else if (std.mem.startsWith(u8, a, "--engine-plugin=")) {
             const v = a["--engine-plugin=".len..];
-            if (v.len > 0) overrides.engine_plugin = v;
-        } else if (std.mem.eql(u8, a, "--engine-config") and i + 1 < args.len) {
+            if (v.len == 0) return error.InvalidValue;
+            overrides.engine_plugin = v;
+        } else if (std.mem.eql(u8, a, "--engine-config")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
             overrides.engine_config = args[i];
         } else if (std.mem.startsWith(u8, a, "--engine-config=")) {
             const v = a["--engine-config=".len..];
-            if (v.len > 0) overrides.engine_config = v;
+            if (v.len == 0) return error.InvalidValue;
+            overrides.engine_config = v;
         } else if (std.mem.eql(u8, a, "--no-stream")) {
             overrides.no_stream = true;
         } else if (std.mem.eql(u8, a, "--steerable")) {
             overrides.steerable = true;
         } else if (std.mem.eql(u8, a, "--no-project-instructions")) {
             overrides.no_project_instructions = true;
-        } else if (std.mem.eql(u8, a, "--header") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--header")) {
+            if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
             const raw = args[i];
-            if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
-                const k = std.mem.trim(u8, raw[0..colon], " \t");
-                const v = std.mem.trim(u8, raw[colon + 1 ..], " \t");
-                if (k.len > 0) try headers.append(arena, .{ .name = k, .value = v });
-            }
+            const colon = std.mem.indexOfScalar(u8, raw, ':') orelse return error.InvalidValue;
+            const k = std.mem.trim(u8, raw[0..colon], " \t");
+            const v = std.mem.trim(u8, raw[colon + 1 ..], " \t");
+            if (k.len == 0) return error.InvalidValue;
+            try headers.append(arena, .{ .name = k, .value = v });
+        } else {
+            return error.UnknownFlag;
         }
     }
     overrides.headers = headers.items;
@@ -1126,7 +1229,16 @@ pub fn cmdAcp(
     var arg_arena = std.heap.ArenaAllocator.init(allocator);
     defer arg_arena.deinit();
 
-    const parsed_args = try parseAcpArgs(arg_arena.allocator(), args);
+    const parsed_args = parseAcpArgs(arg_arena.allocator(), args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownFlag, error.MissingValue, error.InvalidValue => {
+            var ebuf: [256]u8 = undefined;
+            var ew: Io.File.Writer = .init(.stderr(), io, &ebuf);
+            ew.interface.print("hz acp: invalid arguments ({s}). Run `hz acp --help`.\n", .{@errorName(err)}) catch {};
+            ew.interface.flush() catch {};
+            return 2;
+        },
+    };
     if (parsed_args.show_help) {
         var hbuf: [2048]u8 = undefined;
         var hw: Io.File.Writer = .initStreaming(.stdout(), io, &hbuf);
@@ -1157,13 +1269,16 @@ pub fn cmdAcp(
         return 0;
     }
 
+    signal_guard.ignoreSigPipe();
+
     const home = try store.homeDir(allocator, environ_map);
     defer allocator.free(home);
 
     var out_buf: [8192]u8 = undefined;
     var stdout_w = Io.File.stdout().writerStreaming(io, &out_buf);
     var in_buf: [8192]u8 = undefined;
-    var stdin_r = Io.File.stdin().readerStreaming(io, &in_buf);
+    const stdin_file = Io.File.stdin();
+    var stdin_r = stdin_file.readerStreaming(io, &in_buf);
 
     var server = try AcpServer.init(
         allocator,
@@ -1190,8 +1305,34 @@ pub fn cmdAcp(
         };
     }
 
-    try server.serve(&stdin_r.interface);
-    return 0;
+    var stop_wakeup = stdio_rpc.StopWakeup.init();
+    defer stop_wakeup.deinit();
+
+    const StopBridge = struct {
+        server: *AcpServer,
+        wakeup: *stdio_rpc.StopWakeup,
+
+        fn onSignal(ctx: *anyopaque, _: u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.server.cancelAll();
+            self.wakeup.trigger();
+        }
+    };
+    var bridge = StopBridge{ .server = &server, .wakeup = &stop_wakeup };
+    var sig_guard = signal_guard.SignalGuard.init(.{
+        .stop_flag = &stop_wakeup.stop_flag,
+        .on_signal = .{
+            .ctx = @ptrCast(&bridge),
+            .func = StopBridge.onSignal,
+        },
+    });
+    sig_guard.install();
+    defer sig_guard.deinit();
+
+    const stdin_fd: ?std.posix.fd_t = if (comptime stdio_rpc.is_posix_stdio) stdin_file.handle else null;
+    try server.serveInterruptible(&stdin_r.interface, stdin_fd, &stop_wakeup);
+    const sig = sig_guard.triggeredSignal();
+    return if (sig != 0) signal_guard.signalExitCode(sig) else 0;
 }
 
 // ============================================================================
@@ -1859,4 +2000,49 @@ test "acp parseAcpArgs parses --engine-plugin, --engine-config, and defaults" {
     try std.testing.expect(eq_parsed.show_help);
     try std.testing.expectEqualStrings("/opt/libqwengine.so", eq_parsed.overrides.engine_plugin.?);
     try std.testing.expectEqualStrings("{\"threads\":8}", eq_parsed.overrides.engine_config.?);
+
+    // Fail closed on unknown flags, missing values, bad --header, and unknown --provider
+    try std.testing.expectError(error.UnknownFlag, parseAcpArgs(a, &.{"--bogus"}));
+    try std.testing.expectError(error.MissingValue, parseAcpArgs(a, &.{"--model"}));
+    try std.testing.expectError(error.MissingValue, parseAcpArgs(a, &.{"--header"}));
+    try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--header", "NoColon" }));
+    try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--header", ": empty-key" }));
+    try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--provider", "bogus-prov" }));
+}
+
+test "acp: findLoadedSession rejects empty sessionId and emitPromptStopReason/Error preserve raw id on OOM" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-acp-hardening-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var out_w: Io.Writer.Allocating = .init(gpa);
+    defer out_w.deinit();
+
+    var srv = try AcpServer.init(gpa, io, home, null, &out_w.writer, .{});
+    defer srv.deinit();
+
+    try srv.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{}}");
+    try std.testing.expect(srv.findLoadedSession("") == null);
+
+    // Inject FailingAllocator for emitPromptStopReason / emitPromptError -> raw id preserved via stack fallback.
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const orig_alloc = srv.allocator;
+    srv.allocator = failing.allocator();
+    defer srv.allocator = orig_alloc;
+
+    out_w.clearRetainingCapacity();
+    srv.emitPromptStopReason("\"req-42\"", "end_turn");
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":\"req-42\",\"result\":{\"stopReason\":\"end_turn\"}}\n", out_w.written());
+
+    out_w.clearRetainingCapacity();
+    srv.emitPromptError("99", ERR_INTERNAL, "boom");
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":99,\"error\":{\"code\":-32603,\"message\":\"Out of memory\"}}\n", out_w.written());
 }

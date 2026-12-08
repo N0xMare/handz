@@ -2,9 +2,57 @@
 //! `hz rpc` (`rpc.zig`) and `hz mcp-serve` (`mcp_serve.zig`).
 
 const std = @import("std");
+const builtin = @import("builtin");
+const native = @import("native");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+
+pub const is_posix_stdio = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
+
+/// Interruptible stop flag + zero-wakeup POSIX self-pipe for stdio NDJSON servers
+/// (`hz mcp-serve`, `hz acp`, `hz rpc`) so `SIGINT`/`SIGTERM` immediately wakes a
+/// thread blocked reading stdin.
+pub const StopWakeup = struct {
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    pipe_fds: [2]std.posix.fd_t = .{ -1, -1 },
+
+    pub fn init() StopWakeup {
+        var self = StopWakeup{};
+        if (comptime is_posix_stdio) {
+            if (native.exec.process.createPipe(true, true)) |fds| {
+                self.pipe_fds = fds;
+            } else |_| {}
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *StopWakeup) void {
+        if (comptime is_posix_stdio) {
+            if (self.pipe_fds[0] >= 0 or self.pipe_fds[1] >= 0) {
+                native.exec.process.closePipe(self.pipe_fds);
+                self.pipe_fds = .{ -1, -1 };
+            }
+        }
+    }
+
+    pub fn trigger(self: *StopWakeup) void {
+        self.stop_flag.store(true, .seq_cst);
+        if (comptime is_posix_stdio) {
+            if (self.pipe_fds[1] >= 0) {
+                const b = [_]u8{1};
+                while (true) {
+                    const rc = std.posix.system.write(self.pipe_fds[1], &b, 1);
+                    if (std.posix.errno(rc) != .INTR) break;
+                }
+            }
+        }
+    }
+
+    pub fn isStopped(self: *const StopWakeup) bool {
+        return self.stop_flag.load(.acquire);
+    }
+};
 
 /// Default maximum NDJSON line length (16 MiB), bounding memory on malformed or hostile stdin.
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -37,12 +85,67 @@ pub fn readLineBounded(
     buf: *std.ArrayList(u8),
     max_bytes: usize,
 ) ReadLineError!ReadLineResult {
+    return readLineBoundedInterruptible(allocator, reader, buf, max_bytes, null, null);
+}
+
+fn waitFdReadableOrStop(fd: std.posix.fd_t, stop: *const StopWakeup) bool {
+    if (comptime !is_posix_stdio) return !stop.isStopped();
+    while (!stop.isStopped()) {
+        if (stop.pipe_fds[0] >= 0) {
+            var pfds = [_]std.posix.pollfd{
+                .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = stop.pipe_fds[0], .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const ready = std.posix.poll(&pfds, -1) catch |err| switch (err) {
+                else => return !stop.isStopped(),
+            };
+            if (ready == 0) continue;
+            if (stop.isStopped() or (pfds[1].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                return false;
+            }
+            if ((pfds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                return true;
+            }
+        } else {
+            var pfds = [_]std.posix.pollfd{
+                .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const ready = std.posix.poll(&pfds, 100) catch return !stop.isStopped();
+            if (stop.isStopped()) return false;
+            if (ready > 0 and (pfds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Like `readLineBounded`, but when `stdin_fd` and `stop` are provided on POSIX,
+/// polls `stdin_fd` alongside `stop`'s wakeup pipe whenever `reader` has no buffered
+/// bytes so `SIGINT`/`SIGTERM` breaks out cleanly as `.eof`.
+pub fn readLineBoundedInterruptible(
+    allocator: Allocator,
+    reader: *Io.Reader,
+    buf: *std.ArrayList(u8),
+    max_bytes: usize,
+    stdin_fd: ?std.posix.fd_t,
+    stop: ?*const StopWakeup,
+) ReadLineError!ReadLineResult {
     buf.clearRetainingCapacity();
 
     var oversized = false;
     var saw_any = false;
 
     while (true) {
+        if (stop) |st| {
+            if (st.isStopped()) return .eof;
+            if (reader.bufferedLen() == 0) {
+                if (stdin_fd) |fd| {
+                    if (!waitFdReadableOrStop(fd, st)) return .eof;
+                }
+            }
+        }
+
         const avail = reader.peekGreedy(1) catch |err| switch (err) {
             error.EndOfStream => {
                 if (oversized or buf.items.len > max_bytes) {
@@ -109,7 +212,7 @@ pub fn writeLineLocked(
     file_opt: ?Io.File,
     json_line: []const u8,
 ) !void {
-    try mutex.lock(io);
+    mutex.lockUncancelable(io);
     defer mutex.unlock(io);
 
     const f = file_opt orelse Io.File.stdout();
@@ -121,29 +224,39 @@ pub fn writeLineLocked(
 }
 
 /// Thread-safe NDJSON line writer supporting either an `Io.File` (defaulting to stdout)
-/// or an in-memory `std.ArrayList(u8)` buffer for unit tests.
+/// or an in-memory `std.ArrayList(u8)` buffer for unit tests. Latches `write_failed` on
+/// any fatal write error so broken pipes never interleave partial frames.
 pub const LockedLineWriter = struct {
     io: Io,
     mutex: Io.Mutex = .init,
     out_file: ?Io.File = null,
     mem_buf: ?*std.ArrayList(u8) = null,
     mem_alloc: ?Allocator = null,
+    write_failed: std.atomic.Value(bool) = .init(false),
+
+    pub fn hasFailed(self: *const LockedLineWriter) bool {
+        return self.write_failed.load(.acquire);
+    }
 
     pub fn writeLine(self: *LockedLineWriter, json_line: []const u8) !void {
+        if (self.write_failed.load(.acquire)) return error.WriteFailed;
         if (self.mem_buf) |mb| {
-            try self.mutex.lock(self.io);
+            self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             const alloc = self.mem_alloc orelse return;
             try mb.appendSlice(alloc, json_line);
             try mb.append(alloc, '\n');
             return;
         }
-        try writeLineLocked(self.io, &self.mutex, self.out_file, json_line);
+        writeLineLocked(self.io, &self.mutex, self.out_file, json_line) catch |err| {
+            self.write_failed.store(true, .release);
+            return err;
+        };
     }
 
     pub fn writeLineBestEffort(self: *LockedLineWriter, json_line: []const u8) void {
         self.writeLine(json_line) catch {
-            // Intentional: stdout/pipe peer may have closed during shutdown.
+            // Intentional: stdout/pipe peer may have closed during shutdown (`write_failed` is latched).
         };
     }
 };
@@ -217,9 +330,7 @@ test "readLineBounded rejects oversized lines and recovers framing on subsequent
 }
 
 test "readLineBounded handles multi-chunk split CRLF boundary and oversized drain over POSIX pipe" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
-    const native = @import("native");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -269,9 +380,7 @@ test "readLineBounded handles multi-chunk split CRLF boundary and oversized drai
 }
 
 test "writeLineLocked and LockedLineWriter serialize concurrent NDJSON writes cleanly" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
-    const native = @import("native");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 

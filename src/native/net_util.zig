@@ -22,13 +22,6 @@ pub fn setTcpNoDelay(fd: std.posix.fd_t) void {
     );
 }
 
-fn makeSocketTimeval(timeout_ms: u32) std.posix.timeval {
-    return .{
-        .sec = @intCast(timeout_ms / 1000),
-        .usec = @intCast((timeout_ms % 1000) * 1000),
-    };
-}
-
 /// Converts a timeout in seconds (`f64`) to clamped milliseconds (`u32`), returning `0`
 /// for non-positive or non-finite values. Positive values clamp to `[1, 3_600_000]` ms.
 pub fn timeoutSecondsToMs(timeout_s: f64) u32 {
@@ -36,66 +29,6 @@ pub fn timeoutSecondsToMs(timeout_s: f64) u32 {
     const clamped = @min(timeout_s, 3600.0);
     const ms_f = @max(1.0, @round(clamped * 1000.0));
     return @intFromFloat(ms_f);
-}
-
-/// Applies `SO_RCVTIMEO` on a socket (best-effort; no-op when `timeout_ms == 0` or non-POSIX).
-pub fn setSocketRecvTimeout(fd: std.posix.fd_t, timeout_ms: u32) void {
-    if (timeout_ms == 0) return;
-    if (comptime !is_posix_sockets) return;
-    const tv = makeSocketTimeval(timeout_ms);
-    const opt = std.mem.asBytes(&tv);
-    _ = std.posix.system.setsockopt(
-        fd,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.RCVTIMEO,
-        opt.ptr,
-        @intCast(opt.len),
-    );
-}
-
-/// Applies both `SO_RCVTIMEO` and `SO_SNDTIMEO` on a socket (best-effort; no-op when
-/// `timeout_ms == 0` or non-POSIX).
-pub fn setSocketTimeout(fd: std.posix.fd_t, timeout_ms: u32) void {
-    if (timeout_ms == 0) return;
-    if (comptime !is_posix_sockets) return;
-    const tv = makeSocketTimeval(timeout_ms);
-    const opt = std.mem.asBytes(&tv);
-    _ = std.posix.system.setsockopt(
-        fd,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.RCVTIMEO,
-        opt.ptr,
-        @intCast(opt.len),
-    );
-    _ = std.posix.system.setsockopt(
-        fd,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.SNDTIMEO,
-        opt.ptr,
-        @intCast(opt.len),
-    );
-}
-
-/// Resets both `SO_RCVTIMEO` and `SO_SNDTIMEO` back to infinite (`0`) so a pooled
-/// keep-alive socket does not retain a previous per-request timeout.
-pub fn clearSocketTimeout(fd: std.posix.fd_t) void {
-    if (comptime !is_posix_sockets) return;
-    const tv: std.posix.timeval = .{ .sec = 0, .usec = 0 };
-    const opt = std.mem.asBytes(&tv);
-    _ = std.posix.system.setsockopt(
-        fd,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.RCVTIMEO,
-        opt.ptr,
-        @intCast(opt.len),
-    );
-    _ = std.posix.system.setsockopt(
-        fd,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.SNDTIMEO,
-        opt.ptr,
-        @intCast(opt.len),
-    );
 }
 
 /// Returns true if `host` refers to a loopback address:
@@ -436,7 +369,7 @@ test "timeoutSecondsToMs clamps properly" {
     try std.testing.expectEqual(@as(u32, 3_600_000), timeoutSecondsToMs(99999.0));
 }
 
-test "setTcpNoDelay, setSocketRecvTimeout, and setSocketTimeout configure TCP sockets safely" {
+test "setTcpNoDelay configures TCP sockets safely and ignores AF_UNIX" {
     if (comptime !build_options.enable_net or !is_posix_sockets) return;
 
     const alloc = std.testing.allocator;
@@ -479,55 +412,9 @@ test "setTcpNoDelay, setSocketRecvTimeout, and setSocketTimeout configure TCP so
         try std.testing.expect(val != 0);
     }
 
-    // 2. SO_RCVTIMEO only
-    setSocketRecvTimeout(fd, 0); // no-op
-    setSocketRecvTimeout(fd, 1250);
-    {
-        var tv: std.posix.timeval = .{ .sec = 0, .usec = 0 };
-        var len: std.posix.socklen_t = @sizeOf(std.posix.timeval);
-        const rc = std.posix.system.getsockopt(
-            fd,
-            std.posix.SOL.SOCKET,
-            std.posix.SO.RCVTIMEO,
-            std.mem.asBytes(&tv).ptr,
-            &len,
-        );
-        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
-        try std.testing.expectEqual(@as(i64, 1), @as(i64, @intCast(tv.sec)));
-        try std.testing.expect(tv.usec >= 200_000 and tv.usec <= 300_000);
-    }
-
-    // 3. SO_RCVTIMEO + SO_SNDTIMEO
-    setSocketTimeout(fd, 2500);
-    {
-        var tv_r: std.posix.timeval = .{ .sec = 0, .usec = 0 };
-        var len_r: std.posix.socklen_t = @sizeOf(std.posix.timeval);
-        const rc_r = std.posix.system.getsockopt(
-            fd,
-            std.posix.SOL.SOCKET,
-            std.posix.SO.RCVTIMEO,
-            std.mem.asBytes(&tv_r).ptr,
-            &len_r,
-        );
-        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc_r));
-        try std.testing.expectEqual(@as(i64, 2), @as(i64, @intCast(tv_r.sec)));
-
-        var tv_s: std.posix.timeval = .{ .sec = 0, .usec = 0 };
-        var len_s: std.posix.socklen_t = @sizeOf(std.posix.timeval);
-        const rc_s = std.posix.system.getsockopt(
-            fd,
-            std.posix.SOL.SOCKET,
-            std.posix.SO.SNDTIMEO,
-            std.mem.asBytes(&tv_s).ptr,
-            &len_s,
-        );
-        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc_s));
-        try std.testing.expectEqual(@as(i64, 2), @as(i64, @intCast(tv_s.sec)));
-    }
-
     try fut.await(io);
 
-    // 4. AF_UNIX socket ignores TCP_NODELAY gracefully without panicking
+    // 2. AF_UNIX socket ignores TCP_NODELAY gracefully without panicking
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
     const hex = std.fmt.bytesToHex(rand_bytes, .lower);
@@ -540,7 +427,6 @@ test "setTcpNoDelay, setSocketRecvTimeout, and setSocketTimeout configure TCP so
     var userver = try ua.listen(io, .{});
     defer userver.deinit(io);
     setTcpNoDelay(userver.socket.handle);
-    setSocketTimeout(userver.socket.handle, 500);
 }
 
 test "CaBundleCache lazily scans once across concurrent callers and populates std.http.Client" {
@@ -591,28 +477,51 @@ test "CaBundleCache lazily scans once across concurrent callers and populates st
     try std.testing.expectEqual(@as(usize, 1), cache.rescanCount());
 }
 
-/// Type-safe, zero-thread, poll-based I/O deadline wrapper around any `std.Io`.
+/// Type-safe, zero-thread, poll-based I/O deadline & cancellation wrapper around any `std.Io`.
 ///
-/// Avoids setting kernel `SO_RCVTIMEO`/`SO_SNDTIMEO` directly on POSIX `Io.Threaded` sockets
-/// (where `EAGAIN` from `recvmsg`/`sendmsg` trips `errnoBug` in Zig 0.17.1) and avoids copying
-/// `orig_io.vtable` slots with mismatched `userdata` by generating static type-safe forwarders
-/// for every `Io.VTable` entry at comptime.
+/// Covers TCP connect (`netConnectIp`), `AF_UNIX` connect (`netConnectUnix`), TLS handshakes,
+/// proxy `CONNECT` tunnels, and socket reads/writes (`operate`) without kernel `SO_RCVTIMEO` /
+/// `SO_SNDTIMEO` (where `EAGAIN` trips `errnoBug` in Zig 0.17.1 `Io.Threaded`), and generates
+/// static type-safe forwarders for every remaining `Io.VTable` entry at comptime.
 pub const DeadlineIo = struct {
     orig_io: Io,
-    deadline_ns: i96,
+    deadline_ns: ?i96,
+    hooks: SocketHooks = .{},
+    timed_out: bool = false,
+
+    pub const SocketHooks = struct {
+        ctx: ?*anyopaque = null,
+        track: ?*const fn (?*anyopaque, std.posix.fd_t) error{Cancelled}!void = null,
+        clear_if_fd: ?*const fn (?*anyopaque, std.posix.fd_t) void = null,
+        is_aborted: ?*const fn (?*anyopaque) bool = null,
+    };
 
     const vtable: Io.VTable = buildVTable();
 
     pub fn init(orig_io: Io, timeout_ms: u32) DeadlineIo {
-        const now_ns = Io.Clock.awake.now(orig_io).nanoseconds;
+        return initWithHooks(orig_io, timeout_ms, .{});
+    }
+
+    pub fn initWithHooks(orig_io: Io, timeout_ms: u32, hooks: SocketHooks) DeadlineIo {
+        const deadline_ns: ?i96 = if (timeout_ms == 0)
+            null
+        else
+            Io.Clock.awake.now(orig_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
         return .{
             .orig_io = orig_io,
-            .deadline_ns = now_ns + @as(i96, timeout_ms) * std.time.ns_per_ms,
+            .deadline_ns = deadline_ns,
+            .hooks = hooks,
+            .timed_out = false,
         };
     }
 
-    /// Refreshes the deadline to `now + timeout_ms` (e.g., per HTTP/1.1 keep-alive iteration).
+    /// Refreshes the deadline to `now + timeout_ms` (or disables the deadline when `timeout_ms == 0`).
     pub fn reset(self: *DeadlineIo, timeout_ms: u32) void {
+        self.timed_out = false;
+        if (timeout_ms == 0) {
+            self.deadline_ns = null;
+            return;
+        }
         const now_ns = Io.Clock.awake.now(self.orig_io).nanoseconds;
         self.deadline_ns = now_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
     }
@@ -624,40 +533,364 @@ pub const DeadlineIo = struct {
         };
     }
 
-    fn waitReady(orig_io: Io, fd: Io.net.Socket.Handle, events: i16, deadline_ns: i96) bool {
-        if (comptime !is_posix_sockets) return true;
+    fn isAborted(self: *const DeadlineIo) bool {
+        if (self.hooks.is_aborted) |cb| return cb(self.hooks.ctx);
+        return false;
+    }
+
+    const WaitOutcome = enum { ready, timed_out, cancelled };
+
+    fn waitReady(
+        orig_io: Io,
+        fd: Io.net.Socket.Handle,
+        events: i16,
+        deadline_ns_opt: ?i96,
+        hooks: SocketHooks,
+        cancel_slice_ms: i32,
+    ) WaitOutcome {
+        if (comptime !is_posix_sockets) return .ready;
+        if (deadline_ns_opt == null and hooks.is_aborted == null) return .ready;
         while (true) {
-            const now_ns = Io.Clock.awake.now(orig_io).nanoseconds;
-            if (now_ns >= deadline_ns) return false;
-            const rem_ns = deadline_ns - now_ns;
-            const rem_ms = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
-            const poll_ms: i32 = @intCast(@min(rem_ms, @as(i96, std.math.maxInt(i32))));
+            if (hooks.is_aborted) |cb| {
+                if (cb(hooks.ctx)) return .cancelled;
+            }
+            var poll_ms: i32 = cancel_slice_ms;
+            if (deadline_ns_opt) |deadline_ns| {
+                const now_ns = Io.Clock.awake.now(orig_io).nanoseconds;
+                if (now_ns >= deadline_ns) return .timed_out;
+                const rem_ns = deadline_ns - now_ns;
+                const rem_ms = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                const rem_i32: i32 = @intCast(@min(rem_ms, @as(i96, std.math.maxInt(i32))));
+                poll_ms = if (hooks.is_aborted != null) @min(rem_i32, cancel_slice_ms) else rem_i32;
+            }
             var pfd = [_]std.posix.pollfd{.{
                 .fd = fd,
                 .events = events,
                 .revents = 0,
             }};
-            const rc = std.posix.poll(&pfd, poll_ms) catch return true;
+            const rc = std.posix.poll(&pfd, poll_ms) catch return .ready;
             if (rc == 0) {
-                if (Io.Clock.awake.now(orig_io).nanoseconds >= deadline_ns) return false;
+                if (hooks.is_aborted) |cb| {
+                    if (cb(hooks.ctx)) return .cancelled;
+                }
+                if (deadline_ns_opt) |deadline_ns| {
+                    if (Io.Clock.awake.now(orig_io).nanoseconds >= deadline_ns) return .timed_out;
+                }
                 continue;
             }
-            return true;
+            if (hooks.is_aborted) |cb| {
+                if (cb(hooks.ctx)) return .cancelled;
+            }
+            return .ready;
         }
     }
 
+    fn setFdNonBlocking(fd: std.posix.fd_t, nonblock: bool) bool {
+        if (comptime !is_posix_sockets) return false;
+        const zero_arg: if (builtin.link_libc) c_int else usize = 0;
+        const get_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, zero_arg);
+        if (std.posix.errno(get_rc) != .SUCCESS) return false;
+        const cur_u32: u32 = @intCast(get_rc);
+        var flags: std.posix.O = @bitCast(cur_u32);
+        flags.NONBLOCK = nonblock;
+        const new_u32: u32 = @bitCast(flags);
+        const set_arg: if (builtin.link_libc) c_int else usize = if (builtin.link_libc) @bitCast(new_u32) else new_u32;
+        return std.posix.errno(std.posix.system.fcntl(fd, std.posix.F.SETFL, set_arg)) == .SUCCESS;
+    }
+
+    fn setFdCloexec(fd: std.posix.fd_t) void {
+        if (comptime !is_posix_sockets) return;
+        const arg: if (builtin.link_libc) c_int else usize = @intCast(std.posix.FD_CLOEXEC);
+        _ = std.posix.system.fcntl(fd, std.posix.F.SETFD, arg);
+    }
+
+    const PosixAddr = extern union {
+        any: std.posix.sockaddr,
+        in: std.posix.sockaddr.in,
+        in6: std.posix.sockaddr.in6,
+    };
+
+    const PosixUnixAddr = extern union {
+        any: std.posix.sockaddr,
+        un: std.posix.sockaddr.un,
+    };
+
+    fn mapIpConnectErrno(e: std.posix.E) Io.net.IpAddress.ConnectError {
+        return switch (e) {
+            .ADDRNOTAVAIL => error.AddressUnavailable,
+            .AFNOSUPPORT => error.AddressFamilyUnsupported,
+            .AGAIN, .INPROGRESS => error.WouldBlock,
+            .ALREADY => error.ConnectionPending,
+            .CONNREFUSED => error.ConnectionRefused,
+            .CONNRESET => error.ConnectionResetByPeer,
+            .HOSTUNREACH => error.HostUnreachable,
+            .NETUNREACH => error.NetworkUnreachable,
+            .TIMEDOUT => error.Timeout,
+            .ACCES, .PERM => error.AccessDenied,
+            .NETDOWN => error.NetworkDown,
+            .NOBUFS, .NOMEM => error.SystemResources,
+            else => error.Unexpected,
+        };
+    }
+
+    fn mapUnixConnectErrno(e: std.posix.E) Io.net.UnixAddress.ConnectError {
+        return switch (e) {
+            .ACCES => error.AccessDenied,
+            .PERM => error.PermissionDenied,
+            .AGAIN, .INPROGRESS, .TIMEDOUT => error.WouldBlock,
+            .CONNREFUSED => error.ConnectionRefused,
+            .NOENT => error.FileNotFound,
+            .NOTDIR => error.NotDir,
+            .LOOP => error.SymLinkLoop,
+            .ROFS => error.ReadOnlyFileSystem,
+            .NETDOWN => error.NetworkDown,
+            .AFNOSUPPORT => error.AddressFamilyUnsupported,
+            .NOBUFS, .NOMEM => error.SystemResources,
+            else => error.Unexpected,
+        };
+    }
+
+    fn openNonBlockingSocket(family: std.posix.sa_family_t, sock_type: u32, proto: u32) !std.posix.fd_t {
+        const use_sock_flags = comptime (!builtin.os.tag.isDarwin() and @hasDecl(std.posix.SOCK, "CLOEXEC") and @hasDecl(std.posix.SOCK, "NONBLOCK"));
+        const flags: u32 = sock_type | (if (use_sock_flags) (std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK) else 0);
+        const fd: std.posix.fd_t = while (true) {
+            const rc = std.posix.system.socket(family, flags, proto);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => break @intCast(rc),
+                .INTR => continue,
+                .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+                .MFILE => return error.ProcessFdQuotaExceeded,
+                .NFILE => return error.SystemFdQuotaExceeded,
+                .NOBUFS, .NOMEM => return error.SystemResources,
+                .PROTONOSUPPORT => return error.ProtocolUnsupportedByAddressFamily,
+                .PROTOTYPE => return error.SocketModeUnsupported,
+                .INVAL => return error.ProtocolUnsupportedBySystem,
+                else => return error.Unexpected,
+            }
+        };
+        errdefer _ = std.posix.system.close(fd);
+        if (comptime !use_sock_flags) {
+            setFdCloexec(fd);
+            if (!setFdNonBlocking(fd, true)) return error.Unexpected;
+        }
+        return fd;
+    }
+
+    fn readSocketError(fd: std.posix.fd_t) std.posix.E {
+        var so_err: c_int = 0;
+        var so_len: std.posix.socklen_t = @sizeOf(c_int);
+        const rc = std.posix.system.getsockopt(
+            fd,
+            std.posix.SOL.SOCKET,
+            std.posix.SO.ERROR,
+            std.mem.asBytes(&so_err).ptr,
+            &so_len,
+        );
+        if (std.posix.errno(rc) != .SUCCESS) return .INVAL;
+        if (so_err == 0) return .SUCCESS;
+        return @fromBackingInt(@intCast(so_err));
+    }
+
+    fn netConnectIp(
+        userdata: ?*anyopaque,
+        address: *const Io.net.IpAddress,
+        options: Io.net.IpAddress.ConnectOptions,
+    ) Io.net.IpAddress.ConnectError!Io.net.Socket {
+        const self: *DeadlineIo = @ptrCast(@alignCast(userdata.?));
+        if (comptime !is_posix_sockets) {
+            return self.orig_io.vtable.netConnectIp(self.orig_io.userdata, address, options);
+        }
+        if (self.deadline_ns == null and self.hooks.track == null and self.hooks.is_aborted == null) {
+            return self.orig_io.vtable.netConnectIp(self.orig_io.userdata, address, options);
+        }
+        if (self.isAborted()) return error.Canceled;
+
+        const family: std.posix.sa_family_t = switch (address.*) {
+            .ip4 => std.posix.AF.INET,
+            .ip6 => std.posix.AF.INET6,
+        };
+        const sock_type: u32 = switch (options.mode) {
+            .stream => std.posix.SOCK.STREAM,
+            .dgram => std.posix.SOCK.DGRAM,
+            .seqpacket => std.posix.SOCK.SEQPACKET,
+            .raw => std.posix.SOCK.RAW,
+            .rdm => if (@hasDecl(std.posix.SOCK, "RDM")) std.posix.SOCK.RDM else return error.OptionUnsupported,
+        };
+        const proto: u32 = if (options.protocol) |p| @backingInt(p) else 0;
+        const fd = try openNonBlockingSocket(family, sock_type, proto);
+        var tracked = false;
+        errdefer {
+            if (tracked) {
+                if (self.hooks.clear_if_fd) |clear_fn| clear_fn(self.hooks.ctx, fd);
+            }
+            _ = std.posix.system.close(fd);
+        }
+
+        if (self.hooks.track) |track_fn| {
+            track_fn(self.hooks.ctx, fd) catch return error.Canceled;
+            tracked = true;
+        }
+
+        var storage: PosixAddr = undefined;
+        const addr_len: std.posix.socklen_t = switch (address.*) {
+            .ip4 => |ip4| blk: {
+                const raw_addr: *align(1) const u32 = @ptrCast(&ip4.bytes);
+                storage.in = .{
+                    .port = std.mem.nativeToBig(u16, ip4.port),
+                    .addr = raw_addr.*,
+                };
+                break :blk @sizeOf(std.posix.sockaddr.in);
+            },
+            .ip6 => |*ip6| blk: {
+                storage.in6 = .{
+                    .port = std.mem.nativeToBig(u16, ip6.port),
+                    .flowinfo = ip6.flow,
+                    .addr = ip6.bytes,
+                    .scope_id = ip6.interface.index,
+                };
+                break :blk @sizeOf(std.posix.sockaddr.in6);
+            },
+        };
+
+        const rc = std.posix.system.connect(fd, &storage.any, addr_len);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {},
+            .INPROGRESS, .AGAIN, .INTR => {
+                switch (waitReady(self.orig_io, fd, std.posix.POLL.OUT, self.deadline_ns, self.hooks, 50)) {
+                    .ready => {},
+                    .cancelled => return error.Canceled,
+                    .timed_out => {
+                        self.timed_out = true;
+                        return error.Timeout;
+                    },
+                }
+                const so_e = readSocketError(fd);
+                if (so_e != .SUCCESS) return mapIpConnectErrno(so_e);
+            },
+            else => |e| return mapIpConnectErrno(e),
+        }
+
+        if (!setFdNonBlocking(fd, false)) return error.Unexpected;
+
+        var local_storage: PosixAddr = undefined;
+        var local_len: std.posix.socklen_t = @sizeOf(PosixAddr);
+        const gn_rc = std.posix.system.getsockname(fd, &local_storage.any, &local_len);
+        const local_addr: Io.net.IpAddress = if (std.posix.errno(gn_rc) == .SUCCESS) switch (local_storage.any.family) {
+            std.posix.AF.INET => blk: {
+                const bytes_ptr: *const [4]u8 = @ptrCast(&local_storage.in.addr);
+                break :blk .{ .ip4 = .{
+                    .port = std.mem.bigToNative(u16, local_storage.in.port),
+                    .bytes = bytes_ptr.*,
+                } };
+            },
+            std.posix.AF.INET6 => .{ .ip6 = .{
+                .port = std.mem.bigToNative(u16, local_storage.in6.port),
+                .bytes = local_storage.in6.addr,
+                .flow = local_storage.in6.flowinfo,
+                .interface = .{ .index = local_storage.in6.scope_id },
+            } },
+            else => .{ .ip4 = .loopback(0) },
+        } else .{ .ip4 = .loopback(0) };
+
+        return .{ .handle = fd, .address = local_addr };
+    }
+
+    fn netConnectUnix(
+        userdata: ?*anyopaque,
+        address: *const Io.net.UnixAddress,
+    ) Io.net.UnixAddress.ConnectError!Io.net.Socket.Handle {
+        const self: *DeadlineIo = @ptrCast(@alignCast(userdata.?));
+        if (comptime !is_posix_sockets) {
+            return self.orig_io.vtable.netConnectUnix(self.orig_io.userdata, address);
+        }
+        if (self.deadline_ns == null and self.hooks.track == null and self.hooks.is_aborted == null) {
+            return self.orig_io.vtable.netConnectUnix(self.orig_io.userdata, address);
+        }
+        if (self.isAborted()) return error.Canceled;
+
+        const fd = openNonBlockingSocket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0) catch |err| switch (err) {
+            error.ProtocolUnsupportedByAddressFamily => return error.AddressFamilyUnsupported,
+            else => |e| return e,
+        };
+        var tracked = false;
+        errdefer {
+            if (tracked) {
+                if (self.hooks.clear_if_fd) |clear_fn| clear_fn(self.hooks.ctx, fd);
+            }
+            _ = std.posix.system.close(fd);
+        }
+
+        if (self.hooks.track) |track_fn| {
+            track_fn(self.hooks.ctx, fd) catch return error.Canceled;
+            tracked = true;
+        }
+
+        var storage: PosixUnixAddr = .{ .un = std.mem.zeroes(std.posix.sockaddr.un) };
+        storage.un.family = std.posix.AF.UNIX;
+        var path_len = address.path.len;
+        if (path_len > storage.un.path.len) return error.FileNotFound;
+        @memcpy(storage.un.path[0..path_len], address.path);
+        if (storage.un.path.len - path_len > 0) {
+            storage.un.path[path_len] = 0;
+            path_len += 1;
+        }
+        const addr_len: std.posix.socklen_t = @intCast(@offsetOf(std.posix.sockaddr.un, "path") + path_len);
+        if (@hasField(std.posix.sockaddr.un, "len")) {
+            storage.un.len = @intCast(addr_len);
+        }
+
+        const rc = std.posix.system.connect(fd, &storage.any, addr_len);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {},
+            .INPROGRESS, .AGAIN, .INTR => {
+                switch (waitReady(self.orig_io, fd, std.posix.POLL.OUT, self.deadline_ns, self.hooks, 50)) {
+                    .ready => {},
+                    .cancelled => return error.Canceled,
+                    .timed_out => {
+                        self.timed_out = true;
+                        return error.WouldBlock;
+                    },
+                }
+                const so_e = readSocketError(fd);
+                if (so_e != .SUCCESS) return mapUnixConnectErrno(so_e);
+            },
+            else => |e| return mapUnixConnectErrno(e),
+        }
+
+        if (!setFdNonBlocking(fd, false)) return error.Unexpected;
+        return fd;
+    }
+
+    fn netClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
+        const self: *DeadlineIo = @ptrCast(@alignCast(userdata.?));
+        if (self.hooks.clear_if_fd) |clear_fn| {
+            for (sockets) |s| clear_fn(self.hooks.ctx, s.handle);
+        }
+        self.orig_io.vtable.netClose(self.orig_io.userdata, sockets);
+    }
+
     fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
-        const self: *const DeadlineIo = @ptrCast(@alignCast(userdata.?));
+        const self: *DeadlineIo = @ptrCast(@alignCast(userdata.?));
         if (comptime is_posix_sockets) {
             switch (op) {
                 .net_read => |o| {
-                    if (!waitReady(self.orig_io, o.socket_handle, std.posix.POLL.IN, self.deadline_ns)) {
-                        return .{ .net_read = error.ConnectionTimedOut };
+                    switch (waitReady(self.orig_io, o.socket_handle, std.posix.POLL.IN, self.deadline_ns, self.hooks, 250)) {
+                        .ready => {},
+                        .cancelled => return error.Canceled,
+                        .timed_out => {
+                            self.timed_out = true;
+                            return .{ .net_read = error.ConnectionTimedOut };
+                        },
                     }
                 },
                 .net_write => |o| {
-                    if (!waitReady(self.orig_io, o.socket_handle, std.posix.POLL.OUT, self.deadline_ns)) {
-                        return .{ .net_write = error.ConnectionTimedOut };
+                    switch (waitReady(self.orig_io, o.socket_handle, std.posix.POLL.OUT, self.deadline_ns, self.hooks, 250)) {
+                        .ready => {},
+                        .cancelled => return error.Canceled,
+                        .timed_out => {
+                            self.timed_out = true;
+                            return .{ .net_write = error.ConnectionTimedOut };
+                        },
                     }
                 },
                 else => {},
@@ -745,6 +978,12 @@ pub const DeadlineIo = struct {
         inline for (si.field_names, si.field_types) |field_name, FieldType| {
             if (std.mem.eql(u8, field_name, "operate")) {
                 @field(vt, field_name) = operate;
+            } else if (std.mem.eql(u8, field_name, "netConnectIp")) {
+                @field(vt, field_name) = netConnectIp;
+            } else if (std.mem.eql(u8, field_name, "netConnectUnix")) {
+                @field(vt, field_name) = netConnectUnix;
+            } else if (std.mem.eql(u8, field_name, "netClose")) {
+                @field(vt, field_name) = netClose;
             } else if (std.mem.eql(u8, field_name, "netWriteFile")) {
                 @field(vt, field_name) = unsupportedNetWriteFile;
             } else {

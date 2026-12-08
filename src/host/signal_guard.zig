@@ -29,6 +29,21 @@ pub fn ignoreSigPipe() void {
     std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
 }
 
+fn noopSigPipeHandler(_: std.posix.SIG) callconv(.c) void {}
+
+/// Installs a caught no-op `SIGPIPE` handler so broken pipe/socket writes return `EPIPE`
+/// in this process, while POSIX `execve`/`posix_spawn` automatically resets caught signals
+/// back to `SIG_DFL` in spawned child processes (so child MCP servers never inherit `SIG_IGN`).
+pub fn ignoreSigPipeExecSafe() void {
+    if (comptime !is_posix_signals) return;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = noopSigPipeHandler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
+}
+
 /// Callback invoked outside signal context (from the watcher thread or `waitForStop()`)
 /// when `SIGINT` or `SIGTERM` arrives.
 pub const SignalCallback = struct {
@@ -51,6 +66,59 @@ pub const Options = struct {
 
 var g_signal_received: std.atomic.Value(u8) = .init(0);
 var g_signal_pipe_w: std.atomic.Value(i32) = .init(-1);
+var g_process_pipe_r: std.atomic.Value(i32) = .init(-1);
+var g_process_pipe_w: std.atomic.Value(i32) = .init(-1);
+var g_pipe_init_lock: std.atomic.Value(bool) = .init(false);
+var g_guard_installed: std.atomic.Value(bool) = .init(false);
+
+fn acquireSpinLock(lock: *std.atomic.Value(bool)) void {
+    while (lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn releaseSpinLock(lock: *std.atomic.Value(bool)) void {
+    lock.store(false, .release);
+}
+
+/// Returns the shared process-lifetime non-blocking cloexec self-pipe.
+/// Never closed before process exit so an in-flight `handler()` that loaded
+/// `g_signal_pipe_w` concurrently with `deinit()` can never write to a closed
+/// or reused file descriptor.
+fn ensureProcessPipe() ![2]std.posix.fd_t {
+    const r0 = g_process_pipe_r.load(.acquire);
+    const w0 = g_process_pipe_w.load(.acquire);
+    if (r0 >= 0 and w0 >= 0) {
+        return .{ @intCast(r0), @intCast(w0) };
+    }
+    acquireSpinLock(&g_pipe_init_lock);
+    defer releaseSpinLock(&g_pipe_init_lock);
+
+    const r1 = g_process_pipe_r.load(.acquire);
+    const w1 = g_process_pipe_w.load(.acquire);
+    if (r1 >= 0 and w1 >= 0) {
+        return .{ @intCast(r1), @intCast(w1) };
+    }
+    const fds = try native.exec.process.createPipe(true, true);
+    g_process_pipe_r.store(@intCast(fds[0]), .release);
+    g_process_pipe_w.store(@intCast(fds[1]), .release);
+    return fds;
+}
+
+fn drainPipeNonBlocking(read_fd: std.posix.fd_t) void {
+    if (read_fd < 0) return;
+    var buf: [64]u8 = undefined;
+    while (true) {
+        const rc = std.posix.system.read(read_fd, &buf, buf.len);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                if (rc <= 0) break;
+            },
+            .INTR => continue,
+            else => break,
+        }
+    }
+}
 
 pub const SignalGuard = if (is_posix_signals) struct {
     const Self = @This();
@@ -61,6 +129,7 @@ pub const SignalGuard = if (is_posix_signals) struct {
         stop_flag: ?*std.atomic.Value(bool),
         on_signal: ?SignalCallback,
         manual_stop: *std.atomic.Value(bool),
+        closing: *std.atomic.Value(bool),
 
         fn dispatchSignal(self: *const WatcherCtx, sig: u8) void {
             if (self.stop_flag) |flag| {
@@ -76,7 +145,7 @@ pub const SignalGuard = if (is_posix_signals) struct {
 
         fn waitAndDispatch(ctx: *WatcherCtx) u8 {
             if (ctx.read_fd < 0) return g_signal_received.load(.acquire);
-            if (ctx.manual_stop.load(.acquire)) return g_signal_received.load(.acquire);
+            if (ctx.manual_stop.load(.acquire) or ctx.closing.load(.acquire)) return g_signal_received.load(.acquire);
 
             var pfd = [_]std.posix.pollfd{.{
                 .fd = ctx.read_fd,
@@ -84,7 +153,7 @@ pub const SignalGuard = if (is_posix_signals) struct {
                 .revents = 0,
             }};
             while (true) {
-                if (ctx.manual_stop.load(.acquire)) return g_signal_received.load(.acquire);
+                if (ctx.manual_stop.load(.acquire) or ctx.closing.load(.acquire)) return g_signal_received.load(.acquire);
                 const ready = std.posix.poll(&pfd, -1) catch {
                     const sig = g_signal_received.load(.acquire);
                     if (sig != 0) {
@@ -162,6 +231,7 @@ pub const SignalGuard = if (is_posix_signals) struct {
     options: Options = .{},
     pipe_fds: [2]std.posix.fd_t = .{ -1, -1 },
     manual_stop: std.atomic.Value(bool) = .init(false),
+    closing: std.atomic.Value(bool) = .init(false),
     watcher_ctx: WatcherCtx = undefined,
     watcher: ?std.Thread = null,
     old_int: std.posix.Sigaction = undefined,
@@ -175,12 +245,12 @@ pub const SignalGuard = if (is_posix_signals) struct {
     }
 
     /// Installs `SIGINT` and `SIGTERM` handlers (preserving any pre-existing `SIG_IGN`
-    /// disposition) backed by a non-blocking cloexec self-pipe.
+    /// disposition) backed by a process-lifetime non-blocking cloexec self-pipe.
     /// `self` must remain at a stable address from `install()` until `deinit()`.
+    /// If another `SignalGuard` is already installed in this process, this is a safe no-op.
     pub fn install(self: *Self) void {
         if (self.installed) return;
-        g_signal_received.store(0, .seq_cst);
-        self.manual_stop.store(false, .seq_cst);
+        if (g_guard_installed.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
 
         var cur_int: std.posix.Sigaction = undefined;
         std.posix.sigaction(std.posix.SIG.INT, null, &cur_int);
@@ -190,9 +260,20 @@ pub const SignalGuard = if (is_posix_signals) struct {
         std.posix.sigaction(std.posix.SIG.TERM, null, &cur_term);
         const want_sigterm = cur_term.handler.handler != std.posix.SIG.IGN;
 
-        if (!want_sigint and !want_sigterm) return;
+        if (!want_sigint and !want_sigterm) {
+            g_guard_installed.store(false, .release);
+            return;
+        }
 
-        const fds = native.exec.process.createPipe(true, true) catch return;
+        const fds = ensureProcessPipe() catch {
+            g_guard_installed.store(false, .release);
+            return;
+        };
+        // Drain any stale bytes from a previous lifecycle or a late pre-deinit signal handler.
+        drainPipeNonBlocking(fds[0]);
+        g_signal_received.store(0, .seq_cst);
+        self.manual_stop.store(false, .seq_cst);
+        self.closing.store(false, .seq_cst);
         self.pipe_fds = fds;
         g_signal_pipe_w.store(@intCast(fds[1]), .release);
 
@@ -202,6 +283,7 @@ pub const SignalGuard = if (is_posix_signals) struct {
             .stop_flag = self.options.stop_flag,
             .on_signal = self.options.on_signal,
             .manual_stop = &self.manual_stop,
+            .closing = &self.closing,
         };
 
         const want_watcher = self.options.spawn_watcher orelse
@@ -209,8 +291,8 @@ pub const SignalGuard = if (is_posix_signals) struct {
         if (want_watcher) {
             self.watcher = std.Thread.spawn(.{}, WatcherCtx.run, .{&self.watcher_ctx}) catch {
                 g_signal_pipe_w.store(-1, .seq_cst);
-                native.exec.process.closePipe(fds);
                 self.pipe_fds = .{ -1, -1 };
+                g_guard_installed.store(false, .release);
                 return;
             };
         }
@@ -232,7 +314,8 @@ pub const SignalGuard = if (is_posix_signals) struct {
     }
 
     /// Restores previous signal dispositions, wakes and joins any watcher thread,
-    /// and closes the self-pipe. Safe to call multiple times or when never installed.
+    /// and detaches from the process-lifetime self-pipe without closing its fds.
+    /// Safe to call multiple times or when never installed.
     pub fn deinit(self: *Self) void {
         if (!self.installed) return;
         self.installed = false;
@@ -246,14 +329,16 @@ pub const SignalGuard = if (is_posix_signals) struct {
             self.installed_sigterm = false;
         }
         g_signal_pipe_w.store(-1, .seq_cst);
+        self.closing.store(true, .seq_cst);
 
         self.writeDoneByte();
         if (self.watcher) |th| {
             th.join();
             self.watcher = null;
         }
-        native.exec.process.closePipe(self.pipe_fds);
+        drainPipeNonBlocking(self.pipe_fds[0]);
         self.pipe_fds = .{ -1, -1 };
+        g_guard_installed.store(false, .release);
     }
 
     /// Programmatically triggers stop and wakes any thread blocked in `waitForStop()`
@@ -508,4 +593,33 @@ test "SignalGuard preserves pre-existing SIG_IGN and libc errno" {
         SignalGuard.handler(std.posix.SIG.INT);
         try std.testing.expectEqual(sentinel_errno, std.c._errno().*);
     }
+}
+
+test "SignalGuard reuses process-lifetime pipe, drains stale bytes, and rejects concurrent install" {
+    if (comptime !is_posix_signals) return;
+
+    var g1 = SignalGuard.init(.{ .spawn_watcher = false });
+    g1.install();
+    const fd1 = g1.readFd().?;
+
+    // A second concurrent install must be a safe no-op that does not clobber g1.
+    var g2 = SignalGuard.init(.{ .spawn_watcher = false });
+    g2.install();
+    try std.testing.expect(!g2.installed);
+    try std.testing.expect(g2.readFd() == null);
+    g2.deinit();
+
+    // Simulate a late byte written to the process-lifetime pipe write end after deinit.
+    const wfd: std.posix.fd_t = @intCast(g_process_pipe_w.load(.acquire));
+    g1.deinit();
+    const stray = [_]u8{2};
+    _ = std.posix.system.write(wfd, &stray, 1);
+
+    // Next install reuses the same process-lifetime pipe fd and drains the stray byte.
+    var g3 = SignalGuard.init(.{ .spawn_watcher = false });
+    g3.install();
+    defer g3.deinit();
+    try std.testing.expectEqual(fd1, g3.readFd().?);
+    try std.testing.expect(!g3.stopRequested());
+    try std.testing.expectEqual(@as(u8, 0), g3.triggeredSignal());
 }

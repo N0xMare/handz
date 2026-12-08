@@ -257,6 +257,9 @@ fn writeStderr(io: Io, text: []const u8) void {
     w.interface.flush() catch {};
 }
 
+const MAX_STDIN_TASK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
+
 fn readStdinAll(allocator: Allocator, io: Io) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -269,6 +272,7 @@ fn readStdinAll(allocator: Allocator, io: Io) ![]u8 {
             else => |e| return e,
         };
         if (n == 0) break;
+        if (out.items.len + n > MAX_STDIN_TASK_BYTES) return error.StreamTooLong;
         try out.appendSlice(allocator, tmp[0..n]);
     }
     return out.toOwnedSlice(allocator);
@@ -287,7 +291,10 @@ fn readLineFromFile(allocator: Allocator, io: Io, f: Io.File) ![]u8 {
             else => |e| return e,
         };
         if (n == 0 or ch[0] == '\n') break;
-        if (ch[0] != '\r') try out.append(allocator, ch[0]);
+        if (ch[0] != '\r') {
+            if (out.items.len >= MAX_STDIN_LINE_BYTES) return error.StreamTooLong;
+            try out.append(allocator, ch[0]);
+        }
     }
     return out.toOwnedSlice(allocator);
 }
@@ -316,38 +323,79 @@ fn ttyGetAttr(fd: std.posix.fd_t) !TtyTermios {
     }
 }
 
-fn ttySetAttr(fd: std.posix.fd_t, term: TtyTermios) !void {
+/// Async-signal-safe `tcsetattr(fd, TCSANOW, term)` without calling `unexpectedErrno`.
+fn ttySetAttrRaw(fd: std.posix.fd_t, term: *const TtyTermios) bool {
     if (comptime builtin.os.tag == .linux) {
         while (true) {
-            const rc = std.os.linux.tcsetattr(fd, .NOW, &term);
+            const rc = std.os.linux.tcsetattr(fd, .NOW, term);
             switch (std.os.linux.errno(rc)) {
-                .SUCCESS => return,
+                .SUCCESS => return true,
                 .INTR => continue,
-                else => return error.NotATerminal,
+                else => return false,
             }
         }
     } else {
-        return std.posix.tcsetattr(fd, .NOW, term);
+        while (true) {
+            const rc = std.posix.system.tcsetattr(fd, .NOW, term);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => return true,
+                .INTR => continue,
+                else => return false,
+            }
+        }
     }
 }
 
-// Async-signal-safe TTY restore state so pressing Ctrl-C during `hz login` never leaves ECHO disabled.
+fn ttySetAttr(fd: std.posix.fd_t, term: TtyTermios) !void {
+    if (!ttySetAttrRaw(fd, &term)) return error.NotATerminal;
+}
+
+fn raiseRaw(sig: std.posix.SIG) void {
+    if (comptime builtin.link_libc) {
+        _ = std.posix.system.raise(sig);
+    } else if (comptime builtin.os.tag == .linux) {
+        _ = std.os.linux.tkill(std.os.linux.gettid(), sig);
+    }
+}
+
+// Async-signal-safe TTY restore state so pressing Ctrl-C or receiving SIGTERM
+// during `hz login` never leaves ECHO disabled.
 var g_tty_restore_active: std.atomic.Value(bool) = .init(false);
 var g_tty_restore_fd: std.posix.fd_t = -1;
 var g_tty_restore_termios: TtyTermios = undefined;
 var g_tty_prev_sigint: std.posix.Sigaction = undefined;
+var g_tty_prev_sigterm: std.posix.Sigaction = undefined;
+var g_tty_has_prev_sigint: std.atomic.Value(bool) = .init(false);
+var g_tty_has_prev_sigterm: std.atomic.Value(bool) = .init(false);
 
 fn ttySigIntHandler(sig: std.posix.SIG) callconv(.c) void {
+    const saved_errno = if (comptime builtin.link_libc) std.c._errno().* else {};
+    defer if (comptime builtin.link_libc) {
+        std.c._errno().* = saved_errno;
+    };
+
     if (g_tty_restore_active.swap(false, .acq_rel)) {
         const fd = g_tty_restore_fd;
         if (fd >= 0) {
-            ttySetAttr(fd, g_tty_restore_termios) catch {};
+            _ = ttySetAttrRaw(fd, &g_tty_restore_termios);
             const nl = "\n";
             _ = std.posix.system.write(std.posix.STDERR_FILENO, nl.ptr, nl.len);
         }
     }
-    std.posix.sigaction(std.posix.SIG.INT, &g_tty_prev_sigint, null);
-    _ = std.posix.raise(sig) catch {};
+
+    const dfl: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    if (sig == std.posix.SIG.INT and g_tty_has_prev_sigint.load(.acquire)) {
+        std.posix.sigaction(std.posix.SIG.INT, &g_tty_prev_sigint, null);
+    } else if (sig == std.posix.SIG.TERM and g_tty_has_prev_sigterm.load(.acquire)) {
+        std.posix.sigaction(std.posix.SIG.TERM, &g_tty_prev_sigterm, null);
+    } else {
+        std.posix.sigaction(sig, &dfl, null);
+    }
+    raiseRaw(sig);
 }
 
 fn readSecretLineFromFile(allocator: Allocator, io: Io, f: Io.File) ![]u8 {
@@ -361,25 +409,48 @@ fn readSecretLineFromFile(allocator: Allocator, io: Io, f: Io.File) ![]u8 {
                     break :blk true;
                 };
                 var installed_sigint = false;
+                var installed_sigterm = false;
                 if (echo_disabled) {
                     g_tty_restore_fd = f.handle;
                     g_tty_restore_termios = orig_termios;
                     g_tty_restore_active.store(true, .release);
-                    var act: std.posix.Sigaction = .{
+
+                    const act: std.posix.Sigaction = .{
                         .handler = .{ .handler = ttySigIntHandler },
                         .mask = std.posix.sigemptyset(),
                         .flags = 0,
                     };
-                    std.posix.sigaction(std.posix.SIG.INT, &act, &g_tty_prev_sigint);
-                    installed_sigint = true;
+
+                    var cur_int: std.posix.Sigaction = undefined;
+                    std.posix.sigaction(std.posix.SIG.INT, null, &cur_int);
+                    if (cur_int.handler.handler != std.posix.SIG.IGN) {
+                        g_tty_prev_sigint = cur_int;
+                        g_tty_has_prev_sigint.store(true, .release);
+                        std.posix.sigaction(std.posix.SIG.INT, &act, null);
+                        installed_sigint = true;
+                    }
+
+                    var cur_term: std.posix.Sigaction = undefined;
+                    std.posix.sigaction(std.posix.SIG.TERM, null, &cur_term);
+                    if (cur_term.handler.handler != std.posix.SIG.IGN) {
+                        g_tty_prev_sigterm = cur_term;
+                        g_tty_has_prev_sigterm.store(true, .release);
+                        std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+                        installed_sigterm = true;
+                    }
                 }
                 defer if (echo_disabled) {
                     const was_active = g_tty_restore_active.swap(false, .acq_rel);
                     if (installed_sigint) {
                         std.posix.sigaction(std.posix.SIG.INT, &g_tty_prev_sigint, null);
+                        g_tty_has_prev_sigint.store(false, .release);
+                    }
+                    if (installed_sigterm) {
+                        std.posix.sigaction(std.posix.SIG.TERM, &g_tty_prev_sigterm, null);
+                        g_tty_has_prev_sigterm.store(false, .release);
                     }
                     if (was_active) {
-                        ttySetAttr(f.handle, orig_termios) catch {};
+                        _ = ttySetAttrRaw(f.handle, &orig_termios);
                         writeStderr(io, "\n");
                     }
                 };
@@ -541,6 +612,10 @@ fn parseProviderKind(raw: []const u8) ?pmod.ProviderKind {
     if (std.ascii.eqlIgnoreCase(raw, "anthropic") or std.ascii.eqlIgnoreCase(raw, "claude")) return .anthropic;
     if (std.ascii.eqlIgnoreCase(raw, "openai-chat") or std.ascii.eqlIgnoreCase(raw, "chat")) return .openai_chat;
     return null;
+}
+
+pub fn isKnownProviderName(raw: []const u8) bool {
+    return store.findServicePreset(raw) != null or parseProviderKind(raw) != null;
 }
 
 fn defaultModelForProvider(prov: pmod.ProviderKind) []const u8 {
@@ -795,7 +870,7 @@ pub fn buildSessionConfigJson(
     const prov: pmod.ProviderKind = if (preset) |p|
         p.provider
     else
-        parseProviderKind(raw_prov) orelse pmod.defaultEnabledProvider();
+        parseProviderKind(raw_prov) orelse return error.UnknownProvider;
     try json_util.putString(a, &cfg, "provider", prov.toString());
 
     const switched_from_saved = blk: {
@@ -1043,33 +1118,48 @@ pub fn cmdRunTask(
     const cwd_len = try std.process.currentPath(io, &cwd_buf);
     const cwd = cwd_buf[0..cwd_len];
 
+    var task_owned: ?[]u8 = null;
+    defer if (task_owned) |t| allocator.free(t);
+
+    if (flags.task) |t| {
+        if (std.mem.eql(u8, std.mem.trim(u8, t, " \t\r\n"), "-")) {
+            task_owned = readStdinAll(allocator, io) catch |err| switch (err) {
+                error.StreamTooLong => {
+                    writeStderr(io, "hz error: stdin task exceeds maximum allowed size (4 MiB)\n");
+                    return 2;
+                },
+                else => return err,
+            };
+        } else {
+            task_owned = try allocator.dupe(u8, t);
+        }
+    }
+
     // Direct session directory mode (`hz run` or `--session DIR`)
     if (flags.session_dir) |sdir| {
+        const msg_opt: ?[]const u8 = if (task_owned) |t| blk: {
+            const trimmed = std.mem.trim(u8, t, " \t\r\n");
+            if (trimmed.len == 0) {
+                writeStderr(io, "No task given. Pass a non-empty task or omit `-p` to run the session's existing task.md.\n");
+                return 2;
+            }
+            break :blk trimmed;
+        } else null;
         return runExistingSessionDir(
             allocator,
             io,
             home,
             environ_map,
             sdir,
-            flags.task,
-            flags.task != null,
-            flags.task != null,
+            msg_opt,
+            msg_opt != null,
+            msg_opt != null,
             true,
             flags.as_json,
             flags.overrides,
         );
     }
 
-    var task_owned: ?[]u8 = null;
-    defer if (task_owned) |t| allocator.free(t);
-
-    if (flags.task) |t| {
-        if (std.mem.eql(u8, std.mem.trim(u8, t, " \t\r\n"), "-")) {
-            task_owned = try readStdinAll(allocator, io);
-        } else {
-            task_owned = try allocator.dupe(u8, t);
-        }
-    }
     const task_trimmed = if (task_owned) |t| std.mem.trim(u8, t, " \t\r\n") else "";
     if (task_trimmed.len == 0) {
         writeStderr(io, "No task given. Pass a task (`hz \"...\"`, `hz -p \"...\"`, or `hz -p -`), or run `hz --help`.\n");
@@ -1123,7 +1213,21 @@ pub fn cmdRunTask(
     }
 
     // Build session config JSON
-    const cfg_json = try buildSessionConfigJson(allocator, io, home, cwd, environ_map, flags.overrides);
+    const cfg_json = buildSessionConfigJson(allocator, io, home, cwd, environ_map, flags.overrides) catch |err| switch (err) {
+        error.UnknownProvider => {
+            const bad_prov = flags.overrides.provider orelse
+                (if (environ_map) |em| em.get("HANDZ_PROVIDER") else null) orelse "";
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "hz error: unknown provider '{s}' (expected openai-responses, anthropic, openai-chat, openai, openrouter, gemini, or cerebras)\n",
+                .{bad_prov},
+            );
+            defer allocator.free(msg);
+            writeStderr(io, msg);
+            return 2;
+        },
+        else => return err,
+    };
     defer allocator.free(cfg_json);
 
     const effective_persist = if (flags.overrides.persist_mode) |pm|
@@ -1156,16 +1260,14 @@ pub fn cmdRunTask(
         io.random(&r);
         const hex = std.fmt.bytesToHex(r, .lower);
         const tmp_sdir = try std.fmt.allocPrint(allocator, "/tmp/hz-ephemeral-{s}", .{&hex});
-        defer {
-            store.deleteTreeAuto(io, tmp_sdir);
-            allocator.free(tmp_sdir);
-        }
+        defer allocator.free(tmp_sdir);
+        try Io.Dir.createDirAbsolute(io, tmp_sdir, Io.File.Permissions.fromMode(0o700));
+        defer store.deleteTreeAuto(io, tmp_sdir);
         const tmp_trace = store.traceDir(allocator, tmp_sdir) catch null;
         defer if (tmp_trace) |td| {
             store.deleteTreeAuto(io, td);
             allocator.free(td);
         };
-        try Io.Dir.createDirAbsolute(io, tmp_sdir, Io.File.Permissions.fromMode(0o700));
         Io.Dir.cwd().setFilePermissions(io, tmp_sdir, Io.File.Permissions.fromMode(0o700), .{}) catch {};
         const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{tmp_sdir});
         defer allocator.free(cfg_path);
@@ -1419,7 +1521,7 @@ pub fn cmdLogin(
     defer allocator.free(home);
     const astore = auth.AuthStore.init(allocator, io, home, environ_map);
 
-    var service: []const u8 = "chatgpt";
+    var service_arg: ?[]const u8 = null;
     var key_env_override: ?[]const u8 = null;
     var set_default = false;
     var new_account = false;
@@ -1488,9 +1590,17 @@ pub fn cmdLogin(
             writeStderr(io, msg);
             return 2;
         } else {
-            service = arg;
+            if (service_arg != null) {
+                const msg = try std.fmt.allocPrint(allocator, "hz login: unexpected positional argument '{s}' (service '{s}' already specified)\n", .{ arg, service_arg.? });
+                defer allocator.free(msg);
+                writeStderr(io, msg);
+                return 2;
+            }
+            service_arg = arg;
         }
     }
+
+    const service: []const u8 = service_arg orelse "chatgpt";
 
     if (key_env_override != null or !std.ascii.eqlIgnoreCase(service, "chatgpt")) {
         const preset = store.findServicePreset(service);
@@ -2307,6 +2417,9 @@ test "buildSessionConfigJson defaults provider=openai-chat and auth=none for eng
     try std.testing.expectEqualStrings("ANTHROPIC_API_KEY", json_util.getString(p_ant.value, "api_key_env").?);
     try std.testing.expectEqualStrings("claude-opus-5-5", json_util.getString(p_ant.value, "model").?);
     try std.testing.expect(json_util.getString(p_ant.value, "auth") == null);
+
+    // 5. Unknown provider fails closed instead of silently falling back to default
+    try std.testing.expectError(error.UnknownProvider, buildSessionConfigJson(gpa, io, home, "/tmp", null, .{ .provider = "anthropci" }));
 }
 
 test "patchSessionConfigFile merges allowed safe fields and ignores unsafe fields" {

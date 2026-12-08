@@ -381,6 +381,8 @@ pub const JobManager = struct {
     default_overrides: cli.CliOverrides,
     mutex: Io.Mutex = .init,
     jobs: std.StringHashMap(*AsyncJob),
+    sync_controls: std.ArrayList(*runner.RunControl) = .empty,
+    cancelling_all: std.atomic.Value(bool) = .init(false),
 
     pub fn init(
         allocator: Allocator,
@@ -399,8 +401,10 @@ pub const JobManager = struct {
         };
     }
 
-    /// Cancels all active async jobs immediately (safe to call from signal watcher thread).
+    /// Cancels all active async jobs AND in-flight synchronous `runSync` calls immediately
+    /// (safe to call from the signal watcher thread).
     pub fn cancelAll(self: *JobManager) void {
+        self.cancelling_all.store(true, .seq_cst);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var it = self.jobs.valueIterator();
@@ -409,19 +413,15 @@ pub const JobManager = struct {
             job.cancel_requested.store(true, .seq_cst);
             job.control.cancel();
         }
+        for (self.sync_controls.items) |ctrl| {
+            ctrl.cancel();
+        }
     }
 
-    /// Cancels every active async job in parallel, joins all worker threads, and frees resources.
+    /// Cancels every active async and sync run in parallel, joins all worker threads, and frees resources.
     pub fn deinit(self: *JobManager) void {
-        // Pass 1: cancel all active jobs immediately so they unwind concurrently.
-        {
-            var it = self.jobs.iterator();
-            while (it.next()) |entry| {
-                const job = entry.value_ptr.*;
-                job.cancel_requested.store(true, .seq_cst);
-                job.control.cancel();
-            }
-        }
+        // Pass 1: cancel all active async and sync runs immediately so they unwind concurrently.
+        self.cancelAll();
         // Pass 2: join every worker thread before destroying job state.
         {
             var it = self.jobs.iterator();
@@ -442,6 +442,7 @@ pub const JobManager = struct {
                 self.allocator.free(entry.key_ptr.*);
             }
         }
+        self.sync_controls.deinit(self.allocator);
         self.jobs.deinit();
         self.allocator.free(self.home);
     }
@@ -560,6 +561,28 @@ pub const JobManager = struct {
         var prep = try self.prepareSession(args, false);
         defer prep.deinit(self.allocator);
 
+        var control = runner.RunControl.init(self.allocator, self.io);
+        defer control.deinit();
+
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.cancelling_all.load(.seq_cst)) {
+                control.cancel();
+            }
+            try self.sync_controls.append(self.allocator, &control);
+        }
+        defer {
+            self.mutex.lockUncancelable(self.io);
+            for (self.sync_controls.items, 0..) |c, idx| {
+                if (c == &control) {
+                    _ = self.sync_controls.swapRemove(idx);
+                    break;
+                }
+            }
+            self.mutex.unlock(self.io);
+        }
+
         var outcome = try runner.runSession(self.allocator, self.io, .{
             .session_dir = prep.session_dir,
             .home_dir = self.home,
@@ -567,6 +590,7 @@ pub const JobManager = struct {
             .message = prep.message,
             .interactive = prep.interactive,
             .steerable = prep.steerable,
+            .control = &control,
             .model_override = prep.model_override,
             .effort_override = prep.effort_override,
         });
@@ -750,16 +774,21 @@ pub const JobManager = struct {
     pub fn cancelJob(self: *JobManager, allocator: Allocator, job_id: []const u8) !?CancelJobResult {
         const job = (try self.lookupJob(job_id)) orelse return null;
 
-        job.cancel_requested.store(true, .seq_cst);
-        job.control.cancel();
-
         try job.state_mutex.lock(self.io);
-        defer job.state_mutex.unlock(self.io);
-        job.appendEventLocked("cancel_requested", job.turns, "cancelled via hz_cancel");
+        const already_done = job.done;
+        if (!already_done) {
+            job.cancel_requested.store(true, .seq_cst);
+            job.appendEventLocked("cancel_requested", job.turns, "cancelled via hz_cancel");
+        }
         const st = try allocator.dupe(u8, job.status);
+        job.state_mutex.unlock(self.io);
+
+        if (!already_done) {
+            job.control.cancel();
+        }
 
         return .{
-            .cancelled = true,
+            .cancelled = !already_done,
             .status = st,
         };
     }
@@ -842,7 +871,6 @@ pub const McpServer = struct {
         const is_notification = id_val == null;
 
         const method = json_util.getString(req, "method") orelse {
-            if (is_notification) return null;
             return try buildJsonRpcError(self.allocator, id_val, ERR_INVALID_REQUEST, "Invalid Request: missing 'method'");
         };
 
@@ -1324,11 +1352,26 @@ fn serveStdioReader(
     writer: *stdio_rpc.LockedLineWriter,
     max_line_bytes: usize,
 ) !void {
+    try serveStdioReaderInterruptible(allocator, mcp, reader, writer, max_line_bytes, null, null);
+}
+
+fn serveStdioReaderInterruptible(
+    allocator: Allocator,
+    mcp: *McpServer,
+    reader: *Io.Reader,
+    writer: *stdio_rpc.LockedLineWriter,
+    max_line_bytes: usize,
+    stdin_fd: ?std.posix.fd_t,
+    stop: ?*const stdio_rpc.StopWakeup,
+) !void {
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(allocator);
 
-    while (true) {
-        const res = try stdio_rpc.readLineBounded(allocator, reader, &line_buf, max_line_bytes);
+    while (!writer.hasFailed()) {
+        if (stop) |st| {
+            if (st.isStopped()) break;
+        }
+        const res = try stdio_rpc.readLineBoundedInterruptible(allocator, reader, &line_buf, max_line_bytes, stdin_fd, stop);
         switch (res) {
             .eof => break,
             .too_long => {
@@ -1339,12 +1382,12 @@ fn serveStdioReader(
                     "Parse error: request line exceeds maximum length",
                 );
                 defer allocator.free(err_reply);
-                try writer.writeLine(err_reply);
+                writer.writeLine(err_reply) catch break;
             },
             .line => |line| {
                 if (try mcp.handleJsonRpc(line)) |reply| {
                     defer allocator.free(reply);
-                    try writer.writeLine(reply);
+                    writer.writeLine(reply) catch break;
                 }
             },
         }
@@ -1352,11 +1395,40 @@ fn serveStdioReader(
 }
 
 fn runStdioLoop(allocator: Allocator, io: Io, mcp: *McpServer) !u8 {
+    signal_guard.ignoreSigPipe();
+
+    var stop_wakeup = stdio_rpc.StopWakeup.init();
+    defer stop_wakeup.deinit();
+
+    const StopBridge = struct {
+        mcp: *McpServer,
+        wakeup: *stdio_rpc.StopWakeup,
+
+        fn onSignal(ctx: *anyopaque, _: u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mcp.cancelAllJobs();
+            self.wakeup.trigger();
+        }
+    };
+    var bridge = StopBridge{ .mcp = mcp, .wakeup = &stop_wakeup };
+    var sig_guard = signal_guard.SignalGuard.init(.{
+        .stop_flag = &stop_wakeup.stop_flag,
+        .on_signal = .{
+            .ctx = @ptrCast(&bridge),
+            .func = StopBridge.onSignal,
+        },
+    });
+    sig_guard.install();
+    defer sig_guard.deinit();
+
     var writer = stdio_rpc.LockedLineWriter{ .io = io, .out_file = Io.File.stdout() };
     var in_buf: [8192]u8 = undefined;
-    var stdin_r = Io.File.stdin().readerStreaming(io, &in_buf);
-    try serveStdioReader(allocator, mcp, &stdin_r.interface, &writer, stdio_rpc.MAX_LINE_BYTES);
-    return 0;
+    const stdin_file = Io.File.stdin();
+    var stdin_r = stdin_file.readerStreaming(io, &in_buf);
+    const stdin_fd: ?std.posix.fd_t = if (comptime stdio_rpc.is_posix_stdio) stdin_file.handle else null;
+    try serveStdioReaderInterruptible(allocator, mcp, &stdin_r.interface, &writer, stdio_rpc.MAX_LINE_BYTES, stdin_fd, &stop_wakeup);
+    const sig = sig_guard.triggeredSignal();
+    return if (sig != 0) signal_guard.signalExitCode(sig) else 0;
 }
 
 // -------------------------------------------------------------------------
@@ -1689,14 +1761,15 @@ pub const HttpMcpServer = struct {
         };
 
         const maybe_reply = self.mcp.handleJsonRpc(body) catch {
-            const err_reply = buildJsonRpcError(self.allocator, null, ERR_INTERNAL, "Internal error") catch return;
-            defer self.allocator.free(err_reply);
+            const static_err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}";
+            const err_reply_owned = buildJsonRpcError(self.allocator, null, ERR_INTERNAL, "Internal error") catch null;
+            defer if (err_reply_owned) |er| self.allocator.free(er);
             try http_server.respondJsonWithHeaders(
                 req,
                 .internal_server_error,
                 false,
                 &.{.{ .name = "Mcp-Session-Id", .value = session_id_hdr }},
-                err_reply,
+                err_reply_owned orelse static_err,
             );
             return;
         };
@@ -1790,6 +1863,13 @@ pub fn parseBindAddress(spec_raw: []const u8) !Io.net.IpAddress {
     return .{ .ip4 = .loopback(port_val) };
 }
 
+fn stripHostBrackets(host: []const u8) []const u8 {
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        return host[1 .. host.len - 1];
+    }
+    return host;
+}
+
 fn resolveBindHost(http_spec: ?[]const u8, host_opt: []const u8) []const u8 {
     if (http_spec) |spec_raw| {
         const spec = std.mem.trim(u8, spec_raw, " \t\r\n");
@@ -1806,8 +1886,9 @@ fn resolveBindHost(http_spec: ?[]const u8, host_opt: []const u8) []const u8 {
         }
         return "127.0.0.1";
     }
-    if (std.ascii.eqlIgnoreCase(host_opt, "localhost")) return "127.0.0.1";
-    return host_opt;
+    const clean = stripHostBrackets(host_opt);
+    if (std.ascii.eqlIgnoreCase(clean, "localhost")) return "127.0.0.1";
+    return clean;
 }
 
 // -------------------------------------------------------------------------
@@ -1870,12 +1951,20 @@ pub fn cmdMcpServe(
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             printMcpServeUsage(io);
             return 0;
-        } else if (std.mem.eql(u8, arg, "--http") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--http")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--http' requires a value\n");
+                return 2;
+            }
             i += 1;
             http_spec = args[i];
         } else if (std.mem.startsWith(u8, arg, "--http=")) {
             http_spec = arg["--http=".len..];
-        } else if (std.mem.eql(u8, arg, "--port") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--port' requires a value\n");
+                return 2;
+            }
             i += 1;
             port_opt = std.fmt.parseInt(u16, args[i], 10) catch {
                 writeStderr(io, "hz mcp-serve: invalid --port value\n");
@@ -1886,9 +1975,15 @@ pub fn cmdMcpServe(
                 writeStderr(io, "hz mcp-serve: invalid --port value\n");
                 return 2;
             };
-        } else if (std.mem.eql(u8, arg, "--host") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--host")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--host' requires a value\n");
+                return 2;
+            }
             i += 1;
             host_opt = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--host=")) {
+            host_opt = arg["--host=".len..];
         } else if (std.mem.eql(u8, arg, "--token")) {
             if (i + 1 >= args.len) {
                 writeStderr(io, "hz mcp-serve: --token requires a secret value\n");
@@ -1900,25 +1995,53 @@ pub fn cmdMcpServe(
             token_opt = arg["--token=".len..];
         } else if (std.mem.eql(u8, arg, "--allow-unauthenticated")) {
             allow_unauthenticated = true;
-        } else if (std.mem.eql(u8, arg, "--model") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--model")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--model' requires a value\n");
+                return 2;
+            }
             i += 1;
             defaults.model = args[i];
-        } else if (std.mem.eql(u8, arg, "--provider") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--provider")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--provider' requires a value\n");
+                return 2;
+            }
             i += 1;
             defaults.provider = args[i];
-        } else if (std.mem.eql(u8, arg, "--api-base") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--api-base")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--api-base' requires a value\n");
+                return 2;
+            }
             i += 1;
             defaults.api_base = args[i];
-        } else if (std.mem.eql(u8, arg, "--effort") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--effort")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--effort' requires a value\n");
+                return 2;
+            }
             i += 1;
             defaults.effort = args[i];
-        } else if (std.mem.eql(u8, arg, "--shell-mode") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--shell-mode")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--shell-mode' requires a value\n");
+                return 2;
+            }
             i += 1;
             defaults.shell_mode = args[i];
-        } else if (std.mem.eql(u8, arg, "--auth") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--auth")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--auth' requires a value\n");
+                return 2;
+            }
             i += 1;
             defaults.auth_mode = args[i];
-        } else if (std.mem.eql(u8, arg, "--api-key-env") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--api-key-env")) {
+            if (i + 1 >= args.len) {
+                writeStderr(io, "hz mcp-serve: option '--api-key-env' requires a value\n");
+                return 2;
+            }
             i += 1;
             defaults.api_key_env = args[i];
         } else if (std.mem.eql(u8, arg, "--no-stream")) {
@@ -1944,10 +2067,11 @@ pub fn cmdMcpServe(
             }
         else blk: {
             const p = port_opt.?;
-            if (std.ascii.eqlIgnoreCase(host_opt, "localhost")) {
+            const clean_host = stripHostBrackets(host_opt);
+            if (std.ascii.eqlIgnoreCase(clean_host, "localhost")) {
                 break :blk .{ .ip4 = .loopback(p) };
             }
-            break :blk Io.net.IpAddress.parse(host_opt, p) catch {
+            break :blk Io.net.IpAddress.parse(clean_host, p) catch {
                 const msg = try std.fmt.allocPrint(allocator, "hz mcp-serve: invalid --host '{s}'\n", .{host_opt});
                 defer allocator.free(msg);
                 writeStderr(io, msg);
@@ -3042,4 +3166,65 @@ test "mcp_serve non-loopback HTTP bind fails closed without --token or --allow-u
     }
     try std.testing.expect(std.mem.startsWith(u8, resp_buf.items, "HTTP/1.1 503 Service Unavailable\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, resp_buf.items, "{\"error\":\"server_busy\"}\n") != null);
+}
+
+test "mcp_serve: empty JSON object returns -32600, bracketed [::1] strips cleanly, and missing flag values fail with exit 2" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-misc-test-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{});
+    defer mcp.deinit();
+
+    // `{}` without `id` or `method` must return -32600 Invalid Request (not null).
+    const empty_reply = (try mcp.handleJsonRpc("{}")).?;
+    defer gpa.free(empty_reply);
+    var ep = try json_util.parse(gpa, empty_reply);
+    defer ep.deinit();
+    try std.testing.expectEqual(Value.null, ep.value.object.get("id").?);
+    try std.testing.expectEqual(@as(i64, ERR_INVALID_REQUEST), json_util.getInt(ep.value.object.get("error").?, "code").?);
+
+    // `[::1]` brackets stripped in resolveBindHost.
+    try std.testing.expectEqualStrings("::1", resolveBindHost(null, "[::1]"));
+
+    // Missing values on flags return exit 2.
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--http"}));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--port"}));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--host"}));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--model"}));
+}
+
+test "mcp_serve: cancelAll cancels in-flight runSync controls registered on JobManager" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-sync-cancel-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mgr = try JobManager.init(gpa, io, home, null, .{});
+    defer mgr.deinit();
+
+    var ctrl = runner.RunControl.init(gpa, io);
+    defer ctrl.deinit();
+    try mgr.sync_controls.append(gpa, &ctrl);
+    defer _ = mgr.sync_controls.pop();
+
+    try std.testing.expect(!ctrl.isCancelled());
+    mgr.cancelAll();
+    try std.testing.expect(ctrl.isCancelled());
+    try std.testing.expect(mgr.cancelling_all.load(.acquire));
 }

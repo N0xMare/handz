@@ -5,6 +5,8 @@ const native = @import("native");
 const config = @import("config.zig");
 const mux_mod = @import("mux.zig");
 const http_server = @import("../http_server.zig");
+const signal_guard = @import("../signal_guard.zig");
+const stdio_rpc = @import("../stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -237,9 +239,85 @@ fn daemonWorkerMain(slot: *DaemonWorkerSlot) void {
     state.worker_mutex.unlock(state.io);
 }
 
+const is_posix_daemon = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
+
+fn setFdNonBlocking(fd: std.posix.fd_t, nonblock: bool) bool {
+    if (comptime !is_posix_daemon) return false;
+    const zero_arg: if (builtin.link_libc) c_int else usize = 0;
+    const get_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, zero_arg);
+    if (std.posix.errno(get_rc) != .SUCCESS) return false;
+    const cur_u32: u32 = @intCast(get_rc);
+    var flags: std.posix.O = @bitCast(cur_u32);
+    flags.NONBLOCK = nonblock;
+    const new_u32: u32 = @bitCast(flags);
+    const set_arg: if (builtin.link_libc) c_int else usize = if (builtin.link_libc) @bitCast(new_u32) else new_u32;
+    return std.posix.errno(std.posix.system.fcntl(fd, std.posix.F.SETFL, set_arg)) == .SUCCESS;
+}
+
+fn acceptNonBlockingUnix(listen_fd: std.posix.fd_t) !?Io.net.Stream {
+    if (comptime !is_posix_daemon) return null;
+    while (true) {
+        const rc = std.posix.system.accept(listen_fd, null, null);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const fd: std.posix.fd_t = @intCast(rc);
+                native.exec.process.setCloexec(fd);
+                // macOS inherits O_NONBLOCK from the listening socket; restore blocking
+                // mode on accepted client streams so Zig's `Io.net.Stream` I/O never hits EAGAIN.
+                _ = setFdNonBlocking(fd, false);
+                return .{ .socket = .{ .handle = fd, .address = undefined } };
+            },
+            .INTR => continue,
+            .AGAIN, .CONNABORTED => return null,
+            else => return error.AcceptFailed,
+        }
+    }
+}
+
+fn tryAcquireExclusiveLockFile(io: Io, lock_path: []const u8) !?Io.File {
+    if (std.fs.path.dirname(lock_path)) |parent| {
+        if (parent.len > 0) try store.ensureDir(io, parent);
+    }
+    const f = try store.createFileAuto(io, lock_path, .{
+        .truncate = false,
+        .read = true,
+        .permissions = Io.File.Permissions.fromMode(0o600),
+    });
+    errdefer f.close(io);
+    const locked = try f.tryLock(io, .exclusive);
+    if (!locked) {
+        f.close(io);
+        return null;
+    }
+    return f;
+}
+
+fn isDaemonLockHeld(io: Io, lock_path: []const u8) bool {
+    const f_opt = tryAcquireExclusiveLockFile(io, lock_path) catch return false;
+    if (f_opt) |f| {
+        f.unlock(io);
+        f.close(io);
+        return false;
+    }
+    return true;
+}
+
+fn statSocketInode(io: Io, sock_path: []const u8) ?u64 {
+    const st = Io.Dir.cwd().statFile(io, sock_path, .{}) catch return null;
+    return @intCast(st.inode);
+}
+
+fn unlinkSocketIfSameInode(io: Io, sock_path: []const u8, expected_inode: ?u64) void {
+    if (expected_inode) |want_ino| {
+        const cur = statSocketInode(io, sock_path) orelse return;
+        if (cur != want_ino) return;
+    }
+    store.deleteFileAuto(io, sock_path);
+}
+
 /// Runs a persistent multiplexed `AF_UNIX` daemon (`0600`) keeping one MCP server
 /// (stdio OR Streamable HTTP) warm across concurrent client calls until idle for
-/// `idle_s` seconds (default 300s) or until `{"op":"stop"}` is received.
+/// `idle_s` seconds (default 300s) or until `{"op":"stop"}` / `SIGINT` / `SIGTERM` is received.
 pub fn serveDaemon(
     allocator: Allocator,
     io: Io,
@@ -249,10 +327,38 @@ pub fn serveDaemon(
     environ_map: ?*const std.process.Environ.Map,
     idle_s: f64,
 ) !u8 {
+    // Ignore SIGPIPE via an exec-safe caught no-op handler so client disconnects / child exits
+    // never kill the daemon while spawned stdio MCP servers still start with SIG_DFL.
+    signal_guard.ignoreSigPipeExecSafe();
+
     const sock_path = try socketPath(allocator, io, home, name, spec, environ_map);
     defer allocator.free(sock_path);
 
-    // If another daemon is already serving this socket, exit cleanly without clobbering it.
+    // Hold a lifetime non-blocking exclusive lockfile so concurrent daemon startups
+    // can never race past the ping check and unlink a live daemon's socket.
+    const daemon_lock_path = try std.fmt.allocPrint(allocator, "{s}.daemon.lock", .{sock_path});
+    defer allocator.free(daemon_lock_path);
+
+    var daemon_lock: ?Io.File = blk: {
+        const res = tryAcquireExclusiveLockFile(io, daemon_lock_path) catch |err| {
+            var wbuf: [256]u8 = undefined;
+            if (std.fmt.bufPrint(&wbuf, "hz mcp: warning: failed to acquire daemon lifetime lock '{s}' ({s})\n", .{ daemon_lock_path, @errorName(err) })) |msg| {
+                config.writeStderr(io, msg);
+            } else |_| {}
+            break :blk null;
+        };
+        if (res == null) {
+            // Another daemon already owns this socket path.
+            return 0;
+        }
+        break :blk res.?;
+    };
+    defer if (daemon_lock) |*lf| {
+        lf.unlock(io);
+        lf.close(io);
+    };
+
+    // If another daemon is already serving this socket (e.g. lockfile unavailable), exit cleanly.
     if (sockCall(allocator, io, sock_path, "{\"op\":\"ping\"}", 1.0, null)) |p_val| {
         var p = p_val;
         p.deinit();
@@ -265,11 +371,13 @@ pub fn serveDaemon(
     defer mux.destroy();
 
     var server = try http_server.bindUnixSocket0600(io, sock_path, 64);
+    const bound_inode = statSocketInode(io, sock_path);
+    const nonblock_listener = setFdNonBlocking(server.socket.handle, true);
 
     var server_open = true;
     defer if (server_open) {
         server.deinit(io);
-        store.deleteFileAuto(io, sock_path);
+        unlinkSocketIfSameInode(io, sock_path, bound_inode);
     };
 
     var state = DaemonServeState{
@@ -278,17 +386,44 @@ pub fn serveDaemon(
         .mux = mux,
     };
     defer {
-        // Close listener & unlink socket first so no new clients connect during shutdown,
-        // wake any blocked workers via `beginShutdown`, then deterministically join all workers
+        // Close listener & unlink socket (only if inode still matches) first so no new clients
+        // connect during shutdown, wake blocked workers via `beginShutdown`, then join all workers
         // BEFORE `mux.destroy()` runs.
         if (server_open) {
             server.deinit(io);
-            store.deleteFileAuto(io, sock_path);
+            unlinkSocketIfSameInode(io, sock_path, bound_inode);
             server_open = false;
         }
         mux.beginShutdown();
         state.joinAll();
     }
+
+    var stop_wakeup = stdio_rpc.StopWakeup.init();
+    defer stop_wakeup.deinit();
+
+    const StopBridge = struct {
+        state: *DaemonServeState,
+        wakeup: *stdio_rpc.StopWakeup,
+
+        fn onSignal(ctx: *anyopaque, _: u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.state.stop_requested.store(true, .seq_cst);
+            self.wakeup.trigger();
+            self.state.worker_mutex.lockUncancelable(self.state.io);
+            self.state.worker_cond.broadcast(self.state.io);
+            self.state.worker_mutex.unlock(self.state.io);
+        }
+    };
+    var stop_bridge = StopBridge{ .state = &state, .wakeup = &stop_wakeup };
+    var sig_guard = signal_guard.SignalGuard.init(.{
+        .stop_flag = &state.stop_requested,
+        .on_signal = .{
+            .ctx = @ptrCast(&stop_bridge),
+            .func = StopBridge.onSignal,
+        },
+    });
+    sig_guard.install();
+    defer sig_guard.deinit();
 
     const idle_ns: i96 = @intFromFloat(@max(0.05, idle_s) * @as(f64, @floatFromInt(std.time.ns_per_s)));
     var last_active = Io.Clock.awake.now(io);
@@ -296,7 +431,7 @@ pub fn serveDaemon(
     while (true) {
         state.reapFinished(&last_active);
 
-        if (state.stop_requested.load(.seq_cst)) break;
+        if (state.stop_requested.load(.seq_cst) or stop_wakeup.isStopped()) break;
         if (mux.isDead()) break;
 
         const elapsed_ns = last_active.untilNow(io, .awake).nanoseconds;
@@ -320,17 +455,36 @@ pub fn serveDaemon(
         const max_poll_ms: i64 = if (state.active_workers > 0) 20 else 250;
         const poll_ms: i32 = @intCast(@max(@as(i64, 5), @min(remaining_ms, max_poll_ms)));
 
-        var fds = [_]std.posix.pollfd{.{
+        var fds: [2]std.posix.pollfd = undefined;
+        var nfds: usize = 1;
+        fds[0] = .{
             .fd = server.socket.handle,
             .events = std.posix.POLL.IN,
             .revents = 0,
-        }};
+        };
+        if (comptime is_posix_daemon) {
+            if (stop_wakeup.pipe_fds[0] >= 0) {
+                fds[1] = .{
+                    .fd = stop_wakeup.pipe_fds[0],
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                };
+                nfds = 2;
+            }
+        }
 
-        const ready = std.posix.poll(&fds, poll_ms) catch continue;
+        const ready = std.posix.poll(fds[0..nfds], poll_ms) catch continue;
         if (ready == 0) continue;
+        if ((fds[0].revents & (std.posix.POLL.NVAL | std.posix.POLL.ERR)) != 0) break;
+        if (nfds == 2 and (fds[1].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+            break;
+        }
         if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
-        const conn = server.accept(io) catch continue;
+        const conn: Io.net.Stream = if (nonblock_listener)
+            (acceptNonBlockingUnix(server.socket.handle) catch continue) orelse continue
+        else
+            server.accept(io) catch continue;
         last_active = Io.Clock.awake.now(io);
 
         // Find a free worker slot (guaranteed to exist since active_workers < MAX_CONCURRENT_CLIENTS).
@@ -372,8 +526,15 @@ fn handleDaemonConnection(allocator: Allocator, io: Io, conn: Io.net.Stream, mux
     var req_buf: std.ArrayList(u8) = .empty;
     defer req_buf.deinit(allocator);
     while (true) {
-        const avail = r.peekGreedy(1) catch break;
+        const avail = r.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return false,
+        };
         if (std.mem.indexOfScalar(u8, avail, '\n')) |nl| {
+            if (req_buf.items.len + nl > config.MAX_LINE_BYTES) {
+                writeSocketLine(io, conn, "{\"error\":\"request too large\"}");
+                return false;
+            }
             req_buf.appendSlice(allocator, avail[0..nl]) catch return false;
             r.toss(nl + 1);
             break;
@@ -387,7 +548,8 @@ fn handleDaemonConnection(allocator: Allocator, io: Io, conn: Io.net.Stream, mux
     }
 
     const trimmed = std.mem.trim(u8, req_buf.items, " \t\r\n");
-    var parsed = json_util.parse(allocator, if (trimmed.len == 0) "{}" else trimmed) catch {
+    if (trimmed.len == 0) return false;
+    var parsed = json_util.parse(allocator, trimmed) catch {
         writeSocketLine(io, conn, "{\"error\":\"invalid JSON request\"}");
         return false;
     };
@@ -579,31 +741,44 @@ pub const PersistentClient = struct {
 
         if (self.pingDaemon()) return;
 
-        // Clean up any stale socket before spawning a new daemon.
-        store.deleteFileAuto(self.io, self.sock_path);
+        // If another daemon already holds the lifetime lock (e.g. still initializing a slow MCP child),
+        // wait for it to finish starting instead of deleting its socket or spawning a duplicate.
+        const daemon_lock_path = std.fmt.allocPrint(self.allocator, "{s}.daemon.lock", .{self.sock_path}) catch null;
+        defer if (daemon_lock_path) |dlp| self.allocator.free(dlp);
+        const already_starting = if (daemon_lock_path) |dlp| isDaemonLockHeld(self.io, dlp) else false;
 
-        if (builtin.is_test and config.test_daemon_spawner != null) {
-            config.test_daemon_spawner.?(config.test_daemon_spawner_ctx, self.name) catch |err| {
-                self.setError(try std.fmt.allocPrint(self.allocator, "could not start persistent daemon ({s})", .{@errorName(err)}));
-                return error.DaemonStartFailed;
-            };
-        } else {
-            const exe_owned: ?[:0]u8 = std.process.executablePathAlloc(self.io, self.allocator) catch null;
-            defer if (exe_owned) |p| self.allocator.free(p);
-            const exe: []const u8 = if (exe_owned) |p| p else "hz";
+        var spawned_child: ?std.process.Child = null;
+        defer if (spawned_child) |*ch| {
+            if (ch.id) |pid| {
+                // Reap any early-exiting daemon process without blocking a healthy background daemon.
+                if (config.tryWaitChildPosix(pid) != null) ch.id = null;
+            }
+        };
 
-            const argv = [_][]const u8{ exe, "mcp", "_daemon", self.name };
-            _ = std.process.spawn(self.io, .{
-                .argv = &argv,
-                .environ_map = self.environ_map,
-                .stdin = .ignore,
-                .stdout = .ignore,
-                .stderr = .ignore,
-                .pgid = 0,
-            }) catch |err| {
-                self.setError(try std.fmt.allocPrint(self.allocator, "could not start persistent daemon ({s})", .{@errorName(err)}));
-                return error.DaemonStartFailed;
-            };
+        if (!already_starting) {
+            if (builtin.is_test and config.test_daemon_spawner != null) {
+                config.test_daemon_spawner.?(config.test_daemon_spawner_ctx, self.name) catch |err| {
+                    self.setError(try std.fmt.allocPrint(self.allocator, "could not start persistent daemon ({s})", .{@errorName(err)}));
+                    return error.DaemonStartFailed;
+                };
+            } else {
+                const exe_owned: ?[:0]u8 = std.process.executablePathAlloc(self.io, self.allocator) catch null;
+                defer if (exe_owned) |p| self.allocator.free(p);
+                const exe: []const u8 = if (exe_owned) |p| p else "hz";
+
+                const argv = [_][]const u8{ exe, "mcp", "_daemon", self.name };
+                spawned_child = std.process.spawn(self.io, .{
+                    .argv = &argv,
+                    .environ_map = self.environ_map,
+                    .stdin = .ignore,
+                    .stdout = .ignore,
+                    .stderr = .ignore,
+                    .pgid = 0,
+                }) catch |err| {
+                    self.setError(try std.fmt.allocPrint(self.allocator, "could not start persistent daemon ({s})", .{@errorName(err)}));
+                    return error.DaemonStartFailed;
+                };
+            }
         }
 
         const wait_s = @min(15.0, self.timeout_s);
@@ -612,6 +787,15 @@ pub const PersistentClient = struct {
 
         while (start_ts.untilNow(self.io, .awake).nanoseconds < wait_ns) {
             if (self.pingDaemon()) return;
+            if (spawned_child) |*ch| {
+                if (ch.id) |pid| {
+                    if (config.tryWaitChildPosix(pid) != null) {
+                        ch.id = null;
+                        // Re-check ping once in case the daemon exited 0 because another daemon won the race.
+                        if (self.pingDaemon()) return;
+                    }
+                }
+            }
             // Best-effort poll interval waiting for newly spawned daemon socket readiness.
             self.io.sleep(.fromMilliseconds(25), .awake) catch {};
         }

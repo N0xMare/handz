@@ -73,9 +73,20 @@ pub fn chatTarget(api_base: []const u8, model: []const u8) ChatTarget {
 
 const startsWithIgnoreCase = common.startsWithIgnoreCase;
 const startsWithAnyIgnoreCase = common.startsWithAnyIgnoreCase;
-const endsWithIgnoreCase = common.endsWithIgnoreCase;
-const endsWithAnyIgnoreCase = common.endsWithAnyIgnoreCase;
 const isTruthy = common.isTruthy;
+
+fn hostMatchesSuffix(host: []const u8, suffix: []const u8) bool {
+    if (host.len < suffix.len or suffix.len == 0) return false;
+    if (!std.ascii.eqlIgnoreCase(host[host.len - suffix.len ..], suffix)) return false;
+    return host.len == suffix.len or host[host.len - suffix.len - 1] == '.';
+}
+
+fn hostMatchesAnySuffix(host: []const u8, suffixes: []const []const u8) bool {
+    for (suffixes) |s| {
+        if (hostMatchesSuffix(host, s)) return true;
+    }
+    return false;
+}
 
 fn isReasoningKey(key: []const u8) bool {
     for (REASONING_KEYS) |rk| {
@@ -151,17 +162,17 @@ pub fn chatSendsReasoning(
             break;
         }
     }
-    const interleaved = endsWithAnyIgnoreCase(host, &INTERLEAVED_HOSTS) or
+    const interleaved = hostMatchesAnySuffix(host, &INTERLEAVED_HOSTS) or
         matchesInterleavedSlug(slug) or
         has_details;
-    const fill_empty = endsWithAnyIgnoreCase(host, &FILL_EMPTY_HOSTS) or
+    const fill_empty = hostMatchesAnySuffix(host, &FILL_EMPTY_HOSTS) or
         matchesFillEmptySlug(slug);
 
     return switch (setting) {
         .on => .{ .send = true, .fill_empty = fill_empty },
         .off => .{ .send = false, .fill_empty = false },
         .auto => .{
-            .send = interleaved or errors.containsIgnoreCase(host, "openrouter.ai"),
+            .send = interleaved or hostMatchesSuffix(host, "openrouter.ai"),
             .fill_empty = fill_empty,
         },
     };
@@ -181,14 +192,14 @@ pub fn chatEffortFields(
     if (eff.len == 0) return out;
     const off = std.mem.eql(u8, eff, "none") or std.mem.eql(u8, eff, "off");
 
-    if (errors.containsIgnoreCase(host, "openrouter.ai")) {
+    if (hostMatchesSuffix(host, "openrouter.ai")) {
         var r: json_util.ObjectMap = .empty;
         try json_util.putString(allocator, &r, "effort", if (off) "none" else eff);
         try json_util.putValue(allocator, &out, "reasoning", .{ .object = r });
         return out;
     }
 
-    if (endsWithIgnoreCase(host, "deepseek.com") or
+    if (hostMatchesSuffix(host, "deepseek.com") or
         startsWithAnyIgnoreCase(slug, &.{ "deepseek-reasoner", "deepseek-v3.2", "deepseek-v4" }))
     {
         var th: json_util.ObjectMap = .empty;
@@ -200,7 +211,7 @@ pub fn chatEffortFields(
         return out;
     }
 
-    if (endsWithAnyIgnoreCase(host, &.{ "moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com" }) or
+    if (hostMatchesAnySuffix(host, &.{ "moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com" }) or
         startsWithAnyIgnoreCase(slug, &.{ "kimi-k2", "kimi-k3" }))
     {
         if (startsWithIgnoreCase(slug, "kimi-k3")) {
@@ -222,7 +233,7 @@ pub fn chatEffortFields(
         return out;
     }
 
-    if (endsWithAnyIgnoreCase(host, &.{ "bigmodel.cn", "z.ai" }) or
+    if (hostMatchesAnySuffix(host, &.{ "bigmodel.cn", "z.ai" }) or
         startsWithAnyIgnoreCase(slug, &.{ "glm-4.5", "glm-4.6", "glm-4.7", "glm-5" }))
     {
         if (startsWithIgnoreCase(slug, "glm-5.3")) {
@@ -240,7 +251,7 @@ pub fn chatEffortFields(
         return out;
     }
 
-    if (endsWithAnyIgnoreCase(host, &.{ "minimax.io", "minimax.cn", "minimaxi.com" }) or
+    if (hostMatchesAnySuffix(host, &.{ "minimax.io", "minimax.cn", "minimaxi.com" }) or
         startsWithAnyIgnoreCase(slug, &.{ "minimax-m2", "minimax-m3" }))
     {
         if (startsWithIgnoreCase(slug, "minimax-m3.1")) {
@@ -255,7 +266,7 @@ pub fn chatEffortFields(
         return out; // MiniMax-M2.x always thinks
     }
 
-    if (endsWithAnyIgnoreCase(host, &.{ "aliyuncs.com", "qwencloud.com" })) {
+    if (hostMatchesAnySuffix(host, &.{ "aliyuncs.com", "qwencloud.com" })) {
         if (off) {
             try json_util.putBool(allocator, &out, "enable_thinking", false);
             return out;
@@ -267,7 +278,7 @@ pub fn chatEffortFields(
         return out;
     }
 
-    if (endsWithIgnoreCase(host, "mistral.ai") or
+    if (hostMatchesSuffix(host, "mistral.ai") or
         startsWithAnyIgnoreCase(slug, &.{ "mistral-large-4", "mistral-medium-26", "mistral-medium-3" }))
     {
         if (startsWithIgnoreCase(slug, "mistral-large-4")) {
@@ -281,7 +292,7 @@ pub fn chatEffortFields(
         return out;
     }
 
-    if (endsWithIgnoreCase(host, "cerebras.ai")) {
+    if (hostMatchesSuffix(host, "cerebras.ai")) {
         if (startsWithIgnoreCase(slug, "gpt-oss")) {
             if (off) return out; // gpt-oss-120b always reasons; supports low|medium|high
             const clamped = if (std.mem.eql(u8, eff, "xhigh") or std.mem.eql(u8, eff, "max")) "high" else eff;
@@ -301,7 +312,7 @@ pub fn chatEffortFields(
         return out;
     }
 
-    if (endsWithIgnoreCase(host, "groq.com") and startsWithAnyIgnoreCase(slug, &.{ "gpt-oss", "qwen3" })) {
+    if (hostMatchesSuffix(host, "groq.com") and startsWithAnyIgnoreCase(slug, &.{ "gpt-oss", "qwen3" })) {
         if (off) {
             if (startsWithIgnoreCase(slug, "qwen3")) {
                 try json_util.putString(allocator, &out, "reasoning_effort", "none");
@@ -312,7 +323,7 @@ pub fn chatEffortFields(
         return out;
     }
 
-    if (errors.containsIgnoreCase(host, "generativelanguage.googleapis.com") or
+    if (hostMatchesSuffix(host, "generativelanguage.googleapis.com") or
         startsWithAnyIgnoreCase(slug, &.{
             "gemini-2.5",
             "gemini-3",
@@ -330,7 +341,7 @@ pub fn chatEffortFields(
             "qwen-4",
         }))
     {
-        if (off and errors.containsIgnoreCase(host, "generativelanguage.googleapis.com")) {
+        if (off and hostMatchesSuffix(host, "generativelanguage.googleapis.com")) {
             return out;
         }
         try json_util.putString(allocator, &out, "reasoning_effort", eff);
@@ -1048,10 +1059,10 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
     const policy = chatSendsReasoning(ctx.send_reasoning, host, slug, ctx.items);
     const send_reasoning = policy.send;
     const fill_empty = policy.fill_empty;
-    const is_cerebras = endsWithIgnoreCase(host, "cerebras.ai");
+    const is_cerebras = hostMatchesSuffix(host, "cerebras.ai");
     const use_reasoning_key = is_cerebras;
-    const mistral = endsWithIgnoreCase(host, "mistral.ai") or startsWithAnyIgnoreCase(slug, &MISTRAL_MODELS);
-    const openrouter_ant_cache = errors.containsIgnoreCase(host, "openrouter.ai") and
+    const mistral = hostMatchesSuffix(host, "mistral.ai") or startsWithAnyIgnoreCase(slug, &MISTRAL_MODELS);
+    const openrouter_ant_cache = hostMatchesSuffix(host, "openrouter.ai") and
         (errors.containsIgnoreCase(raw, "anthropic/") or startsWithIgnoreCase(slug, "claude-"));
 
     const use_fast = ctx.wire_cache != null and !mistral and !common.extraOverridesKey(ctx.request_extra, "messages");
@@ -1260,7 +1271,7 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
             try common.upsertHeader(aa, &hdrs, "Authorization", auth_val);
         }
     }
-    if (errors.containsIgnoreCase(host, "openrouter.ai")) {
+    if (hostMatchesSuffix(host, "openrouter.ai")) {
         const uuid36 = json_util.formatUuid36(ctx.session_id);
         try common.upsertHeader(aa, &hdrs, "x-session-id", &uuid36);
     }
@@ -1389,7 +1400,7 @@ pub fn parseUsage(u_val: ?Value) meter.Usage {
     const written = if (written_detail > 0) written_detail else common.getU64(u, "cache_write_tokens");
 
     const cost: ?f64 = if (json_util.getFloat(u, "cost")) |c|
-        (if (std.math.isFinite(c)) c else null)
+        (if (std.math.isFinite(c) and c >= 0.0) c else null)
     else
         null;
 
@@ -1655,12 +1666,13 @@ fn mergeStreamListSlots(
         const matched_idx: ?usize = blk: {
             if (idx_val) |iv| {
                 if (iv == .integer and iv.integer >= 0) {
-                    const u_idx: usize = @intCast(iv.integer);
-                    if (u_idx < acc.items.len) {
-                        const existing_type = json_util.getString(.{ .object = acc.items[u_idx].base }, "type");
-                        const incoming_type = json_util.getString(item, "type");
+                    const incoming_type = json_util.getString(item, "type");
+                    for (acc.items, 0..) |*slot, pos| {
+                        const slot_idx = slot.base.get("index") orelse continue;
+                        if (slot_idx != .integer or slot_idx.integer != iv.integer) continue;
+                        const existing_type = json_util.getString(.{ .object = slot.base }, "type");
                         if (optStrEql(existing_type, incoming_type)) {
-                            break :blk u_idx;
+                            break :blk pos;
                         }
                     }
                 }
@@ -1676,6 +1688,28 @@ fn mergeStreamListSlots(
             try slot.applyItem(gpa, aa, item, true);
             try acc.append(gpa, slot);
         }
+    }
+}
+
+fn mergeJsonObjectBounded(
+    aa: Allocator,
+    dst: *json_util.ObjectMap,
+    src: json_util.ObjectMap,
+    depth: u16,
+) Allocator.Error!void {
+    var it = src.iterator();
+    while (it.next()) |ve| {
+        const k = ve.key_ptr.*;
+        const v = ve.value_ptr.*;
+        if (v == .object and depth < json_util.MAX_JSON_DEPTH) {
+            if (dst.getPtr(k)) |existing| {
+                if (existing.* == .object) {
+                    try mergeJsonObjectBounded(aa, &existing.object, v.object, depth + 1);
+                    continue;
+                }
+            }
+        }
+        try dst.put(aa, try aa.dupe(u8, k), try json_util.clone(aa, v));
     }
 }
 
@@ -2192,14 +2226,7 @@ pub const StreamAssembler = struct {
                                 if (v == .object) {
                                     if (slot.extra.getPtr(k)) |existing| {
                                         if (existing.* == .object) {
-                                            var vit = v.object.iterator();
-                                            while (vit.next()) |ve| {
-                                                try existing.object.put(
-                                                    aa,
-                                                    try aa.dupe(u8, ve.key_ptr.*),
-                                                    try json_util.clone(aa, ve.value_ptr.*),
-                                                );
-                                            }
+                                            try mergeJsonObjectBounded(aa, &existing.object, v.object, 1);
                                             continue;
                                         }
                                     }
@@ -3361,5 +3388,57 @@ test "chat StreamAssembler error state, linear reasoning_details accumulation, a
         try std.testing.expectEqualStrings("sys prompt", req.system_prompt);
         try std.testing.expect(req.tools_json != null);
         try std.testing.expect(std.mem.indexOf(u8, req.tools_json.?, "\"name\":\"bash\"") != null);
+    }
+}
+
+test "chat P1/P2 fixes: dot-boundary host matching, multi-type reasoning_details merge, deep extra_content merge, and negative cost rejection" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // 1. api.handz.ai must NOT match z.ai (dot-boundary suffix check)
+    const handz_pol = chatSendsReasoning(.auto, "api.handz.ai", "gpt-6-astra", &.{});
+    try std.testing.expect(!handz_pol.fill_empty);
+    const handz_eff = try chatEffortFields(aa, "high", "api.handz.ai", "gpt-6-astra");
+    try std.testing.expect(!handz_eff.contains("thinking"));
+    try std.testing.expectEqualStrings("high", json_util.getString(.{ .object = handz_eff }, "reasoning_effort").?);
+
+    // Real z.ai / api.z.ai still matches
+    const zai_pol = chatSendsReasoning(.auto, "api.z.ai", "custom-model", &.{});
+    try std.testing.expect(zai_pol.send and zai_pol.fill_empty);
+    const zai_eff = try chatEffortFields(aa, "high", "api.z.ai", "custom-model");
+    try std.testing.expectEqualStrings("enabled", json_util.getString(zai_eff.get("thinking").?, "type").?);
+
+    // 2. Multi-type reasoning_details sharing index=0 merge into 2 slots (not fragmented), huge index doesn't panic,
+    //    and nested tool_calls extra_content.google preserves thought_signature on follow-up deltas
+    {
+        var sa = StreamAssembler.init(gpa, null);
+        defer sa.deinit();
+        const stream =
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"index\":0,\"type\":\"reasoning.text\",\"text\":\"a\"},{\"index\":0,\"type\":\"reasoning.encrypted\",\"data\":\"x\"}]}}]}\n\n" ++
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"index\":0,\"type\":\"reasoning.text\",\"text\":\"b\"},{\"index\":0,\"type\":\"reasoning.encrypted\",\"data\":\"y\"},{\"index\":5000000000,\"type\":\"reasoning.text\",\"text\":\"hi\"}]}}]}\n\n" ++
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig_keep\"}}}]}}]}\n\n" ++
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"},\"extra_content\":{\"google\":{\"extra_flag\":true}}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":-9.9}}\n\n" ++
+            "data: [DONE]\n\n";
+        try sa.feed(stream);
+        var resp = try sa.finish();
+        defer resp.deinit();
+
+        // Negative cost rejected
+        try std.testing.expect(resp.usage.reported_cost_usd == null);
+
+        // reasoning_details has 3 slots total: (0, text)="ab", (0, encrypted)="xy", (5000000000, text)="hi"
+        const rd = json_util.getArray(resp.output, "reasoning_details").?;
+        try std.testing.expectEqual(@as(usize, 3), rd.len);
+        try std.testing.expectEqualStrings("ab", json_util.getString(rd[0], "text").?);
+        try std.testing.expectEqualStrings("xy", json_util.getString(rd[1], "data").?);
+        try std.testing.expectEqualStrings("hi", json_util.getString(rd[2], "text").?);
+
+        // Nested extra_content.google preserved thought_signature AND merged extra_flag
+        const tcs = json_util.getArray(resp.output, "tool_calls").?;
+        const google = tcs[0].object.get("extra_content").?.object.get("google").?;
+        try std.testing.expectEqualStrings("sig_keep", json_util.getString(google, "thought_signature").?);
+        try std.testing.expectEqual(@as(?bool, true), json_util.getBool(google, "extra_flag"));
     }
 }
