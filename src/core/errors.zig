@@ -1,0 +1,700 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const json_util = @import("json_util.zig");
+
+pub const USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
+pub const USAGE_URL = "https://chatgpt.com/settings/usage";
+pub const MAX_ERROR_DETAIL_DEPTH: u8 = 4;
+
+pub const NON_RETRYABLE_CODES = [_][]const u8{
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_user_not_eligible",
+    "subscription_sharing_unsupported_capability",
+    "subscription_sharing_route_not_supported",
+    "subscription_sharing_invalid_user",
+    "chatpass_v2_scope_not_authorized",
+    "chatpass_v2_invalid_authorization_context",
+    "insufficient_quota",
+    "quota_exceeded",
+    "usage_limit_reached",
+    "billing_hard_limit_reached",
+    "invalid_api_key",
+    "authentication_error",
+    "permission_error",
+    "invalid_request_error",
+    "context_length_exceeded",
+    "model_not_found",
+    "content_policy_violation",
+};
+
+comptime {
+    std.debug.assert(MAX_ERROR_DETAIL_DEPTH >= 2 and MAX_ERROR_DETAIL_DEPTH <= 16);
+    std.debug.assert(NON_RETRYABLE_CODES.len > 0);
+    var has_usage_limit = false;
+    for (NON_RETRYABLE_CODES, 0..) |code, i| {
+        std.debug.assert(code.len > 0);
+        if (std.mem.eql(u8, code, USAGE_LIMIT_CODE)) has_usage_limit = true;
+        for (NON_RETRYABLE_CODES[i + 1 ..]) |other| {
+            std.debug.assert(!std.mem.eql(u8, code, other));
+        }
+    }
+    std.debug.assert(has_usage_limit);
+}
+
+pub fn isNonRetryableCode(code: ?[]const u8) bool {
+    const c = code orelse return false;
+    for (NON_RETRYABLE_CODES) |item| {
+        if (std.mem.eql(u8, c, item)) return true;
+    }
+    return false;
+}
+
+pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+pub fn containsWordIgnoreCase(haystack: []const u8, word: []const u8) bool {
+    if (word.len == 0 or word.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + word.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + word.len], word)) {
+            const left_ok = (i == 0) or !isWordChar(haystack[i - 1]);
+            const right_ok = (i + word.len == haystack.len) or !isWordChar(haystack[i + word.len]);
+            if (left_ok and right_ok) return true;
+        }
+    }
+    return false;
+}
+
+/// Checks if `a` appears before `b` (case-insensitive) in `haystack`.
+fn containsOrderIgnoreCase(haystack: []const u8, a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0 or a.len + b.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + a.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + a.len], a)) {
+            if (containsIgnoreCase(haystack[i + a.len ..], b)) return true;
+        }
+    }
+    return false;
+}
+
+/// HTTP 400 effort validation error: cannot be repaired by rewriting conversation or stripping thinking.
+pub fn isEffortError(status: u16, body: []const u8) bool {
+    if (status != 400) return false;
+    return containsWordIgnoreCase(body, "effort") or containsWordIgnoreCase(body, "reasoning_effort");
+}
+
+/// Matches FreeHand's `compaction.overflow`: true for context-window overflow, false for rate limits/throttling.
+pub fn isOverflowError(status: u16, code: ?[]const u8, body: []const u8) bool {
+    if (containsIgnoreCase(body, "rate limit") or
+        containsIgnoreCase(body, "too many requests") or
+        containsIgnoreCase(body, "throttl"))
+    {
+        return false;
+    }
+    if (status == 413) return true;
+    if (code) |c| {
+        if (std.mem.eql(u8, c, "context_length_exceeded")) return true;
+    }
+    return (containsOrderIgnoreCase(body, "context_length", "exceed") or
+        containsOrderIgnoreCase(body, "context_length", "limit") or
+        containsOrderIgnoreCase(body, "context length", "exceed") or
+        containsOrderIgnoreCase(body, "context length", "limit") or
+        containsOrderIgnoreCase(body, "context_window", "exceed") or
+        containsOrderIgnoreCase(body, "context_window", "limit") or
+        containsOrderIgnoreCase(body, "context window", "exceed") or
+        containsOrderIgnoreCase(body, "context window", "limit") or
+        containsOrderIgnoreCase(body, "exceeds", "context window") or
+        containsOrderIgnoreCase(body, "exceeds", "context length") or
+        containsIgnoreCase(body, "maximum context") or
+        containsIgnoreCase(body, "prompt is too long") or
+        containsIgnoreCase(body, "prompt too long") or
+        containsOrderIgnoreCase(body, "input token count", "exceeds") or
+        containsIgnoreCase(body, "maximum prompt length") or
+        containsIgnoreCase(body, "exceeded model token limit") or
+        containsIgnoreCase(body, "context window exceeds") or
+        containsIgnoreCase(body, "reduce the length of the messages") or
+        containsIgnoreCase(body, "exceeds the available context size"));
+}
+
+/// Fallback context-full check in `agent.py` (when compaction is disabled).
+pub fn isContextFullError(code: ?[]const u8, body: []const u8) bool {
+    if (code) |c| {
+        if (std.mem.eql(u8, c, "context_length_exceeded")) return true;
+    }
+    return containsIgnoreCase(body, "context length") or
+        containsIgnoreCase(body, "context window") or
+        containsIgnoreCase(body, "maximum context") or
+        containsIgnoreCase(body, "prompt is too long") or
+        containsOrderIgnoreCase(body, "input token count", "exceeds");
+}
+
+/// Matches FreeHand's `UNPAIRED` regex across Messages, Responses, and Chat Completions.
+pub fn isUnpairedToolError(body: []const u8) bool {
+    return containsIgnoreCase(body, "`tool_use` ids were found without `tool_result` blocks") or
+        containsIgnoreCase(body, "No tool output found for function call") or
+        containsIgnoreCase(body, "must be followed by tool messages responding to each") or
+        containsIgnoreCase(body, "number of function response parts") or
+        containsIgnoreCase(body, "not the same number of function calls and responses");
+}
+
+/// Matches FreeHand's `image_input_error` (streamed HTTP 200 image validation rejection).
+pub fn isImageInputError(body: []const u8) bool {
+    if (containsIgnoreCase(body, "input_image image_url normalization error")) return true;
+    if (containsWordIgnoreCase(body, "invalid image")) return true;
+    // \binvalid_image(?:_[a-z]+)?\b
+    var i: usize = 0;
+    const prefix = "invalid_image";
+    while (i + prefix.len <= body.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(body[i .. i + prefix.len], prefix)) {
+            const left_ok = (i == 0) or !isWordChar(body[i - 1]);
+            if (!left_ok) continue;
+            var end = i + prefix.len;
+            if (end < body.len and body[end] == '_') {
+                end += 1;
+                const alpha_start = end;
+                while (end < body.len and std.ascii.isAlphabetic(body[end])) : (end += 1) {}
+                if (end == alpha_start) continue;
+            }
+            const right_ok = (end == body.len) or !isWordChar(body[end]);
+            if (right_ok) return true;
+        }
+    }
+    // \bimage data\b.*\b(?:invalid|valid image|decode)\b
+    var pos: usize = 0;
+    const idata = "image data";
+    while (pos + idata.len <= body.len) : (pos += 1) {
+        if (std.ascii.eqlIgnoreCase(body[pos .. pos + idata.len], idata)) {
+            const left_ok = (pos == 0) or !isWordChar(body[pos - 1]);
+            const right_ok = (pos + idata.len == body.len) or !isWordChar(body[pos + idata.len]);
+            if (left_ok and right_ok) {
+                const tail = body[pos + idata.len ..];
+                if (containsWordIgnoreCase(tail, "invalid") or
+                    containsWordIgnoreCase(tail, "valid image") or
+                    containsWordIgnoreCase(tail, "decode"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+pub fn isImageRejection(status: u16, body: []const u8) bool {
+    if ((status == 400 or status == 422) and
+        (containsIgnoreCase(body, "image") or
+            containsIgnoreCase(body, "vision") or
+            containsIgnoreCase(body, "multimodal")))
+    {
+        return true;
+    }
+    return status == 200 and isImageInputError(body);
+}
+
+pub fn isReasoningRejection(status: u16, body: []const u8) bool {
+    if (status != 400) return false;
+    return containsIgnoreCase(body, "reasoning") or
+        containsIgnoreCase(body, "encrypted") or
+        containsIgnoreCase(body, "thinking") or
+        containsIgnoreCase(body, "signature") or
+        containsIgnoreCase(body, "thought");
+}
+
+/// Checks `\b(?:messages|input)(?:\[\d+\]|\.\d+)\.content\b`.
+fn hasIndexedContentPath(text: []const u8) bool {
+    const roots = [_][]const u8{ "messages", "input" };
+    for (roots) |root| {
+        var i: usize = 0;
+        while (i + root.len < text.len) : (i += 1) {
+            if (!std.ascii.eqlIgnoreCase(text[i .. i + root.len], root)) continue;
+            if (i > 0 and isWordChar(text[i - 1])) continue;
+            var p = i + root.len;
+            if (p >= text.len) continue;
+            if (text[p] == '[') {
+                p += 1;
+                const d0 = p;
+                while (p < text.len and std.ascii.isDigit(text[p])) : (p += 1) {}
+                if (p == d0 or p >= text.len or text[p] != ']') continue;
+                p += 1;
+            } else if (text[p] == '.') {
+                p += 1;
+                const d0 = p;
+                while (p < text.len and std.ascii.isDigit(text[p])) : (p += 1) {}
+                if (p == d0) continue;
+            } else continue;
+            const suffix = ".content";
+            if (p + suffix.len <= text.len and std.ascii.eqlIgnoreCase(text[p .. p + suffix.len], suffix)) {
+                const after = p + suffix.len;
+                if (after == text.len or !isWordChar(text[after])) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Matches `ModelError.rejects_transcript_edit()` in `agent.py`.
+pub fn rejectsTranscriptEdit(allocator: Allocator, status: u16, code: ?[]const u8, body: []const u8) bool {
+    if (status == 400) return true;
+    const msg = errorDetail(allocator, body) catch body;
+    defer if (msg.ptr != body.ptr) allocator.free(msg);
+
+    if (status == 422) {
+        if (!hasIndexedContentPath(msg)) return false;
+        return containsWordIgnoreCase(msg, "missing field") or
+            containsWordIgnoreCase(msg, "invalid type") or
+            containsWordIgnoreCase(msg, "unknown variant") or
+            containsWordIgnoreCase(msg, "unknown field");
+    }
+    if (status != 200) return false;
+    const c = code orelse return false;
+    if (!std.mem.eql(u8, c, "validation_error") and !std.mem.eql(u8, c, "invalid_request_error")) {
+        return false;
+    }
+    return containsIgnoreCase(msg, "no tool call found for function call output") or isUnpairedToolError(msg);
+}
+
+/// Extracts `error.code` / `error.type` / top-level `code` / string `error` from an error JSON body.
+pub fn extractErrorCode(allocator: Allocator, body: []const u8) !?[]u8 {
+    var parsed = json_util.parse(allocator, body) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("error")) |err_val| {
+        switch (err_val) {
+            .object => |eo| {
+                if (eo.get("code")) |c| if (c == .string and c.string.len > 0) return try allocator.dupe(u8, c.string);
+                if (eo.get("type")) |t| if (t == .string and t.string.len > 0) return try allocator.dupe(u8, t.string);
+            },
+            .string => |s| if (s.len > 0) return try allocator.dupe(u8, s),
+            else => {},
+        }
+    }
+    if (parsed.value.object.get("code")) |c| {
+        if (c == .string and c.string.len > 0) return try allocator.dupe(u8, c.string);
+    }
+    return null;
+}
+
+/// Extracts clean human-readable error detail matching `agent.py`'s `error_detail()` and `_innermost()`.
+pub fn errorDetail(allocator: Allocator, body: []const u8) ![]u8 {
+    return errorDetailDepth(allocator, body, 0);
+}
+
+fn errorDetailDepth(allocator: Allocator, body: []const u8, depth: u8) Allocator.Error![]u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len == 0) return allocator.dupe(u8, "no details");
+
+    if (depth < MAX_ERROR_DETAIL_DEPTH) {
+        if (json_util.parse(allocator, trimmed)) |parsed_val| {
+            var parsed = parsed_val;
+            defer parsed.deinit();
+            var root = parsed.value;
+            if (root == .array and root.array.items.len > 0) {
+                root = root.array.items[0];
+            }
+            if (root == .object) {
+                const inner = root.object.get("error") orelse root;
+                if (inner == .string) {
+                    return innermost(allocator, inner.string, depth + 1);
+                }
+                if (inner == .object) {
+                    const keys = [_][]const u8{ "message", "detail", "error_description" };
+                    for (keys) |k| {
+                        if (inner.object.get(k)) |v| {
+                            if (v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0) {
+                                return innermost(allocator, v.string, depth + 1);
+                            }
+                        }
+                    }
+                }
+                if (root.object.get("detail")) |d| {
+                    if (d == .string) return innermost(allocator, d.string, depth + 1);
+                }
+            }
+        } else |_| {}
+    }
+
+    // Check HTML <title>...</title>
+    if (extractHtmlTitle(trimmed)) |title| {
+        const clean = std.mem.trim(u8, title, " \t\r\n");
+        return allocator.dupe(u8, clean[0..@min(clean.len, 200)]);
+    }
+
+    // Strip HTML tags and collapse whitespace.
+    return stripHtmlAndCollapse(allocator, trimmed, 400);
+}
+
+fn innermost(allocator: Allocator, message: []const u8, depth: u8) Allocator.Error![]u8 {
+    if (depth < MAX_ERROR_DETAIL_DEPTH) {
+        if (std.mem.indexOfScalar(u8, message, '{')) |start| {
+            // Find matching balanced JSON object slice
+            if (findBalancedJson(message[start..])) |slice| {
+                const deeper = try errorDetailDepth(allocator, slice, depth + 1);
+                if (!std.mem.eql(u8, deeper, "no details") and (deeper.len == 0 or deeper[0] != '{')) {
+                    return deeper;
+                }
+                allocator.free(deeper);
+            }
+        }
+    }
+    return collapseWhitespace(allocator, message, 400);
+}
+
+fn findBalancedJson(s: []const u8) ?[]const u8 {
+    if (s.len == 0 or s[0] != '{') return null;
+    var depth: usize = 0;
+    var in_str = false;
+    var escape = false;
+    for (s, 0..) |c, i| {
+        if (in_str) {
+            if (escape) {
+                escape = false;
+            } else if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        switch (c) {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                if (depth == 0) return null;
+                depth -= 1;
+                if (depth == 0) return s[0 .. i + 1];
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn extractHtmlTitle(s: []const u8) ?[]const u8 {
+    const open = "<title>";
+    const close = "</title>";
+    var i: usize = 0;
+    while (i + open.len <= s.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(s[i .. i + open.len], open)) {
+            const start = i + open.len;
+            var j = start;
+            while (j + close.len <= s.len) : (j += 1) {
+                if (std.ascii.eqlIgnoreCase(s[j .. j + close.len], close)) {
+                    return s[start..j];
+                }
+            }
+            return null;
+        }
+    }
+    return null;
+}
+
+fn stripHtmlAndCollapse(allocator: Allocator, s: []const u8, max_len: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var in_tag = false;
+    var prev_space = true;
+    for (s) |c| {
+        if (c == '<') {
+            in_tag = true;
+            if (!prev_space and out.items.len < max_len) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if (in_tag) {
+            if (c == '>') in_tag = false;
+            continue;
+        }
+        if (std.ascii.isWhitespace(c)) {
+            if (!prev_space and out.items.len < max_len) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+        } else {
+            if (out.items.len >= max_len) break;
+            try out.append(allocator, c);
+            prev_space = false;
+        }
+    }
+    const trimmed = std.mem.trim(u8, out.items, " ");
+    if (trimmed.len == 0) {
+        out.deinit(allocator);
+        return allocator.dupe(u8, "no details");
+    }
+    const res = try allocator.dupe(u8, trimmed);
+    out.deinit(allocator);
+    return res;
+}
+
+fn collapseWhitespace(allocator: Allocator, s: []const u8, max_len: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var prev_space = true;
+    for (s) |c| {
+        if (std.ascii.isWhitespace(c)) {
+            if (!prev_space and out.items.len < max_len) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+        } else {
+            if (out.items.len >= max_len) break;
+            try out.append(allocator, c);
+            prev_space = false;
+        }
+    }
+    const trimmed = std.mem.trim(u8, out.items, " ");
+    const res = try allocator.dupe(u8, trimmed);
+    out.deinit(allocator);
+    return res;
+}
+
+/// Parses `Retry-After` header value: either numeric seconds or IMF-fixdate HTTP date
+/// (e.g. `Sun, 06 Nov 1994 08:49:37 GMT`). Rejects NaN/Inf, clamps negative to 0.0.
+pub fn parseRetryAfter(raw: []const u8, now_epoch_s: f64) ?f64 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    if (std.fmt.parseFloat(f64, trimmed)) |secs| {
+        if (!std.math.isFinite(secs)) return null;
+        return @max(0.0, secs);
+    } else |_| {}
+
+    if (parseHttpDateEpoch(trimmed)) |target_epoch| {
+        const diff = @as(f64, @floatFromInt(target_epoch)) - now_epoch_s;
+        if (!std.math.isFinite(diff)) return null;
+        return @max(0.0, diff);
+    }
+    return null;
+}
+
+fn parseHttpDateEpoch(s: []const u8) ?i64 {
+    // Expect: "Day, DD Mon YYYY HH:MM:SS GMT"
+    const comma = std.mem.indexOfScalar(u8, s, ',') orelse return null;
+    const rest = std.mem.trim(u8, s[comma + 1 ..], " ");
+    var it = std.mem.tokenizeScalar(u8, rest, ' ');
+    const day_s = it.next() orelse return null;
+    const mon_s = it.next() orelse return null;
+    const year_s = it.next() orelse return null;
+    const time_s = it.next() orelse return null;
+
+    const day = std.fmt.parseInt(u32, day_s, 10) catch return null;
+    const year = std.fmt.parseInt(i64, year_s, 10) catch return null;
+    const month: u32 = parseMonth(mon_s) orelse return null;
+    if (day < 1 or day > 31 or year < 1970) return null;
+
+    var tit = std.mem.splitScalar(u8, time_s, ':');
+    const hh = std.fmt.parseInt(u32, tit.next() orelse return null, 10) catch return null;
+    const mm = std.fmt.parseInt(u32, tit.next() orelse return null, 10) catch return null;
+    const ss = std.fmt.parseInt(u32, tit.next() orelse return null, 10) catch return null;
+    if (hh > 23 or mm > 59 or ss > 60) return null;
+
+    const days = civilToDays(year, month, day);
+    return days * 86400 + @as(i64, hh) * 3600 + @as(i64, mm) * 60 + @as(i64, ss);
+}
+
+fn parseMonth(m: []const u8) ?u32 {
+    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    for (months, 1..) |name, idx| {
+        if (std.ascii.eqlIgnoreCase(m, name)) return @intCast(idx);
+    }
+    return null;
+}
+
+/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+fn civilToDays(y_in: i64, m: u32, d: u32) i64 {
+    const y = y_in - @as(i64, if (m <= 2) 1 else 0);
+    const era = @divFloor(y, 400);
+    const yoe: i64 = y - era * 400;
+    const mp: i64 = @as(i64, m) + (if (m > 2) @as(i64, -3) else @as(i64, 9));
+    const doy: i64 = @divTrunc(153 * mp + 2, 5) + @as(i64, d) - 1;
+    const doe: i64 = yoe * 365 + @divTrunc(yoe, 4) - @divTrunc(yoe, 100) + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/// Extract host from an HTTP/HTTPS/WS/Unix URL.
+pub fn urlHost(url: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, url, "unix://") or std.mem.startsWith(u8, url, "http+unix://")) {
+        return "localhost";
+    }
+    const after_scheme = if (std.mem.indexOf(u8, url, "://")) |idx| url[idx + 3 ..] else url;
+    const authority_end = std.mem.indexOfAny(u8, after_scheme, "/?#") orelse after_scheme.len;
+    var authority = after_scheme[0..authority_end];
+    if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
+        authority = authority[at + 1 ..];
+    }
+    if (authority.len > 0 and authority[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return authority;
+        return authority[1..close];
+    }
+    if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
+        return authority[0..colon];
+    }
+    return authority;
+}
+
+pub fn isLocalHost(api_base: []const u8) bool {
+    if (std.mem.startsWith(u8, api_base, "unix://") or std.mem.startsWith(u8, api_base, "http+unix://")) {
+        return true;
+    }
+    const host = urlHost(api_base);
+    return std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "::1") or
+        std.mem.eql(u8, host, "0.0.0.0") or
+        std.mem.startsWith(u8, host, "127.");
+}
+
+pub const FailureContext = struct {
+    api_base: []const u8,
+    model: []const u8,
+    auth_kind: []const u8,
+    api_key_env: []const u8,
+    status: u16,
+    code: ?[]const u8,
+    body: []const u8,
+    retried_s: f64,
+};
+
+pub fn formatFailureText(allocator: Allocator, ctx: FailureContext) ![]u8 {
+    const raw_host = urlHost(ctx.api_base);
+    const host = if (raw_host.len > 0) raw_host else "the service";
+
+    const raw_detail = if (ctx.status != 0) try errorDetail(allocator, ctx.body) else try allocator.dupe(u8, ctx.body);
+    defer allocator.free(raw_detail);
+
+    const ends_punct = raw_detail.len > 0 and (raw_detail[raw_detail.len - 1] == '.' or
+        raw_detail[raw_detail.len - 1] == '!' or
+        raw_detail[raw_detail.len - 1] == '?');
+    const ends_url = endsWithUrl(raw_detail);
+    const dot = if (ends_punct or ends_url) "" else ".";
+
+    var secs_buf: [32]u8 = undefined;
+    var retried_buf: [64]u8 = undefined;
+    const retried = if (ctx.retried_s > 0.0)
+        std.fmt.bufPrint(&retried_buf, ", still after retrying for {s}s", .{json_util.formatFixed(&secs_buf, ctx.retried_s, 0)}) catch ""
+    else
+        "";
+
+    const chatgpt = std.mem.eql(u8, ctx.auth_kind, "chatgpt");
+    if (ctx.status == 0) {
+        return std.fmt.allocPrint(allocator, "No answer from {s}{s}: {s}{s}", .{ host, retried, raw_detail, dot });
+    }
+    if (ctx.status == 401) {
+        const who = if (chatgpt) "ChatGPT sign-in" else "API key";
+        if (chatgpt) {
+            return std.fmt.allocPrint(
+                allocator,
+                "{s} did not accept the {s} (HTTP 401): {s}{s} Run `hz login` to sign in again.",
+                .{ host, who, raw_detail, dot },
+            );
+        }
+        return std.fmt.allocPrint(
+            allocator,
+            "{s} did not accept the {s} (HTTP 401): {s}{s} Check the key in ${s}, or save a new one with `hz login`.",
+            .{ host, who, raw_detail, dot, ctx.api_key_env },
+        );
+    }
+    if (ctx.status == 402 or (ctx.code != null and std.mem.eql(u8, ctx.code.?, "insufficient_quota"))) {
+        return std.fmt.allocPrint(
+            allocator,
+            "{s} says the account has no credit or quota left (HTTP {d}): {s}{s}",
+            .{ host, ctx.status, raw_detail, dot },
+        );
+    }
+    if (ctx.status == 403) {
+        return std.fmt.allocPrint(allocator, "{s} refused the request (HTTP 403): {s}{s}", .{ host, raw_detail, dot });
+    }
+    if (ctx.status == 404) {
+        return std.fmt.allocPrint(
+            allocator,
+            "{s} does not know the model {s} or the address (HTTP 404): {s}{s} Pick another model or check api_base.",
+            .{ host, ctx.model, raw_detail, dot },
+        );
+    }
+    if (ctx.status == 413) {
+        return std.fmt.allocPrint(allocator, "The request is too large for {s} (HTTP 413): {s}{s}", .{ host, raw_detail, dot });
+    }
+    if (ctx.status == 429) {
+        return std.fmt.allocPrint(allocator, "{s} is limiting requests from this account (HTTP 429){s}: {s}{s}", .{ host, retried, raw_detail, dot });
+    }
+    if (ctx.status >= 500) {
+        return std.fmt.allocPrint(allocator, "{s} is failing (HTTP {d}){s}: {s}{s}", .{ host, ctx.status, retried, raw_detail, dot });
+    }
+    if (ctx.status == 200) {
+        return std.fmt.allocPrint(allocator, "{s} sent a reply that could not be read{s}: {s}{s}", .{ host, retried, raw_detail, dot });
+    }
+    return std.fmt.allocPrint(allocator, "{s} answered HTTP {d}: {s}{s}", .{ host, ctx.status, raw_detail, dot });
+}
+
+fn endsWithUrl(s: []const u8) bool {
+    const last_space = std.mem.lastIndexOfAny(u8, s, " \t\r\n");
+    const token = if (last_space) |idx| s[idx + 1 ..] else s;
+    return std.mem.startsWith(u8, token, "http://") or std.mem.startsWith(u8, token, "https://");
+}
+
+test "errors scanners match FreeHand rules" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expect(isNonRetryableCode("insufficient_quota"));
+    try std.testing.expect(!isNonRetryableCode("server_error"));
+
+    try std.testing.expect(isEffortError(400, "output_config.effort: unsupported value xhigh"));
+    try std.testing.expect(!isEffortError(500, "reasoning_effort"));
+
+    try std.testing.expect(isOverflowError(413, null, "payload too large"));
+    try std.testing.expect(isOverflowError(400, "context_length_exceeded", "too big"));
+    try std.testing.expect(isOverflowError(400, null, "Your prompt is too long for this model"));
+    try std.testing.expect(!isOverflowError(429, null, "rate limit exceeded context window"));
+
+    try std.testing.expect(isUnpairedToolError("No tool output found for function call call_1"));
+    try std.testing.expect(isImageInputError("invalid_image_format detected"));
+    try std.testing.expect(isReasoningRejection(400, "Invalid signature in thinking block"));
+
+    try std.testing.expect(rejectsTranscriptEdit(gpa, 400, null, "bad"));
+    try std.testing.expect(rejectsTranscriptEdit(gpa, 422, null, "{\"error\":{\"message\":\"messages[1].content: missing field `type`\"}}"));
+    try std.testing.expect(!rejectsTranscriptEdit(gpa, 422, null, "{\"error\":{\"message\":\"tools[0].name: missing field\"}}"));
+    try std.testing.expect(rejectsTranscriptEdit(gpa, 200, "validation_error", "{\"error\":{\"message\":\"No tool call found for function call output\"}}"));
+
+    const litellm = "{\"error\":{\"message\":\"litellm.APIError: {\\\"error\\\": {\\\"message\\\": \\\"Monthly quota exceeded\\\"}} failed\"}}";
+    const detail = try errorDetail(gpa, litellm);
+    defer gpa.free(detail);
+    try std.testing.expectEqualStrings("Monthly quota exceeded", detail);
+
+    const html_detail = try errorDetail(gpa, "<html><head><title>502 Bad Gateway</title></head><body>oops</body></html>");
+    defer gpa.free(html_detail);
+    try std.testing.expectEqualStrings("502 Bad Gateway", html_detail);
+
+    try std.testing.expectEqual(@as(?f64, 3.5), parseRetryAfter("3.5", 1000.0));
+    try std.testing.expectEqual(@as(?f64, null), parseRetryAfter("nan", 1000.0));
+    try std.testing.expectEqual(@as(?f64, 10.0), parseRetryAfter("Thu, 01 Jan 1970 00:00:20 GMT", 10.0));
+    try std.testing.expect(isLocalHost("http://127.0.0.1:8080/v1"));
+    try std.testing.expect(isLocalHost("unix:///tmp/qwengine.sock"));
+    try std.testing.expect(!isLocalHost("https://api.openai.com/v1"));
+
+    const retried_txt = try formatFailureText(gpa, .{
+        .api_base = "https://api.openai.com/v1",
+        .model = "gpt-6-astra",
+        .auth_kind = "api_key",
+        .api_key_env = "OPENAI_API_KEY",
+        .status = 429,
+        .code = "rate_limit_exceeded",
+        .body = "{\"error\":{\"message\":\"Slow down\"}}",
+        .retried_s = 12.6,
+    });
+    defer gpa.free(retried_txt);
+    try std.testing.expectEqualStrings(
+        "api.openai.com is limiting requests from this account (HTTP 429), still after retrying for 13s: Slow down.",
+        retried_txt,
+    );
+}

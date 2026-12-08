@@ -1,0 +1,1901 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+const core = @import("core");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+/// Disables Nagle's algorithm (`TCP_NODELAY = 1`) on connected TCP sockets so small
+/// WebSocket frames and TLS/upgrade handshakes flush without Linux's 40 ms Nagle delay.
+/// Gracefully ignores errors on non-TCP sockets.
+pub fn setTcpNoDelay(fd: std.posix.fd_t) void {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
+    const one: c_int = 1;
+    const opt = std.mem.asBytes(&one);
+    _ = std.posix.system.setsockopt(
+        fd,
+        std.posix.IPPROTO.TCP,
+        std.posix.TCP.NODELAY,
+        opt.ptr,
+        @intCast(opt.len),
+    );
+}
+
+pub const Header = core.providers.mod.Header;
+
+/// RFC 6455 Section 1.3 WebSocket handshake GUID.
+pub const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const max_handshake_header_bytes: usize = 64 * 1024;
+const max_handshake_err_body_bytes: usize = 1024 * 1024;
+const max_frame_payload_bytes: usize = 128 * 1024 * 1024;
+const max_message_bytes: usize = 128 * 1024 * 1024;
+
+const tls_min_buf_len: usize = if (build_options.enable_tls) std.crypto.tls.Client.min_buffer_len else 0;
+const plain_read_buf_len: usize = 8192;
+const plain_write_buf_len: usize = 4096;
+const tls_read_buf_len: usize = if (build_options.enable_tls) tls_min_buf_len + 8192 else 0;
+const tls_nested_read_buf_len: usize = if (build_options.enable_tls) tls_min_buf_len * 2 + 1024 else 0;
+const tls_write_buf_len: usize = if (build_options.enable_tls) 4096 else 0;
+
+const closed_bit: u32 = 0x8000_0000;
+
+/// HTTP error returned when the WebSocket upgrade (or proxy CONNECT) did not succeed.
+pub const HandshakeFailure = struct {
+    status: u16,
+    body: []u8,
+    retry_after: ?[]u8 = null,
+
+    pub fn deinit(self: *HandshakeFailure, allocator: Allocator) void {
+        allocator.free(self.body);
+        if (self.retry_after) |ra| allocator.free(ra);
+        self.* = undefined;
+    }
+};
+
+pub const ConnectOptions = struct {
+    headers: []const Header = &.{},
+    environ_map: ?*const std.process.Environ.Map = null,
+    handshake_err_out: ?*?HandshakeFailure = null,
+    /// Optional callback invoked as soon as the TCP socket is connected (before TLS/WS handshake)
+    /// so a caller (e.g. a SocketGuard) can track or abort the connection while in flight.
+    on_socket_ctx: ?*anyopaque = null,
+    on_socket_fn: ?*const fn (ctx: ?*anyopaque, fd: std.posix.fd_t) void = null,
+};
+
+pub const WsError = error{
+    InvalidUrl,
+    UnsupportedScheme,
+    HandshakeFailed,
+    InvalidHandshake,
+    Closed,
+    ProtocolError,
+    FrameTooLarge,
+    TlsInitializationFailed,
+    CertificateBundleLoadFailure,
+    TlsDisabled,
+    NetworkDisabled,
+};
+
+/// RFC 6455 WebSocket client over TCP, pure-Zig TLS 1.2/1.3 (`std.crypto.tls.Client`),
+/// and HTTP/HTTPS `CONNECT` proxy, matching FreeHand's `wsclient.py`.
+///
+/// `sendText` and `close` are thread-safe so another thread can send live `response.steer`
+/// frames or abort the connection while a reader thread blocks inside `recvText`.
+pub const WsClient = struct {
+    state: *State,
+
+    const State = struct {
+        allocator: Allocator,
+        io: Io,
+        stream: Io.net.Stream,
+        stream_reader: Io.net.Stream.Reader,
+        stream_writer: Io.net.Stream.Writer,
+        stream_read_buf: []u8,
+        stream_write_buf: []u8,
+
+        ca_bundle_lock: if (build_options.enable_tls) Io.RwLock else void = if (build_options.enable_tls) .init else {},
+        ca_bundle: if (build_options.enable_tls) std.crypto.Certificate.Bundle else void = if (build_options.enable_tls) .empty else {},
+        has_ca_bundle: bool = false,
+
+        proxy_tls: if (build_options.enable_tls) ?std.crypto.tls.Client else void = if (build_options.enable_tls) null else {},
+        proxy_tls_read_buf: []u8 = &.{},
+        proxy_tls_write_buf: []u8 = &.{},
+
+        target_tls: if (build_options.enable_tls) ?std.crypto.tls.Client else void = if (build_options.enable_tls) null else {},
+        target_tls_read_buf: []u8 = &.{},
+        target_tls_write_buf: []u8 = &.{},
+
+        send_mutex: Io.Mutex = .init,
+        /// Bit 31 (`closed_bit`) is set once `close()` runs.
+        /// Low 31 bits count active fd users (initial 1 = open handle, +1 per in-flight `recvText`).
+        /// The socket fd is closed exactly once when the refcount drops to 0, preventing `EBADF`
+        /// panics if `close()` is called from another thread while `recvText()` is blocked.
+        fd_state: std.atomic.Value(u32) = .init(1),
+
+        fn activeReader(self: *State) *Io.Reader {
+            if (comptime build_options.enable_tls) {
+                if (self.target_tls) |*t| return &t.reader;
+                if (self.proxy_tls) |*p| return &p.reader;
+            }
+            return &self.stream_reader.interface;
+        }
+
+        fn activeWriter(self: *State) *Io.Writer {
+            if (comptime build_options.enable_tls) {
+                if (self.target_tls) |*t| return &t.writer;
+                if (self.proxy_tls) |*p| return &p.writer;
+            }
+            return &self.stream_writer.interface;
+        }
+
+        fn flushWriter(self: *State) Io.Writer.Error!void {
+            if (comptime build_options.enable_tls) {
+                if (self.target_tls) |*t| {
+                    try t.writer.flush();
+                }
+                if (self.proxy_tls) |*p| {
+                    // Ensure `stream_writer` is completely empty before `proxy_tls.writer.flush()`
+                    // encrypts up to `tls_min_buf_len` bytes into `stream_writer` (sized 2 * tls_min_buf_len
+                    // when nested TLS is active).
+                    try self.stream_writer.interface.flush();
+                    try p.writer.flush();
+                }
+            }
+            try self.stream_writer.interface.flush();
+        }
+
+        fn isClosed(self: *const State) bool {
+            return (self.fd_state.load(.acquire) & closed_bit) != 0;
+        }
+
+        fn acquireFd(self: *State) bool {
+            var cur = self.fd_state.load(.acquire);
+            while (true) {
+                if ((cur & closed_bit) != 0) return false;
+                if (self.fd_state.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |actual| {
+                    cur = actual;
+                } else {
+                    return true;
+                }
+            }
+        }
+
+        fn releaseFd(self: *State) void {
+            const prev = self.fd_state.fetchSub(1, .acq_rel);
+            const remaining = (prev - 1) & ~closed_bit;
+            if (remaining == 0) {
+                self.stream.close(self.io);
+            }
+        }
+
+        fn close(self: *State) void {
+            self.send_mutex.lockUncancelable(self.io);
+            defer self.send_mutex.unlock(self.io);
+
+            const prev = self.fd_state.fetchOr(closed_bit, .acq_rel);
+            if ((prev & closed_bit) != 0) return;
+
+            // Refcount is still >= 1 (this open handle's ref), so `self.stream` is guaranteed open.
+            self.stream.shutdown(self.io, .both) catch {};
+
+            // Drop the open handle's ref. If no reader is active, close now; otherwise the
+            // unblocked reader closes `self.stream` as soon as its syscall returns.
+            const after = self.fd_state.fetchSub(1, .acq_rel);
+            const remaining = (after - 1) & ~closed_bit;
+            if (remaining == 0) {
+                self.stream.close(self.io);
+            }
+        }
+
+        fn destroy(self: *State) void {
+            self.close();
+            const alloc = self.allocator;
+            if (comptime build_options.enable_tls) {
+                if (self.has_ca_bundle) {
+                    self.ca_bundle.deinit(alloc);
+                    self.has_ca_bundle = false;
+                }
+                if (self.target_tls_write_buf.len > 0) alloc.free(self.target_tls_write_buf);
+                if (self.target_tls_read_buf.len > 0) alloc.free(self.target_tls_read_buf);
+                if (self.proxy_tls_write_buf.len > 0) alloc.free(self.proxy_tls_write_buf);
+                if (self.proxy_tls_read_buf.len > 0) alloc.free(self.proxy_tls_read_buf);
+            }
+            if (self.stream_write_buf.len > 0) alloc.free(self.stream_write_buf);
+            if (self.stream_read_buf.len > 0) alloc.free(self.stream_read_buf);
+            alloc.destroy(self);
+        }
+
+        fn ensureCaBundle(self: *State) !Io.Timestamp {
+            if (comptime !build_options.enable_tls) return error.TlsDisabled;
+            const now = Io.Clock.real.now(self.io);
+            if (!self.has_ca_bundle) {
+                var bundle: std.crypto.Certificate.Bundle = .empty;
+                errdefer bundle.deinit(self.allocator);
+                bundle.rescan(self.allocator, self.io, now) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => return error.CertificateBundleLoadFailure,
+                };
+                self.ca_bundle = bundle;
+                self.has_ca_bundle = true;
+            }
+            return now;
+        }
+    };
+
+    /// Open a WebSocket connection (direct or via HTTP/HTTPS CONNECT proxy, plain or TLS)
+    /// and complete the RFC 6455 HTTP/1.1 Upgrade handshake.
+    pub fn connect(
+        allocator: Allocator,
+        io: Io,
+        url: []const u8,
+        options: ConnectOptions,
+    ) !WsClient {
+        if (comptime !build_options.enable_net) return error.NetworkDisabled;
+        if (options.handshake_err_out) |out| {
+            out.* = null;
+        }
+
+        var parsed = try parseWsUrl(url);
+        const target_host = parsed.host();
+        const target_port = parsed.port;
+        const target_secure = parsed.secure;
+
+        const proxy_url = resolveProxyUrl(options.environ_map, parsed.scheme, target_host, target_port);
+        var parsed_proxy: ?ParsedProxy = null;
+        if (proxy_url) |purl| {
+            parsed_proxy = try parseProxyUrl(purl);
+        }
+
+        const proxy_secure = if (parsed_proxy) |p| p.secure else false;
+        if (comptime !build_options.enable_tls) {
+            if (target_secure or proxy_secure) return error.TlsDisabled;
+        }
+
+        const state = state_blk: {
+            const stream = if (parsed_proxy) |*p|
+                try connectTcp(io, p.host(), p.port)
+            else
+                try connectTcp(io, target_host, target_port);
+            errdefer stream.close(io);
+
+            if (options.on_socket_fn) |cb| {
+                cb(options.on_socket_ctx, stream.socket.handle);
+            }
+
+            // Allocate heap state with stable addresses for Io.net.Stream.Reader/Writer and tls.Client(s).
+            const s_read_len: usize = if (proxy_secure or target_secure) tls_min_buf_len else plain_read_buf_len;
+            const s_write_len: usize = if (proxy_secure and target_secure)
+                tls_min_buf_len * 2
+            else if (proxy_secure or target_secure)
+                tls_min_buf_len
+            else
+                plain_write_buf_len;
+
+            const s_read_buf = try allocator.alloc(u8, s_read_len);
+            errdefer allocator.free(s_read_buf);
+            const s_write_buf = try allocator.alloc(u8, s_write_len);
+            errdefer allocator.free(s_write_buf);
+
+            const st = try allocator.create(State);
+            st.* = .{
+                .allocator = allocator,
+                .io = io,
+                .stream = stream,
+                .stream_reader = stream.reader(io, s_read_buf),
+                .stream_writer = stream.writer(io, s_write_buf),
+                .stream_read_buf = s_read_buf,
+                .stream_write_buf = s_write_buf,
+            };
+            break :state_blk st;
+        };
+        errdefer state.destroy();
+
+        return finishConnect(state, &parsed, if (parsed_proxy) |*p| p else null, options);
+    }
+
+    fn finishConnect(
+        state: *State,
+        target: *const ParsedUrl,
+        proxy: ?*const ParsedProxy,
+        options: ConnectOptions,
+    ) !WsClient {
+        const allocator = state.allocator;
+        const io = state.io;
+        const target_host = target.host();
+        const target_port = target.port;
+
+        // 1. Proxy tunnel (CONNECT) if configured.
+        if (proxy) |p| {
+            if (p.secure) {
+                if (comptime build_options.enable_tls) {
+                    const now = try state.ensureCaBundle();
+                    const read_len: usize = if (target.secure) tls_nested_read_buf_len else tls_read_buf_len;
+                    const write_len: usize = if (target.secure) tls_min_buf_len else tls_write_buf_len;
+
+                    state.proxy_tls_read_buf = try allocator.alloc(u8, read_len);
+                    state.proxy_tls_write_buf = try allocator.alloc(u8, write_len);
+
+                    var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+                    io.random(&entropy);
+
+                    state.proxy_tls = std.crypto.tls.Client.init(
+                        &state.stream_reader.interface,
+                        &state.stream_writer.interface,
+                        .{
+                            .host = .{ .explicit = p.host() },
+                            .ca = .{ .bundle = .{
+                                .gpa = allocator,
+                                .io = io,
+                                .lock = &state.ca_bundle_lock,
+                                .bundle = &state.ca_bundle,
+                            } },
+                            .read_buffer = state.proxy_tls_read_buf,
+                            .write_buffer = state.proxy_tls_write_buf,
+                            .entropy = &entropy,
+                            .realtime_now = now,
+                            .allow_truncation_attacks = true,
+                        },
+                    ) catch |err| switch (err) {
+                        error.Canceled => return error.Canceled,
+                        else => return error.TlsInitializationFailed,
+                    };
+                } else {
+                    return error.TlsDisabled;
+                }
+            }
+
+            try sendConnectTunnel(state, target_host, target_port, target.is_ipv6, p, options.handshake_err_out);
+        }
+
+        // 2. Target TLS handshake if `wss://` or `https://`.
+        if (target.secure) {
+            if (comptime build_options.enable_tls) {
+                const now = try state.ensureCaBundle();
+                state.target_tls_read_buf = try allocator.alloc(u8, tls_read_buf_len);
+                state.target_tls_write_buf = try allocator.alloc(u8, tls_write_buf_len);
+
+                const underlying_reader: *Io.Reader = if (state.proxy_tls) |*pt|
+                    &pt.reader
+                else
+                    &state.stream_reader.interface;
+                const underlying_writer: *Io.Writer = if (state.proxy_tls) |*pt|
+                    &pt.writer
+                else
+                    &state.stream_writer.interface;
+
+                var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+                io.random(&entropy);
+
+                state.target_tls = std.crypto.tls.Client.init(
+                    underlying_reader,
+                    underlying_writer,
+                    .{
+                        .host = .{ .explicit = target_host },
+                        .ca = .{ .bundle = .{
+                            .gpa = allocator,
+                            .io = io,
+                            .lock = &state.ca_bundle_lock,
+                            .bundle = &state.ca_bundle,
+                        } },
+                        .read_buffer = state.target_tls_read_buf,
+                        .write_buffer = state.target_tls_write_buf,
+                        .entropy = &entropy,
+                        .realtime_now = now,
+                        .allow_truncation_attacks = true,
+                    },
+                ) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => return error.TlsInitializationFailed,
+                };
+            } else {
+                return error.TlsDisabled;
+            }
+        }
+
+        // 3. RFC 6455 HTTP/1.1 WebSocket Upgrade handshake.
+        try performWebSocketHandshake(state, target, options.headers, options.handshake_err_out);
+
+        return .{ .state = state };
+    }
+
+    /// Underlying socket handle (`std.posix.fd_t`) so a caller / `SocketGuard` can track or abort it.
+    pub fn socketHandle(self: *const WsClient) std.posix.fd_t {
+        return self.state.stream.socket.handle;
+    }
+
+    /// Idempotent, thread-safe shutdown + close of the underlying socket.
+    /// Safe to call from another thread while `recvText` is blocked; calling `close`
+    /// shuts down both directions and wakes the blocked reader cleanly with `error.Closed`.
+    pub fn close(self: *WsClient) void {
+        self.state.close();
+    }
+
+    /// Close the connection (if not already closed) and free all internal buffers and TLS state.
+    /// Must only be called after any concurrent threads using `WsClient` have exited.
+    pub fn deinit(self: *WsClient) void {
+        self.state.destroy();
+        self.* = undefined;
+    }
+
+    /// Thread-safe masked RFC 6455 text frame send (`opcode = 0x1`, `FIN = 1`).
+    /// Guarded by `std.Io.Mutex` so live `response.steer` frames can be sent safely from another
+    /// thread while `recvText` blocks reading.
+    pub fn sendText(self: *WsClient, payload: []const u8) !void {
+        try self.sendFrame(0x1, payload);
+    }
+
+    /// Send a masked RFC 6455 frame with `FIN = 1` and the given `opcode` (thread-safe).
+    fn sendFrame(self: *WsClient, opcode: u4, payload: []const u8) !void {
+        const state = self.state;
+        const io = state.io;
+
+        var hdr: [14]u8 = undefined;
+        hdr[0] = 0x80 | @as(u8, opcode);
+        var hdr_len: usize = 2;
+        if (payload.len < 126) {
+            hdr[1] = 0x80 | @as(u8, @intCast(payload.len));
+        } else if (payload.len < 65536) {
+            hdr[1] = 0x80 | 126;
+            std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+            hdr_len = 4;
+        } else {
+            hdr[1] = 0x80 | 127;
+            std.mem.writeInt(u64, hdr[2..10], @intCast(payload.len), .big);
+            hdr_len = 10;
+        }
+
+        var mask: [4]u8 = undefined;
+        io.random(&mask);
+        @memcpy(hdr[hdr_len..][0..4], &mask);
+        hdr_len += 4;
+
+        try state.send_mutex.lock(io);
+        defer state.send_mutex.unlock(io);
+
+        if (state.isClosed()) return error.Closed;
+
+        const w = state.activeWriter();
+        w.writeAll(hdr[0..hdr_len]) catch return error.Closed;
+
+        // Stream masked payload in stack chunks (8192 is a multiple of 4 so mask alignment resets cleanly).
+        var chunk_buf: [8192]u8 = undefined;
+        var off: usize = 0;
+        while (off < payload.len) {
+            const n = @min(chunk_buf.len, payload.len - off);
+            maskBytes(chunk_buf[0..n], payload[off .. off + n], mask);
+            w.writeAll(chunk_buf[0..n]) catch return error.Closed;
+            off += n;
+        }
+
+        state.flushWriter() catch return error.Closed;
+    }
+
+    /// Receive the next complete RFC 6455 text message, reassembling fragmented continuation frames.
+    /// Automatically replies with `pong` (`0xA`) to incoming `ping` (`0x9`) frames, ignores `pong` (`0xA`)
+    /// frames, skips binary messages, and returns `error.Closed` on `close` (`0x8`), EOF, or `close()`.
+    pub fn recvText(self: *WsClient, allocator: Allocator) ![]u8 {
+        const state = self.state;
+        if (!state.acquireFd()) return error.Closed;
+        defer state.releaseFd();
+
+        var message: std.ArrayList(u8) = .empty;
+        errdefer message.deinit(allocator);
+
+        var in_fragment = false;
+        var msg_opcode: u4 = 0;
+
+        while (true) {
+            var head2: [2]u8 = undefined;
+            self.readExact(&head2) catch |err| return mapReadError(state, err);
+
+            const fin = (head2[0] & 0x80) != 0;
+            const op: u4 = @truncate(head2[0] & 0x0F);
+            const masked = (head2[1] & 0x80) != 0;
+            var payload_len: u64 = head2[1] & 0x7F;
+
+            if (payload_len == 126) {
+                var ext2: [2]u8 = undefined;
+                self.readExact(&ext2) catch |err| return mapReadError(state, err);
+                payload_len = std.mem.readInt(u16, &ext2, .big);
+            } else if (payload_len == 127) {
+                var ext8: [8]u8 = undefined;
+                self.readExact(&ext8) catch |err| return mapReadError(state, err);
+                payload_len = std.mem.readInt(u64, &ext8, .big);
+                if ((payload_len & (@as(u64, 1) << 63)) != 0) return error.ProtocolError;
+            }
+
+            var mask_key: [4]u8 = undefined;
+            if (masked) {
+                self.readExact(&mask_key) catch |err| return mapReadError(state, err);
+            }
+
+            // Control frames (0x8..0xF) may be interleaved between fragments and MUST NOT be fragmented.
+            if (op >= 0x8) {
+                if (!fin or payload_len > 125) return error.ProtocolError;
+                const ctrl_len: usize = @intCast(payload_len);
+                var ctrl_buf: [125]u8 = undefined;
+                const ctrl = ctrl_buf[0..ctrl_len];
+                if (ctrl_len > 0) {
+                    self.readExact(ctrl) catch |err| return mapReadError(state, err);
+                    if (masked) unmaskInPlace(ctrl, mask_key);
+                }
+
+                switch (op) {
+                    0x9 => {
+                        // Ping: reply with Pong carrying identical payload and continue reading.
+                        try self.sendFrame(0xA, ctrl);
+                        continue;
+                    },
+                    0xA => {
+                        // Pong: ignore and continue reading.
+                        continue;
+                    },
+                    0x8 => {
+                        // Close frame.
+                        return error.Closed;
+                    },
+                    else => return error.ProtocolError,
+                }
+            }
+
+            // Data frames: 0x0 (continuation), 0x1 (text), 0x2 (binary).
+            if (payload_len > max_frame_payload_bytes) return error.FrameTooLarge;
+            const frame_len: usize = @intCast(payload_len);
+
+            switch (op) {
+                0x1, 0x2 => {
+                    if (in_fragment) return error.ProtocolError;
+                    msg_opcode = op;
+                    in_fragment = !fin;
+                },
+                0x0 => {
+                    if (!in_fragment) return error.ProtocolError;
+                    if (fin) in_fragment = false;
+                },
+                else => return error.ProtocolError,
+            }
+
+            if (msg_opcode == 0x1) {
+                if (frame_len > max_message_bytes -| message.items.len) return error.FrameTooLarge;
+                const start = message.items.len;
+                try message.resize(allocator, start + frame_len);
+                const dest = message.items[start..];
+                if (frame_len > 0) {
+                    self.readExact(dest) catch |err| return mapReadError(state, err);
+                    if (masked) unmaskInPlace(dest, mask_key);
+                }
+                if (fin) {
+                    return message.toOwnedSlice(allocator);
+                }
+            } else {
+                // Binary frame: discard payload and keep waiting for next text frame.
+                var discard_buf: [4096]u8 = undefined;
+                var rem = frame_len;
+                while (rem > 0) {
+                    const n = @min(discard_buf.len, rem);
+                    self.readExact(discard_buf[0..n]) catch |err| return mapReadError(state, err);
+                    rem -= n;
+                }
+            }
+        }
+    }
+
+    fn readExact(self: *WsClient, buf: []u8) Io.Reader.Error!void {
+        if (buf.len == 0) return;
+        const r = self.state.activeReader();
+        try r.readSliceAll(buf);
+    }
+};
+
+fn mapReadError(state: *const WsClient.State, err: Io.Reader.Error) WsError {
+    return switch (err) {
+        error.EndOfStream => error.Closed,
+        error.ReadFailed => {
+            if (state.isClosed()) return error.Closed;
+            if (comptime build_options.enable_tls) {
+                if (state.target_tls) |*t| {
+                    if (t.read_err) |te| {
+                        if (te == error.TlsConnectionTruncated) return error.Closed;
+                    }
+                }
+                if (state.proxy_tls) |*p| {
+                    if (p.read_err) |pe| {
+                        if (pe == error.TlsConnectionTruncated) return error.Closed;
+                    }
+                }
+            }
+            if (state.stream_reader.err) |se| switch (se) {
+                error.ConnectionResetByPeer,
+                error.SocketUnconnected,
+                error.ConnectionTimedOut,
+                => return error.Closed,
+                else => {},
+            };
+            return error.Closed;
+        },
+    };
+}
+
+/// Compute `Sec-WebSocket-Accept = Base64(SHA-1(key + WS_GUID))` per RFC 6455 Section 1.3.
+pub fn computeAcceptKey(sec_ws_key: []const u8, out_buf: *[28]u8) []const u8 {
+    var sha = std.crypto.hash.Sha1.init(.{});
+    sha.update(sec_ws_key);
+    sha.update(WS_GUID);
+    const digest = sha.finalResult();
+    return std.base64.standard.Encoder.encode(out_buf, &digest);
+}
+
+// ============================================================================
+// URL & Proxy Resolution
+// ============================================================================
+
+const ParsedUrl = struct {
+    scheme: []const u8,
+    secure: bool,
+    host_buf: [Io.net.HostName.max_len + 2]u8 = undefined,
+    host_len: usize = 0,
+    port: u16,
+    explicit_port: bool,
+    is_ipv6: bool,
+    path: []const u8,
+    query: ?[]const u8,
+
+    fn host(self: *const ParsedUrl) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+};
+
+fn parseWsUrl(url: []const u8) WsError!ParsedUrl {
+    const uri = std.Uri.parse(url) catch return error.InvalidUrl;
+    const secure = if (std.ascii.eqlIgnoreCase(uri.scheme, "wss") or std.ascii.eqlIgnoreCase(uri.scheme, "https"))
+        true
+    else if (std.ascii.eqlIgnoreCase(uri.scheme, "ws") or std.ascii.eqlIgnoreCase(uri.scheme, "http"))
+        false
+    else
+        return error.UnsupportedScheme;
+
+    const host_comp = uri.host orelse return error.InvalidUrl;
+    var tmp_buf: [Io.net.HostName.max_len + 2]u8 = undefined;
+    const raw_host = host_comp.toRaw(&tmp_buf) catch return error.InvalidUrl;
+    const stripped = stripIpv6Brackets(raw_host);
+    if (stripped.host.len == 0 or stripped.host.len > tmp_buf.len) return error.InvalidUrl;
+
+    const default_port: u16 = if (secure) 443 else 80;
+    const raw_path = switch (uri.path) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    const query_str: ?[]const u8 = if (uri.query) |q| switch (q) {
+        .raw => |s| if (s.len > 0) s else null,
+        .percent_encoded => |s| if (s.len > 0) s else null,
+    } else null;
+
+    var out: ParsedUrl = .{
+        .scheme = uri.scheme,
+        .secure = secure,
+        .port = uri.port orelse default_port,
+        .explicit_port = uri.port != null,
+        .is_ipv6 = stripped.is_ipv6,
+        .path = if (raw_path.len == 0) "/" else raw_path,
+        .query = query_str,
+    };
+    @memcpy(out.host_buf[0..stripped.host.len], stripped.host);
+    out.host_len = stripped.host.len;
+    return out;
+}
+
+const ParsedProxy = struct {
+    secure: bool,
+    host_buf: [Io.net.HostName.max_len + 2]u8 = undefined,
+    host_len: usize = 0,
+    port: u16,
+    user: ?std.Uri.Component,
+    password: ?std.Uri.Component,
+
+    fn host(self: *const ParsedProxy) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+};
+
+fn parseProxyUrl(proxy_url: []const u8) WsError!ParsedProxy {
+    const uri = std.Uri.parse(proxy_url) catch return error.InvalidUrl;
+    const secure = if (std.ascii.eqlIgnoreCase(uri.scheme, "https"))
+        true
+    else if (std.ascii.eqlIgnoreCase(uri.scheme, "http"))
+        false
+    else
+        return error.UnsupportedScheme;
+
+    const host_comp = uri.host orelse return error.InvalidUrl;
+    var tmp_buf: [Io.net.HostName.max_len + 2]u8 = undefined;
+    const raw_host = host_comp.toRaw(&tmp_buf) catch return error.InvalidUrl;
+    const stripped = stripIpv6Brackets(raw_host);
+    if (stripped.host.len == 0 or stripped.host.len > tmp_buf.len) return error.InvalidUrl;
+
+    var out: ParsedProxy = .{
+        .secure = secure,
+        .port = uri.port orelse (if (secure) @as(u16, 443) else @as(u16, 8080)),
+        .user = uri.user,
+        .password = uri.password,
+    };
+    @memcpy(out.host_buf[0..stripped.host.len], stripped.host);
+    out.host_len = stripped.host.len;
+    return out;
+}
+
+fn stripIpv6Brackets(raw_host: []const u8) struct { host: []const u8, is_ipv6: bool } {
+    if (raw_host.len >= 2 and raw_host[0] == '[' and raw_host[raw_host.len - 1] == ']') {
+        return .{ .host = raw_host[1 .. raw_host.len - 1], .is_ipv6 = true };
+    }
+    return .{
+        .host = raw_host,
+        .is_ipv6 = std.mem.indexOfScalar(u8, raw_host, ':') != null,
+    };
+}
+
+/// Format `host:port` (or `[ipv6]:port` for IPv6 literals) for HTTP `CONNECT` authority.
+pub fn formatAuthority(buf: []u8, host: []const u8, port: u16) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, host, ':') != null) {
+        return std.fmt.bufPrint(buf, "[{s}]:{d}", .{ host, port });
+    }
+    return std.fmt.bufPrint(buf, "{s}:{d}", .{ host, port });
+}
+
+fn isLoopbackHost(host: []const u8) bool {
+    const clean = std.mem.trimEnd(u8, host, ".");
+    return std.mem.eql(u8, clean, "127.0.0.1") or
+        std.mem.eql(u8, clean, "::1") or
+        std.ascii.eqlIgnoreCase(clean, "localhost");
+}
+
+/// Return true if `host` (and optional `port`) should bypass proxies due to loopback or `NO_PROXY`/`no_proxy`.
+pub fn isProxyBypassed(environ_map: ?*const std.process.Environ.Map, host: []const u8, port: u16) bool {
+    if (host.len == 0 or isLoopbackHost(host)) return true;
+    const em = environ_map orelse return false;
+    const no_proxy = getNonEmptyEnv(em, &.{ "no_proxy", "NO_PROXY" }) orelse return false;
+
+    const clean_host = std.mem.trimEnd(u8, host, ".");
+    var it = std.mem.splitScalar(u8, no_proxy, ',');
+    while (it.next()) |raw_entry| {
+        const entry = std.mem.trim(u8, raw_entry, " \t");
+        if (entry.len == 0) continue;
+        if (std.mem.eql(u8, entry, "*")) return true;
+
+        var entry_host = entry;
+        var entry_port: ?u16 = null;
+
+        if (entry[0] == '[') {
+            if (std.mem.indexOfScalar(u8, entry, ']')) |close_idx| {
+                entry_host = entry[1..close_idx];
+                if (close_idx + 1 < entry.len and entry[close_idx + 1] == ':') {
+                    entry_port = std.fmt.parseInt(u16, entry[close_idx + 2 ..], 10) catch null;
+                }
+            }
+        } else if (std.mem.indexOfScalar(u8, entry, ':')) |first_colon| {
+            // Only treat `:port` as a port if there is a single colon (not an unbracketed IPv6 literal).
+            if (std.mem.lastIndexOfScalar(u8, entry, ':') == first_colon) {
+                if (std.fmt.parseInt(u16, entry[first_colon + 1 ..], 10)) |p| {
+                    entry_host = entry[0..first_colon];
+                    entry_port = p;
+                } else |_| {}
+            }
+        }
+
+        if (entry_port) |ep| {
+            if (ep != port) continue;
+        }
+
+        if (std.mem.startsWith(u8, entry_host, "*.")) {
+            entry_host = entry_host[2..];
+        } else if (std.mem.startsWith(u8, entry_host, ".")) {
+            entry_host = entry_host[1..];
+        }
+        entry_host = std.mem.trimEnd(u8, entry_host, ".");
+        if (entry_host.len == 0) continue;
+
+        if (std.ascii.eqlIgnoreCase(clean_host, entry_host)) return true;
+        if (clean_host.len > entry_host.len and
+            std.ascii.endsWithIgnoreCase(clean_host, entry_host) and
+            clean_host[clean_host.len - entry_host.len - 1] == '.')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Resolve the HTTP(S) proxy URL for `(scheme, host, port)` from `environ_map`,
+/// matching FreeHand's `wsclient._proxy_for`.
+pub fn resolveProxyUrl(
+    environ_map: ?*const std.process.Environ.Map,
+    scheme: []const u8,
+    host: []const u8,
+    port: u16,
+) ?[]const u8 {
+    if (isProxyBypassed(environ_map, host, port)) return null;
+    const em = environ_map orelse return null;
+
+    const is_secure = std.ascii.eqlIgnoreCase(scheme, "wss") or std.ascii.eqlIgnoreCase(scheme, "https");
+    const proxy = if (is_secure)
+        getNonEmptyEnv(em, &.{ "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY" })
+    else
+        getNonEmptyEnv(em, &.{ "http_proxy", "HTTP_PROXY" });
+
+    const url = proxy orelse return null;
+    if (startsWithIgnoreCase(url, "http://") or startsWithIgnoreCase(url, "https://")) {
+        return url;
+    }
+    return null;
+}
+
+fn getNonEmptyEnv(em: *const std.process.Environ.Map, names: []const []const u8) ?[]const u8 {
+    for (names) |name| {
+        if (em.get(name)) |val| {
+            const trimmed = std.mem.trim(u8, val, " \t");
+            if (trimmed.len > 0) return trimmed;
+        }
+    }
+    return null;
+}
+
+fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn connectTcp(io: Io, host: []const u8, port: u16) !Io.net.Stream {
+    const stream = if (Io.net.IpAddress.resolve(io, host, port)) |ip_addr|
+        try ip_addr.connect(io, .{ .mode = .stream, .protocol = .tcp, .timeout = .none })
+    else |_| blk: {
+        const host_name = Io.net.HostName.init(host) catch return error.InvalidUrl;
+        break :blk try host_name.connect(io, port, .{ .mode = .stream, .protocol = .tcp, .timeout = .none });
+    };
+    setTcpNoDelay(stream.socket.handle);
+    return stream;
+}
+
+// ============================================================================
+// HTTP CONNECT Proxy Tunnel & RFC 6455 Upgrade Handshake
+// ============================================================================
+
+fn sendConnectTunnel(
+    state: *WsClient.State,
+    target_host: []const u8,
+    target_port: u16,
+    target_is_ipv6: bool,
+    proxy: *const ParsedProxy,
+    handshake_err_out: ?*?HandshakeFailure,
+) !void {
+    const allocator = state.allocator;
+    const io = state.io;
+
+    var auth_buf: [Io.net.HostName.max_len + 16]u8 = undefined;
+    const authority = if (target_is_ipv6)
+        try std.fmt.bufPrint(&auth_buf, "[{s}]:{d}", .{ target_host, target_port })
+    else
+        try std.fmt.bufPrint(&auth_buf, "{s}:{d}", .{ target_host, target_port });
+
+    var req_buf: Io.Writer.Allocating = .init(allocator);
+    defer req_buf.deinit();
+    const rw = &req_buf.writer;
+
+    try rw.print("CONNECT {s} HTTP/1.1\r\nHost: {s}\r\n", .{ authority, authority });
+
+    if (proxy.user != null or proxy.password != null) {
+        var cred_buf: Io.Writer.Allocating = .init(allocator);
+        defer cred_buf.deinit();
+        if (proxy.user) |u| try u.formatRaw(&cred_buf.writer);
+        try cred_buf.writer.writeByte(':');
+        if (proxy.password) |pw| try pw.formatRaw(&cred_buf.writer);
+
+        const raw_creds = cred_buf.written();
+        const b64_len = std.base64.standard.Encoder.calcSize(raw_creds.len);
+        const b64_buf = try allocator.alloc(u8, b64_len);
+        defer allocator.free(b64_buf);
+        const encoded = std.base64.standard.Encoder.encode(b64_buf, raw_creds);
+        try rw.print("Proxy-Authorization: Basic {s}\r\n", .{encoded});
+    }
+    try rw.writeAll("\r\n");
+
+    const w = state.activeWriter();
+    w.writeAll(req_buf.written()) catch return error.Closed;
+    state.flushWriter() catch return error.Closed;
+
+    // Read 1 byte at a time until `\r\n\r\n` so zero tunnel payload bytes are over-read.
+    var resp_head: std.ArrayList(u8) = .empty;
+    defer resp_head.deinit(allocator);
+
+    while (!std.mem.endsWith(u8, resp_head.items, "\r\n\r\n")) {
+        const byte: u8 = if (comptime build_options.enable_tls) blk: {
+            if (state.proxy_tls) |*pt| {
+                break :blk pt.reader.takeByte() catch return error.Closed;
+            }
+            var one: [1]u8 = undefined;
+            var vecs = [_][]u8{&one};
+            const n = state.stream.read(io, &vecs) catch return error.Closed;
+            if (n == 0) return error.Closed;
+            break :blk one[0];
+        } else blk: {
+            var one: [1]u8 = undefined;
+            var vecs = [_][]u8{&one};
+            const n = state.stream.read(io, &vecs) catch return error.Closed;
+            if (n == 0) return error.Closed;
+            break :blk one[0];
+        };
+        try resp_head.append(allocator, byte);
+        if (resp_head.items.len > max_handshake_header_bytes) {
+            return error.Closed;
+        }
+    }
+
+    const head_bytes = resp_head.items[0 .. resp_head.items.len - 4];
+    const first_line_end = std.mem.indexOf(u8, head_bytes, "\r\n") orelse head_bytes.len;
+    const first_line = head_bytes[0..first_line_end];
+    const status = parseHttpStatusCode(first_line);
+
+    if (status != 200) {
+        if (handshake_err_out) |out| {
+            var retry_after: ?[]u8 = null;
+            errdefer if (retry_after) |ra| allocator.free(ra);
+
+            if (first_line_end + 2 <= head_bytes.len) {
+                var lines = std.mem.splitSequence(u8, head_bytes[first_line_end + 2 ..], "\r\n");
+                while (lines.next()) |line| {
+                    const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                    const name = std.mem.trim(u8, line[0..colon], " \t");
+                    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                    if (std.ascii.eqlIgnoreCase(name, "retry-after") and val.len > 0 and retry_after == null) {
+                        retry_after = try allocator.dupe(u8, val);
+                    }
+                }
+            }
+
+            const body = try allocator.dupe(u8, first_line);
+            out.* = .{
+                .status = if (status != 0) status else 502,
+                .body = body,
+                .retry_after = retry_after,
+            };
+        }
+        return error.HandshakeFailed;
+    }
+}
+
+fn performWebSocketHandshake(
+    state: *WsClient.State,
+    target: *const ParsedUrl,
+    headers: []const Header,
+    handshake_err_out: ?*?HandshakeFailure,
+) !void {
+    const allocator = state.allocator;
+    const io = state.io;
+
+    var raw_key: [16]u8 = undefined;
+    io.random(&raw_key);
+    var key_buf: [std.base64.standard.Encoder.calcSize(16)]u8 = undefined;
+    const sec_ws_key = std.base64.standard.Encoder.encode(&key_buf, &raw_key);
+
+    var req_buf: Io.Writer.Allocating = .init(allocator);
+    defer req_buf.deinit();
+    const rw = &req_buf.writer;
+
+    if (target.query) |q| {
+        try rw.print("GET {s}?{s} HTTP/1.1\r\n", .{ target.path, q });
+    } else {
+        try rw.print("GET {s} HTTP/1.1\r\n", .{target.path});
+    }
+
+    const host = target.host();
+    if (target.explicit_port) {
+        if (target.is_ipv6) {
+            try rw.print("Host: [{s}]:{d}\r\n", .{ host, target.port });
+        } else {
+            try rw.print("Host: {s}:{d}\r\n", .{ host, target.port });
+        }
+    } else if (target.is_ipv6) {
+        try rw.print("Host: [{s}]\r\n", .{host});
+    } else {
+        try rw.print("Host: {s}\r\n", .{host});
+    }
+
+    try rw.print(
+        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n",
+        .{sec_ws_key},
+    );
+
+    for (headers) |h| {
+        try rw.print("{s}: {s}\r\n", .{ h.name, h.value });
+    }
+    try rw.writeAll("\r\n");
+
+    const w = state.activeWriter();
+    w.writeAll(req_buf.written()) catch return error.Closed;
+    state.flushWriter() catch return error.Closed;
+
+    // Read HTTP response header block up to `\r\n\r\n`. Because `r` is buffered, `takeByte()`
+    // stops cleanly at the exact header boundary, leaving body/frame bytes in `r`'s buffer.
+    const r = state.activeReader();
+    var resp_head: std.ArrayList(u8) = .empty;
+    defer resp_head.deinit(allocator);
+
+    while (!std.mem.endsWith(u8, resp_head.items, "\r\n\r\n")) {
+        const b = r.takeByte() catch return error.Closed;
+        try resp_head.append(allocator, b);
+        if (resp_head.items.len > max_handshake_header_bytes) {
+            return error.InvalidHandshake;
+        }
+    }
+
+    const head_bytes = resp_head.items[0 .. resp_head.items.len - 4];
+    const first_line_end = std.mem.indexOf(u8, head_bytes, "\r\n") orelse head_bytes.len;
+    const first_line = head_bytes[0..first_line_end];
+    const status = parseHttpStatusCode(first_line);
+
+    var sec_accept: ?[]const u8 = null;
+    var content_length: ?usize = null;
+    var retry_after_hdr: ?[]const u8 = null;
+
+    if (first_line_end + 2 <= head_bytes.len) {
+        var lines = std.mem.splitSequence(u8, head_bytes[first_line_end + 2 ..], "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "sec-websocket-accept")) {
+                sec_accept = val;
+            } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                if (std.fmt.parseInt(u64, val, 10)) |cl| {
+                    content_length = @intCast(@min(cl, max_handshake_err_body_bytes));
+                } else |_| {}
+            } else if (std.ascii.eqlIgnoreCase(name, "retry-after") and val.len > 0) {
+                retry_after_hdr = val;
+            }
+        }
+    }
+
+    if (status != 101) {
+        if (handshake_err_out) |out| {
+            const body = try readHandshakeErrorBody(allocator, r, content_length);
+            errdefer allocator.free(body);
+            const ra: ?[]u8 = if (retry_after_hdr) |v| try allocator.dupe(u8, v) else null;
+            out.* = .{
+                .status = status,
+                .body = body,
+                .retry_after = ra,
+            };
+        }
+        return error.HandshakeFailed;
+    }
+
+    var expected_accept_buf: [28]u8 = undefined;
+    const expected_accept = computeAcceptKey(sec_ws_key, &expected_accept_buf);
+    if (sec_accept == null or !std.mem.eql(u8, sec_accept.?, expected_accept)) {
+        return error.InvalidHandshake;
+    }
+}
+
+fn readHandshakeErrorBody(allocator: Allocator, r: *Io.Reader, content_length: ?usize) ![]u8 {
+    if (content_length) |want| {
+        if (want == 0) return allocator.dupe(u8, "");
+        const buf = try allocator.alloc(u8, want);
+        errdefer allocator.free(buf);
+        const got = r.readSliceShort(buf) catch return allocator.dupe(u8, "");
+        if (got == want) return buf;
+        const shrunk = try allocator.dupe(u8, buf[0..got]);
+        allocator.free(buf);
+        return shrunk;
+    }
+    // No Content-Length: capture any already-buffered bytes without blocking on keep-alive.
+    const buffered = r.buffered();
+    const take_len = @min(buffered.len, max_handshake_err_body_bytes);
+    const out = try allocator.dupe(u8, buffered[0..take_len]);
+    r.toss(take_len);
+    return out;
+}
+
+fn parseHttpStatusCode(status_line: []const u8) u16 {
+    var it = std.mem.tokenizeAny(u8, status_line, " \t");
+    _ = it.next() orelse return 0; // HTTP/1.1
+    const code_str = it.next() orelse return 0;
+    return std.fmt.parseInt(u16, code_str, 10) catch 0;
+}
+
+// ============================================================================
+// RFC 6455 XOR Masking Helpers
+// ============================================================================
+
+fn maskBytes(dest: []u8, src: []const u8, mask: [4]u8) void {
+    std.debug.assert(dest.len == src.len);
+    const mask32: u32 = @bitCast(mask);
+    var i: usize = 0;
+    while (i + 4 <= src.len) : (i += 4) {
+        const word: u32 = @bitCast(src[i..][0..4].*);
+        dest[i..][0..4].* = @bitCast(word ^ mask32);
+    }
+    while (i < src.len) : (i += 1) {
+        dest[i] = src[i] ^ mask[i & 3];
+    }
+}
+
+fn unmaskInPlace(data: []u8, mask: [4]u8) void {
+    const mask32: u32 = @bitCast(mask);
+    var i: usize = 0;
+    while (i + 4 <= data.len) : (i += 4) {
+        const word: u32 = @bitCast(data[i..][0..4].*);
+        data[i..][0..4].* = @bitCast(word ^ mask32);
+    }
+    while (i < data.len) : (i += 1) {
+        data[i] ^= mask[i & 3];
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+const TestFrame = struct {
+    fin: bool,
+    opcode: u4,
+    masked: bool,
+    payload: []u8,
+
+    fn deinit(self: *TestFrame, allocator: Allocator) void {
+        allocator.free(self.payload);
+        self.* = undefined;
+    }
+};
+
+fn testReadHttpRequestHead(allocator: Allocator, r: *Io.Reader) ![]u8 {
+    var head: std.ArrayList(u8) = .empty;
+    errdefer head.deinit(allocator);
+    while (!std.mem.endsWith(u8, head.items, "\r\n\r\n")) {
+        const b = try r.takeByte();
+        try head.append(allocator, b);
+    }
+    return head.toOwnedSlice(allocator);
+}
+
+fn testExtractHeader(head: []const u8, want_name: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimEnd(u8, head, "\r\n");
+    var lines = std.mem.splitSequence(u8, trimmed, "\r\n");
+    _ = lines.next(); // request line
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, want_name)) return val;
+    }
+    return null;
+}
+
+fn testServerHandshake(allocator: Allocator, r: *Io.Reader, w: *Io.Writer) ![]u8 {
+    const req = try testReadHttpRequestHead(allocator, r);
+    errdefer allocator.free(req);
+
+    const key = testExtractHeader(req, "Sec-WebSocket-Key") orelse return error.MissingKey;
+    var accept_buf: [28]u8 = undefined;
+    const accept = computeAcceptKey(key, &accept_buf);
+
+    try w.print(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+        .{accept},
+    );
+    try w.flush();
+    return req;
+}
+
+fn testServerReadFrame(allocator: Allocator, r: *Io.Reader) !TestFrame {
+    var h2: [2]u8 = undefined;
+    try r.readSliceAll(&h2);
+    const fin = (h2[0] & 0x80) != 0;
+    const opcode: u4 = @truncate(h2[0] & 0x0F);
+    const masked = (h2[1] & 0x80) != 0;
+    var len: u64 = h2[1] & 0x7F;
+    if (len == 126) {
+        var b2: [2]u8 = undefined;
+        try r.readSliceAll(&b2);
+        len = std.mem.readInt(u16, &b2, .big);
+    } else if (len == 127) {
+        var b8: [8]u8 = undefined;
+        try r.readSliceAll(&b8);
+        len = std.mem.readInt(u64, &b8, .big);
+    }
+    var mask: [4]u8 = undefined;
+    if (masked) try r.readSliceAll(&mask);
+
+    const payload = try allocator.alloc(u8, @intCast(len));
+    errdefer allocator.free(payload);
+    if (payload.len > 0) {
+        try r.readSliceAll(payload);
+        if (masked) unmaskInPlace(payload, mask);
+    }
+    return .{
+        .fin = fin,
+        .opcode = opcode,
+        .masked = masked,
+        .payload = payload,
+    };
+}
+
+fn testServerWriteFrame(w: *Io.Writer, fin: bool, opcode: u4, payload: []const u8) !void {
+    var hdr: [10]u8 = undefined;
+    hdr[0] = (@as(u8, if (fin) 0x80 else 0x00)) | @as(u8, opcode);
+    var hdr_len: usize = 2;
+    if (payload.len < 126) {
+        hdr[1] = @intCast(payload.len);
+    } else if (payload.len < 65536) {
+        hdr[1] = 126;
+        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+        hdr_len = 4;
+    } else {
+        hdr[1] = 127;
+        std.mem.writeInt(u64, hdr[2..10], @intCast(payload.len), .big);
+        hdr_len = 10;
+    }
+    try w.writeAll(hdr[0..hdr_len]);
+    if (payload.len > 0) try w.writeAll(payload);
+    try w.flush();
+}
+
+test "RFC 6455 Sec-WebSocket-Accept vector and authority/proxy helpers" {
+    // RFC 6455 Section 1.3 exact example.
+    var accept_buf: [28]u8 = undefined;
+    const accept = computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==", &accept_buf);
+    try std.testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", accept);
+
+    // IPv4 vs IPv6 CONNECT authority formatting.
+    var auth_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("api.openai.com:443", try formatAuthority(&auth_buf, "api.openai.com", 443));
+    try std.testing.expectEqualStrings("[2001:db8::1]:443", try formatAuthority(&auth_buf, "2001:db8::1", 443));
+
+    // Proxy environment lookup, NO_PROXY, and loopback bypass.
+    const allocator = std.testing.allocator;
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HTTP_PROXY", "http://proxy.corp:8080");
+    try env.put("HTTPS_PROXY", "https://secproxy.corp:8443");
+    try env.put("NO_PROXY", ".internal.corp, bypass.example:9000, *.local");
+
+    // Loopback is always bypassed.
+    try std.testing.expect(resolveProxyUrl(&env, "wss", "127.0.0.1", 443) == null);
+    try std.testing.expect(resolveProxyUrl(&env, "wss", "localhost", 443) == null);
+    try std.testing.expect(resolveProxyUrl(&env, "wss", "::1", 443) == null);
+
+    // NO_PROXY matches.
+    try std.testing.expect(resolveProxyUrl(&env, "wss", "svc.internal.corp", 443) == null);
+    try std.testing.expect(resolveProxyUrl(&env, "wss", "internal.corp", 443) == null);
+    try std.testing.expect(resolveProxyUrl(&env, "ws", "bypass.example", 9000) == null);
+    try std.testing.expectEqualStrings("http://proxy.corp:8080", resolveProxyUrl(&env, "ws", "bypass.example", 8080).?);
+    try std.testing.expect(resolveProxyUrl(&env, "wss", "dev.local", 443) == null);
+
+    // Scheme mapping (`https`/`wss` -> HTTPS_PROXY, `http`/`ws` -> HTTP_PROXY).
+    try std.testing.expectEqualStrings("https://secproxy.corp:8443", resolveProxyUrl(&env, "wss", "api.openai.com", 443).?);
+    try std.testing.expectEqualStrings("https://secproxy.corp:8443", resolveProxyUrl(&env, "https", "api.openai.com", 443).?);
+    try std.testing.expectEqualStrings("http://proxy.corp:8080", resolveProxyUrl(&env, "ws", "api.openai.com", 80).?);
+    try std.testing.expectEqualStrings("http://proxy.corp:8080", resolveProxyUrl(&env, "http", "api.openai.com", 80).?);
+}
+
+test "WebSocket handshake, custom headers, http->ws upgrade, and bidirectional text frames" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const ServerCtx = struct {
+        server: *Io.net.Server,
+        io: Io,
+        allocator: Allocator,
+
+        fn run(ctx: @This()) !void {
+            const conn = try ctx.server.accept(ctx.io);
+            defer conn.close(ctx.io);
+
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+
+            const req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
+            defer ctx.allocator.free(req);
+
+            try std.testing.expect(std.mem.startsWith(u8, req, "GET /v1/responses?mode=ws HTTP/1.1\r\n"));
+            try std.testing.expectEqualStrings("Bearer tok-123", testExtractHeader(req, "Authorization").?);
+            try std.testing.expectEqualStrings("websocket", testExtractHeader(req, "Upgrade").?);
+            try std.testing.expectEqualStrings("13", testExtractHeader(req, "Sec-WebSocket-Version").?);
+
+            var f1 = try testServerReadFrame(ctx.allocator, &sr.interface);
+            defer f1.deinit(ctx.allocator);
+            try std.testing.expect(f1.fin);
+            try std.testing.expectEqual(@as(u4, 0x1), f1.opcode);
+            try std.testing.expect(f1.masked); // RFC 6455 requires client frames to be masked.
+            try std.testing.expectEqualStrings("{\"type\":\"response.create\"}", f1.payload);
+
+            // Echo back an unmasked server text frame, then close frame.
+            try testServerWriteFrame(&sw.interface, true, 0x1, "{\"type\":\"response.created\",\"id\":\"resp_1\"}");
+            try testServerWriteFrame(&sw.interface, true, 0x8, &.{ 0x03, 0xe8 });
+        }
+    };
+
+    var srv_future = try io.concurrent(ServerCtx.run, .{ServerCtx{
+        .server = &server,
+        .io = io,
+        .allocator = allocator,
+    }});
+
+    // Use `http://` to verify automatic upgrade to `ws://`.
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/responses?mode=ws", .{port});
+
+    const hdrs = [_]Header{.{
+        .name = @constCast("Authorization"),
+        .value = @constCast("Bearer tok-123"),
+    }};
+
+    var ws = try WsClient.connect(allocator, io, url, .{ .headers = &hdrs });
+    defer ws.deinit();
+
+    // Verify socketHandle returns a valid fd with TCP_NODELAY enabled.
+    try std.testing.expect(ws.socketHandle() >= 0);
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
+        var val: c_int = 0;
+        var len: std.posix.socklen_t = @sizeOf(c_int);
+        const rc = std.posix.system.getsockopt(
+            ws.socketHandle(),
+            std.posix.IPPROTO.TCP,
+            std.posix.TCP.NODELAY,
+            std.mem.asBytes(&val).ptr,
+            &len,
+        );
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+        try std.testing.expect(val != 0);
+    }
+
+    try ws.sendText("{\"type\":\"response.create\"}");
+
+    const msg = try ws.recvText(allocator);
+    defer allocator.free(msg);
+    try std.testing.expectEqualStrings("{\"type\":\"response.created\",\"id\":\"resp_1\"}", msg);
+
+    // Server sent Close frame (0x8) -> recvText returns error.Closed.
+    try std.testing.expectError(error.Closed, ws.recvText(allocator));
+
+    try srv_future.await(io);
+}
+
+test "Fragmented server frames reassembly and interleaved server ping -> client pong" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const ServerCtx = struct {
+        server: *Io.net.Server,
+        io: Io,
+        allocator: Allocator,
+
+        fn run(ctx: @This()) !void {
+            const conn = try ctx.server.accept(ctx.io);
+            defer conn.close(ctx.io);
+
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+
+            const req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
+            ctx.allocator.free(req);
+
+            // Fragment 1: FIN=0, opcode=0x1
+            try testServerWriteFrame(&sw.interface, false, 0x1, "{\"delta\":\"hel");
+            // Unsolicited Pong (should be ignored cleanly mid-message).
+            try testServerWriteFrame(&sw.interface, true, 0xA, "unsolicited");
+            // Interleaved Ping mid-fragment: client must immediately reply with masked Pong.
+            try testServerWriteFrame(&sw.interface, true, 0x9, "hb-42");
+
+            // Verify client sent masked Pong with exact ping payload.
+            var pong = try testServerReadFrame(ctx.allocator, &sr.interface);
+            defer pong.deinit(ctx.allocator);
+            try std.testing.expect(pong.fin);
+            try std.testing.expectEqual(@as(u4, 0xA), pong.opcode);
+            try std.testing.expect(pong.masked);
+            try std.testing.expectEqualStrings("hb-42", pong.payload);
+
+            // Fragment 2: FIN=0, opcode=0x0
+            try testServerWriteFrame(&sw.interface, false, 0x0, "lo ");
+            // Fragment 3: FIN=1, opcode=0x0
+            try testServerWriteFrame(&sw.interface, true, 0x0, "world\"}");
+        }
+    };
+
+    var srv_future = try io.concurrent(ServerCtx.run, .{ServerCtx{
+        .server = &server,
+        .io = io,
+        .allocator = allocator,
+    }});
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/stream", .{port});
+
+    var ws = try WsClient.connect(allocator, io, url, .{});
+    defer ws.deinit();
+
+    const full = try ws.recvText(allocator);
+    defer allocator.free(full);
+    try std.testing.expectEqualStrings("{\"delta\":\"hello world\"}", full);
+
+    try srv_future.await(io);
+}
+
+test "Large payloads (>126 bytes and >65536 bytes) in both directions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const medium_len: usize = 513; // 16-bit extended length (>125, <65536)
+    const large_len: usize = 70_003; // 64-bit extended length (>=65536)
+
+    const ServerCtx = struct {
+        server: *Io.net.Server,
+        io: Io,
+        allocator: Allocator,
+
+        fn run(ctx: @This()) !void {
+            const conn = try ctx.server.accept(ctx.io);
+            defer conn.close(ctx.io);
+
+            var rbuf: [8192]u8 = undefined;
+            var wbuf: [8192]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+
+            const req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
+            ctx.allocator.free(req);
+
+            // Echo medium frame (16-bit length).
+            var f_med = try testServerReadFrame(ctx.allocator, &sr.interface);
+            defer f_med.deinit(ctx.allocator);
+            try std.testing.expect(f_med.masked);
+            try std.testing.expectEqual(medium_len, f_med.payload.len);
+            try testServerWriteFrame(&sw.interface, true, 0x1, f_med.payload);
+
+            // Echo large frame (64-bit length).
+            var f_big = try testServerReadFrame(ctx.allocator, &sr.interface);
+            defer f_big.deinit(ctx.allocator);
+            try std.testing.expect(f_big.masked);
+            try std.testing.expectEqual(large_len, f_big.payload.len);
+            try testServerWriteFrame(&sw.interface, true, 0x1, f_big.payload);
+        }
+    };
+
+    var srv_future = try io.concurrent(ServerCtx.run, .{ServerCtx{
+        .server = &server,
+        .io = io,
+        .allocator = allocator,
+    }});
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/big", .{port});
+
+    var ws = try WsClient.connect(allocator, io, url, .{});
+    defer ws.deinit();
+
+    const medium = try allocator.alloc(u8, medium_len);
+    defer allocator.free(medium);
+    for (medium, 0..) |*c, i| c.* = @intCast('a' + (i % 26));
+
+    try ws.sendText(medium);
+    const med_back = try ws.recvText(allocator);
+    defer allocator.free(med_back);
+    try std.testing.expectEqualStrings(medium, med_back);
+
+    const large = try allocator.alloc(u8, large_len);
+    defer allocator.free(large);
+    for (large, 0..) |*c, i| c.* = @intCast('A' + (i % 26));
+
+    try ws.sendText(large);
+    const big_back = try ws.recvText(allocator);
+    defer allocator.free(big_back);
+    try std.testing.expectEqualStrings(large, big_back);
+
+    try srv_future.await(io);
+}
+
+test "Non-101 handshake refusal populates HandshakeFailure (status, Retry-After, body)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const err_body = "{\"error\":{\"message\":\"rate limited\"}}";
+
+    const ServerCtx = struct {
+        server: *Io.net.Server,
+        io: Io,
+        allocator: Allocator,
+
+        fn run(ctx: @This()) !void {
+            const conn = try ctx.server.accept(ctx.io);
+            defer conn.close(ctx.io);
+
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+
+            const req = try testReadHttpRequestHead(ctx.allocator, &sr.interface);
+            ctx.allocator.free(req);
+
+            try sw.interface.print(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ err_body.len, err_body },
+            );
+            try sw.interface.flush();
+        }
+    };
+
+    var srv_future = try io.concurrent(ServerCtx.run, .{ServerCtx{
+        .server = &server,
+        .io = io,
+        .allocator = allocator,
+    }});
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/v1/responses", .{port});
+
+    var hs_err: ?HandshakeFailure = null;
+    defer if (hs_err) |*e| e.deinit(allocator);
+
+    try std.testing.expectError(error.HandshakeFailed, WsClient.connect(allocator, io, url, .{
+        .handshake_err_out = &hs_err,
+    }));
+
+    try std.testing.expect(hs_err != null);
+    try std.testing.expectEqual(@as(u16, 429), hs_err.?.status);
+    try std.testing.expectEqualStrings("7", hs_err.?.retry_after.?);
+    try std.testing.expectEqualStrings(err_body, hs_err.?.body);
+
+    try srv_future.await(io);
+}
+
+test "Invalid Sec-WebSocket-Accept is rejected" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const ServerCtx = struct {
+        server: *Io.net.Server,
+        io: Io,
+        allocator: Allocator,
+
+        fn run(ctx: @This()) !void {
+            const conn = try ctx.server.accept(ctx.io);
+            defer conn.close(ctx.io);
+
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+
+            const req = try testReadHttpRequestHead(ctx.allocator, &sr.interface);
+            ctx.allocator.free(req);
+
+            try sw.interface.writeAll(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: WRONGACCEPTVALUE00000000000=\r\n\r\n",
+            );
+            try sw.interface.flush();
+        }
+    };
+
+    var srv_future = try io.concurrent(ServerCtx.run, .{ServerCtx{
+        .server = &server,
+        .io = io,
+        .allocator = allocator,
+    }});
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/bad", .{port});
+
+    try std.testing.expectError(error.InvalidHandshake, WsClient.connect(allocator, io, url, .{}));
+    try srv_future.await(io);
+}
+
+test "HTTP CONNECT proxy tunnel with Basic auth and zero tunnel byte over-read" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var proxy_server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer proxy_server.deinit(io);
+    const proxy_port = proxy_server.socket.address.getPort();
+
+    const ProxyCtx = struct {
+        server: *Io.net.Server,
+        io: Io,
+        allocator: Allocator,
+
+        fn run(ctx: @This()) !void {
+            const conn = try ctx.server.accept(ctx.io);
+            defer conn.close(ctx.io);
+
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+
+            // 1. Validate CONNECT request + Basic Proxy-Authorization.
+            const connect_req = try testReadHttpRequestHead(ctx.allocator, &sr.interface);
+            defer ctx.allocator.free(connect_req);
+
+            try std.testing.expect(std.mem.startsWith(u8, connect_req, "CONNECT upstream.example:8080 HTTP/1.1\r\n"));
+            try std.testing.expectEqualStrings("upstream.example:8080", testExtractHeader(connect_req, "Host").?);
+
+            // alice:s:ecret -> base64("alice:s:ecret") = "YWxpY2U6czplY3JldA=="
+            try std.testing.expectEqualStrings(
+                "Basic YWxpY2U6czplY3JldA==",
+                testExtractHeader(connect_req, "Proxy-Authorization").?,
+            );
+
+            try sw.interface.writeAll("HTTP/1.1 200 Connection Established\r\n\r\n");
+            try sw.interface.flush();
+
+            // 2. Immediately act as the tunneled WebSocket server on the same TCP stream.
+            const ws_req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
+            defer ctx.allocator.free(ws_req);
+            try std.testing.expect(std.mem.startsWith(u8, ws_req, "GET /ws HTTP/1.1\r\n"));
+
+            var f = try testServerReadFrame(ctx.allocator, &sr.interface);
+            defer f.deinit(ctx.allocator);
+            try std.testing.expectEqualStrings("via-proxy", f.payload);
+            try testServerWriteFrame(&sw.interface, true, 0x1, "proxied-ok");
+        }
+    };
+
+    var proxy_future = try io.concurrent(ProxyCtx.run, .{ProxyCtx{
+        .server = &proxy_server,
+        .io = io,
+        .allocator = allocator,
+    }});
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var proxy_url_buf: [128]u8 = undefined;
+    const proxy_url = try std.fmt.bufPrint(&proxy_url_buf, "http://alice:s%3Aecret@127.0.0.1:{d}", .{proxy_port});
+    try env.put("HTTP_PROXY", proxy_url);
+
+    var ws = try WsClient.connect(allocator, io, "ws://upstream.example:8080/ws", .{
+        .environ_map = &env,
+    });
+    defer ws.deinit();
+
+    try ws.sendText("via-proxy");
+    const reply = try ws.recvText(allocator);
+    defer allocator.free(reply);
+    try std.testing.expectEqualStrings("proxied-ok", reply);
+
+    try proxy_future.await(io);
+}
+
+test "close() from another thread cleanly unblocks recvText and concurrent sendText is safe" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    var server_done: std.atomic.Value(bool) = .init(false);
+
+    const ServerCtx = struct {
+        server: *Io.net.Server,
+        io: Io,
+        allocator: Allocator,
+        done: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) !void {
+            const conn = try ctx.server.accept(ctx.io);
+            defer conn.close(ctx.io);
+
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            var sw = conn.writer(ctx.io, &wbuf);
+
+            const req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
+            ctx.allocator.free(req);
+
+            // Read the steered frame sent from the second client thread while client's reader blocks.
+            var steer = try testServerReadFrame(ctx.allocator, &sr.interface);
+            defer steer.deinit(ctx.allocator);
+            try std.testing.expectEqualStrings("{\"type\":\"response.steer\"}", steer.payload);
+
+            // Keep connection open (send nothing) until the client calls close() from another thread.
+            while (!ctx.done.load(.acquire)) {
+                var tmp: [1]u8 = undefined;
+                var vecs = [_][]u8{&tmp};
+                const n = conn.read(ctx.io, &vecs) catch break;
+                if (n == 0) break;
+            }
+        }
+    };
+
+    var srv_future = try io.concurrent(ServerCtx.run, .{ServerCtx{
+        .server = &server,
+        .io = io,
+        .allocator = allocator,
+        .done = &server_done,
+    }});
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/steer", .{port});
+
+    var ws = try WsClient.connect(allocator, io, url, .{});
+    defer ws.deinit();
+
+    const CloserCtx = struct {
+        ws: *WsClient,
+        io: Io,
+
+        fn run(ctx: @This()) !void {
+            // Give main thread time to enter blocking recvText().
+            try ctx.io.sleep(.fromMilliseconds(30), .awake);
+            // Send a live steer frame from this thread while main thread is blocked in recvText().
+            try ctx.ws.sendText("{\"type\":\"response.steer\"}");
+            try ctx.io.sleep(.fromMilliseconds(30), .awake);
+            // Now close from this thread; should unblock recvText() with error.Closed.
+            ctx.ws.close();
+            // Calling close() a second time must be idempotent.
+            ctx.ws.close();
+        }
+    };
+
+    var closer_future = try io.concurrent(CloserCtx.run, .{CloserCtx{
+        .ws = &ws,
+        .io = io,
+    }});
+
+    // Block in recvText until CloserCtx sends steer and calls ws.close().
+    try std.testing.expectError(error.Closed, ws.recvText(allocator));
+
+    try closer_future.await(io);
+    // Subsequent sends/recvs on closed client return error.Closed immediately.
+    try std.testing.expectError(error.Closed, ws.sendText("after-close"));
+    try std.testing.expectError(error.Closed, ws.recvText(allocator));
+
+    server_done.store(true, .release);
+    try srv_future.await(io);
+}
+
+test "Pipelined 101 handshake + immediate WebSocket frame and proxy CONNECT 407 refusal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Server sends 101 headers + first WebSocket frame in one coalesced TCP write.
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.getPort();
+
+        const Srv = struct {
+            server: *Io.net.Server,
+            io: Io,
+            allocator: Allocator,
+
+            fn run(ctx: @This()) !void {
+                const conn = try ctx.server.accept(ctx.io);
+                defer conn.close(ctx.io);
+
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                var sw = conn.writer(ctx.io, &wbuf);
+
+                const req = try testReadHttpRequestHead(ctx.allocator, &sr.interface);
+                defer ctx.allocator.free(req);
+                const key = testExtractHeader(req, "Sec-WebSocket-Key").?;
+                var accept_buf: [28]u8 = undefined;
+                const accept = computeAcceptKey(key, &accept_buf);
+
+                // Write 101 headers + first WS frame in a single flush.
+                const payload = "pipelined-hello";
+                try sw.interface.print(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+                    .{accept},
+                );
+                try sw.interface.writeAll(&.{ 0x81, @as(u8, payload.len) });
+                try sw.interface.writeAll(payload);
+                try sw.interface.flush();
+            }
+        };
+
+        var fut = try io.concurrent(Srv.run, .{Srv{ .server = &server, .io = io, .allocator = allocator }});
+        var url_buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/pipe", .{port});
+
+        var ws = try WsClient.connect(allocator, io, url, .{});
+        defer ws.deinit();
+
+        const msg = try ws.recvText(allocator);
+        defer allocator.free(msg);
+        try std.testing.expectEqualStrings("pipelined-hello", msg);
+        try fut.await(io);
+    }
+
+    // 2. Proxy CONNECT to IPv6 target returning 407 Proxy Authentication Required.
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var proxy = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer proxy.deinit(io);
+        const proxy_port = proxy.socket.address.getPort();
+
+        const Srv = struct {
+            server: *Io.net.Server,
+            io: Io,
+            allocator: Allocator,
+
+            fn run(ctx: @This()) !void {
+                const conn = try ctx.server.accept(ctx.io);
+                defer conn.close(ctx.io);
+
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                var sw = conn.writer(ctx.io, &wbuf);
+
+                const req = try testReadHttpRequestHead(ctx.allocator, &sr.interface);
+                defer ctx.allocator.free(req);
+                try std.testing.expect(std.mem.startsWith(u8, req, "CONNECT [2001:db8::1]:9443 HTTP/1.1\r\n"));
+                try std.testing.expectEqualStrings("[2001:db8::1]:9443", testExtractHeader(req, "Host").?);
+
+                try sw.interface.writeAll("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+                try sw.interface.flush();
+            }
+        };
+
+        var fut = try io.concurrent(Srv.run, .{Srv{ .server = &proxy, .io = io, .allocator = allocator }});
+
+        var env = std.process.Environ.Map.init(allocator);
+        defer env.deinit();
+        var proxy_url_buf: [128]u8 = undefined;
+        const proxy_url = try std.fmt.bufPrint(&proxy_url_buf, "http://127.0.0.1:{d}", .{proxy_port});
+        try env.put("HTTP_PROXY", proxy_url);
+
+        var hs_err: ?HandshakeFailure = null;
+        defer if (hs_err) |*e| e.deinit(allocator);
+
+        try std.testing.expectError(error.HandshakeFailed, WsClient.connect(allocator, io, "ws://[2001:db8::1]:9443/ws", .{
+            .environ_map = &env,
+            .handshake_err_out = &hs_err,
+        }));
+        try std.testing.expect(hs_err != null);
+        try std.testing.expectEqual(@as(u16, 407), hs_err.?.status);
+        try std.testing.expect(std.mem.indexOf(u8, hs_err.?.body, "407") != null);
+
+        try fut.await(io);
+    }
+
+    // 3. When TLS is disabled, wss:// returns error.TlsDisabled immediately.
+    if (comptime !build_options.enable_tls) {
+        try std.testing.expectError(error.TlsDisabled, WsClient.connect(allocator, io, "wss://example.com/v1/responses", .{}));
+    }
+}
+

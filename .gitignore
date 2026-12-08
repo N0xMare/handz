@@ -1,0 +1,11 @@
+.zig-cache/
+zig-out/
+*.o
+*.a
+*.dylib
+*.so
+*.wasm
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/

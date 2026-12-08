@@ -1,0 +1,553 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const json_util = @import("json_util.zig");
+
+pub const Value = json_util.Value;
+pub const HOLE = "<items>";
+
+/// Returns a cloned copy of `items` with `cache_control: {"type": "ephemeral"}` added to the
+/// last content block of each index in `points`. Input items are never mutated.
+pub fn markCachePoints(allocator: Allocator, items: []const Value, points: []const usize) !Value {
+    var out = json_util.Array.init(allocator);
+    try out.ensureTotalCapacity(items.len);
+    for (items, 0..) |it, idx| {
+        if (!containsIdx(points, idx)) {
+            try out.append(try json_util.clone(allocator, it));
+            continue;
+        }
+        var cloned = try json_util.clone(allocator, it);
+        if (cloned == .object) {
+            if (cloned.object.getPtr("content")) |c_ptr| {
+                if (c_ptr.* == .array and c_ptr.array.items.len > 0) {
+                    const last = &c_ptr.array.items[c_ptr.array.items.len - 1];
+                    if (last.* == .object) {
+                        var cc: json_util.ObjectMap = .empty;
+                        try json_util.putString(allocator, &cc, "type", "ephemeral");
+                        try json_util.putValue(allocator, &last.object, "cache_control", .{ .object = cc });
+                    }
+                }
+            }
+        }
+        try out.append(cloned);
+    }
+    return .{ .array = out };
+}
+
+fn containsIdx(points: []const usize, idx: usize) bool {
+    for (points) |p| if (p == idx) return true;
+    return false;
+}
+
+/// Sans-IO content-addressed calltrace encoder (`blobs.jsonl` + `requests.jsonl`), matching `calltrace.py`.
+pub const TraceEncoder = struct {
+    gpa: Allocator,
+    seen: std.StringHashMap(void),
+    n: u64 = 0,
+    last: std.ArrayList([64]u8) = .empty,
+    pending_blobs: std.ArrayList([]u8) = .empty,
+    pending_requests: std.ArrayList([]u8) = .empty,
+
+    pub fn init(gpa: Allocator) TraceEncoder {
+        return .{
+            .gpa = gpa,
+            .seen = std.StringHashMap(void).init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *TraceEncoder) void {
+        var it = self.seen.keyIterator();
+        while (it.next()) |k| self.gpa.free(k.*);
+        self.seen.deinit();
+        self.last.deinit(self.gpa);
+        self.clearPending();
+        self.pending_blobs.deinit(self.gpa);
+        self.pending_requests.deinit(self.gpa);
+    }
+
+    pub fn clearPending(self: *TraceEncoder) void {
+        for (self.pending_blobs.items) |l| self.gpa.free(l);
+        self.pending_blobs.clearRetainingCapacity();
+        for (self.pending_requests.items) |l| self.gpa.free(l);
+        self.pending_requests.clearRetainingCapacity();
+    }
+
+    /// Rehydrates `seen`, `n`, and `last` from existing `blobs.jsonl` & `requests.jsonl` on resume.
+    pub fn loadExisting(self: *TraceEncoder, blobs_jsonl: []const u8, requests_jsonl: []const u8) !void {
+        var b_lines = std.mem.splitScalar(u8, blobs_jsonl, '\n');
+        while (b_lines.next()) |line| {
+            if (line.len >= 70 and std.mem.startsWith(u8, line, "{\"h\":\"")) {
+                const h = line[6..70];
+                if (!self.seen.contains(h)) {
+                    const key = try self.gpa.dupe(u8, h);
+                    errdefer self.gpa.free(key);
+                    try self.seen.put(key, {});
+                }
+            }
+        }
+        var r_lines = std.mem.splitScalar(u8, requests_jsonl, '\n');
+        while (r_lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            var parsed = json_util.parse(self.gpa, line) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const kind = json_util.getString(parsed.value, "kind") orelse continue;
+            if (!std.mem.eql(u8, kind, "request")) continue;
+            const req_n = json_util.getInt(parsed.value, "n") orelse continue;
+            const keep_i = json_util.getInt(parsed.value, "keep") orelse 0;
+            const add_arr = json_util.getArray(parsed.value, "add") orelse continue;
+            const keep: usize = @min(@as(usize, @intCast(@max(0, keep_i))), self.last.items.len);
+            self.last.shrinkRetainingCapacity(keep);
+            for (add_arr) |item| {
+                if (item == .string and item.string.len == 64) {
+                    var h: [64]u8 = undefined;
+                    @memcpy(&h, item.string);
+                    try self.last.append(self.gpa, h);
+                }
+            }
+            self.n = @intCast(@max(0, req_n));
+        }
+    }
+
+    pub fn put(self: *TraceEncoder, val: Value) ![64]u8 {
+        const text = try json_util.stringify(self.gpa, val);
+        defer self.gpa.free(text);
+        const h = json_util.sha256Hex(text);
+        if (!self.seen.contains(&h)) {
+            const line = try std.fmt.allocPrint(self.gpa, "{{\"h\":\"{s}\",\"v\":{s}}}\n", .{ &h, text });
+            errdefer self.gpa.free(line);
+            try self.pending_blobs.append(self.gpa, line);
+            errdefer _ = self.pending_blobs.pop();
+            const key = try self.gpa.dupe(u8, &h);
+            errdefer self.gpa.free(key);
+            try self.seen.put(key, {});
+        }
+        return h;
+    }
+
+    pub fn recordRequest(
+        self: *TraceEncoder,
+        body: Value,
+        key: []const u8,
+        turn: u64,
+        ts_s: f64,
+        cache_points: []const usize,
+        wire_bytes: []const u8,
+    ) !u64 {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        const items_slice: []const Value = if (body == .object) (json_util.getArray(body, key) orelse &.{}) else &.{};
+        const hs = try aa.alloc([64]u8, items_slice.len);
+        for (items_slice, 0..) |it, idx| {
+            hs[idx] = try self.put(it);
+        }
+
+        var keep: usize = 0;
+        const max_keep = @min(hs.len, self.last.items.len);
+        while (keep < max_keep and std.mem.eql(u8, &hs[keep], &self.last.items[keep])) : (keep += 1) {}
+
+        // Build frame with key replaced by "<items>"
+        var frame_obj: json_util.ObjectMap = .empty;
+        if (body == .object) {
+            var it = body.object.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, key)) {
+                    try json_util.putString(aa, &frame_obj, entry.key_ptr.*, HOLE);
+                } else {
+                    try frame_obj.put(aa, entry.key_ptr.*, entry.value_ptr.*);
+                }
+            }
+        }
+        const frame_hash = try self.put(.{ .object = frame_obj });
+        const wire_sha = json_util.sha256Hex(wire_bytes);
+
+        self.n += 1;
+
+        var add_arr = json_util.Array.init(aa);
+        for (hs[keep..]) |h| {
+            try add_arr.append(.{ .string = try aa.dupe(u8, &h) });
+        }
+
+        var rec: json_util.ObjectMap = .empty;
+        try json_util.putInt(aa, &rec, "n", @intCast(self.n));
+        try json_util.putString(aa, &rec, "kind", "request");
+        try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
+        try json_util.putInt(aa, &rec, "turn", @intCast(turn));
+        try json_util.putString(aa, &rec, "frame", &frame_hash);
+        try json_util.putString(aa, &rec, "key", key);
+        try json_util.putInt(aa, &rec, "keep", @intCast(keep));
+        try json_util.putValue(aa, &rec, "add", .{ .array = add_arr });
+        try json_util.putInt(aa, &rec, "items", @intCast(hs.len));
+        try json_util.putString(aa, &rec, "sha", &wire_sha);
+        try json_util.putInt(aa, &rec, "bytes", @intCast(wire_bytes.len));
+        if (cache_points.len > 0) {
+            var cp = json_util.Array.init(aa);
+            for (cache_points) |p| try cp.append(.{ .integer = @intCast(p) });
+            try json_util.putValue(aa, &rec, "cache_points", .{ .array = cp });
+        }
+
+        try self.emitRecord(.{ .object = rec });
+
+        self.last.clearRetainingCapacity();
+        try self.last.appendSlice(self.gpa, hs);
+        return self.n;
+    }
+
+    pub fn recordResponseOk(
+        self: *TraceEncoder,
+        n: u64,
+        ts_s: f64,
+        latency_s: f64,
+        status: []const u8,
+        output: Value,
+        usage: Value,
+        stop_reason: ?[]const u8,
+        refusal: ?Value,
+        incomplete_details: ?Value,
+    ) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var rec: json_util.ObjectMap = .empty;
+        try json_util.putInt(aa, &rec, "n", @intCast(n));
+        try json_util.putString(aa, &rec, "kind", "response");
+        try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
+        try json_util.putBool(aa, &rec, "ok", true);
+        try json_util.putFloat(aa, &rec, "latency_s", @round(latency_s * 1000.0) / 1000.0);
+        try json_util.putString(aa, &rec, "status", status);
+
+        if (output == .array) {
+            var out_hashes = json_util.Array.init(aa);
+            for (output.array.items) |it| {
+                const h = try self.put(it);
+                try out_hashes.append(.{ .string = try aa.dupe(u8, &h) });
+            }
+            try json_util.putValue(aa, &rec, "output", .{ .array = out_hashes });
+        } else {
+            const h = try self.put(output);
+            var out_hashes = json_util.Array.init(aa);
+            try out_hashes.append(.{ .string = try aa.dupe(u8, &h) });
+            try json_util.putValue(aa, &rec, "output", .{ .array = out_hashes });
+        }
+        try json_util.putValue(aa, &rec, "usage", usage);
+        if (stop_reason) |sr| try json_util.putString(aa, &rec, "stop_reason", sr);
+        if (refusal) |rf| try json_util.putValue(aa, &rec, "refusal", rf);
+        if (incomplete_details) |inc| try json_util.putValue(aa, &rec, "incomplete_details", inc);
+
+        try self.emitRecord(.{ .object = rec });
+    }
+
+    pub fn recordResponseErr(
+        self: *TraceEncoder,
+        n: u64,
+        ts_s: f64,
+        latency_s: f64,
+        error_type: []const u8,
+        status: ?u16,
+        code: ?[]const u8,
+        error_text: []const u8,
+    ) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var rec: json_util.ObjectMap = .empty;
+        try json_util.putInt(aa, &rec, "n", @intCast(n));
+        try json_util.putString(aa, &rec, "kind", "response");
+        try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
+        try json_util.putBool(aa, &rec, "ok", false);
+        try json_util.putFloat(aa, &rec, "latency_s", @round(latency_s * 1000.0) / 1000.0);
+        try json_util.putString(aa, &rec, "error_type", error_type);
+        if (status) |st| try json_util.putInt(aa, &rec, "status", st);
+        if (code) |c| try json_util.putString(aa, &rec, "code", c);
+        try json_util.putString(aa, &rec, "error", error_text);
+        try self.emitRecord(.{ .object = rec });
+    }
+
+    pub fn recordNote(self: *TraceEncoder, n: ?u64, kind: []const u8, ts_s: f64, text: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var rec: json_util.ObjectMap = .empty;
+        if (n) |req_n| {
+            try json_util.putInt(aa, &rec, "n", @intCast(req_n));
+        } else {
+            try json_util.putValue(aa, &rec, "n", .null);
+        }
+        try json_util.putString(aa, &rec, "kind", kind);
+        try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
+        try json_util.putString(aa, &rec, "text", text);
+        try self.emitRecord(.{ .object = rec });
+    }
+
+    pub fn recordEdit(
+        self: *TraceEncoder,
+        turn: u64,
+        when: []const u8,
+        ts_s: f64,
+        old_items: []const Value,
+        new_items: []const Value,
+    ) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        const before = try aa.alloc([64]u8, old_items.len);
+        for (old_items, 0..) |it, idx| before[idx] = try self.put(it);
+        const after = try aa.alloc([64]u8, new_items.len);
+        for (new_items, 0..) |it, idx| after[idx] = try self.put(it);
+
+        var in_before = std.StringHashMap(void).init(aa);
+        for (before) |*h| try in_before.put(h[0..], {});
+        var in_after = std.StringHashMap(void).init(aa);
+        for (after) |*h| try in_after.put(h[0..], {});
+
+        var removed_arr = json_util.Array.init(aa);
+        for (before) |*h| {
+            if (!in_after.contains(h[0..])) try removed_arr.append(.{ .string = try aa.dupe(u8, h) });
+        }
+        var added_arr = json_util.Array.init(aa);
+        for (after) |*h| {
+            if (!in_before.contains(h[0..])) try added_arr.append(.{ .string = try aa.dupe(u8, h) });
+        }
+        var after_arr = json_util.Array.init(aa);
+        for (after) |*h| try after_arr.append(.{ .string = try aa.dupe(u8, h) });
+
+        var rec: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &rec, "kind", "edit");
+        try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
+        try json_util.putInt(aa, &rec, "turn", @intCast(turn));
+        try json_util.putString(aa, &rec, "when", when);
+        try json_util.putValue(aa, &rec, "removed", .{ .array = removed_arr });
+        try json_util.putValue(aa, &rec, "added", .{ .array = added_arr });
+        try json_util.putValue(aa, &rec, "after", .{ .array = after_arr });
+        try self.emitRecord(.{ .object = rec });
+    }
+
+    fn emitRecord(self: *TraceEncoder, rec: Value) !void {
+        const s = try json_util.stringify(self.gpa, rec);
+        defer self.gpa.free(s);
+        const line = try std.fmt.allocPrint(self.gpa, "{s}\n", .{s});
+        errdefer self.gpa.free(line);
+        try self.pending_requests.append(self.gpa, line);
+    }
+};
+
+pub const RebuiltRequest = struct {
+    n: u64,
+    turn: u64,
+    frame_hash: []const u8,
+    key: []const u8,
+    item_hashes: []const []const u8,
+    cache_points: []const usize,
+    sha: []const u8,
+    bytes: usize,
+    new_count: usize,
+};
+
+pub const TraceReader = struct {
+    arena: std.heap.ArenaAllocator,
+    blobs: std.StringHashMap(Value),
+    requests: std.array_hash_map.Auto(u64, RebuiltRequest),
+    response_ok: std.AutoHashMap(u64, bool),
+    response_summary: std.AutoHashMap(u64, []const u8),
+    edit_count: usize = 0,
+    failed_count: usize = 0,
+
+    pub fn parse(gpa: Allocator, blobs_jsonl: []const u8, requests_jsonl: []const u8) !TraceReader {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+
+        var blobs = std.StringHashMap(Value).init(aa);
+        var b_lines = std.mem.splitScalar(u8, blobs_jsonl, '\n');
+        while (b_lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0) continue;
+            const v = json_util.parseLeaky(aa, line) catch continue;
+            if (v != .object) continue;
+            const h = json_util.getString(v, "h") orelse continue;
+            const val = v.object.get("v") orelse continue;
+            try blobs.put(h, val);
+        }
+
+        var requests: std.array_hash_map.Auto(u64, RebuiltRequest) = .empty;
+        var response_ok = std.AutoHashMap(u64, bool).init(aa);
+        var response_summary = std.AutoHashMap(u64, []const u8).init(aa);
+        var edit_count: usize = 0;
+        var failed_count: usize = 0;
+
+        var last: std.ArrayList([]const u8) = .empty;
+        var r_lines = std.mem.splitScalar(u8, requests_jsonl, '\n');
+        while (r_lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0) continue;
+            const v = json_util.parseLeaky(aa, line) catch continue;
+            if (v != .object) continue;
+            const kind = json_util.getString(v, "kind") orelse continue;
+            if (std.mem.eql(u8, kind, "request")) {
+                const n: u64 = @intCast(@max(0, json_util.getInt(v, "n") orelse 0));
+                const turn: u64 = @intCast(@max(0, json_util.getInt(v, "turn") orelse 0));
+                const frame = json_util.getString(v, "frame") orelse continue;
+                const key = json_util.getString(v, "key") orelse continue;
+                const sha_s = json_util.getString(v, "sha") orelse "";
+                const bytes: usize = @intCast(@max(0, json_util.getInt(v, "bytes") orelse 0));
+                const keep: usize = @min(@as(usize, @intCast(@max(0, json_util.getInt(v, "keep") orelse 0))), last.items.len);
+                const add_arr = json_util.getArray(v, "add") orelse &.{};
+
+                last.shrinkRetainingCapacity(keep);
+                for (add_arr) |h_val| {
+                    if (h_val == .string) try last.append(aa, h_val.string);
+                }
+                const list_copy = try aa.dupe([]const u8, last.items);
+
+                var cp_list: std.ArrayList(usize) = .empty;
+                if (json_util.getArray(v, "cache_points")) |cp_arr| {
+                    for (cp_arr) |p| {
+                        if (p == .integer and p.integer >= 0) try cp_list.append(aa, @intCast(p.integer));
+                    }
+                }
+                try requests.put(aa, n, .{
+                    .n = n,
+                    .turn = turn,
+                    .frame_hash = frame,
+                    .key = key,
+                    .item_hashes = list_copy,
+                    .cache_points = try cp_list.toOwnedSlice(aa),
+                    .sha = sha_s,
+                    .bytes = bytes,
+                    .new_count = add_arr.len,
+                });
+            } else if (std.mem.eql(u8, kind, "edit")) {
+                edit_count += 1;
+            } else if (std.mem.eql(u8, kind, "response")) {
+                const n: u64 = @intCast(@max(0, json_util.getInt(v, "n") orelse 0));
+                const ok = json_util.getBool(v, "ok") orelse false;
+                try response_ok.put(n, ok);
+                if (!ok) {
+                    failed_count += 1;
+                    if (json_util.getInt(v, "status")) |st| {
+                        try response_summary.put(n, try std.fmt.allocPrint(aa, "failed: HTTP {d}", .{st}));
+                    } else if (json_util.getString(v, "error_type")) |et| {
+                        try response_summary.put(n, try std.fmt.allocPrint(aa, "failed: {s}", .{et}));
+                    } else {
+                        try response_summary.put(n, "failed");
+                    }
+                } else {
+                    const usage = v.object.get("usage");
+                    const inp: i64 = if (usage) |u| (json_util.getInt(u, "input_tokens") orelse 0) else 0;
+                    const outp: i64 = if (usage) |u| (json_util.getInt(u, "output_tokens") orelse 0) else 0;
+                    try response_summary.put(n, try std.fmt.allocPrint(aa, "ok · {d} in, {d} out", .{ inp, outp }));
+                }
+            }
+        }
+
+        return .{
+            .arena = arena,
+            .blobs = blobs,
+            .requests = requests,
+            .response_ok = response_ok,
+            .response_summary = response_summary,
+            .edit_count = edit_count,
+            .failed_count = failed_count,
+        };
+    }
+
+    pub fn deinit(self: *TraceReader) void {
+        self.arena.deinit();
+    }
+
+    pub fn rebuildBody(self: *const TraceReader, allocator: Allocator, n: u64) !?Value {
+        const rec = self.requests.get(n) orelse return null;
+        const frame_val = self.blobs.get(rec.frame_hash) orelse return null;
+        var body = try json_util.clone(allocator, frame_val);
+        if (body != .object) return null;
+
+        const items = try allocator.alloc(Value, rec.item_hashes.len);
+        defer allocator.free(items);
+        for (rec.item_hashes, 0..) |h, idx| {
+            items[idx] = self.blobs.get(h) orelse return null;
+        }
+        const marked = try markCachePoints(allocator, items, rec.cache_points);
+        try json_util.putValue(allocator, &body.object, rec.key, marked);
+        return body;
+    }
+
+    pub fn verify(self: *const TraceReader, allocator: Allocator, n: u64) !bool {
+        const rec = self.requests.get(n) orelse return false;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const body = (try self.rebuildBody(arena.allocator(), n)) orelse return false;
+        const raw = try json_util.stringify(arena.allocator(), body);
+        const h = json_util.sha256Hex(raw);
+        return std.mem.eql(u8, &h, rec.sha);
+    }
+};
+
+test "calltrace encodes prefix deltas, transient cache_points, and verifies exact rebuild" {
+    const gpa = std.testing.allocator;
+    var enc = TraceEncoder.init(gpa);
+    defer enc.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const body1 = try json_util.parseLeaky(
+        aa,
+        "{\"model\":\"claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}",
+    );
+    const wire1 = try json_util.stringify(aa, body1);
+    const n1 = try enc.recordRequest(body1, "messages", 1, 100.0, &.{}, wire1);
+    try std.testing.expectEqual(@as(u64, 1), n1);
+
+    const body2 = try json_util.parseLeaky(
+        aa,
+        "{\"model\":\"claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}]}",
+    );
+    const marked2 = try markCachePoints(aa, body2.object.get("messages").?.array.items, &.{0});
+    var sent2 = try json_util.clone(aa, body2);
+    try json_util.putValue(aa, &sent2.object, "messages", marked2);
+    const wire2 = try json_util.stringify(aa, sent2);
+    const n2 = try enc.recordRequest(body2, "messages", 2, 101.0, &.{0}, wire2);
+    try std.testing.expectEqual(@as(u64, 2), n2);
+
+    var blobs_buf: std.ArrayList(u8) = .empty;
+    defer blobs_buf.deinit(gpa);
+    for (enc.pending_blobs.items) |l| try blobs_buf.appendSlice(gpa, l);
+    var reqs_buf: std.ArrayList(u8) = .empty;
+    defer reqs_buf.deinit(gpa);
+    for (enc.pending_requests.items) |l| try reqs_buf.appendSlice(gpa, l);
+
+    var reader = try TraceReader.parse(gpa, blobs_buf.items, reqs_buf.items);
+    defer reader.deinit();
+
+    try std.testing.expect(try reader.verify(gpa, 1));
+    try std.testing.expect(try reader.verify(gpa, 2));
+    try std.testing.expectEqual(@as(usize, 1), reader.requests.get(2).?.new_count);
+}
+
+test "calltrace TraceEncoder OOM safety leaves zero leaked keys or lines" {
+    const TestFn = struct {
+        fn run(alloc: Allocator) !void {
+            var enc = TraceEncoder.init(alloc);
+            defer enc.deinit();
+
+            var parsed = try json_util.parse(
+                alloc,
+                "{\"model\":\"claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}",
+            );
+            defer parsed.deinit();
+
+            const wire = try json_util.stringify(alloc, parsed.value);
+            defer alloc.free(wire);
+
+            _ = try enc.recordRequest(parsed.value, "messages", 1, 100.0, &.{}, wire);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, TestFn.run, .{});
+}

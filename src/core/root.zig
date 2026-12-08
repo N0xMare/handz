@@ -1,0 +1,40 @@
+const std = @import("std");
+pub const build_options = @import("build_options");
+
+pub const version = "0.1.0";
+
+pub const json_util = @import("json_util.zig");
+pub const sse = @import("sse.zig");
+pub const errors = @import("errors.zig");
+pub const meter = @import("meter.zig");
+pub const prompt = @import("prompt.zig");
+pub const transcript = @import("transcript.zig");
+pub const calltrace = @import("calltrace.zig");
+pub const compaction = @import("compaction.zig");
+pub const harness = @import("harness.zig");
+
+pub const providers = struct {
+    pub const mod = @import("providers/mod.zig");
+    pub const responses = @import("providers/responses.zig");
+    pub const anthropic = @import("providers/anthropic.zig");
+    pub const chat = @import("providers/chat.zig");
+    pub const convert = @import("providers/convert.zig");
+};
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = json_util;
+    _ = sse;
+    _ = errors;
+    _ = meter;
+    _ = prompt;
+    _ = transcript;
+    _ = calltrace;
+    _ = compaction;
+    _ = harness;
+    _ = providers.mod;
+    if (comptime build_options.enable_responses) _ = providers.responses;
+    if (comptime build_options.enable_anthropic) _ = providers.anthropic;
+    if (comptime build_options.enable_chat) _ = providers.chat;
+    if (comptime providers.mod.enabled_provider_count >= 2) _ = providers.convert;
+}

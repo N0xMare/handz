@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Zig 0.17.1 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify toolchain
+        run: |
+          zig version
+          python3 --version
+
+      - name: Unit tests (full)
+        run: zig build test --summary all
+
+      - name: Unit tests (CLI-only)
+        run: zig build test -Dcli-only=true
+
+      - name: "Unit tests (profile: responses only)"
+        run: zig build test -Dproviders=responses
+
+      - name: "Unit tests (profile: chat, no-tls, no-oauth)"
+        run: zig build test -Dproviders=chat -Dno-tls=true -Dno-oauth=true
+
+      - name: "Unit tests (profile: responses, no-net)"
+        run: zig build test -Dproviders=responses -Dno-net=true
+
+      - name: "Unit tests (profile: stdio acp+rpc, no-net)"
+        run: zig build test -Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net=true
+
+      - name: Deterministic fault-injection simulator (10,000 seeds)
+        run: zig build sim -Doptimize=ReleaseSafe -- --seeds 10000
+
+      - name: Build all targets (ReleaseSmall)
+        run: zig build all -Doptimize=ReleaseSmall
+
+      - name: Build dynamic Linux glibc binary (ReleaseFast)
+        if: matrix.os == 'ubuntu-latest'
+        run: zig build linux-gnu -Doptimize=ReleaseFast
+
+      - name: Build mock engine plugin (ReleaseFast)
+        run: zig build mock-plugin -Doptimize=ReleaseFast
+
+      - name: Wire conformance suite
+        run: python3 tests/wire_conformance.py
+
+      - name: Host surfaces E2E suite
+        run: python3 tests/host_surfaces_e2e.py
+
+      - name: 5-seam E2E & performance suite
+        run: python3 tests/seams_e2e.py
+
+      - name: C ABI & WASM smoke test
+        run: python3 tests/abi_smoke.py

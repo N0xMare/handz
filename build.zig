@@ -1,0 +1,438 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols (defaults to true for non-Debug builds)") orelse (optimize != .debug);
+    const cli_only = b.option(bool, "cli-only", "Shorthand for -Dsurfaces=cli (build CLI-only hz without serve/acp/mcp/rpc surfaces)") orelse false;
+    const surfaces_opt = b.option([]const u8, "surfaces", "Enabled host surfaces: 'all' (default), 'cli', or comma-separated subset of cli,serve,acp,mcp-serve,mcp,rpc");
+    const providers_opt = b.option([]const u8, "providers", "Enabled model providers: 'all' (default), 'none', or comma-separated subset of responses,anthropic,chat") orelse "all";
+    const no_oauth = b.option(bool, "no-oauth", "Disable ChatGPT/Codex OAuth PKCE browser login and token refresh") orelse false;
+    const no_tls = b.option(bool, "no-tls", "Disable TLS/X.509 (https:// and wss://); keep http:// and unix://") orelse false;
+    const no_net = b.option(bool, "no-net", "Disable all networking (TCP/HTTP/TLS/WS/DNS/OAuth/network servers); local EnginePlugin + bash + optional stdio acp/rpc") orelse false;
+    const link_libc = b.option(bool, "link-libc", "Dynamically link libc (required on Linux for --engine-plugin dlopen)") orelse false;
+
+    const providers = parseProvidersOption(b, providers_opt);
+    const enable_net = !no_net;
+    const enable_tls = !no_tls and enable_net;
+    const enable_oauth = !no_oauth and enable_net;
+
+    const raw_surfaces: SurfaceFlags = if (surfaces_opt) |so|
+        parseSurfacesOption(b, so)
+    else if (cli_only or no_net)
+        .{}
+    else
+        .{ .serve = true, .acp = true, .mcp_serve = true, .mcp_client = true, .rpc = true };
+
+    // Network-bound surfaces (serve, mcp-serve, mcp) require `enable_net`; pure-stdio surfaces
+    // (`acp`, `rpc`) work cleanly even under `-Dno-net=true` alongside `--engine-plugin`.
+    const surfaces = SurfaceFlags{
+        .serve = raw_surfaces.serve and !cli_only and enable_net,
+        .acp = raw_surfaces.acp and !cli_only,
+        .mcp_serve = raw_surfaces.mcp_serve and !cli_only and enable_net,
+        .mcp_client = raw_surfaces.mcp_client and !cli_only and enable_net,
+        .rpc = raw_surfaces.rpc and !cli_only,
+    };
+    const effective_cli_only = !(surfaces.serve or surfaces.acp or surfaces.mcp_serve or surfaces.mcp_client or surfaces.rpc);
+
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "cli_only", effective_cli_only);
+    build_options.addOption(bool, "enable_serve", surfaces.serve);
+    build_options.addOption(bool, "enable_acp", surfaces.acp);
+    build_options.addOption(bool, "enable_mcp_serve", surfaces.mcp_serve);
+    build_options.addOption(bool, "enable_mcp_client", surfaces.mcp_client);
+    build_options.addOption(bool, "enable_rpc", surfaces.rpc);
+    build_options.addOption(bool, "enable_responses", providers.responses);
+    build_options.addOption(bool, "enable_anthropic", providers.anthropic);
+    build_options.addOption(bool, "enable_chat", providers.chat);
+    build_options.addOption(bool, "enable_oauth", enable_oauth);
+    build_options.addOption(bool, "enable_tls", enable_tls);
+    build_options.addOption(bool, "enable_net", enable_net);
+    const build_options_mod = build_options.createModule();
+
+    // -------------------------------------------------------------------------
+    // Layer 1: 100% Sans-IO core Zig library (compiles to native + wasm32)
+    // -------------------------------------------------------------------------
+    const core_mod = b.addModule("handz", .{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+
+    // -------------------------------------------------------------------------
+    // Layer 2: Native POSIX + Zig std adapters
+    // -------------------------------------------------------------------------
+    const native_mod = b.createModule(.{
+        .root_source_file = b.path("src/native/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = if (link_libc) true else null,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+
+    // -------------------------------------------------------------------------
+    // Layer 3: Single lightweight CLI / daemon / ACP / MCP binary (`hz`)
+    // -------------------------------------------------------------------------
+    const host_mod = b.createModule(.{
+        .root_source_file = b.path("src/host/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = if (link_libc) true else null,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+            .{ .name = "native", .module = native_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "hz",
+        .root_module = host_mod,
+    });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    const run_step = b.step("run", "Run the hz CLI");
+    run_step.dependOn(&run_cmd.step);
+
+    // -------------------------------------------------------------------------
+    // C ABI libraries (shared + static)
+    // -------------------------------------------------------------------------
+    const abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+
+    const dylib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "handz",
+        .root_module = abi_mod,
+    });
+    const static_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "handz",
+        .root_module = abi_mod,
+    });
+    const install_dylib = b.addInstallArtifact(dylib, .{});
+    const install_static = b.addInstallArtifact(static_lib, .{});
+    const install_header = b.addInstallFileWithDir(b.path("include/handz.h"), .header, "handz.h");
+
+    const clib_step = b.step("clib", "Build C ABI shared & static libraries + header");
+    clib_step.dependOn(&install_dylib.step);
+    clib_step.dependOn(&install_static.step);
+    clib_step.dependOn(&install_header.step);
+
+    // -------------------------------------------------------------------------
+    // WASM32 Freestanding (ReleaseSmall by default if debug not explicitly requested)
+    // -------------------------------------------------------------------------
+    const wasm_optimize: std.lang.Optimize = if (optimize == .debug) .small else optimize;
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .strip = true,
+        .single_threaded = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const wasm_abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/abi.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .strip = true,
+        .single_threaded = true,
+        .imports = &.{
+            .{ .name = "core", .module = wasm_core_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const wasm_exe = b.addExecutable(.{
+        .name = "handz",
+        .root_module = wasm_abi_mod,
+    });
+    wasm_exe.entry = .disabled;
+    wasm_exe.rdynamic = true;
+    const install_wasm = b.addInstallArtifact(wasm_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "wasm" } },
+    });
+    const wasm_step = b.step("wasm", "Build wasm32-freestanding core module");
+    wasm_step.dependOn(&install_wasm.step);
+
+    // -------------------------------------------------------------------------
+    // WASM32 WASI
+    // -------------------------------------------------------------------------
+    const wasi_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasi,
+    });
+    const wasi_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = wasi_target,
+        .optimize = wasm_optimize,
+        .strip = true,
+        .single_threaded = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const wasi_abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/abi.zig"),
+        .target = wasi_target,
+        .optimize = wasm_optimize,
+        .strip = true,
+        .single_threaded = true,
+        .imports = &.{
+            .{ .name = "core", .module = wasi_core_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const wasi_exe = b.addExecutable(.{
+        .name = "handz-wasi",
+        .root_module = wasi_abi_mod,
+    });
+    wasi_exe.entry = .disabled;
+    wasi_exe.rdynamic = true;
+    const install_wasi = b.addInstallArtifact(wasi_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "wasi" } },
+    });
+    const wasi_step = b.step("wasi", "Build wasm32-wasi core module");
+    wasi_step.dependOn(&install_wasi.step);
+
+    // -------------------------------------------------------------------------
+    // Cross-compiled Linux targets: static x86_64-linux-none & dynamic x86_64-linux-gnu
+    // -------------------------------------------------------------------------
+    const linux_none_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .none,
+    });
+    const linux_none_exe = addHzExecutable(b, linux_none_target, optimize, strip, false, build_options_mod);
+    const install_linux_none = b.addInstallArtifact(linux_none_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "linux-x86_64" } },
+    });
+    const linux_step = b.step("linux", "Cross-compile static x86_64-linux-none hz binary");
+    linux_step.dependOn(&install_linux_none.step);
+
+    const linux_gnu_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .gnu,
+    });
+    const linux_gnu_exe = addHzExecutable(b, linux_gnu_target, optimize, strip, true, build_options_mod);
+    const install_linux_gnu = b.addInstallArtifact(linux_gnu_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "linux-x86_64-gnu" } },
+    });
+    const linux_gnu_step = b.step("linux-gnu", "Cross-compile dynamic x86_64-linux-gnu hz binary (for libc/CUDA dlopen plugins)");
+    linux_gnu_step.dependOn(&install_linux_gnu.step);
+
+    // Build-all convenience step
+    const all_step = b.step("all", "Build native hz, C ABI libs, wasm32-freestanding, wasm32-wasi, and x86_64-linux-none");
+    all_step.dependOn(b.getInstallStep());
+    all_step.dependOn(clib_step);
+    all_step.dependOn(wasm_step);
+    all_step.dependOn(wasi_step);
+    all_step.dependOn(linux_step);
+
+    // -------------------------------------------------------------------------
+    // Unit tests across all 3 layers
+    // -------------------------------------------------------------------------
+    const core_tests = b.addTest(.{ .root_module = core_mod });
+    const abi_tests = b.addTest(.{ .root_module = abi_mod });
+    const native_tests = b.addTest(.{ .root_module = native_mod });
+    const host_tests = b.addTest(.{ .root_module = host_mod });
+
+    const test_step = b.step("test", "Run unit tests for core, abi, native, and host");
+    test_step.dependOn(&b.addRunArtifact(core_tests).step);
+    test_step.dependOn(&b.addRunArtifact(abi_tests).step);
+    test_step.dependOn(&b.addRunArtifact(native_tests).step);
+    test_step.dependOn(&b.addRunArtifact(host_tests).step);
+
+    // -------------------------------------------------------------------------
+    // Deterministic VOPR-lite Fault-Injection Simulator (`zig build sim`)
+    // -------------------------------------------------------------------------
+    const sim_mod = b.createModule(.{
+        .root_source_file = b.path("tools/sim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const sim_exe = b.addExecutable(.{
+        .name = "hz-sim",
+        .root_module = sim_mod,
+    });
+    const run_sim = b.addRunArtifact(sim_exe);
+    run_sim.addPassthruArgs();
+    const sim_step = b.step("sim", "Run deterministic VOPR-lite fault-injection simulator");
+    sim_step.dependOn(&run_sim.step);
+
+    // -------------------------------------------------------------------------
+    // Test-only Mock C-ABI Engine Plugin (`zig build mock-plugin`)
+    // Never compiled into `hz`, `libhandz`, or `handz.wasm`.
+    // -------------------------------------------------------------------------
+    const mock_plugin_mod = b.createModule(.{
+        .root_source_file = b.path("tests/mock_engine_plugin.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    const mock_plugin_lib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "mock_engine_plugin",
+        .root_module = mock_plugin_mod,
+    });
+    const install_mock_plugin = b.addInstallArtifact(mock_plugin_lib, .{
+        .dest_dir = .{ .override = .{ .custom = "test-plugins" } },
+    });
+    const mock_plugin_step = b.step("mock-plugin", "Build test-only mock C-ABI engine plugin into zig-out/test-plugins/");
+    mock_plugin_step.dependOn(&install_mock_plugin.step);
+}
+
+const SurfaceFlags = struct {
+    serve: bool = false,
+    acp: bool = false,
+    mcp_serve: bool = false,
+    mcp_client: bool = false,
+    rpc: bool = false,
+};
+
+fn parseSurfacesOption(b: *std.Build, raw: []const u8) SurfaceFlags {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) {
+        @panic("Invalid -Dsurfaces value '': expected 'all', 'cli', or comma-separated subset of: cli, serve, acp, mcp-serve, mcp, rpc");
+    }
+    if (std.ascii.eqlIgnoreCase(trimmed, "all")) {
+        return .{ .serve = true, .acp = true, .mcp_serve = true, .mcp_client = true, .rpc = true };
+    }
+    if (std.ascii.eqlIgnoreCase(trimmed, "cli") or std.ascii.eqlIgnoreCase(trimmed, "none")) {
+        return .{};
+    }
+
+    var flags: SurfaceFlags = .{};
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    while (it.next()) |part| {
+        const tok = std.mem.trim(u8, part, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(tok, "cli")) {
+            // CLI core is always included.
+        } else if (std.ascii.eqlIgnoreCase(tok, "serve") or std.ascii.eqlIgnoreCase(tok, "daemon")) {
+            flags.serve = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "acp")) {
+            flags.acp = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "mcp-serve") or std.ascii.eqlIgnoreCase(tok, "mcp_serve")) {
+            flags.mcp_serve = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "mcp") or std.ascii.eqlIgnoreCase(tok, "mcp-client") or std.ascii.eqlIgnoreCase(tok, "mcp_client")) {
+            flags.mcp_client = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "rpc")) {
+            flags.rpc = true;
+        } else {
+            @panic(b.fmt("Unknown -Dsurfaces token '{s}'. Expected 'all', 'cli', or comma-separated subset of: cli, serve, acp, mcp-serve, mcp, rpc", .{tok}));
+        }
+    }
+    return flags;
+}
+
+const ProviderFlags = struct {
+    responses: bool = false,
+    anthropic: bool = false,
+    chat: bool = false,
+};
+
+fn parseProvidersOption(b: *std.Build, raw: []const u8) ProviderFlags {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) {
+        @panic("Invalid -Dproviders value '': expected 'all', 'none', or comma-separated subset of: responses, anthropic, chat");
+    }
+    if (std.ascii.eqlIgnoreCase(trimmed, "all")) {
+        return .{ .responses = true, .anthropic = true, .chat = true };
+    }
+    if (std.ascii.eqlIgnoreCase(trimmed, "none")) {
+        return .{};
+    }
+
+    var flags: ProviderFlags = .{};
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    while (it.next()) |part| {
+        const tok = std.mem.trim(u8, part, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(tok, "responses") or std.ascii.eqlIgnoreCase(tok, "openai-responses")) {
+            flags.responses = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "anthropic")) {
+            flags.anthropic = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "chat") or std.ascii.eqlIgnoreCase(tok, "openai-chat")) {
+            flags.chat = true;
+        } else {
+            @panic(b.fmt("Unknown -Dproviders token '{s}'. Expected 'all', 'none', or comma-separated subset of: responses, anthropic, chat", .{tok}));
+        }
+    }
+    return flags;
+}
+
+fn addHzExecutable(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    strip: bool,
+    link_libc: bool,
+    build_options_mod: *std.Build.Module,
+) *std.Build.Step.Compile {
+    const c_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const n_mod = b.createModule(.{
+        .root_source_file = b.path("src/native/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = if (link_libc) true else null,
+        .imports = &.{
+            .{ .name = "core", .module = c_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const h_mod = b.createModule(.{
+        .root_source_file = b.path("src/host/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = if (link_libc) true else null,
+        .imports = &.{
+            .{ .name = "core", .module = c_mod },
+            .{ .name = "native", .module = n_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    return b.addExecutable(.{
+        .name = "hz",
+        .root_module = h_mod,
+    });
+}

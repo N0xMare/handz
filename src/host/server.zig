@@ -1,0 +1,2882 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+const core = @import("core");
+const native = @import("native");
+const cli = @import("cli.zig");
+const http_server = @import("http_server.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const json_util = core.json_util;
+const harness = core.harness;
+const store = native.store;
+const runner = native.runner;
+
+pub const Value = json_util.Value;
+
+pub const DEFAULT_HOST = "127.0.0.1";
+pub const DEFAULT_PORT: u16 = 7842;
+
+const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const SSE_WAIT_TIMEOUT_MS: i64 = 100;
+const SOCKET_RECV_TIMEOUT_S: f64 = 30.0;
+
+var g_signal_stop: std.atomic.Value(bool) = .init(false);
+
+fn handleStopSignal(_: std.posix.SIG) callconv(.c) void {
+    g_signal_stop.store(true, .seq_cst);
+}
+
+fn ignoreSigPipe() void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
+}
+
+fn installStopSignals() void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    g_signal_stop.store(false, .seq_cst);
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = handleStopSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+}
+
+pub const ServeFlags = struct {
+    host: []const u8 = DEFAULT_HOST,
+    port: u16 = DEFAULT_PORT,
+    socket: ?[]const u8 = null,
+    token: ?[]const u8 = null,
+    engine_plugin: ?[]const u8 = null,
+    engine_config: ?[]const u8 = null,
+    as_json: bool = false,
+    show_help: bool = false,
+};
+
+pub fn parseServeFlags(args: []const []const u8) error{ InvalidFlag, InvalidPort, MissingValue }!ServeFlags {
+    var flags = ServeFlags{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            flags.show_help = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            flags.as_json = true;
+        } else if (std.mem.eql(u8, a, "--host")) {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+            flags.host = args[i];
+        } else if (std.mem.eql(u8, a, "--port")) {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+            flags.port = std.fmt.parseInt(u16, args[i], 10) catch return error.InvalidPort;
+        } else if (std.mem.eql(u8, a, "--socket")) {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+            flags.socket = args[i];
+        } else if (std.mem.eql(u8, a, "--token")) {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+            flags.token = args[i];
+        } else if (std.mem.eql(u8, a, "--engine-plugin")) {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+            flags.engine_plugin = args[i];
+        } else if (std.mem.eql(u8, a, "--engine-config")) {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+            flags.engine_config = args[i];
+        } else {
+            return error.InvalidFlag;
+        }
+    }
+    return flags;
+}
+
+pub fn printServeUsage(w: *Io.Writer) !void {
+    try w.writeAll(
+        \\Usage: hz serve [options]
+        \\
+        \\Multi-session HTTP+SSE / AF_UNIX agent daemon.
+        \\
+        \\Options:
+        \\  --host ADDR           Bind address for TCP listener (default: 127.0.0.1)
+        \\  --port N              TCP port (default: 7842; 0 for ephemeral port)
+        \\  --socket PATH         Listen on AF_UNIX socket instead of TCP (mode 0600)
+        \\  --token SECRET        Require Authorization: Bearer <SECRET> (except GET /health)
+        \\  --engine-plugin PATH  Load one shared C-ABI engine plugin (.dylib/.so) for all sessions
+        \\  --engine-config JSON  JSON config passed to --engine-plugin
+        \\  --json                Print single JSON readiness line to stdout
+        \\  -h, --help            Show this help
+        \\
+    );
+}
+
+// =============================================================================
+// Event Log & Managed Session
+// =============================================================================
+
+pub const RecordedEvent = struct {
+    seq: u64,
+    turn_gen: u64,
+    kind: []u8,
+    data_json: []u8,
+    is_terminal: bool = false,
+
+    pub fn deinit(self: *RecordedEvent, allocator: Allocator) void {
+        allocator.free(self.kind);
+        allocator.free(self.data_json);
+    }
+};
+
+pub const ManagedSession = struct {
+    allocator: Allocator,
+    io: Io,
+    id: []u8,
+    dir: []u8,
+    running: std.atomic.Value(bool) = .init(false),
+    control: runner.RunControl,
+
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    events: std.ArrayList(RecordedEvent) = .empty,
+    next_seq: u64 = 1,
+    turn_gen: u64 = 0,
+    cancel_requested_gen: std.atomic.Value(u64) = .init(0),
+    last_status: harness.SessionStatus = .idle,
+    last_summary: []u8 = &.{},
+    worker: ?std.Thread = null,
+
+    pub fn init(allocator: Allocator, io: Io, id: []const u8, dir: []const u8) !*ManagedSession {
+        const self = try allocator.create(ManagedSession);
+        errdefer allocator.destroy(self);
+
+        const id_dup = try allocator.dupe(u8, id);
+        errdefer allocator.free(id_dup);
+        const dir_dup = try allocator.dupe(u8, dir);
+        errdefer allocator.free(dir_dup);
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .id = id_dup,
+            .dir = dir_dup,
+            .control = runner.RunControl.init(allocator, io),
+        };
+        return self;
+    }
+
+    pub fn deinit(self: *ManagedSession) void {
+        self.requestCancel();
+        if (self.worker) |w| {
+            w.join();
+            self.worker = null;
+        }
+        self.control.deinit();
+        for (self.events.items) |*ev| ev.deinit(self.allocator);
+        self.events.deinit(self.allocator);
+        if (self.last_summary.len > 0) self.allocator.free(self.last_summary);
+        self.allocator.free(self.id);
+        self.allocator.free(self.dir);
+    }
+
+    pub fn requestCancel(self: *ManagedSession) void {
+        self.mutex.lockUncancelable(self.io);
+        const gen = self.turn_gen;
+        self.mutex.unlock(self.io);
+        if (gen > 0) {
+            self.cancel_requested_gen.store(gen, .seq_cst);
+        }
+        self.control.cancel();
+    }
+
+    pub fn wakeSubscribers(self: *ManagedSession) void {
+        self.mutex.lockUncancelable(self.io);
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    pub fn pushEvent(
+        self: *ManagedSession,
+        turn_gen: u64,
+        kind: []const u8,
+        obj_fields_fn: anytype,
+        ctx: anytype,
+        is_terminal: bool,
+    ) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const seq = self.next_seq;
+        var aa = std.heap.ArenaAllocator.init(self.allocator);
+        defer aa.deinit();
+        const a = aa.allocator();
+
+        var o: json_util.ObjectMap = .empty;
+        json_util.putInt(a, &o, "seq", @intCast(seq)) catch return;
+        json_util.putString(a, &o, "type", kind) catch return;
+        obj_fields_fn(a, &o, ctx) catch return;
+
+        const data_json = json_util.stringify(self.allocator, Value{ .object = o }) catch return;
+        errdefer self.allocator.free(data_json);
+        const kind_dup = self.allocator.dupe(u8, kind) catch {
+            self.allocator.free(data_json);
+            return;
+        };
+
+        self.events.append(self.allocator, .{
+            .seq = seq,
+            .turn_gen = turn_gen,
+            .kind = kind_dup,
+            .data_json = data_json,
+            .is_terminal = is_terminal,
+        }) catch {
+            self.allocator.free(kind_dup);
+            self.allocator.free(data_json);
+            return;
+        };
+        self.next_seq = seq + 1;
+        self.cond.broadcast(self.io);
+    }
+
+    pub fn recordHarnessEvent(self: *ManagedSession, turn_gen: u64, ev: *const harness.HarnessEvent) void {
+        const kind: []const u8 = switch (ev.kind) {
+            .stream_text_delta => "text",
+            .stream_reasoning_delta => "reasoning",
+            .stream_reasoning_added => "reasoning_added",
+            .stream_reasoning_done => "reasoning_done",
+            .model_call => "model_call",
+            .tool_start => "tool_start",
+            .tool_end => "tool_end",
+            .transcript_edit => "context_edit",
+            .retry => "retry",
+            .transport_fallback => "transport_fallback",
+            .compaction_start => "compaction_start",
+            .compaction => "compaction",
+            .compaction_failed => "compaction_failed",
+            .delivered => "delivered",
+            .log => "log",
+        };
+
+        const Fill = struct {
+            fn fill(a: Allocator, o: *json_util.ObjectMap, e: *const harness.HarnessEvent) !void {
+                try json_util.putInt(a, o, "turn", @intCast(e.turn));
+                switch (e.kind) {
+                    .stream_text_delta, .stream_reasoning_delta => {
+                        try json_util.putString(a, o, "delta", e.text);
+                    },
+                    .stream_reasoning_added, .stream_reasoning_done, .model_call => {},
+                    .tool_start => {
+                        try json_util.putString(a, o, "name", e.tool_name);
+                        if (e.tool_call_id.len > 0) try json_util.putString(a, o, "call_id", e.tool_call_id);
+                        if (json_util.parseLeaky(a, e.tool_args_json)) |av| {
+                            try json_util.putValue(a, o, "args", av);
+                        } else |_| {
+                            try json_util.putString(a, o, "args", e.tool_args_json);
+                        }
+                    },
+                    .tool_end => {
+                        try json_util.putString(a, o, "name", e.tool_name);
+                        if (e.tool_call_id.len > 0) try json_util.putString(a, o, "call_id", e.tool_call_id);
+                        try json_util.putString(a, o, "result", e.text);
+                    },
+                    .transcript_edit => {
+                        try json_util.putString(a, o, "when", e.text);
+                        try json_util.putInt(a, o, "before", @intCast(e.items_before));
+                        try json_util.putInt(a, o, "after", @intCast(e.items_after));
+                    },
+                    .retry => {
+                        try json_util.putString(a, o, "reason", e.text);
+                        try json_util.putInt(a, o, "attempt", e.attempt);
+                        try json_util.putInt(a, o, "wait_ms", @intCast(e.wait_ms));
+                        if (e.layer) |l| try json_util.putString(a, o, "layer", l.toString());
+                    },
+                    .transport_fallback => {
+                        try json_util.putString(a, o, "detail", e.text);
+                    },
+                    .compaction_start => {
+                        if (e.tokens_before) |tb| try json_util.putInt(a, o, "tokens_before", @intCast(tb));
+                        try json_util.putString(a, o, "reason", e.text);
+                    },
+                    .compaction => {
+                        if (e.tokens_before) |tb| try json_util.putInt(a, o, "tokens_before", @intCast(tb));
+                        if (e.tokens_after_est) |ta| try json_util.putInt(a, o, "estimated_tokens_after", @intCast(ta));
+                    },
+                    .compaction_failed => {
+                        try json_util.putString(a, o, "error", e.text);
+                    },
+                    .delivered => {
+                        try json_util.putString(a, o, "text", e.text);
+                        try json_util.putBool(a, o, "steered", e.steered);
+                    },
+                    .log => {
+                        try json_util.putString(a, o, "text", e.text);
+                    },
+                }
+            }
+        };
+
+        self.pushEvent(turn_gen, kind, Fill.fill, ev, false);
+    }
+
+    pub fn recordTurnEnd(
+        self: *ManagedSession,
+        turn_gen: u64,
+        status: harness.SessionStatus,
+        summary: []const u8,
+        model: []const u8,
+        meta: core.meter.Meta,
+        err_name: ?[]const u8,
+    ) void {
+        // Update status & summary under lock, then append terminal turn_end event.
+        self.mutex.lockUncancelable(self.io);
+        self.last_status = status;
+        if (self.last_summary.len > 0) self.allocator.free(self.last_summary);
+        self.last_summary = if (summary.len > 0)
+            (self.allocator.dupe(u8, summary) catch &.{})
+        else
+            &.{};
+        self.mutex.unlock(self.io);
+
+        const EndCtx = struct {
+            session_id: []const u8,
+            status: harness.SessionStatus,
+            summary: []const u8,
+            model: []const u8,
+            meta: core.meter.Meta,
+            err_name: ?[]const u8,
+        };
+        const Fill = struct {
+            fn fill(a: Allocator, o: *json_util.ObjectMap, c: EndCtx) !void {
+                try json_util.putString(a, o, "session_id", c.session_id);
+                try json_util.putString(a, o, "status", c.status.toString());
+                try json_util.putString(a, o, "summary", c.summary);
+                if (c.model.len > 0) try json_util.putString(a, o, "model", c.model);
+                if (c.err_name) |en| try json_util.putString(a, o, "error", en);
+                var u: json_util.ObjectMap = .empty;
+                try json_util.putInt(a, &u, "turn", @intCast(c.meta.turn));
+                try json_util.putInt(a, &u, "model_calls", @intCast(c.meta.model_calls));
+                try json_util.putInt(a, &u, "tool_calls", @intCast(c.meta.tool_calls));
+                try json_util.putInt(a, &u, "bash_calls", @intCast(c.meta.bash_calls));
+                try json_util.putInt(a, &u, "input_tokens", @intCast(c.meta.input_tokens));
+                try json_util.putInt(a, &u, "cached_tokens", @intCast(c.meta.cached_tokens));
+                try json_util.putInt(a, &u, "cache_write_tokens", @intCast(c.meta.cache_write_tokens));
+                try json_util.putInt(a, &u, "output_tokens", @intCast(c.meta.output_tokens));
+                try json_util.putInt(a, &u, "reasoning_tokens", @intCast(c.meta.reasoning_tokens));
+                try json_util.putFloat(a, &u, "cost_usd", c.meta.cost_usd);
+                try json_util.putValue(a, o, "usage", .{ .object = u });
+            }
+        };
+
+        self.pushEvent(turn_gen, "turn_end", Fill.fill, EndCtx{
+            .session_id = self.id,
+            .status = status,
+            .summary = summary,
+            .model = model,
+            .meta = meta,
+            .err_name = err_name,
+        }, true);
+    }
+};
+
+// =============================================================================
+// DaemonHub (reusable in unit tests without spawning a subprocess)
+// =============================================================================
+
+pub const DaemonHub = struct {
+    allocator: Allocator,
+    io: Io,
+    home: []u8,
+    environ_map: ?*const std.process.Environ.Map = null,
+    token: ?[]u8 = null,
+    shared_engine: ?*native.engine_plugin.SharedEngine = null,
+
+    mutex: Io.Mutex = .init,
+    sessions: std.StringHashMap(*ManagedSession),
+    shutting_down: std.atomic.Value(bool) = .init(false),
+
+    pub fn init(
+        allocator: Allocator,
+        io: Io,
+        home: []const u8,
+        environ_map: ?*const std.process.Environ.Map,
+        token: ?[]const u8,
+    ) !DaemonHub {
+        const home_dup = try allocator.dupe(u8, home);
+        errdefer allocator.free(home_dup);
+        const tok_dup: ?[]u8 = if (token) |t|
+            (if (t.len > 0) try allocator.dupe(u8, t) else null)
+        else
+            null;
+        errdefer if (tok_dup) |td| allocator.free(td);
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .home = home_dup,
+            .environ_map = environ_map,
+            .token = tok_dup,
+            .sessions = std.StringHashMap(*ManagedSession).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *DaemonHub) void {
+        self.shutting_down.store(true, .seq_cst);
+        self.wakeAllSubscribers();
+        self.joinAllWorkers();
+
+        var it = self.sessions.iterator();
+        while (it.next()) |entry| {
+            entry.value_ptr.*.deinit();
+            self.allocator.destroy(entry.value_ptr.*);
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.sessions.deinit();
+        if (self.token) |t| self.allocator.free(t);
+        self.allocator.free(self.home);
+    }
+
+    pub fn sessionCount(self: *DaemonHub) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.sessions.count();
+    }
+
+    pub fn wakeAllSubscribers(self: *DaemonHub) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var it = self.sessions.valueIterator();
+        while (it.next()) |s_ptr| {
+            s_ptr.*.wakeSubscribers();
+        }
+    }
+
+    pub fn cancelAll(self: *DaemonHub) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var it = self.sessions.valueIterator();
+        while (it.next()) |s_ptr| {
+            s_ptr.*.requestCancel();
+        }
+    }
+
+    pub fn joinAllWorkers(self: *DaemonHub) void {
+        // Pass 1: cancel ALL sessions first so no worker can block or re-enter a shared engine
+        // while we are joining another session's worker thread.
+        self.cancelAll();
+
+        // Cancel the shared engine after all sessions are marked cancelled so any in-flight
+        // generation unwinds immediately and no session starts a new generation afterwards.
+        if (self.shared_engine) |eng| {
+            eng.cancel();
+        }
+
+        // Pass 2: join every session's worker thread without holding `self.mutex` across `join()`.
+        while (true) {
+            var next_worker: ?std.Thread = null;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                var it = self.sessions.valueIterator();
+                while (it.next()) |s_ptr| {
+                    const s = s_ptr.*;
+                    s.mutex.lockUncancelable(self.io);
+                    if (s.worker) |w| {
+                        next_worker = w;
+                        s.worker = null;
+                        s.mutex.unlock(self.io);
+                        break;
+                    }
+                    s.mutex.unlock(self.io);
+                }
+            }
+            if (next_worker) |w| {
+                w.join();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn isAuthorized(self: *const DaemonHub, auth_header: ?[]const u8) bool {
+        const expected = self.token orelse return true;
+        const raw = auth_header orelse return false;
+        const trimmed = std.mem.trim(u8, raw, " \t");
+        if (trimmed.len < 7) return false;
+        if (!std.ascii.eqlIgnoreCase(trimmed[0..7], "Bearer ")) return false;
+        const provided = std.mem.trim(u8, trimmed[7..], " \t");
+        var h_expected: [32]u8 = undefined;
+        var h_provided: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(expected, &h_expected, .{});
+        std.crypto.hash.sha2.Sha256.hash(provided, &h_provided, .{});
+        return std.crypto.timing_safe.eql([32]u8, h_expected, h_provided);
+    }
+
+    pub fn getManagedSession(self: *DaemonHub, id: []const u8) ?*ManagedSession {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.sessions.get(id);
+    }
+
+    /// Looks up a managed session in memory, or lazily attaches one from `<home>/sessions/<id>` if present on disk.
+    pub fn getOrLoadSession(self: *DaemonHub, id: []const u8) !?*ManagedSession {
+        if (!isValidSessionId(id)) return null;
+
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.sessions.get(id)) |s| return s;
+        }
+
+        const sroot = try store.sessionsDir(self.allocator, self.home);
+        defer self.allocator.free(sroot);
+        const sdir = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ sroot, id });
+        defer self.allocator.free(sdir);
+        const sjson = try std.fmt.allocPrint(self.allocator, "{s}/session.json", .{sdir});
+        defer self.allocator.free(sjson);
+        if (!store.fileExists(self.io, sjson)) return null;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.sessions.get(id)) |s| return s;
+
+        const managed = try ManagedSession.init(self.allocator, self.io, id, sdir);
+        errdefer {
+            managed.deinit();
+            self.allocator.destroy(managed);
+        }
+        const key = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(key);
+        try self.sessions.put(key, managed);
+        return managed;
+    }
+
+    pub const CreatedSession = struct {
+        id: []const u8,
+        path: []const u8,
+        session: *ManagedSession,
+    };
+
+    pub fn createSession(
+        self: *DaemonHub,
+        cwd: []const u8,
+        interactive: bool,
+        overrides: cli.CliOverrides,
+    ) !CreatedSession {
+        const cfg_json = try cli.buildSessionConfigJson(
+            self.allocator,
+            self.io,
+            self.home,
+            cwd,
+            self.environ_map,
+            overrides,
+        );
+        defer self.allocator.free(cfg_json);
+
+        const sdir = try store.createSessionDir(self.allocator, self.io, self.home, cwd, interactive, cfg_json);
+        defer self.allocator.free(sdir);
+
+        const sid = std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/"));
+        const managed = try ManagedSession.init(self.allocator, self.io, sid, sdir);
+        errdefer {
+            managed.deinit();
+            self.allocator.destroy(managed);
+        }
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const key = try self.allocator.dupe(u8, sid);
+        errdefer self.allocator.free(key);
+        try self.sessions.put(key, managed);
+
+        return .{
+            .id = managed.id,
+            .path = managed.dir,
+            .session = managed,
+        };
+    }
+
+    const TurnWorkerCtx = struct {
+        hub: *DaemonHub,
+        session: *ManagedSession,
+        turn_gen: u64,
+        text: []u8,
+        images_json: ?[]u8,
+        steerable: bool,
+        model_override: ?[]u8,
+        effort_override: ?[]u8,
+        speed_override: ?[]u8,
+        service_tier_override: ?[]u8,
+        shell_mode_override: ?core.prompt.ShellMode,
+        ws_mode_override: ?harness.WsMode,
+        persist_mode_override: ?store.PersistMode,
+        parallel_tools_override: ?u8,
+
+        fn deinit(self: *TurnWorkerCtx, allocator: Allocator) void {
+            allocator.free(self.text);
+            if (self.images_json) |im| allocator.free(im);
+            if (self.model_override) |m| allocator.free(m);
+            if (self.effort_override) |e| allocator.free(e);
+            if (self.speed_override) |sp| allocator.free(sp);
+            if (self.service_tier_override) |st| allocator.free(st);
+            allocator.destroy(self);
+        }
+    };
+
+    const SessionSinkBridge = struct {
+        session: *ManagedSession,
+        turn_gen: u64,
+
+        fn onEvent(ctx_ptr: *anyopaque, ev: *const harness.HarnessEvent) void {
+            const self: *SessionSinkBridge = @ptrCast(@alignCast(ctx_ptr));
+            self.session.recordHarnessEvent(self.turn_gen, ev);
+        }
+    };
+
+    fn turnWorkerMain(wctx: *TurnWorkerCtx) void {
+        const hub = wctx.hub;
+        const sess = wctx.session;
+        const my_gen = wctx.turn_gen;
+
+        defer {
+            wctx.deinit(hub.allocator);
+            sess.mutex.lockUncancelable(hub.io);
+            sess.running.store(false, .seq_cst);
+            sess.cond.broadcast(hub.io);
+            sess.mutex.unlock(hub.io);
+        }
+
+        if (sess.cancel_requested_gen.load(.seq_cst) >= my_gen or hub.shutting_down.load(.seq_cst)) {
+            sess.recordTurnEnd(my_gen, .interrupted, "Interrupted.", "", .{}, null);
+            return;
+        }
+
+        var bridge = SessionSinkBridge{
+            .session = sess,
+            .turn_gen = my_gen,
+        };
+        const sink = runner.EventSink{
+            .ctx = @ptrCast(&bridge),
+            .func = SessionSinkBridge.onEvent,
+        };
+
+        const res = runner.runSession(hub.allocator, hub.io, .{
+            .session_dir = sess.dir,
+            .home_dir = hub.home,
+            .environ_map = hub.environ_map,
+            .message = wctx.text,
+            .images_json = wctx.images_json,
+            .interactive = true,
+            .steerable = wctx.steerable,
+            .sink = sink,
+            .control = &sess.control,
+            .model_override = wctx.model_override,
+            .effort_override = wctx.effort_override,
+            .persist_mode_override = wctx.persist_mode_override,
+            .ws_mode_override = wctx.ws_mode_override,
+            .shell_mode_override = wctx.shell_mode_override,
+            .parallel_tools_override = wctx.parallel_tools_override,
+            .speed_override = wctx.speed_override,
+            .service_tier_override = wctx.service_tier_override,
+            .shared_engine = hub.shared_engine,
+        });
+
+        if (res) |out_val| {
+            var out = out_val;
+            defer out.deinit(hub.allocator);
+            sess.recordTurnEnd(my_gen, out.status, out.summary, out.model, out.meta, null);
+        } else |err| {
+            const ename = @errorName(err);
+            sess.recordTurnEnd(my_gen, .@"error", ename, "", .{}, ename);
+        }
+    }
+
+    pub const StartTurnOptions = struct {
+        text: []const u8,
+        images_json: ?[]const u8 = null,
+        steerable: bool = false,
+        model_override: ?[]const u8 = null,
+        effort_override: ?[]const u8 = null,
+        speed_override: ?[]const u8 = null,
+        service_tier_override: ?[]const u8 = null,
+        shell_mode_override: ?core.prompt.ShellMode = null,
+        ws_mode_override: ?harness.WsMode = null,
+        persist_mode_override: ?store.PersistMode = null,
+        parallel_tools_override: ?u8 = null,
+    };
+
+    pub const StartTurnError = error{
+        AlreadyRunning,
+        OutOfMemory,
+    } || std.Thread.SpawnError;
+
+    pub fn startTurn(self: *DaemonHub, sess: *ManagedSession, opts: StartTurnOptions) StartTurnError!u64 {
+        var prev_worker: ?std.Thread = null;
+        var new_gen: u64 = 0;
+
+        {
+            sess.mutex.lockUncancelable(self.io);
+            defer sess.mutex.unlock(self.io);
+
+            if (sess.running.load(.seq_cst)) {
+                return error.AlreadyRunning;
+            }
+            prev_worker = sess.worker;
+            sess.worker = null;
+
+            sess.running.store(true, .seq_cst);
+            sess.turn_gen += 1;
+            new_gen = sess.turn_gen;
+            sess.last_status = .running;
+            sess.control.reset();
+            sess.cond.broadcast(self.io);
+        }
+
+        // Join any completed previous worker thread outside `sess.mutex`.
+        if (prev_worker) |pw| pw.join();
+
+        const wctx = self.allocator.create(TurnWorkerCtx) catch |err| {
+            sess.mutex.lockUncancelable(self.io);
+            sess.running.store(false, .seq_cst);
+            sess.last_status = .@"error";
+            sess.cond.broadcast(self.io);
+            sess.mutex.unlock(self.io);
+            return err;
+        };
+        errdefer {
+            sess.mutex.lockUncancelable(self.io);
+            sess.running.store(false, .seq_cst);
+            sess.last_status = .@"error";
+            sess.cond.broadcast(self.io);
+            sess.mutex.unlock(self.io);
+        }
+
+        var wctx_owned = true;
+        wctx.* = .{
+            .hub = self,
+            .session = sess,
+            .turn_gen = new_gen,
+            .text = &.{},
+            .images_json = null,
+            .steerable = opts.steerable,
+            .model_override = null,
+            .effort_override = null,
+            .speed_override = null,
+            .service_tier_override = null,
+            .shell_mode_override = opts.shell_mode_override,
+            .ws_mode_override = opts.ws_mode_override,
+            .persist_mode_override = opts.persist_mode_override,
+            .parallel_tools_override = opts.parallel_tools_override,
+        };
+        errdefer if (wctx_owned) wctx.deinit(self.allocator);
+
+        wctx.text = try self.allocator.dupe(u8, opts.text);
+        if (opts.images_json) |im| wctx.images_json = try self.allocator.dupe(u8, im);
+        if (opts.model_override) |m| wctx.model_override = try self.allocator.dupe(u8, m);
+        if (opts.effort_override) |e| wctx.effort_override = try self.allocator.dupe(u8, e);
+        if (opts.speed_override) |sp| wctx.speed_override = try self.allocator.dupe(u8, sp);
+        if (opts.service_tier_override) |st| wctx.service_tier_override = try self.allocator.dupe(u8, st);
+
+        // Hold `sess.mutex` while spawning & storing `sess.worker` so the worker thread
+        // cannot clear `sess.running` before `sess.worker` is stored.
+        sess.mutex.lockUncancelable(self.io);
+        defer sess.mutex.unlock(self.io);
+
+        const th = try std.Thread.spawn(.{}, turnWorkerMain, .{wctx});
+        wctx_owned = false;
+        sess.worker = th;
+        return new_gen;
+    }
+
+    /// Handles a single HTTP request over `std.http.Server.Request` (works over both TCP and `AF_UNIX`).
+    pub fn handleHttpRequest(self: *DaemonHub, req: *std.http.Server.Request) void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        // Snapshot all needed request head metadata & headers BEFORE reading body
+        // (because `readerExpectContinue` invalidates `req.head` slices!).
+        const head = http_server.RequestHeadSnapshot.snapshot(aa, req) catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"out of memory\"}");
+            return;
+        };
+
+        const method = head.method;
+        const keep_alive = head.keep_alive;
+        // Body-less routes must never ask `std.http.Server.Request.respond` to drain an
+        // uncapped request body via `discardRemaining()`, so disable keep-alive if a body
+        // was declared on a route that does not read it.
+        const bodyless_keep_alive = keep_alive and req.head.content_length == null and req.head.transfer_encoding == .none;
+        const auth_header = head.header("authorization");
+        const last_event_id = head.header("last-event-id");
+        const path = http_server.normalizePath(head.path);
+        const query = head.query;
+
+        // 1. GET /health (exempt from bearer auth)
+        if (std.mem.eql(u8, path, "/health")) {
+            if (method != .GET and method != .HEAD) {
+                http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}");
+                return;
+            }
+            req.head.expect = null;
+            self.routeHealth(aa, req, bodyless_keep_alive);
+            return;
+        }
+
+        // 2. Bearer token enforcement on all other routes (close without draining unread body)
+        if (!self.isAuthorized(auth_header)) {
+            http_server.respondBestEffort(req, .unauthorized, false, &.{
+                .{ .name = "content-type", .value = "application/json" },
+                .{ .name = "www-authenticate", .value = "Bearer" },
+            }, "{\"error\":\"unauthorized\"}");
+            return;
+        }
+
+        // 3. /sessions
+        if (std.mem.eql(u8, path, "/sessions")) {
+            switch (method) {
+                .GET => {
+                    req.head.expect = null;
+                    self.routeListSessions(aa, req, query, bodyless_keep_alive);
+                },
+                .POST => {
+                    const body = readBodyOrReply(aa, req) orelse return;
+                    self.routeCreateSession(aa, req, body, keep_alive);
+                },
+                else => http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}"),
+            }
+            return;
+        }
+
+        // 4. /sessions/<id>[/<subroute>]
+        const prefix = "/sessions/";
+        if (std.mem.startsWith(u8, path, prefix)) {
+            const rest = path[prefix.len..];
+            if (rest.len == 0) {
+                http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"not found\"}");
+                return;
+            }
+            if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+                const sid = rest[0..slash];
+                const sub = rest[slash + 1 ..];
+                if (std.mem.eql(u8, sub, "turns")) {
+                    if (method != .POST) {
+                        http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}");
+                        return;
+                    }
+                    const body = readBodyOrReply(aa, req) orelse return;
+                    self.routeSubmitTurn(aa, req, sid, body, keep_alive);
+                    return;
+                }
+                if (std.mem.eql(u8, sub, "steer")) {
+                    if (method != .POST) {
+                        http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}");
+                        return;
+                    }
+                    const body = readBodyOrReply(aa, req) orelse return;
+                    self.routeSteer(aa, req, sid, body, keep_alive);
+                    return;
+                }
+                if (std.mem.eql(u8, sub, "cancel")) {
+                    if (method != .POST) {
+                        http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}");
+                        return;
+                    }
+                    _ = readBodyOrReply(aa, req) orelse return;
+                    self.routeCancel(req, sid, keep_alive);
+                    return;
+                }
+                if (std.mem.eql(u8, sub, "events")) {
+                    if (method != .GET) {
+                        http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}");
+                        return;
+                    }
+                    req.head.expect = null;
+                    self.routeEvents(req, sid, query, last_event_id);
+                    return;
+                }
+                if (std.mem.eql(u8, sub, "transcript")) {
+                    if (method != .GET) {
+                        http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}");
+                        return;
+                    }
+                    req.head.expect = null;
+                    self.routeTranscript(aa, req, sid, bodyless_keep_alive);
+                    return;
+                }
+                if (std.mem.eql(u8, sub, "config")) {
+                    if (method != .PATCH and method != .PUT) {
+                        http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}");
+                        return;
+                    }
+                    const body = readBodyOrReply(aa, req) orelse return;
+                    self.routeUpdateConfig(aa, req, sid, body, keep_alive);
+                    return;
+                }
+                http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"not found\"}");
+                return;
+            } else {
+                const sid = rest;
+                if (method != .GET) {
+                    http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}");
+                    return;
+                }
+                req.head.expect = null;
+                self.routeGetSession(aa, req, sid, bodyless_keep_alive);
+                return;
+            }
+        }
+
+        http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"not found\"}");
+    }
+
+    fn routeHealth(self: *DaemonHub, aa: Allocator, req: *std.http.Server.Request, keep_alive: bool) void {
+        var o: json_util.ObjectMap = .empty;
+        json_util.putBool(aa, &o, "ok", true) catch return;
+        json_util.putString(aa, &o, "version", core.version) catch return;
+        json_util.putInt(aa, &o, "sessions", @intCast(self.sessionCount())) catch return;
+        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        http_server.respondJsonBestEffort(req, .ok, keep_alive, encoded);
+    }
+
+    fn routeCreateSession(
+        self: *DaemonHub,
+        aa: Allocator,
+        req: *std.http.Server.Request,
+        body: []const u8,
+        keep_alive: bool,
+    ) void {
+        var parsed_val: Value = .{ .object = .empty };
+        const trimmed = std.mem.trim(u8, body, " \t\r\n");
+        if (trimmed.len > 0) {
+            parsed_val = json_util.parseLeaky(aa, trimmed) catch {
+                http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
+                return;
+            };
+            if (parsed_val != .object) {
+                http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"expected JSON object\"}");
+                return;
+            }
+        }
+
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd: []const u8 = blk: {
+            if (json_util.getString(parsed_val, "cwd")) |c| {
+                if (c.len > 0) break :blk c;
+            }
+            const n = std.process.currentPath(self.io, &cwd_buf) catch {
+                break :blk ".";
+            };
+            break :blk cwd_buf[0..n];
+        };
+
+        var extra_headers: std.ArrayList(cli.HeaderKV) = .empty;
+        if (json_util.getObject(parsed_val, "extra_headers")) |hdr_obj| {
+            var it = hdr_obj.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.* == .string) {
+                    extra_headers.append(aa, .{
+                        .name = e.key_ptr.*,
+                        .value = e.value_ptr.string,
+                    }) catch {
+                        http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"out of memory\"}");
+                        return;
+                    };
+                }
+            }
+        }
+
+        const default_shared_engine_provider: []const u8 = if (comptime build_options.enable_chat)
+            "openai-chat"
+        else
+            core.providers.mod.defaultEnabledProvider().toString();
+        const parallel_tools: ?u8 = if (json_util.getInt(parsed_val, "parallel_tools")) |pt|
+            @as(u8, @intCast(std.math.clamp(pt, 1, 8)))
+        else
+            null;
+        const overrides = cli.CliOverrides{
+            .model = json_util.getString(parsed_val, "model"),
+            .effort = json_util.getString(parsed_val, "effort") orelse json_util.getString(parsed_val, "reasoning_effort"),
+            .speed = json_util.getString(parsed_val, "speed"),
+            .service_tier = json_util.getString(parsed_val, "service_tier"),
+            .provider = json_util.getString(parsed_val, "provider") orelse if (self.shared_engine != null) default_shared_engine_provider else null,
+            .api_base = json_util.getString(parsed_val, "api_base"),
+            .api_key_env = json_util.getString(parsed_val, "api_key_env"),
+            .auth_mode = json_util.getString(parsed_val, "auth") orelse if (self.shared_engine != null) "none" else null,
+            .shell_mode = json_util.getString(parsed_val, "shell_mode"),
+            .persist_mode = json_util.getString(parsed_val, "persist_mode"),
+            .ws_mode = json_util.getString(parsed_val, "ws_mode"),
+            .parallel_tools = parallel_tools,
+            .engine_plugin = json_util.getString(parsed_val, "engine_plugin"),
+            .engine_config = json_util.getString(parsed_val, "engine_config"),
+            .no_stream = if (json_util.getBool(parsed_val, "stream")) |b| !b else false,
+            .no_project_instructions = json_util.getBool(parsed_val, "no_project_instructions") orelse false,
+            .steerable = json_util.getBool(parsed_val, "steerable") orelse false,
+            .headers = extra_headers.items,
+        };
+        const interactive = json_util.getBool(parsed_val, "interactive") orelse true;
+
+        const created = self.createSession(cwd, interactive, overrides) catch |err| {
+            var eo: json_util.ObjectMap = .empty;
+            json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
+            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+            return;
+        };
+
+        var o: json_util.ObjectMap = .empty;
+        json_util.putString(aa, &o, "id", created.id) catch return;
+        json_util.putString(aa, &o, "path", created.path) catch return;
+        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        http_server.respondJsonBestEffort(req, .created, keep_alive, encoded);
+    }
+
+    fn routeListSessions(
+        self: *DaemonHub,
+        aa: Allocator,
+        req: *std.http.Server.Request,
+        query: []const u8,
+        keep_alive: bool,
+    ) void {
+        const filter_cwd = http_server.getQueryParamDecoded(aa, query, "cwd") catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"out of memory\"}");
+            return;
+        };
+
+        const disk_list = store.listSessions(self.allocator, self.io, self.home, filter_cwd) catch |err| {
+            var eo: json_util.ObjectMap = .empty;
+            json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
+            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+            return;
+        };
+        defer {
+            for (disk_list) |*s| s.deinit(self.allocator);
+            self.allocator.free(disk_list);
+        }
+
+        var seen = std.StringHashMap(void).init(aa);
+        var arr = json_util.Array.init(aa);
+
+        for (disk_list) |ds| {
+            seen.put(ds.id, {}) catch {
+                http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"out of memory\"}");
+                return;
+            };
+            var item: json_util.ObjectMap = .empty;
+            json_util.putString(aa, &item, "id", ds.id) catch continue;
+            json_util.putString(aa, &item, "path", ds.path) catch continue;
+            json_util.putString(aa, &item, "cwd", ds.cwd) catch continue;
+            json_util.putString(aa, &item, "created", ds.created) catch continue;
+            json_util.putString(aa, &item, "title", ds.title) catch continue;
+            json_util.putString(aa, &item, "model", ds.model) catch continue;
+            json_util.putString(aa, &item, "provider", ds.provider) catch continue;
+            json_util.putInt(aa, &item, "turns", @intCast(ds.turns)) catch continue;
+            json_util.putInt(aa, &item, "model_calls", @intCast(ds.model_calls)) catch continue;
+            json_util.putInt(aa, &item, "input_tokens", @intCast(ds.input_tokens)) catch continue;
+            json_util.putInt(aa, &item, "output_tokens", @intCast(ds.output_tokens)) catch continue;
+            json_util.putFloat(aa, &item, "cost_usd", ds.cost_usd) catch continue;
+            json_util.putInt(aa, &item, "updated_s", ds.updated_s) catch continue;
+
+            if (self.getManagedSession(ds.id)) |ms| {
+                ms.mutex.lockUncancelable(self.io);
+                const is_run = ms.running.load(.seq_cst);
+                const st_str = if (is_run) "running" else ms.last_status.toString();
+                ms.mutex.unlock(self.io);
+                json_util.putBool(aa, &item, "running", is_run) catch continue;
+                json_util.putString(aa, &item, "status", st_str) catch continue;
+            } else {
+                json_util.putBool(aa, &item, "running", false) catch continue;
+                json_util.putString(aa, &item, "status", "idle") catch continue;
+            }
+            arr.append(.{ .object = item }) catch continue;
+        }
+
+        // Also include any in-memory managed sessions not returned by disk scan.
+        self.mutex.lockUncancelable(self.io);
+        var mit = self.sessions.valueIterator();
+        while (mit.next()) |ms_ptr| {
+            const ms = ms_ptr.*;
+            if (seen.contains(ms.id)) continue;
+            var item: json_util.ObjectMap = .empty;
+            json_util.putString(aa, &item, "id", ms.id) catch continue;
+            json_util.putString(aa, &item, "path", ms.dir) catch continue;
+            ms.mutex.lockUncancelable(self.io);
+            const is_run = ms.running.load(.seq_cst);
+            const st_str = if (is_run) "running" else ms.last_status.toString();
+            ms.mutex.unlock(self.io);
+            json_util.putBool(aa, &item, "running", is_run) catch continue;
+            json_util.putString(aa, &item, "status", st_str) catch continue;
+            arr.append(.{ .object = item }) catch continue;
+        }
+        self.mutex.unlock(self.io);
+
+        var o: json_util.ObjectMap = .empty;
+        json_util.putValue(aa, &o, "sessions", .{ .array = arr }) catch return;
+        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        http_server.respondJsonBestEffort(req, .ok, keep_alive, encoded);
+    }
+
+    fn routeGetSession(
+        self: *DaemonHub,
+        aa: Allocator,
+        req: *std.http.Server.Request,
+        sid: []const u8,
+        keep_alive: bool,
+    ) void {
+        const sess = (self.getOrLoadSession(sid) catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
+            return;
+        }) orelse {
+            http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"session not found\"}");
+            return;
+        };
+
+        sess.mutex.lockUncancelable(self.io);
+        const is_run = sess.running.load(.seq_cst);
+        const status_str = if (is_run) "running" else sess.last_status.toString();
+        const summary_dup = aa.dupe(u8, sess.last_summary) catch {
+            sess.mutex.unlock(self.io);
+            return;
+        };
+        sess.mutex.unlock(self.io);
+
+        var meta_val: Value = .{ .object = .empty };
+        const meta_path = std.fmt.allocPrint(aa, "{s}/.state/meta.json", .{sess.dir}) catch return;
+        if (store.readFileAllocAuto(aa, self.io, meta_path, 4 * 1024 * 1024)) |mraw| {
+            if (json_util.parseLeaky(aa, mraw)) |mv| {
+                meta_val = mv;
+            } else |err| {
+                logServeWarning(self.io, "failed to parse session meta '{s}' ({s})\n", .{ meta_path, @errorName(err) });
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {}, // Normal for newly created sessions before first turn.
+            else => logServeWarning(self.io, "failed to read session meta '{s}' ({s})\n", .{ meta_path, @errorName(err) }),
+        }
+
+        var o: json_util.ObjectMap = .empty;
+        json_util.putString(aa, &o, "id", sess.id) catch return;
+        json_util.putString(aa, &o, "path", sess.dir) catch return;
+        json_util.putBool(aa, &o, "running", is_run) catch return;
+        json_util.putString(aa, &o, "status", status_str) catch return;
+        json_util.putString(aa, &o, "summary", summary_dup) catch return;
+        json_util.putValue(aa, &o, "meta", meta_val) catch return;
+        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        http_server.respondJsonBestEffort(req, .ok, keep_alive, encoded);
+    }
+
+    fn routeSubmitTurn(
+        self: *DaemonHub,
+        aa: Allocator,
+        req: *std.http.Server.Request,
+        sid: []const u8,
+        body: []const u8,
+        keep_alive: bool,
+    ) void {
+        const sess = (self.getOrLoadSession(sid) catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
+            return;
+        }) orelse {
+            http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
+            return;
+        };
+
+        const parsed = json_util.parseLeaky(aa, std.mem.trim(u8, body, " \t\r\n")) catch {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
+            return;
+        };
+        if (parsed != .object) {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"expected JSON object\"}");
+            return;
+        }
+        const text = json_util.getString(parsed, "text") orelse {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"missing 'text' field\"}");
+            return;
+        };
+
+        var images_json: ?[]const u8 = null;
+        if (parsed.object.get("images")) |im| {
+            if (im != .null) {
+                images_json = json_util.stringify(aa, im) catch null;
+            }
+        }
+
+        const shell_mode_override: ?core.prompt.ShellMode = if (json_util.getString(parsed, "shell_mode")) |sm|
+            core.prompt.ShellMode.fromString(sm)
+        else
+            null;
+        const ws_mode_override: ?harness.WsMode = if (json_util.getString(parsed, "ws_mode")) |wm|
+            harness.WsMode.fromString(wm)
+        else
+            null;
+        const persist_mode_override: ?store.PersistMode = if (json_util.getString(parsed, "persist_mode")) |pm|
+            store.PersistMode.fromString(pm)
+        else
+            null;
+        const parallel_tools_override: ?u8 = if (json_util.getInt(parsed, "parallel_tools")) |pt|
+            @as(u8, @intCast(std.math.clamp(pt, 1, 8)))
+        else
+            null;
+
+        _ = self.startTurn(sess, .{
+            .text = text,
+            .images_json = images_json,
+            .steerable = json_util.getBool(parsed, "steerable") orelse false,
+            .model_override = json_util.getString(parsed, "model"),
+            .effort_override = json_util.getString(parsed, "effort") orelse json_util.getString(parsed, "reasoning_effort"),
+            .speed_override = json_util.getString(parsed, "speed"),
+            .service_tier_override = json_util.getString(parsed, "service_tier"),
+            .shell_mode_override = shell_mode_override,
+            .ws_mode_override = ws_mode_override,
+            .persist_mode_override = persist_mode_override,
+            .parallel_tools_override = parallel_tools_override,
+        }) catch |err| switch (err) {
+            error.AlreadyRunning => {
+                http_server.respondJsonBestEffort(req, .conflict, keep_alive, "{\"error\":\"session is already running a turn\"}");
+                return;
+            },
+            else => {
+                var eo: json_util.ObjectMap = .empty;
+                json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
+                const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+                http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+                return;
+            },
+        };
+
+        var o: json_util.ObjectMap = .empty;
+        json_util.putBool(aa, &o, "ok", true) catch return;
+        json_util.putString(aa, &o, "session_id", sess.id) catch return;
+        json_util.putString(aa, &o, "status", "running") catch return;
+        const encoded = json_util.stringify(aa, Value{ .object = o }) catch return;
+        http_server.respondJsonBestEffort(req, .accepted, keep_alive, encoded);
+    }
+
+    fn routeSteer(
+        self: *DaemonHub,
+        aa: Allocator,
+        req: *std.http.Server.Request,
+        sid: []const u8,
+        body: []const u8,
+        keep_alive: bool,
+    ) void {
+        const sess = (self.getOrLoadSession(sid) catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
+            return;
+        }) orelse {
+            http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
+            return;
+        };
+
+        const parsed = json_util.parseLeaky(aa, std.mem.trim(u8, body, " \t\r\n")) catch {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
+            return;
+        };
+        if (parsed != .object) {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"expected JSON object\"}");
+            return;
+        }
+        const text = json_util.getString(parsed, "text") orelse {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"missing 'text' field\"}");
+            return;
+        };
+
+        sess.control.steer(text) catch |err| {
+            var eo: json_util.ObjectMap = .empty;
+            json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
+            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+            return;
+        };
+
+        http_server.respondJsonBestEffort(req, .ok, keep_alive, "{\"ok\":true}");
+    }
+
+    fn routeCancel(
+        self: *DaemonHub,
+        req: *std.http.Server.Request,
+        sid: []const u8,
+        keep_alive: bool,
+    ) void {
+        const sess = (self.getOrLoadSession(sid) catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
+            return;
+        }) orelse {
+            http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
+            return;
+        };
+
+        sess.requestCancel();
+        http_server.respondJsonBestEffort(req, .ok, keep_alive, "{\"ok\":true}");
+    }
+
+    fn routeEvents(
+        self: *DaemonHub,
+        req: *std.http.Server.Request,
+        sid: []const u8,
+        query: []const u8,
+        last_event_id: ?[]const u8,
+    ) void {
+        const sess = (self.getOrLoadSession(sid) catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
+            return;
+        }) orelse {
+            http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"session not found\"}");
+            return;
+        };
+
+        var since: u64 = 0;
+        if (http_server.getQueryParam(query, "since")) |s_raw| {
+            since = std.fmt.parseInt(u64, s_raw, 10) catch 0;
+        } else if (last_event_id) |lei| {
+            since = std.fmt.parseInt(u64, std.mem.trim(u8, lei, " \t"), 10) catch 0;
+        }
+
+        var follow = true;
+        if (http_server.getQueryParam(query, "follow")) |f_raw| {
+            if (std.mem.eql(u8, f_raw, "0") or std.ascii.eqlIgnoreCase(f_raw, "false")) {
+                follow = false;
+            }
+        }
+
+        // Send HTTP 200 SSE headers with manual complete-chunk framing so each event
+        // (including its trailing \r\n) is flushed immediately to the socket.
+        var body_buf: [1024]u8 = undefined;
+        var bw = http_server.beginSseStream(req, &body_buf) catch return;
+
+        var cursor: usize = 0;
+        var last_sent_seq: u64 = since;
+
+        sess.mutex.lockUncancelable(self.io);
+        const min_terminal_gen: u64 = @max(@as(u64, 1), sess.turn_gen);
+        sess.mutex.unlock(self.io);
+
+        var write_failed = false;
+        while (true) {
+            var next_seq: u64 = 0;
+            var next_turn_gen: u64 = 0;
+            var next_is_terminal = false;
+            var next_kind: ?[]u8 = null;
+            var next_data: ?[]u8 = null;
+
+            {
+                sess.mutex.lockUncancelable(self.io);
+                defer sess.mutex.unlock(self.io);
+
+                while (cursor < sess.events.items.len and sess.events.items[cursor].seq <= last_sent_seq) {
+                    cursor += 1;
+                }
+
+                if (cursor < sess.events.items.len) {
+                    const ev = &sess.events.items[cursor];
+                    cursor += 1;
+                    next_seq = ev.seq;
+                    next_turn_gen = ev.turn_gen;
+                    next_is_terminal = ev.is_terminal;
+                    next_kind = self.allocator.dupe(u8, ev.kind) catch null;
+                    next_data = self.allocator.dupe(u8, ev.data_json) catch null;
+                    last_sent_seq = next_seq;
+                } else {
+                    if (self.shutting_down.load(.seq_cst)) break;
+                    if (!follow and !sess.running.load(.seq_cst)) break;
+
+                    // Timeout wakes periodically so we re-check shutting_down and follow.
+                    sess.cond.waitTimeout(self.io, &sess.mutex, .{
+                        .duration = .{ .raw = .fromMilliseconds(SSE_WAIT_TIMEOUT_MS), .clock = .awake },
+                    }) catch {};
+                    continue;
+                }
+            }
+
+            defer if (next_kind) |k| self.allocator.free(k);
+            defer if (next_data) |d| self.allocator.free(d);
+
+            if (next_kind == null or next_data == null) {
+                write_failed = true;
+                break;
+            }
+
+            if (!bw.isEliding()) {
+                const frame = std.fmt.allocPrint(
+                    self.allocator,
+                    "id: {d}\nevent: {s}\ndata: {s}\n\n",
+                    .{ next_seq, next_kind.?, next_data.? },
+                ) catch {
+                    write_failed = true;
+                    break;
+                };
+                defer self.allocator.free(frame);
+
+                http_server.writeSseChunk(&bw, frame) catch {
+                    write_failed = true;
+                    break;
+                };
+            }
+
+            if (next_is_terminal and next_turn_gen >= min_terminal_gen) {
+                break;
+            }
+        }
+
+        if (!write_failed) {
+            http_server.endSseStream(&bw) catch return;
+        }
+    }
+
+    fn routeTranscript(
+        self: *DaemonHub,
+        aa: Allocator,
+        req: *std.http.Server.Request,
+        sid: []const u8,
+        keep_alive: bool,
+    ) void {
+        const sess = (self.getOrLoadSession(sid) catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
+            return;
+        }) orelse {
+            http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"session not found\"}");
+            return;
+        };
+
+        const tr_path = std.fmt.allocPrint(aa, "{s}/transcript.json", .{sess.dir}) catch return;
+        const raw = store.readFileAllocAuto(aa, self.io, tr_path, 64 * 1024 * 1024) catch |err| switch (err) {
+            error.FileNotFound => {
+                http_server.respondJsonBestEffort(req, .ok, keep_alive, "{\"items\":[]}");
+                return;
+            },
+            else => {
+                http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to read transcript\"}");
+                return;
+            },
+        };
+        http_server.respondJsonBestEffort(req, .ok, keep_alive, raw);
+    }
+
+    fn routeUpdateConfig(
+        self: *DaemonHub,
+        aa: Allocator,
+        req: *std.http.Server.Request,
+        sid: []const u8,
+        body: []const u8,
+        keep_alive: bool,
+    ) void {
+        const sess = (self.getOrLoadSession(sid) catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
+            return;
+        }) orelse {
+            http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
+            return;
+        };
+
+        const parsed = json_util.parseLeaky(aa, std.mem.trim(u8, body, " \t\r\n")) catch {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
+            return;
+        };
+        if (parsed != .object) {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"expected JSON object\"}");
+            return;
+        }
+
+        sess.mutex.lockUncancelable(self.io);
+        if (sess.running.load(.seq_cst)) {
+            sess.mutex.unlock(self.io);
+            http_server.respondJsonBestEffort(req, .conflict, keep_alive, "{\"error\":\"cannot update config while session is running\"}");
+            return;
+        }
+        const updated_res = cli.patchSessionConfigFile(aa, self.io, sess.dir, parsed);
+        sess.mutex.unlock(self.io);
+
+        const updated_json = updated_res catch |err| switch (err) {
+            error.InvalidConfigValue => {
+                http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid config value\"}");
+                return;
+            },
+            else => {
+                var eo: json_util.ObjectMap = .empty;
+                json_util.putString(aa, &eo, "error", @errorName(err)) catch return;
+                const ejson = json_util.stringify(aa, Value{ .object = eo }) catch return;
+                http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+                return;
+            },
+        };
+
+        http_server.respondJsonBestEffort(req, .ok, keep_alive, updated_json);
+    }
+};
+
+// =============================================================================
+// DaemonServer (TCP or AF_UNIX listener + concurrent per-connection threads)
+// =============================================================================
+
+pub const ListenBind = union(enum) {
+    tcp: struct {
+        host: []const u8 = DEFAULT_HOST,
+        port: u16 = DEFAULT_PORT,
+    },
+    unix: struct {
+        path: []const u8,
+    },
+};
+
+pub const DaemonServer = struct {
+    allocator: Allocator,
+    io: Io,
+    hub: *DaemonHub,
+    listener: Io.net.Server,
+    is_unix: bool,
+    bound_ip: ?Io.net.IpAddress = null,
+    socket_path: ?[]u8 = null,
+    url: []u8,
+    shared_engine: ?native.engine_plugin.SharedEngine = null,
+
+    stopping: std.atomic.Value(bool) = .init(false),
+    accept_thread: ?std.Thread = null,
+
+    active_conns: std.atomic.Value(usize) = .init(0),
+    conn_mutex: Io.Mutex = .init,
+    conn_cond: Io.Condition = .init,
+    open_fds: std.ArrayList(std.posix.fd_t) = .empty,
+
+    pub fn init(allocator: Allocator, io: Io, hub: *DaemonHub, bind: ListenBind) !*DaemonServer {
+        ignoreSigPipe();
+
+        const self = try allocator.create(DaemonServer);
+        errdefer allocator.destroy(self);
+
+        switch (bind) {
+            .tcp => |tcp| {
+                const resolved_host = if (std.ascii.eqlIgnoreCase(tcp.host, "localhost")) "127.0.0.1" else tcp.host;
+                const addr = try Io.net.IpAddress.parse(resolved_host, tcp.port);
+                var net_srv = try addr.listen(io, .{ .reuse_address = true });
+                errdefer net_srv.deinit(io);
+
+                const actual_addr = net_srv.socket.address;
+                const actual_port = actual_addr.getPort();
+                const url = switch (actual_addr) {
+                    .ip6 => try std.fmt.allocPrint(allocator, "http://[{s}]:{d}", .{ resolved_host, actual_port }),
+                    .ip4 => try std.fmt.allocPrint(allocator, "http://{s}:{d}", .{ resolved_host, actual_port }),
+                };
+
+                self.* = .{
+                    .allocator = allocator,
+                    .io = io,
+                    .hub = hub,
+                    .listener = net_srv,
+                    .is_unix = false,
+                    .bound_ip = actual_addr,
+                    .socket_path = null,
+                    .url = url,
+                };
+                return self;
+            },
+            .unix => |u| {
+                var net_srv = try http_server.bindUnixSocket0600(io, u.path, 128);
+                errdefer {
+                    net_srv.deinit(io);
+                    store.deleteFileAuto(io, u.path);
+                }
+
+                const spath = try allocator.dupe(u8, u.path);
+                errdefer allocator.free(spath);
+                const url = try std.fmt.allocPrint(allocator, "unix://{s}", .{u.path});
+                errdefer allocator.free(url);
+
+                self.* = .{
+                    .allocator = allocator,
+                    .io = io,
+                    .hub = hub,
+                    .listener = net_srv,
+                    .is_unix = true,
+                    .bound_ip = null,
+                    .socket_path = spath,
+                    .url = url,
+                };
+                return self;
+            },
+        }
+    }
+
+    pub fn port(self: *const DaemonServer) u16 {
+        return if (self.bound_ip) |ip| ip.getPort() else 0;
+    }
+
+    /// Loads one shared C-ABI engine plugin instance owned by this `DaemonServer` and attaches
+    /// it to `self.hub` so all session turns reuse the same loaded engine handle.
+    pub fn loadSharedEngine(self: *DaemonServer, plugin_path: []const u8, config_json: ?[]const u8) !void {
+        var eng = try native.engine_plugin.SharedEngine.init(plugin_path, config_json orelse "{}");
+        errdefer eng.deinit();
+        self.shared_engine = eng;
+        self.hub.shared_engine = &self.shared_engine.?;
+    }
+
+    /// Runs the accept loop synchronously on the current thread until `stop()` is called.
+    pub fn serveLoop(self: *DaemonServer) void {
+        while (!self.stopping.load(.seq_cst)) {
+            const stream = self.listener.accept(self.io) catch |err| switch (err) {
+                error.ConnectionAborted => continue,
+                else => {
+                    if (self.stopping.load(.seq_cst)) break;
+                    // Best-effort backoff after a transient accept error.
+                    self.io.sleep(.fromMilliseconds(10), .awake) catch {};
+                    continue;
+                },
+            };
+
+            if (self.stopping.load(.seq_cst)) {
+                stream.close(self.io);
+                break;
+            }
+
+            const ctx = self.allocator.create(ConnCtx) catch {
+                stream.close(self.io);
+                continue;
+            };
+            ctx.* = .{
+                .server = self,
+                .stream = stream,
+            };
+
+            _ = self.active_conns.fetchAdd(1, .seq_cst);
+            const th = std.Thread.spawn(.{}, handleConnThread, .{ctx}) catch {
+                self.allocator.destroy(ctx);
+                stream.close(self.io);
+                self.conn_mutex.lockUncancelable(self.io);
+                const prev = self.active_conns.fetchSub(1, .seq_cst);
+                if (prev == 1) self.conn_cond.broadcast(self.io);
+                self.conn_mutex.unlock(self.io);
+                continue;
+            };
+            th.detach();
+        }
+    }
+
+    /// Spawns `serveLoop` in a background thread (convenient for unit tests and in-process daemons).
+    pub fn startBackground(self: *DaemonServer) !void {
+        self.accept_thread = try std.Thread.spawn(.{}, serveLoop, .{self});
+    }
+
+    /// Signals stop, unblocks `accept()` via self-connect, wakes SSE streams, and shuts down active sockets.
+    pub fn stop(self: *DaemonServer) void {
+        if (self.stopping.swap(true, .seq_cst)) return;
+
+        self.hub.shutting_down.store(true, .seq_cst);
+        self.hub.cancelAll();
+        self.hub.wakeAllSubscribers();
+
+        // Wake any keep-alive or stalled connection handlers cleanly.
+        {
+            self.conn_mutex.lockUncancelable(self.io);
+            for (self.open_fds.items) |fd| {
+                const s: Io.net.Stream = .{ .socket = .{ .handle = fd, .address = undefined } };
+                // Best-effort shutdown; peer may have already closed the socket.
+                s.shutdown(self.io, .both) catch {};
+            }
+            self.conn_mutex.unlock(self.io);
+        }
+
+        // Unblock `listener.accept()` reliably across macOS and Linux via self-connect.
+        self.pokeListener();
+    }
+
+    fn pokeListener(self: *DaemonServer) void {
+        if (self.is_unix) {
+            if (self.socket_path) |p| http_server.pokeUnixListener(self.io, p);
+        } else if (self.bound_ip) |ip| {
+            http_server.pokeTcpListener(self.io, ip);
+        }
+    }
+
+    pub fn deinit(self: *DaemonServer) void {
+        self.stop();
+
+        if (self.accept_thread) |th| {
+            th.join();
+            self.accept_thread = null;
+        }
+
+        // Wait for all detached connection threads to finish before freeing resources.
+        self.conn_mutex.lockUncancelable(self.io);
+        while (self.active_conns.load(.seq_cst) > 0) {
+            // Periodic timeout wakeup to re-check active_conns count.
+            self.conn_cond.waitTimeout(self.io, &self.conn_mutex, .{
+                .duration = .{ .raw = .fromMilliseconds(25), .clock = .awake },
+            }) catch {};
+        }
+        self.open_fds.deinit(self.allocator);
+        self.conn_mutex.unlock(self.io);
+
+        self.hub.joinAllWorkers();
+        if (self.shared_engine) |*eng| {
+            self.hub.shared_engine = null;
+            eng.deinit();
+            self.shared_engine = null;
+        }
+
+        self.listener.deinit(self.io);
+        if (self.socket_path) |p| {
+            store.deleteFileAuto(self.io, p);
+            self.allocator.free(p);
+        }
+        self.allocator.free(self.url);
+        self.allocator.destroy(self);
+    }
+
+    const ConnCtx = struct {
+        server: *DaemonServer,
+        stream: Io.net.Stream,
+    };
+
+    fn registerOpenFd(self: *DaemonServer, fd: std.posix.fd_t) void {
+        self.conn_mutex.lockUncancelable(self.io);
+        self.open_fds.append(self.allocator, fd) catch |err| {
+            logServeWarning(self.io, "failed to track open connection fd ({s})\n", .{@errorName(err)});
+        };
+        self.conn_mutex.unlock(self.io);
+    }
+
+    fn unregisterOpenFd(self: *DaemonServer, fd: std.posix.fd_t) void {
+        self.conn_mutex.lockUncancelable(self.io);
+        for (self.open_fds.items, 0..) |item, idx| {
+            if (item == fd) {
+                _ = self.open_fds.swapRemove(idx);
+                break;
+            }
+        }
+        self.conn_mutex.unlock(self.io);
+    }
+
+    fn handleConnThread(ctx: *ConnCtx) void {
+        const srv = ctx.server;
+        const io = srv.io;
+        const stream = ctx.stream;
+        const fd = stream.socket.handle;
+
+        if (!srv.is_unix) {
+            http_server.setTcpNoDelay(fd);
+        }
+        http_server.setSocketRecvTimeout(fd, SOCKET_RECV_TIMEOUT_S);
+
+        srv.registerOpenFd(fd);
+
+        defer {
+            // Unregister BEFORE closing fd so `stop()` can never shutdown a closed/reused fd.
+            srv.unregisterOpenFd(fd);
+            stream.close(io);
+            srv.allocator.destroy(ctx);
+
+            srv.conn_mutex.lockUncancelable(io);
+            const prev = srv.active_conns.fetchSub(1, .seq_cst);
+            if (prev == 1) {
+                srv.conn_cond.broadcast(io);
+            }
+            srv.conn_mutex.unlock(io);
+        }
+
+        if (srv.stopping.load(.seq_cst)) return;
+
+        var read_buf: [16 * 1024]u8 = undefined;
+        var write_buf: [16 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &read_buf);
+        var sw = stream.writer(io, &write_buf);
+        var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
+
+        while (!srv.stopping.load(.seq_cst)) {
+            var req = http_srv.receiveHead() catch break;
+            srv.hub.handleHttpRequest(&req);
+            if (http_srv.reader.state == .closing) break;
+        }
+    }
+};
+
+// =============================================================================
+// CLI Entry Point: `hz serve`
+// =============================================================================
+
+pub fn cmdServe(
+    allocator: Allocator,
+    io: Io,
+    environ_map: ?*const std.process.Environ.Map,
+    args: []const []const u8,
+) !u8 {
+    const flags = parseServeFlags(args) catch |err| {
+        logServeStderr(io, "hz serve: invalid arguments ({s}). Run `hz serve --help`.\n", .{@errorName(err)});
+        return 2;
+    };
+
+    if (flags.show_help) {
+        var buf: [1024]u8 = undefined;
+        var w: Io.File.Writer = .init(.stdout(), io, &buf);
+        try printServeUsage(&w.interface);
+        try w.interface.flush();
+        return 0;
+    }
+
+    const home = try store.homeDir(allocator, environ_map);
+    defer allocator.free(home);
+
+    var hub = try DaemonHub.init(allocator, io, home, environ_map, flags.token);
+    defer hub.deinit();
+
+    const bind: ListenBind = if (flags.socket) |spath|
+        .{ .unix = .{ .path = spath } }
+    else
+        .{ .tcp = .{ .host = flags.host, .port = flags.port } };
+
+    const srv = DaemonServer.init(allocator, io, &hub, bind) catch |err| {
+        logServeStderr(io, "hz serve: failed to bind ({s})\n", .{@errorName(err)});
+        return 1;
+    };
+    defer srv.deinit();
+
+    if (flags.engine_plugin) |ep_path| {
+        srv.loadSharedEngine(ep_path, flags.engine_config) catch |err| {
+            const ename = @errorName(err);
+            if (std.mem.eql(u8, ename, "StaticBuildCannotDlopen")) {
+                logServeStderr(io, "hz serve: --engine-plugin requires a dynamically linked libc build on Linux (build with `zig build -Dlink-libc=true` or `zig build linux-gnu`)\n", .{});
+            } else {
+                logServeStderr(io, "hz serve: failed to load engine plugin '{s}' ({s})\n", .{ ep_path, ename });
+            }
+            return 1;
+        };
+    }
+
+    installStopSignals();
+
+    // Emit readiness announcement so orchestrators / tests know the exact bound address/port.
+    if (flags.as_json) {
+        var aa = std.heap.ArenaAllocator.init(allocator);
+        defer aa.deinit();
+        const a = aa.allocator();
+        var o: json_util.ObjectMap = .empty;
+        try json_util.putString(a, &o, "url", srv.url);
+        try json_util.putString(a, &o, "socket", srv.socket_path orelse "");
+        try json_util.putString(a, &o, "version", core.version);
+        const line = try json_util.stringify(a, Value{ .object = o });
+
+        var buf: [1024]u8 = undefined;
+        var w: Io.File.Writer = .init(.stdout(), io, &buf);
+        try w.interface.writeAll(line);
+        try w.interface.writeByte('\n');
+        try w.interface.flush();
+    } else {
+        var buf: [512]u8 = undefined;
+        var w: Io.File.Writer = .init(.stderr(), io, &buf);
+        try w.interface.print("hz serve {s} listening on {s}\n", .{ core.version, srv.url });
+        try w.interface.flush();
+    }
+
+    // Watch for SIGINT/SIGTERM so the accept loop exits cleanly and unlinks AF_UNIX socket.
+    var watcher_done = std.atomic.Value(bool).init(false);
+    const WatchCtx = struct {
+        srv: *DaemonServer,
+        io: Io,
+        done: *std.atomic.Value(bool),
+
+        fn run(c: *@This()) void {
+            while (!c.done.load(.seq_cst)) {
+                if (g_signal_stop.load(.seq_cst)) {
+                    c.srv.stop();
+                    return;
+                }
+                c.io.sleep(.fromMilliseconds(50), .awake) catch return;
+            }
+        }
+    };
+    var wctx = WatchCtx{ .srv = srv, .io = io, .done = &watcher_done };
+    const watch_thread = std.Thread.spawn(.{}, WatchCtx.run, .{&wctx}) catch null;
+    defer {
+        watcher_done.store(true, .seq_cst);
+        if (watch_thread) |wt| wt.join();
+    }
+
+    srv.serveLoop();
+    return 0;
+}
+
+// =============================================================================
+// HTTP & Path Helpers
+// =============================================================================
+
+fn logServeStderr(io: Io, comptime fmt: []const u8, args: anytype) void {
+    var msg_buf: [512]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, fmt, args) catch return;
+    http_server.writeStderrBestEffort(io, msg);
+}
+
+fn logServeWarning(io: Io, comptime fmt: []const u8, args: anytype) void {
+    var msg_buf: [512]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "hz serve: warning: " ++ fmt, args) catch return;
+    http_server.writeStderrBestEffort(io, msg);
+}
+
+fn readBodyOrReply(aa: Allocator, req: *std.http.Server.Request) ?[]u8 {
+    return http_server.readServerRequestBody(aa, req, MAX_REQUEST_BODY_BYTES) catch |err| switch (err) {
+        error.ExpectationFailed => {
+            http_server.respondJsonBestEffort(req, .expectation_failed, false, "{\"error\":\"expectation failed\"}");
+            return null;
+        },
+        error.WriteFailed => return null,
+        error.PayloadTooLarge => {
+            http_server.respondJsonBestEffort(req, .payload_too_large, false, "{\"error\":\"request body too large\"}");
+            return null;
+        },
+        error.OutOfMemory => {
+            http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"out of memory\"}");
+            return null;
+        },
+        error.ReadFailed => {
+            http_server.respondJsonBestEffort(req, .bad_request, false, "{\"error\":\"failed to read request body\"}");
+            return null;
+        },
+    };
+}
+
+fn isValidSessionId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 200) return false;
+    if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
+    for (id) |c| {
+        if (c == '/' or c == '\\' or c == 0) return false;
+    }
+    if (std.mem.indexOf(u8, id, "..") != null) return false;
+    return true;
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+test {
+    _ = http_server;
+}
+
+fn makeTempRoot(allocator: Allocator, io: Io, prefix: []const u8) ![]u8 {
+    var r: [6]u8 = undefined;
+    io.random(&r);
+    const hex = std.fmt.bytesToHex(r, .lower);
+    const dir = try std.fmt.allocPrint(allocator, "/tmp/{s}-{s}", .{ prefix, &hex });
+    try store.ensureDir(io, dir);
+    return dir;
+}
+
+test "parseServeFlags parses host, port, socket, token, json, and defaults" {
+    const def = try parseServeFlags(&.{});
+    try std.testing.expectEqualStrings(DEFAULT_HOST, def.host);
+    try std.testing.expectEqual(DEFAULT_PORT, def.port);
+    try std.testing.expect(def.socket == null);
+    try std.testing.expect(def.token == null);
+    try std.testing.expect(!def.as_json);
+
+    const custom = try parseServeFlags(&.{
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "0",
+        "--socket",
+        "/tmp/hz.sock",
+        "--token",
+        "s3cr3t",
+        "--engine-plugin",
+        "/tmp/libmock_engine_plugin.dylib",
+        "--engine-config",
+        "{\"delay_ms\":5}",
+        "--json",
+    });
+    try std.testing.expectEqualStrings("0.0.0.0", custom.host);
+    try std.testing.expectEqual(@as(u16, 0), custom.port);
+    try std.testing.expectEqualStrings("/tmp/hz.sock", custom.socket.?);
+    try std.testing.expectEqualStrings("s3cr3t", custom.token.?);
+    try std.testing.expectEqualStrings("/tmp/libmock_engine_plugin.dylib", custom.engine_plugin.?);
+    try std.testing.expectEqualStrings("{\"delay_ms\":5}", custom.engine_config.?);
+    try std.testing.expect(custom.as_json);
+
+    try std.testing.expectError(error.InvalidPort, parseServeFlags(&.{ "--port", "nope" }));
+    try std.testing.expectError(error.MissingValue, parseServeFlags(&.{"--token"}));
+    try std.testing.expectError(error.MissingValue, parseServeFlags(&.{"--engine-plugin"}));
+    try std.testing.expectError(error.MissingValue, parseServeFlags(&.{"--engine-config"}));
+    try std.testing.expectError(error.InvalidFlag, parseServeFlags(&.{"--bogus"}));
+}
+
+test "TCP daemon: GET /health, POST /sessions, GET /sessions, GET /sessions/<id>, GET /transcript" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-tcp");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const transport = native.http.Transport.init(gpa, io, null);
+    const base = srv.url;
+
+    // 1. GET /health
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/health", .{base});
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        try std.testing.expectEqual(true, json_util.getBool(p.value, "ok").?);
+        try std.testing.expectEqualStrings(core.version, json_util.getString(p.value, "version").?);
+        try std.testing.expectEqual(@as(i64, 0), json_util.getInt(p.value, "sessions").?);
+    }
+
+    // 2. POST /sessions
+    const create_body = try std.fmt.allocPrint(
+        gpa,
+        "{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"auth\":\"none\",\"extra_headers\":{{\"X-Test\":\"yes\"}}}}",
+        .{home},
+    );
+    defer gpa.free(create_body);
+
+    const sid: []u8 = blk: {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, create_body, false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 201), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        const id_str = json_util.getString(p.value, "id").?;
+        const path_str = json_util.getString(p.value, "path").?;
+        try std.testing.expect(id_str.len > 0);
+        try std.testing.expect(std.mem.endsWith(u8, path_str, id_str));
+        break :blk try gpa.dupe(u8, id_str);
+    };
+    defer gpa.free(sid);
+
+    // 3. GET /sessions
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        const arr = json_util.getArray(p.value, "sessions").?;
+        try std.testing.expectEqual(@as(usize, 1), arr.len);
+        try std.testing.expectEqualStrings(sid, json_util.getString(arr[0], "id").?);
+    }
+
+    // 4. GET /sessions/<id> and 404 on unknown id
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        try std.testing.expectEqualStrings(sid, json_util.getString(p.value, "id").?);
+        try std.testing.expectEqual(false, json_util.getBool(p.value, "running").?);
+        try std.testing.expectEqualStrings("idle", json_util.getString(p.value, "status").?);
+
+        const url404 = try std.fmt.allocPrint(gpa, "{s}/sessions/does-not-exist", .{base});
+        defer gpa.free(url404);
+        var r404 = try transport.get(url404, &.{}, null);
+        defer r404.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 404), r404.status);
+    }
+
+    // 5. GET /sessions/<id>/transcript before any turn -> {"items":[]}
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/transcript", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("{\"items\":[]}", resp.body);
+    }
+
+    // 6. GET /sessions/<id>/events?follow=0 on idle session closes cleanly immediately
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?follow=0", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("text/event-stream", resp.content_type);
+        try std.testing.expectEqualStrings("", resp.body);
+    }
+}
+
+test "AF_UNIX daemon: stale unlink, 0600 permissions, CRUD routes, and socket removal on exit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-unix");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var r: [6]u8 = undefined;
+    io.random(&r);
+    const hex = std.fmt.bytesToHex(r, .lower);
+    const sock_path = try std.fmt.allocPrint(gpa, "/tmp/hz-daemon-{s}.sock", .{&hex});
+    defer {
+        store.deleteFileAuto(io, sock_path);
+        gpa.free(sock_path);
+    }
+
+    // Create a stale file at sock_path to confirm DaemonServer unlinks it before binding.
+    try store.writeFileAtomic(gpa, io, sock_path, "stale", false);
+
+    {
+        var hub = try DaemonHub.init(gpa, io, home, null, null);
+        defer hub.deinit();
+
+        const srv = try DaemonServer.init(gpa, io, &hub, .{ .unix = .{ .path = sock_path } });
+        defer srv.deinit();
+        try srv.startBackground();
+
+        // Verify socket mode is 0600 on POSIX.
+        const st = try Io.Dir.cwd().statFile(io, sock_path, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+
+        const transport = native.http.Transport.init(gpa, io, null);
+
+        // GET /health over unix://
+        {
+            const url = try std.fmt.allocPrint(gpa, "unix://{s}:/health", .{sock_path});
+            defer gpa.free(url);
+            var resp = try transport.get(url, &.{}, null);
+            defer resp.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"ok\":true") != null);
+        }
+
+        // POST /sessions over unix://
+        const sid: []u8 = blk: {
+            const url = try std.fmt.allocPrint(gpa, "unix://{s}:/sessions", .{sock_path});
+            defer gpa.free(url);
+            var resp = try transport.post(url, &.{}, "{\"provider\":\"openai-responses\",\"auth\":\"none\"}", false, null, null);
+            defer resp.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 201), resp.status);
+            var p = try json_util.parse(gpa, resp.body);
+            defer p.deinit();
+            break :blk try gpa.dupe(u8, json_util.getString(p.value, "id").?);
+        };
+        defer gpa.free(sid);
+
+        // GET /sessions/<id>/transcript over unix://
+        {
+            const url = try std.fmt.allocPrint(gpa, "unix://{s}:/sessions/{s}/transcript", .{ sock_path, sid });
+            defer gpa.free(url);
+            var resp = try transport.get(url, &.{}, null);
+            defer resp.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expectEqualStrings("{\"items\":[]}", resp.body);
+        }
+    }
+
+    // Socket file must be removed on exit.
+    try std.testing.expect(!store.fileExists(io, sock_path));
+}
+
+test "Full POST /turns + live SSE /events streaming against mock OpenAI Responses server" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-turn");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    // Local mock OpenAI Responses HTTP server
+    const mock_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var mock_listener = try mock_addr.listen(io, .{ .reuse_address = true });
+    defer mock_listener.deinit(io);
+    const mock_port = mock_listener.socket.address.getPort();
+
+    const MockSrv = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+
+        fn run(ctx: *@This()) !void {
+            const conn = try ctx.srv.accept(ctx.io);
+            defer conn.close(ctx.io);
+            var parsed_req = try http_server.readRequestFromStream(ctx.alloc, ctx.io, conn, .{});
+            parsed_req.deinit(ctx.alloc);
+
+            var wbuf: [4096]u8 = undefined;
+            var sw = conn.writer(ctx.io, &wbuf);
+            const w = &sw.interface;
+
+            try w.writeAll(
+                "HTTP/1.1 200 OK\r\n" ++
+                    "Content-Type: text/event-stream\r\n" ++
+                    "Transfer-Encoding: chunked\r\n" ++
+                    "Connection: close\r\n\r\n",
+            );
+            try w.flush();
+
+            const chunks = [_][]const u8{
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"world!\"}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world!\"}]}}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"model\":\"gpt-6-astra\",\"output\":[],\"usage\":{\"input_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens\":15}}}\n\n",
+            };
+            for (chunks) |ch| {
+                try w.print("{x}\r\n{s}\r\n", .{ ch.len, ch });
+                try w.flush();
+                ctx.io.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+            try w.writeAll("0\r\n\r\n");
+            try w.flush();
+        }
+    };
+
+    var mock_ctx = MockSrv{ .srv = &mock_listener, .io = io, .alloc = gpa };
+    var mock_future = try io.concurrent(MockSrv.run, .{&mock_ctx});
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const transport = native.http.Transport.init(gpa, io, null);
+    const base = srv.url;
+
+    // 1. Create session pointing at local mock OpenAI Responses server
+    const create_body = try std.fmt.allocPrint(
+        gpa,
+        "{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\"}}",
+        .{ home, mock_port },
+    );
+    defer gpa.free(create_body);
+
+    const sid: []u8 = blk: {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, create_body, false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 201), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        break :blk try gpa.dupe(u8, json_util.getString(p.value, "id").?);
+    };
+    defer gpa.free(sid);
+
+    // 2. Submit turn -> 202 Accepted
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/turns", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, "{\"text\":\"Say hello\",\"steerable\":false}", false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 202), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        try std.testing.expectEqual(true, json_util.getBool(p.value, "ok").?);
+        try std.testing.expectEqualStrings(sid, json_util.getString(p.value, "session_id").?);
+        try std.testing.expectEqualStrings("running", json_util.getString(p.value, "status").?);
+    }
+
+    // 3. Stream live events via GET /sessions/<id>/events until turn_end
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("text/event-stream", resp.content_type);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "event: model_call\ndata: ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "event: text\ndata: ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"delta\":\"Hello \"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"delta\":\"world!\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "event: turn_end\ndata: ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"summary\":\"Hello world!\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"input_tokens\":120") != null);
+    }
+
+    try mock_future.await(io);
+
+    // 4. Verify ?since=N skips earlier events and replays remaining events cleanly
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?since=1&follow=0", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 1\n") == null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "event: turn_end\ndata: ") != null);
+    }
+
+    // 5. Verify GET /sessions/<id>/transcript contains the persisted assistant reply
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/transcript", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "Hello world!") != null);
+    }
+
+    // 6. Verify GET /sessions/<id> shows status=replied and summary
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("Hello world!", json_util.getString(p.value, "summary").?);
+    }
+}
+
+test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and POST /steer queues steer" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-cancel");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    // Mock server that receives the LLM request, sends one partial SSE delta, and then stalls until client disconnects.
+    const mock_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var mock_listener = try mock_addr.listen(io, .{ .reuse_address = true });
+    defer mock_listener.deinit(io);
+    const mock_port = mock_listener.socket.address.getPort();
+
+    var mock_got_req = std.atomic.Value(bool).init(false);
+
+    const StallMock = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        got_req: *std.atomic.Value(bool),
+
+        fn run(ctx: *@This()) !void {
+            const conn = try ctx.srv.accept(ctx.io);
+            defer conn.close(ctx.io);
+            var parsed_req = try http_server.readRequestFromStream(ctx.alloc, ctx.io, conn, .{});
+            parsed_req.deinit(ctx.alloc);
+
+            var wbuf: [1024]u8 = undefined;
+            var sw = conn.writer(ctx.io, &wbuf);
+            const w = &sw.interface;
+            const part = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Working...\"}\n\n";
+            try w.writeAll(
+                "HTTP/1.1 200 OK\r\n" ++
+                    "Content-Type: text/event-stream\r\n" ++
+                    "Transfer-Encoding: chunked\r\n" ++
+                    "Connection: close\r\n\r\n",
+            );
+            try w.print("{x}\r\n{s}\r\n", .{ part.len, part });
+            try w.flush();
+
+            ctx.got_req.store(true, .release);
+
+            // Wait until the cancelled runner closes its socket.
+            var drain: [64]u8 = undefined;
+            var slices = [_][]u8{&drain};
+            while (true) {
+                const n = conn.read(ctx.io, &slices) catch break;
+                if (n == 0) break;
+            }
+        }
+    };
+
+    var mctx = StallMock{
+        .srv = &mock_listener,
+        .io = io,
+        .alloc = gpa,
+        .got_req = &mock_got_req,
+    };
+    var mock_future = try io.concurrent(StallMock.run, .{&mctx});
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const transport = native.http.Transport.init(gpa, io, null);
+    const base = srv.url;
+
+    // 1. Create session
+    const create_body = try std.fmt.allocPrint(
+        gpa,
+        "{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\"}}",
+        .{ home, mock_port },
+    );
+    defer gpa.free(create_body);
+
+    const sid: []u8 = blk: {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, create_body, false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 201), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        break :blk try gpa.dupe(u8, json_util.getString(p.value, "id").?);
+    };
+    defer gpa.free(sid);
+
+    // 2. Start turn -> 202
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/turns", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, "{\"text\":\"Long task\"}", false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 202), resp.status);
+    }
+
+    // Wait until mock server is actively mid-stream
+    while (!mock_got_req.load(.acquire)) {
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+
+    // 3. Second concurrent POST /turns must return 409 Conflict
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/turns", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, "{\"text\":\"Overlap\"}", false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 409), resp.status);
+    }
+
+    // 4. POST /steer returns 200 {"ok":true}
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/steer", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, "{\"text\":\"Adjust course\"}", false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("{\"ok\":true}", resp.body);
+    }
+
+    // 5. POST /cancel interrupts the active turn immediately -> 200 {"ok":true}
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/cancel", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, "{}", false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("{\"ok\":true}", resp.body);
+    }
+
+    // 6. SSE stream receives the partial delta and terminal turn_end with status="interrupted"
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events", .{ base, sid });
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "event: turn_end\ndata: ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"status\":\"interrupted\"") != null);
+    }
+
+    try mock_future.await(io);
+}
+
+test "Optional --token bearer auth allows GET /health and enforces 401/200 on protected routes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-auth");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, "super-secret-token");
+    defer hub.deinit();
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const transport = native.http.Transport.init(gpa, io, null);
+    const base = srv.url;
+
+    // 1. GET /health succeeds WITHOUT token
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/health", .{base});
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+    }
+
+    // 2. GET /sessions fails with 401 WITHOUT token
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        var resp = try transport.get(url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    // 3. GET /sessions fails with 401 with WRONG token
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        const bad_hdrs = [_]core.providers.mod.Header{
+            .{ .name = @constCast("Authorization"), .value = @constCast("Bearer wrong-token") },
+        };
+        var resp = try transport.get(url, &bad_hdrs, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    // 4. GET /sessions and POST /sessions succeed WITH valid Bearer token
+    const good_hdrs = [_]core.providers.mod.Header{
+        .{ .name = @constCast("Authorization"), .value = @constCast("Bearer super-secret-token") },
+    };
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        var resp = try transport.get(url, &good_hdrs, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+    }
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        var resp = try transport.post(url, &good_hdrs, "{\"auth\":\"none\"}", false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 201), resp.status);
+    }
+}
+
+fn testSendJsonMethod(
+    allocator: Allocator,
+    io: Io,
+    method: std.http.Method,
+    url: []const u8,
+    body: []const u8,
+) !struct { status: u16, body: []u8 } {
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+
+    const uri = try std.Uri.parse(url);
+    var req = try client.request(method, uri, .{
+        .redirect_behavior = .unhandled,
+        .keep_alive = false,
+        .headers = .{
+            .content_type = .{ .override = "application/json" },
+        },
+    });
+    defer req.deinit();
+
+    const body_mut = try allocator.dupe(u8, body);
+    defer allocator.free(body_mut);
+    try req.sendBodyComplete(body_mut);
+
+    var response = try req.receiveHead(&.{});
+    const status: u16 = @backingInt(response.head.status);
+    var transfer_buf: [4096]u8 = undefined;
+    const reader = response.reader(&transfer_buf);
+    const resp_body = try reader.allocRemaining(allocator, .limited(1024 * 1024));
+    return .{ .status = status, .body = resp_body };
+}
+
+test "PATCH/PUT /sessions/<id>/config (200 idle, 409 running) and per-turn POST /turns overrides" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-cfg");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    // Mock OpenAI Responses server capturing the full incoming HTTP request body so we can verify per-turn overrides.
+    const mock_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var mock_listener = try mock_addr.listen(io, .{ .reuse_address = true });
+    defer mock_listener.deinit(io);
+    const mock_port = mock_listener.socket.address.getPort();
+
+    var captured_req: []u8 = &.{};
+    defer if (captured_req.len > 0) gpa.free(captured_req);
+
+    const CaptureMock = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        captured: *[]u8,
+
+        fn run(ctx: *@This()) !void {
+            const conn = try ctx.srv.accept(ctx.io);
+            defer conn.close(ctx.io);
+            var parsed_req = try http_server.readRequestFromStream(ctx.alloc, ctx.io, conn, .{});
+            defer parsed_req.deinit(ctx.alloc);
+            ctx.captured.* = try ctx.alloc.dupe(u8, parsed_req.body);
+
+            var wbuf: [4096]u8 = undefined;
+            var sw = conn.writer(ctx.io, &wbuf);
+            const w = &sw.interface;
+            try w.writeAll(
+                "HTTP/1.1 200 OK\r\n" ++
+                    "Content-Type: text/event-stream\r\n" ++
+                    "Transfer-Encoding: chunked\r\n" ++
+                    "Connection: close\r\n\r\n",
+            );
+            const chunks = [_][]const u8{
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Overrides ok.\"}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Overrides ok.\"}]}}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"model\":\"gpt-6-turn-override\",\"output\":[],\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}}\n\n",
+            };
+            for (chunks) |ch| {
+                try w.print("{x}\r\n{s}\r\n", .{ ch.len, ch });
+                try w.flush();
+            }
+            try w.writeAll("0\r\n\r\n");
+            try w.flush();
+        }
+    };
+
+    var mock_ctx = CaptureMock{
+        .srv = &mock_listener,
+        .io = io,
+        .alloc = gpa,
+        .captured = &captured_req,
+    };
+    var mock_future = try io.concurrent(CaptureMock.run, .{&mock_ctx});
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const transport = native.http.Transport.init(gpa, io, null);
+    const base = srv.url;
+
+    // 1. Create session
+    const create_body = try std.fmt.allocPrint(
+        gpa,
+        "{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6-initial\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\"}}",
+        .{ home, mock_port },
+    );
+    defer gpa.free(create_body);
+
+    const sid: []u8 = blk: {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, create_body, false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 201), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        break :blk try gpa.dupe(u8, json_util.getString(p.value, "id").?);
+    };
+    defer gpa.free(sid);
+
+    const cfg_url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/config", .{ base, sid });
+    defer gpa.free(cfg_url);
+
+    // 2. PATCH /sessions/<id>/config when idle -> 200 OK with updated config JSON
+    {
+        const res = try testSendJsonMethod(
+            gpa,
+            io,
+            .PATCH,
+            cfg_url,
+            "{\"model\":\"gpt-6-patched\",\"effort\":\"medium\",\"speed\":\"fast\",\"service_tier\":\"flex\",\"shell_mode\":\"persistent\",\"ws_mode\":\"off\",\"persist_mode\":\"fast\",\"parallel_tools\":4,\"workdir\":\"/should-not-change\"}",
+        );
+        defer gpa.free(res.body);
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        var p = try json_util.parse(gpa, res.body);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("gpt-6-patched", json_util.getString(p.value, "model").?);
+        try std.testing.expectEqualStrings("medium", json_util.getString(p.value, "reasoning_effort").?);
+        try std.testing.expectEqualStrings("fast", json_util.getString(p.value, "speed").?);
+        try std.testing.expectEqualStrings("flex", json_util.getString(p.value, "service_tier").?);
+        try std.testing.expectEqualStrings("persistent", json_util.getString(p.value, "shell_mode").?);
+        try std.testing.expectEqualStrings("off", json_util.getString(p.value, "ws_mode").?);
+        try std.testing.expectEqualStrings("fast", json_util.getString(p.value, "persist_mode").?);
+        try std.testing.expectEqual(@as(i64, 4), json_util.getInt(p.value, "parallel_tools").?);
+        try std.testing.expectEqualStrings(home, json_util.getString(p.value, "workdir").?);
+    }
+
+    // 3. PUT /sessions/<id>/config alias also works when idle -> 200 OK
+    {
+        const res = try testSendJsonMethod(gpa, io, .PUT, cfg_url, "{\"parallel_tools\":3}");
+        defer gpa.free(res.body);
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        var p = try json_util.parse(gpa, res.body);
+        defer p.deinit();
+        try std.testing.expectEqual(@as(i64, 3), json_util.getInt(p.value, "parallel_tools").?);
+    }
+
+    // 4. PATCH /sessions/<id>/config while session is running -> 409 Conflict
+    {
+        const ms = hub.getManagedSession(sid).?;
+        ms.running.store(true, .seq_cst);
+        defer ms.running.store(false, .seq_cst);
+
+        const res = try testSendJsonMethod(gpa, io, .PATCH, cfg_url, "{\"model\":\"blocked\"}");
+        defer gpa.free(res.body);
+        try std.testing.expectEqual(@as(u16, 409), res.status);
+    }
+
+    // 5. POST /sessions/<id>/turns with per-turn override fields -> verify wire request reflects them!
+    {
+        const turns_url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/turns", .{ base, sid });
+        defer gpa.free(turns_url);
+        var resp = try transport.post(
+            turns_url,
+            &.{},
+            "{\"text\":\"Test overrides\",\"model\":\"gpt-6-turn-override\",\"effort\":\"low\",\"speed\":\"ultrafast\",\"service_tier\":\"priority\",\"shell_mode\":\"fast\",\"ws_mode\":\"off\",\"persist_mode\":\"fast\",\"parallel_tools\":2}",
+            false,
+            null,
+            null,
+        );
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 202), resp.status);
+    }
+
+    // Wait for turn to finish via SSE stream
+    {
+        const ev_url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events", .{ base, sid });
+        defer gpa.free(ev_url);
+        var resp = try transport.get(ev_url, &.{}, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "event: turn_end\ndata: ") != null);
+    }
+
+    try mock_future.await(io);
+    try std.testing.expect(std.mem.indexOf(u8, captured_req, "\"model\":\"gpt-6-turn-override\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured_req, "\"effort\":\"low\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured_req, "\"service_tier\":\"priority\"") != null);
+}
+
+test "H5: early 401/404/405 rejections close immediately without 100 Continue or body drain" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-h5");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, "top-secret");
+    defer hub.deinit();
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(srv.port()) };
+
+    // 1. Unauthenticated POST with Expect: 100-continue and 1 GiB Content-Length (body never sent)
+    {
+        const conn = try addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        http_server.setSocketRecvTimeout(conn.socket.handle, 5.0);
+        try http_server.writeAllStream(
+            io,
+            conn,
+            "POST /sessions HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1\r\n" ++
+                "Expect: 100-continue\r\n" ++
+                "Content-Length: 1073741824\r\n" ++
+                "Connection: keep-alive\r\n\r\n",
+        );
+
+        var resp_buf: std.ArrayList(u8) = .empty;
+        defer resp_buf.deinit(gpa);
+        var tmp: [1024]u8 = undefined;
+        while (true) {
+            var slices = [_][]u8{&tmp};
+            const n = conn.read(io, &slices) catch break;
+            if (n == 0) break;
+            try resp_buf.appendSlice(gpa, tmp[0..n]);
+        }
+        try std.testing.expect(std.mem.startsWith(u8, resp_buf.items, "HTTP/1.1 401 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_buf.items, "100 Continue") == null);
+        try std.testing.expect(core.errors.containsIgnoreCase(resp_buf.items, "connection: close"));
+    }
+
+    // 2. Authorized POST to unknown route with Expect: 100-continue and 1 GiB Content-Length
+    {
+        const conn = try addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        http_server.setSocketRecvTimeout(conn.socket.handle, 5.0);
+        try http_server.writeAllStream(
+            io,
+            conn,
+            "POST /does-not-exist HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1\r\n" ++
+                "Authorization: Bearer top-secret\r\n" ++
+                "Expect: 100-continue\r\n" ++
+                "Content-Length: 1073741824\r\n" ++
+                "Connection: keep-alive\r\n\r\n",
+        );
+
+        var resp_buf: std.ArrayList(u8) = .empty;
+        defer resp_buf.deinit(gpa);
+        var tmp: [1024]u8 = undefined;
+        while (true) {
+            var slices = [_][]u8{&tmp};
+            const n = conn.read(io, &slices) catch break;
+            if (n == 0) break;
+            try resp_buf.appendSlice(gpa, tmp[0..n]);
+        }
+        try std.testing.expect(std.mem.startsWith(u8, resp_buf.items, "HTTP/1.1 404 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_buf.items, "100 Continue") == null);
+        try std.testing.expect(core.errors.containsIgnoreCase(resp_buf.items, "connection: close"));
+    }
+
+    // 3. Method not allowed on /health with 1 GiB Content-Length
+    {
+        const conn = try addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        http_server.setSocketRecvTimeout(conn.socket.handle, 5.0);
+        try http_server.writeAllStream(
+            io,
+            conn,
+            "POST /health HTTP/1.1\r\n" ++
+                "Host: 127.0.0.1\r\n" ++
+                "Content-Length: 1073741824\r\n" ++
+                "Connection: keep-alive\r\n\r\n",
+        );
+
+        var resp_buf: std.ArrayList(u8) = .empty;
+        defer resp_buf.deinit(gpa);
+        var tmp: [1024]u8 = undefined;
+        while (true) {
+            var slices = [_][]u8{&tmp};
+            const n = conn.read(io, &slices) catch break;
+            if (n == 0) break;
+            try resp_buf.appendSlice(gpa, tmp[0..n]);
+        }
+        try std.testing.expect(std.mem.startsWith(u8, resp_buf.items, "HTTP/1.1 405 "));
+        try std.testing.expect(core.errors.containsIgnoreCase(resp_buf.items, "connection: close"));
+    }
+}

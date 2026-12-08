@@ -1,0 +1,1016 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const json_util = @import("json_util.zig");
+
+pub const Value = json_util.Value;
+
+pub const IMAGE_TOKENS_EST: u64 = 1500;
+pub const VIEW_LABEL_CHARS: usize = 400;
+pub const IMAGE_REMOVED = "[harness] an attached image was removed because the API rejected it as invalid image data]";
+pub const NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned";
+
+pub fn imageMime(data: []const u8) ?[]const u8 {
+    if (data.len >= 8 and std.mem.eql(u8, data[0..8], "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (data.len >= 3 and data[0] == 0xFF and data[1] == 0xD8 and data[2] == 0xFF) return "image/jpeg";
+    if (data.len >= 6 and (std.mem.eql(u8, data[0..6], "GIF87a") or std.mem.eql(u8, data[0..6], "GIF89a"))) return "image/gif";
+    if (data.len >= 12 and std.mem.eql(u8, data[0..4], "RIFF") and std.mem.eql(u8, data[8..12], "WEBP")) return "image/webp";
+    return null;
+}
+
+pub fn imagePartFromBytes(allocator: Allocator, data: []const u8) !?Value {
+    const mime = imageMime(data) orelse return null;
+    const enc_len = std.base64.standard.Encoder.calcSize(data.len);
+    const b64 = try allocator.alloc(u8, enc_len);
+    defer allocator.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, data);
+
+    const url = try std.fmt.allocPrint(allocator, "data:{s};base64,{s}", .{ mime, b64 });
+    defer allocator.free(url);
+
+    var obj: json_util.ObjectMap = .empty;
+    try json_util.putString(allocator, &obj, "type", "input_image");
+    try json_util.putString(allocator, &obj, "image_url", url);
+    try json_util.putString(allocator, &obj, "detail", "auto");
+    return .{ .object = obj };
+}
+
+pub fn isImagePartType(t: ?[]const u8) bool {
+    const s = t orelse return false;
+    return std.mem.eql(u8, s, "input_image") or
+        std.mem.eql(u8, s, "image") or
+        std.mem.eql(u8, s, "image_url");
+}
+
+pub fn isTextPartType(t: ?[]const u8) bool {
+    const s = t orelse return true;
+    return std.mem.eql(u8, s, "text") or
+        std.mem.eql(u8, s, "input_text") or
+        std.mem.eql(u8, s, "output_text");
+}
+
+pub fn imagePayload(part: Value) []const u8 {
+    if (part != .object) return "";
+    const t = json_util.getString(part, "type") orelse "";
+    if (std.mem.eql(u8, t, "image")) {
+        if (part.object.get("source")) |src| {
+            if (src == .object) {
+                if (json_util.getString(src, "data")) |d| if (d.len > 0) return d;
+                if (json_util.getString(src, "url")) |u| if (u.len > 0) return u;
+            }
+        }
+        return "";
+    }
+    if (part.object.get("image_url")) |iu| {
+        if (iu == .string) return iu.string;
+        if (iu == .object) {
+            if (json_util.getString(iu, "url")) |u| return u;
+        }
+    }
+    return "";
+}
+
+pub const ImageDims = struct {
+    kb: usize,
+    w: ?u32 = null,
+    h: ?u32 = null,
+};
+
+/// Parses image size (KB) and width/height from PNG, GIF, or JPEG headers inside base64 or `data:` URL.
+pub fn imageSize(allocator: Allocator, payload: []const u8) !ImageDims {
+    const b64 = if (std.mem.startsWith(u8, payload, "data:")) blk: {
+        if (std.mem.indexOf(u8, payload, "base64,")) |idx| {
+            break :blk payload[idx + 7 ..];
+        }
+        break :blk payload;
+    } else payload;
+
+    var dims = ImageDims{
+        .kb = (b64.len * 3 / 4) / 1024,
+    };
+
+    const max_b64 = @min(b64.len, 87_384);
+    const aligned_len = (max_b64 / 4) * 4;
+    if (aligned_len == 0) return dims;
+
+    const slice = b64[0..aligned_len];
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(slice) catch return dims;
+    const head = try allocator.alloc(u8, dec_len);
+    defer allocator.free(head);
+    std.base64.standard.Decoder.decode(head, slice) catch return dims;
+
+    if (head.len >= 24 and std.mem.eql(u8, head[0..8], "\x89PNG\r\n\x1a\n")) {
+        dims.w = std.mem.readInt(u32, head[16..20], .big);
+        dims.h = std.mem.readInt(u32, head[20..24], .big);
+    } else if (head.len >= 10 and (std.mem.eql(u8, head[0..6], "GIF87a") or std.mem.eql(u8, head[0..6], "GIF89a"))) {
+        dims.w = std.mem.readInt(u16, head[6..8], .little);
+        dims.h = std.mem.readInt(u16, head[8..10], .little);
+    } else if (head.len >= 3 and head[0] == 0xFF and head[1] == 0xD8 and head[2] == 0xFF) {
+        var i: usize = 2;
+        while (i + 9 < head.len and head[i] == 0xFF) {
+            const marker = head[i + 1];
+            const length = std.mem.readInt(u16, head[i + 2 ..][0..2], .big);
+            if (marker >= 0xC0 and marker <= 0xCF and marker != 0xC4 and marker != 0xC8 and marker != 0xCC) {
+                dims.h = std.mem.readInt(u16, head[i + 5 ..][0..2], .big);
+                dims.w = std.mem.readInt(u16, head[i + 7 ..][0..2], .big);
+                break;
+            }
+            if (length < 2) break;
+            i += 2 + length;
+        }
+    }
+    return dims;
+}
+
+pub const TextSize = struct {
+    chars: usize,
+    images: usize,
+};
+
+/// Returns `(json_chars_without_image_data, image_count)` matching FreeHand's `text_size()`.
+pub fn textSize(allocator: Allocator, items: []const Value) !TextSize {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var images: usize = 0;
+    var arr = json_util.Array.init(aa);
+    for (items) |it| {
+        try arr.append(try stripImagesForSize(aa, it, &images));
+    }
+    const serialized = try json_util.stringify(aa, Value{ .array = arr });
+    return .{ .chars = serialized.len, .images = images };
+}
+
+fn stripImagesForSize(allocator: Allocator, val: Value, images: *usize) Allocator.Error!Value {
+    return stripImagesForSizeDepth(allocator, val, images, 0);
+}
+
+fn stripImagesForSizeDepth(allocator: Allocator, val: Value, images: *usize, depth: u16) Allocator.Error!Value {
+    if (depth >= json_util.MAX_JSON_DEPTH) return .null;
+    switch (val) {
+        .object => |obj| {
+            const t = json_util.getString(val, "type");
+            if (isImagePartType(t)) {
+                images.* += 1;
+                var stub: json_util.ObjectMap = .empty;
+                try json_util.putString(allocator, &stub, "type", t.?);
+                return .{ .object = stub };
+            }
+            var out: json_util.ObjectMap = .empty;
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                try out.put(allocator, entry.key_ptr.*, try stripImagesForSizeDepth(allocator, entry.value_ptr.*, images, depth + 1));
+            }
+            return .{ .object = out };
+        },
+        .array => |arr| {
+            var out = json_util.Array.init(allocator);
+            for (arr.items) |item| {
+                try out.append(try stripImagesForSizeDepth(allocator, item, images, depth + 1));
+            }
+            return .{ .array = out };
+        },
+        else => return val,
+    }
+}
+
+pub const TokenEstimate = struct {
+    est: ?u64,
+    images_before: usize,
+    images_after: usize,
+};
+
+pub fn estimateTokens(allocator: Allocator, t0: u64, before: []const Value, after: []const Value) !TokenEstimate {
+    const b = try textSize(allocator, before);
+    const a = try textSize(allocator, after);
+    if (t0 == 0 or b.chars == 0) {
+        return .{ .est = null, .images_before = b.images, .images_after = a.images };
+    }
+    const img_before_tok = b.images * IMAGE_TOKENS_EST;
+    const text_tok: f64 = if (t0 > img_before_tok) @floatFromInt(t0 - img_before_tok) else 0.0;
+    const scaled = text_tok * @as(f64, @floatFromInt(a.chars)) / @as(f64, @floatFromInt(b.chars)) +
+        @as(f64, @floatFromInt(a.images * IMAGE_TOKENS_EST));
+    return .{
+        .est = @intFromFloat(@round(scaled)),
+        .images_before = b.images,
+        .images_after = a.images,
+    };
+}
+
+const EditTokenKind = enum { text, image, user_meta, other };
+
+const EditToken = struct {
+    kind: EditTokenKind,
+    data: []const u8,
+
+    fn eql(a: EditToken, b: EditToken) bool {
+        return a.kind == b.kind and std.mem.eql(u8, a.data, b.data);
+    }
+};
+
+fn collectEditTokens(allocator: Allocator, val: Value, out: *std.ArrayList(EditToken)) Allocator.Error!void {
+    return collectEditTokensDepth(allocator, val, out, 0);
+}
+
+fn collectEditTokensDepth(allocator: Allocator, val: Value, out: *std.ArrayList(EditToken), depth: u16) Allocator.Error!void {
+    if (depth >= json_util.MAX_JSON_DEPTH) return;
+    switch (val) {
+        .string => |s| try out.append(allocator, .{ .kind = .text, .data = s }),
+        .array => |arr| {
+            for (arr.items) |v| try collectEditTokensDepth(allocator, v, out, depth + 1);
+        },
+        .object => |obj| {
+            const t = json_util.getString(val, "type");
+            if (isImagePartType(t)) {
+                try out.append(allocator, .{ .kind = .image, .data = imagePayload(val) });
+            } else if (isTextPartType(t) and json_util.getString(val, "text") != null and !obj.contains("content")) {
+                try out.append(allocator, .{ .kind = .text, .data = json_util.getString(val, "text").? });
+            } else {
+                var own: json_util.ObjectMap = .empty;
+                var it = obj.iterator();
+                while (it.next()) |entry| {
+                    if (!std.mem.eql(u8, entry.key_ptr.*, "content")) {
+                        try own.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
+                    }
+                }
+                const role = json_util.getString(val, "role");
+                const is_user_msg = (role != null and std.mem.eql(u8, role.?, "user")) and
+                    (t == null or std.mem.eql(u8, t.?, "message"));
+                const own_json = try json_util.stringifySorted(allocator, .{ .object = own });
+                try out.append(allocator, .{
+                    .kind = if (is_user_msg) .user_meta else .other,
+                    .data = own_json,
+                });
+                if (obj.get("content")) |content| {
+                    try collectEditTokensDepth(allocator, content, out, depth + 1);
+                }
+            }
+        },
+        .null => {},
+        else => {
+            const s = try json_util.stringify(allocator, val);
+            try out.append(allocator, .{ .kind = .other, .data = s });
+        },
+    }
+}
+
+/// Returns image dims when an edit ONLY adds images (plus optional user wrapper / <=400 char labels), else null.
+pub fn viewedImages(allocator: Allocator, before: []const Value, after: []const Value) !?[]ImageDims {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var a_all: std.ArrayList(EditToken) = .empty;
+    var b_all: std.ArrayList(EditToken) = .empty;
+    for (before) |it| try collectEditTokens(aa, it, &a_all);
+    for (after) |it| try collectEditTokens(aa, it, &b_all);
+
+    var had = std.StringHashMap(void).init(aa);
+    for (a_all.items) |tok| {
+        if (tok.kind == .image) try had.put(tok.data, {});
+    }
+    var added: std.ArrayList([]const u8) = .empty;
+    for (b_all.items) |tok| {
+        if (tok.kind == .image and !had.contains(tok.data)) {
+            try added.append(aa, tok.data);
+        }
+    }
+    if (added.items.len == 0) return null;
+
+    var a_non: std.ArrayList(EditToken) = .empty;
+    for (a_all.items) |tok| if (tok.kind != .image) try a_non.append(aa, tok);
+    var b_non: std.ArrayList(EditToken) = .empty;
+    for (b_all.items) |tok| if (tok.kind != .image) try b_non.append(aa, tok);
+
+    var i: usize = 0;
+    var label_len: usize = 0;
+    for (b_non.items) |tok| {
+        if (i < a_non.items.len and tok.eql(a_non.items[i])) {
+            i += 1;
+        } else if (tok.kind == .text) {
+            label_len += tok.data.len;
+        } else if (tok.kind != .user_meta) {
+            return null;
+        }
+    }
+    if (i < a_non.items.len or label_len > VIEW_LABEL_CHARS) return null;
+
+    const dims = try allocator.alloc(ImageDims, added.items.len);
+    errdefer allocator.free(dims);
+    for (added.items, 0..) |payload, idx| {
+        dims[idx] = try imageSize(allocator, payload);
+    }
+    return dims;
+}
+
+/// Validates tool call arguments matching FreeHand's `invalid_arguments()`.
+pub fn invalidArguments(allocator: Allocator, name: []const u8, args: Value) !?[]u8 {
+    if (args != .object) {
+        return try std.fmt.allocPrint(allocator, "{s}: arguments must be a JSON object; nothing was run", .{name});
+    }
+    if (std.mem.eql(u8, name, "bash")) {
+        const cmd = args.object.get("command");
+        if (cmd == null or cmd.? != .string) {
+            const raw = try json_util.stringify(allocator, args);
+            defer allocator.free(raw);
+            return try std.fmt.allocPrint(
+                allocator,
+                "{s}: missing or invalid argument(s) command; nothing was run. Received: {s}",
+                .{ name, raw[0..@min(raw.len, 500)] },
+            );
+        }
+        if (args.object.get("timeout_s")) |tv| {
+            if (!isNumericArg(tv)) {
+                return try allocator.dupe(u8, "bash: timeout_s must be a number of seconds; nothing was run");
+            }
+        }
+    }
+    return null;
+}
+
+fn isNumericArg(v: Value) bool {
+    return switch (v) {
+        .null, .integer, .float => true,
+        .string => |s| blk: {
+            const t = std.mem.trim(u8, s, " \t\r\n");
+            if (t.len == 0) break :blk false;
+            for (t) |c| if (!std.ascii.isDigit(c)) break :blk false;
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+pub const TimeoutResult = union(enum) {
+    ok: u32,
+    err_msg: []u8,
+};
+
+pub fn resolveBashTimeout(allocator: Allocator, args: Value, default_timeout_s: u32) !TimeoutResult {
+    if (args != .object) return .{ .ok = default_timeout_s };
+    const tv = args.object.get("timeout_s") orelse return .{ .ok = default_timeout_s };
+    if (tv == .null) return .{ .ok = default_timeout_s };
+
+    const parsed: ?i64 = switch (tv) {
+        .integer => |i| i,
+        .float => |f| if (std.math.isFinite(f)) @intFromFloat(f) else null,
+        .string => |s| blk: {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (std.fmt.parseFloat(f64, trimmed)) |f| {
+                break :blk if (std.math.isFinite(f)) @intFromFloat(f) else null;
+            } else |_| break :blk null;
+        },
+        else => null,
+    };
+
+    const val = parsed orelse {
+        const raw = try json_util.stringify(allocator, tv);
+        defer allocator.free(raw);
+        return .{ .err_msg = try std.fmt.allocPrint(
+            allocator,
+            "bash: timeout_s must be a number of seconds, got {s}; the command was not run",
+            .{raw[0..@min(raw.len, 200)]},
+        ) };
+    };
+    if (val < 1 or val > 86_400) {
+        return .{ .err_msg = try std.fmt.allocPrint(
+            allocator,
+            "bash: timeout_s must be between 1 and 86400 seconds, got {d}; the command was not run",
+            .{val},
+        ) };
+    }
+    return .{ .ok = @intCast(val) };
+}
+
+pub const EditOutcome = union(enum) {
+    unchanged,
+    parse_error: []u8,
+    adopted: struct {
+        items_before: usize,
+        items_after: usize,
+        tail_len: usize,
+        bytes_before: usize,
+        bytes_after: usize,
+        old_items: []Value,
+        new_items: []Value,
+        note: []u8,
+    },
+};
+
+pub const WireCacheTag = enum(u8) {
+    none = 0,
+    responses = 1,
+    anthropic_plain = 2,
+    chat_no_reasoning = 3,
+    chat_reasoning = 4,
+    chat_reasoning_fill_empty = 5,
+    chat_reasoning_key_reasoning = 6,
+};
+
+pub const WireEntry = struct {
+    /// Pre-serialized minified wire JSON bytes for a single transcript item.
+    /// Empty slice `""` is the sentinel for an item omitted/skipped on the wire.
+    /// Owned by `WireCache.gpa` whenever `bytes.len > 0`.
+    bytes: []u8 = &.{},
+    /// Lowercase hex SHA-256 of `bytes` (valid whenever `bytes.len > 0`).
+    sha256: [64]u8 = @splat(0),
+};
+
+/// Append-only per-item wire JSON + SHA-256 cache owned by `Transcript`.
+/// Automatically invalidated when the provider/mode `tag` changes or items are mutated.
+pub const WireCache = struct {
+    gpa: Allocator,
+    tag: WireCacheTag = .none,
+    entries: std.ArrayListUnmanaged(?WireEntry) = .empty,
+
+    pub fn init(gpa: Allocator) WireCache {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *WireCache) void {
+        self.clear();
+        self.entries.deinit(self.gpa);
+    }
+
+    pub fn clear(self: *WireCache) void {
+        for (self.entries.items) |slot| {
+            if (slot) |e| {
+                if (e.bytes.len > 0) self.gpa.free(e.bytes);
+            }
+        }
+        self.entries.clearRetainingCapacity();
+        self.tag = .none;
+    }
+
+    pub fn invalidateFrom(self: *WireCache, start_idx: usize) void {
+        if (start_idx >= self.entries.items.len) return;
+        for (self.entries.items[start_idx..]) |slot| {
+            if (slot) |e| {
+                if (e.bytes.len > 0) self.gpa.free(e.bytes);
+            }
+        }
+        self.entries.shrinkRetainingCapacity(start_idx);
+    }
+
+    pub fn invalidateItem(self: *WireCache, idx: usize) void {
+        if (idx >= self.entries.items.len) return;
+        if (self.entries.items[idx]) |e| {
+            if (e.bytes.len > 0) self.gpa.free(e.bytes);
+            self.entries.items[idx] = null;
+        }
+    }
+
+    /// Synchronizes cache tag and slot count with `item_count`, invalidating all slots if `tag` changed.
+    pub fn prepare(self: *WireCache, tag: WireCacheTag, item_count: usize) Allocator.Error!void {
+        if (self.tag != tag) {
+            self.clear();
+            self.tag = tag;
+        }
+        if (self.entries.items.len > item_count) {
+            self.invalidateFrom(item_count);
+        } else if (self.entries.items.len < item_count) {
+            const old_len = self.entries.items.len;
+            try self.entries.resize(self.gpa, item_count);
+            @memset(self.entries.items[old_len..], null);
+        }
+    }
+
+    /// Takes ownership of `owned_bytes` (allocated with `self.gpa`), caches its SHA-256, and returns the entry.
+    pub fn put(self: *WireCache, idx: usize, owned_bytes: []u8) WireEntry {
+        std.debug.assert(idx < self.entries.items.len);
+        if (self.entries.items[idx]) |old| {
+            if (old.bytes.len > 0) self.gpa.free(old.bytes);
+        }
+        const entry = WireEntry{
+            .bytes = owned_bytes,
+            .sha256 = if (owned_bytes.len > 0) json_util.sha256Hex(owned_bytes) else @splat(0),
+        };
+        self.entries.items[idx] = entry;
+        return entry;
+    }
+
+    /// Records item `idx` as omitted on the wire using the empty-slice sentinel.
+    pub fn putSkipped(self: *WireCache, idx: usize) WireEntry {
+        return self.put(idx, &.{});
+    }
+};
+
+/// In-memory editable transcript DOM with SHA-256 edit detection, mid-turn tail merge, last_good rollback,
+/// and append-only per-item pre-serialized byte caches (for `transcript.json` and provider wire assembly).
+pub const Transcript = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    items: std.ArrayList(Value) = .empty,
+    raw_items: std.ArrayListUnmanaged(?[]u8) = .empty,
+    wire_cache: WireCache,
+    saved_sha: [64]u8 = @splat(0),
+    has_saved_sha: bool = false,
+    saved_len: usize = 0,
+    saved_bytes: usize = 0,
+    edited_pending: bool = false,
+    last_good_json: ?[]u8 = null,
+
+    pub fn init(gpa: Allocator) Transcript {
+        return .{
+            .gpa = gpa,
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .wire_cache = WireCache.init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *Transcript) void {
+        self.clearRawCache();
+        self.raw_items.deinit(self.gpa);
+        self.wire_cache.deinit();
+        if (self.last_good_json) |lg| self.gpa.free(lg);
+        self.arena.deinit();
+    }
+
+    pub fn allocator(self: *Transcript) Allocator {
+        return self.arena.allocator();
+    }
+
+    fn clearRawCache(self: *Transcript) void {
+        for (self.raw_items.items) |slot| {
+            if (slot) |buf| self.gpa.free(buf);
+        }
+        self.raw_items.clearRetainingCapacity();
+    }
+
+    fn syncRawCache(self: *Transcript) Allocator.Error!void {
+        const n = self.items.items.len;
+        if (self.raw_items.items.len > n) {
+            for (self.raw_items.items[n..]) |slot| {
+                if (slot) |buf| self.gpa.free(buf);
+            }
+            self.raw_items.shrinkRetainingCapacity(n);
+        } else if (self.raw_items.items.len < n) {
+            const old_len = self.raw_items.items.len;
+            try self.raw_items.resize(self.gpa, n);
+            @memset(self.raw_items.items[old_len..], null);
+        }
+    }
+
+    /// Invalidates all cached raw and wire item bytes (must be called after bulk/in-place mutations).
+    pub fn invalidateCache(self: *Transcript) void {
+        self.clearRawCache();
+        self.wire_cache.clear();
+    }
+
+    /// Invalidates cached raw and wire item bytes from `start_idx` onward.
+    pub fn invalidateFrom(self: *Transcript, start_idx: usize) void {
+        if (start_idx < self.raw_items.items.len) {
+            for (self.raw_items.items[start_idx..]) |slot| {
+                if (slot) |buf| self.gpa.free(buf);
+            }
+            self.raw_items.shrinkRetainingCapacity(start_idx);
+        }
+        self.wire_cache.invalidateFrom(start_idx);
+    }
+
+    /// Invalidates cached raw and wire bytes for a single item index.
+    pub fn invalidateItem(self: *Transcript, idx: usize) void {
+        if (idx < self.raw_items.items.len) {
+            if (self.raw_items.items[idx]) |buf| {
+                self.gpa.free(buf);
+                self.raw_items.items[idx] = null;
+            }
+        }
+        self.wire_cache.invalidateItem(idx);
+    }
+
+    pub fn assertValidItems(self: *const Transcript) void {
+        std.debug.assert(self.items.items.len <= self.items.capacity);
+        std.debug.assert(self.raw_items.items.len <= self.items.items.len);
+        std.debug.assert(self.wire_cache.entries.items.len <= self.items.items.len);
+        if (!self.has_saved_sha) {
+            std.debug.assert(self.saved_len == 0 and self.saved_bytes == 0);
+        } else {
+            for (self.saved_sha) |c| {
+                std.debug.assert((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+            }
+        }
+        if (self.last_good_json) |lg| {
+            std.debug.assert(lg.len > 0);
+        }
+        for (self.items.items) |it| {
+            std.debug.assert(!json_util.exceedsMaxDepth(it, json_util.MAX_JSON_DEPTH));
+        }
+    }
+
+    /// Appends an item already allocated on `self.allocator()`, preserving all prior cache entries.
+    pub fn appendOwned(self: *Transcript, item: Value) !void {
+        const aa = self.arena.allocator();
+        try self.items.append(aa, item);
+        self.assertValidItems();
+    }
+
+    pub fn appendClone(self: *Transcript, item: Value) !void {
+        const aa = self.arena.allocator();
+        const c = try json_util.clone(aa, item);
+        try self.items.append(aa, c);
+        self.assertValidItems();
+    }
+
+    /// Shrinks the transcript to `new_len` items and invalidates truncated cache entries.
+    pub fn truncate(self: *Transcript, new_len: usize) void {
+        const clamped = @min(new_len, self.items.items.len);
+        self.items.shrinkRetainingCapacity(clamped);
+        self.invalidateFrom(clamped);
+        self.assertValidItems();
+    }
+
+    /// Removes all transcript items and clears all cached bytes.
+    pub fn clear(self: *Transcript) void {
+        self.items.clearRetainingCapacity();
+        self.invalidateCache();
+        self.assertValidItems();
+    }
+
+    pub fn replaceItemsClone(self: *Transcript, new_items: []const Value) !void {
+        var next_arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer next_arena.deinit();
+        const aa = next_arena.allocator();
+        var next_arr: std.ArrayList(Value) = .empty;
+        try next_arr.ensureTotalCapacity(aa, new_items.len);
+        for (new_items) |it| {
+            try next_arr.append(aa, try json_util.clone(aa, it));
+        }
+        self.invalidateCache();
+        self.arena.deinit();
+        self.arena = next_arena;
+        self.items = next_arr;
+        std.debug.assert(self.items.items.len == new_items.len);
+        self.assertValidItems();
+    }
+
+    /// Serializes `{"items": [...]}\n` matching `json_util.stringifyPretty` byte-for-byte via
+    /// linear memcpy of per-item cached slices (serializing only cache-miss items).
+    pub fn serialize(self: *Transcript, alloc: Allocator) ![]u8 {
+        self.assertValidItems();
+        const n = self.items.items.len;
+        if (n == 0) {
+            return alloc.dupe(u8, "{\n \"items\": []\n}\n");
+        }
+
+        try self.syncRawCache();
+
+        const prefix = "{\n \"items\": [\n  ";
+        const sep = ",\n  ";
+        const suffix = "\n ]\n}\n";
+
+        var total: usize = prefix.len + suffix.len + (n - 1) * sep.len;
+        for (self.items.items, 0..) |it, i| {
+            if (self.raw_items.items[i] == null) {
+                self.raw_items.items[i] = try json_util.stringifyPrettyAt(self.gpa, it, 2, 2);
+            }
+            total += self.raw_items.items[i].?.len;
+        }
+
+        const out = try alloc.alloc(u8, total);
+        var pos: usize = 0;
+        @memcpy(out[pos .. pos + prefix.len], prefix);
+        pos += prefix.len;
+        for (0..n) |i| {
+            if (i > 0) {
+                @memcpy(out[pos .. pos + sep.len], sep);
+                pos += sep.len;
+            }
+            const slice = self.raw_items.items[i].?;
+            @memcpy(out[pos .. pos + slice.len], slice);
+            pos += slice.len;
+        }
+        @memcpy(out[pos .. pos + suffix.len], suffix);
+        pos += suffix.len;
+        std.debug.assert(pos == total);
+        return out;
+    }
+
+    /// Marks the current transcript as persisted; updates SHA, `saved_len`, and `last_good_json` if clean.
+    pub fn markSaved(self: *Transcript, raw_bytes: []const u8, good: bool) !void {
+        self.saved_sha = json_util.sha256Hex(raw_bytes);
+        self.has_saved_sha = true;
+        self.saved_len = self.items.items.len;
+        self.saved_bytes = raw_bytes.len;
+        if (good and !self.edited_pending and raw_bytes.len > 0) {
+            if (self.last_good_json) |old| self.gpa.free(old);
+            self.last_good_json = try self.gpa.dupe(u8, raw_bytes);
+        }
+        self.assertValidItems();
+    }
+
+    /// Loads `transcript.json` bytes if modified externally (mid-turn by bash or between turns by user).
+    pub fn adoptDiskBytes(self: *Transcript, scratch: Allocator, raw: []const u8) !EditOutcome {
+        const disk_sha = json_util.sha256Hex(raw);
+        if (self.has_saved_sha and std.mem.eql(u8, &disk_sha, &self.saved_sha)) {
+            return .unchanged;
+        }
+
+        const parsed_res = json_util.parse(scratch, raw) catch |err| {
+            self.saved_sha = disk_sha;
+            self.has_saved_sha = true;
+            return .{ .parse_error = try std.fmt.allocPrint(
+                scratch,
+                "[harness] transcript.json was edited but could not be loaded ({s}); the previous transcript is used.",
+                .{@errorName(err)},
+            ) };
+        };
+        var parsed = parsed_res;
+        defer parsed.deinit();
+
+        const items_val: Value = switch (parsed.value) {
+            .object => |o| o.get("items") orelse {
+                self.saved_sha = disk_sha;
+                self.has_saved_sha = true;
+                return .{ .parse_error = try scratch.dupe(
+                    u8,
+                    "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ... ]}); the previous transcript is used.",
+                ) };
+            },
+            .array => parsed.value,
+            else => {
+                self.saved_sha = disk_sha;
+                self.has_saved_sha = true;
+                return .{ .parse_error = try scratch.dupe(
+                    u8,
+                    "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ... ]}); the previous transcript is used.",
+                ) };
+            },
+        };
+
+        if (items_val != .array) {
+            self.saved_sha = disk_sha;
+            self.has_saved_sha = true;
+            return .{ .parse_error = try scratch.dupe(
+                u8,
+                "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ... ]}); the previous transcript is used.",
+            ) };
+        }
+        for (items_val.array.items) |entry| {
+            if (entry != .object) {
+                self.saved_sha = disk_sha;
+                self.has_saved_sha = true;
+                return .{ .parse_error = try scratch.dupe(
+                    u8,
+                    "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ... ]}); the previous transcript is used.",
+                ) };
+            }
+        }
+
+        const before_len = @min(self.saved_len, self.items.items.len);
+        const bytes_before = self.saved_bytes;
+        const tail = self.items.items[before_len..];
+
+        // Snapshot old and edited items into scratch for trace/viewed_images/token estimation.
+        const old_snap = try scratch.alloc(Value, before_len);
+        for (self.items.items[0..before_len], 0..) |it, idx| {
+            old_snap[idx] = try json_util.clone(scratch, it);
+        }
+        const new_snap = try scratch.alloc(Value, items_val.array.items.len);
+        for (items_val.array.items, 0..) |it, idx| {
+            new_snap[idx] = try json_util.clone(scratch, it);
+        }
+
+        // Rebuild internal arena with `edited + tail`.
+        var next_arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer next_arena.deinit();
+        const aa = next_arena.allocator();
+        var next_arr: std.ArrayList(Value) = .empty;
+        try next_arr.ensureTotalCapacity(aa, items_val.array.items.len + tail.len);
+        for (items_val.array.items) |it| {
+            try next_arr.append(aa, try json_util.clone(aa, it));
+        }
+        for (tail) |it| {
+            try next_arr.append(aa, try json_util.clone(aa, it));
+        }
+        self.invalidateCache();
+        self.arena.deinit();
+        self.arena = next_arena;
+        self.items = next_arr;
+        self.saved_sha = disk_sha;
+        self.has_saved_sha = true;
+        self.edited_pending = true;
+        std.debug.assert(self.has_saved_sha and self.edited_pending);
+        std.debug.assert(self.items.items.len == items_val.array.items.len + tail.len);
+        self.assertValidItems();
+
+        const note = if (tail.len > 0)
+            try std.fmt.allocPrint(
+                scratch,
+                "[harness] loaded your edited transcript.json ({d} -> {d} items; the {d} items of the current turn were appended after them).",
+                .{ before_len, items_val.array.items.len, tail.len },
+            )
+        else
+            try std.fmt.allocPrint(
+                scratch,
+                "[harness] loaded your edited transcript.json ({d} -> {d} items).",
+                .{ before_len, items_val.array.items.len },
+            );
+
+        return .{ .adopted = .{
+            .items_before = before_len,
+            .items_after = items_val.array.items.len,
+            .tail_len = tail.len,
+            .bytes_before = bytes_before,
+            .bytes_after = raw.len,
+            .old_items = old_snap,
+            .new_items = new_snap,
+            .note = note,
+        } };
+    }
+
+    pub fn revertToLastGood(self: *Transcript) !bool {
+        const lg = self.last_good_json orelse return false;
+        var parsed = try json_util.parse(self.gpa, lg);
+        defer parsed.deinit();
+        const items_val = if (parsed.value == .object) (parsed.value.object.get("items") orelse return false) else return false;
+        if (items_val != .array) return false;
+        try self.replaceItemsClone(items_val.array.items);
+        self.edited_pending = false;
+        std.debug.assert(!self.edited_pending);
+        self.assertValidItems();
+        return true;
+    }
+};
+
+test "transcript image sniff, PNG dimensions, viewedImages, tail merge, and rollback" {
+    const gpa = std.testing.allocator;
+
+    // Minimal valid 24-byte PNG header (width=320, height=240)
+    var png: [24]u8 = @splat(0);
+    @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
+    std.mem.writeInt(u32, png[16..20], 320, .big);
+    std.mem.writeInt(u32, png[20..24], 240, .big);
+
+    try std.testing.expectEqualStrings("image/png", imageMime(&png).?);
+    try std.testing.expect(imageMime("<html>not png</html>") == null);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const img_part = (try imagePartFromBytes(arena.allocator(), &png)).?;
+    const dims = try imageSize(gpa, imagePayload(img_part));
+    try std.testing.expectEqual(@as(?u32, 320), dims.w);
+    try std.testing.expectEqual(@as(?u32, 240), dims.h);
+
+    // Mid-turn edit tail merge + rollback
+    var tr = Transcript.init(gpa);
+    defer tr.deinit();
+
+    var p1 = try json_util.parse(gpa, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"}]}");
+    defer p1.deinit();
+    try tr.appendClone(p1.value);
+    const saved = try tr.serialize(gpa);
+    defer gpa.free(saved);
+    try tr.markSaved(saved, true);
+
+    // Append current turn tail item
+    var p2 = try json_util.parse(gpa, "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}");
+    defer p2.deinit();
+    try tr.appendClone(p2.value);
+
+    // Simulate model editing transcript.json on disk to add an image
+    var edit_arena = std.heap.ArenaAllocator.init(gpa);
+    defer edit_arena.deinit();
+    const img_json = try json_util.stringify(edit_arena.allocator(), img_part);
+    const edited_disk = try std.fmt.allocPrint(
+        edit_arena.allocator(),
+        "{{\"items\":[{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"hello\"}},{s}]}}]}}\n",
+        .{img_json},
+    );
+
+    const outcome = try tr.adoptDiskBytes(edit_arena.allocator(), edited_disk);
+    try std.testing.expect(outcome == .adopted);
+    try std.testing.expectEqual(@as(usize, 1), outcome.adopted.tail_len);
+    try std.testing.expectEqual(@as(usize, 2), tr.items.items.len);
+    try std.testing.expect(tr.edited_pending);
+
+    const viewed = try viewedImages(gpa, outcome.adopted.old_items, outcome.adopted.new_items);
+    try std.testing.expect(viewed != null);
+    defer gpa.free(viewed.?);
+    try std.testing.expectEqual(@as(usize, 1), viewed.?.len);
+    try std.testing.expectEqual(@as(?u32, 320), viewed.?[0].w);
+
+    // Rollback restores original 1-item transcript
+    try std.testing.expect(try tr.revertToLastGood());
+    try std.testing.expectEqual(@as(usize, 1), tr.items.items.len);
+    try std.testing.expect(!tr.edited_pending);
+
+    // Deep nested JSON tree (> MAX_JSON_DEPTH) is bounded safely in textSize & viewedImages
+    var deep: Value = .{ .string = "leaf" };
+    for (0..120) |_| {
+        var wrap = json_util.Array.init(arena.allocator());
+        try wrap.append(deep);
+        deep = .{ .array = wrap };
+    }
+    const ts = try textSize(gpa, &.{deep});
+    try std.testing.expect(ts.chars > 0);
+    const v_deep = try viewedImages(gpa, &.{deep}, &.{deep});
+    try std.testing.expect(v_deep == null);
+}
+
+test "transcript serialize byte cache matches uncached stringifyPretty and invalidates on all mutations" {
+    const gpa = std.testing.allocator;
+    var tr = Transcript.init(gpa);
+    defer tr.deinit();
+
+    // Helper matching the original uncached DOM serialization byte-for-byte
+    const uncachedSerialize = struct {
+        fn run(alloc: Allocator, items: []const Value) ![]u8 {
+            var managed = json_util.Array.init(alloc);
+            defer managed.deinit();
+            try managed.appendSlice(items);
+            var wrapper: json_util.ObjectMap = .empty;
+            defer wrapper.deinit(alloc);
+            try wrapper.put(alloc, "items", .{ .array = managed });
+            const body = try json_util.stringifyPretty(alloc, Value{ .object = wrapper });
+            defer alloc.free(body);
+            const with_nl = try alloc.alloc(u8, body.len + 1);
+            @memcpy(with_nl[0..body.len], body);
+            with_nl[body.len] = '\n';
+            return with_nl;
+        }
+    }.run;
+
+    // 1. Empty transcript
+    {
+        const cached = try tr.serialize(gpa);
+        defer gpa.free(cached);
+        const expected = try uncachedSerialize(gpa, tr.items.items);
+        defer gpa.free(expected);
+        try std.testing.expectEqualStrings(expected, cached);
+    }
+
+    // 2. Append items incrementally -> prefix cache entries reused, exact byte parity
+    var p1 = try json_util.parse(gpa, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"line1\\n\\\"quoted\\\"\"}]}");
+    defer p1.deinit();
+    try tr.appendClone(p1.value);
+    const s1 = try tr.serialize(gpa);
+    defer gpa.free(s1);
+    const e1 = try uncachedSerialize(gpa, tr.items.items);
+    defer gpa.free(e1);
+    try std.testing.expectEqualStrings(e1, s1);
+    try tr.markSaved(s1, true);
+    const cached_ptr_0 = tr.raw_items.items[0].?.ptr;
+
+    var p2 = try json_util.parse(gpa, "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"opaque==\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"think\"}]}");
+    defer p2.deinit();
+    try tr.appendClone(p2.value);
+    const s2 = try tr.serialize(gpa);
+    defer gpa.free(s2);
+    const e2 = try uncachedSerialize(gpa, tr.items.items);
+    defer gpa.free(e2);
+    try std.testing.expectEqualStrings(e2, s2);
+    // Item 0 stayed cached (exact same pointer, never re-serialized!)
+    try std.testing.expectEqual(cached_ptr_0, tr.raw_items.items[0].?.ptr);
+    try std.testing.expectEqual(@as(usize, 2), tr.raw_items.items.len);
+
+    // 3. WireCache tag switch invalidates automatically
+    try tr.wire_cache.prepare(.responses, 2);
+    _ = tr.wire_cache.put(0, try gpa.dupe(u8, "{\"a\":1}"));
+    _ = tr.wire_cache.putSkipped(1);
+    try std.testing.expectEqual(WireCacheTag.responses, tr.wire_cache.tag);
+    try std.testing.expectEqualStrings("{\"a\":1}", tr.wire_cache.entries.items[0].?.bytes);
+    try std.testing.expectEqual(@as(usize, 0), tr.wire_cache.entries.items[1].?.bytes.len);
+
+    try tr.wire_cache.prepare(.anthropic_plain, 2);
+    try std.testing.expectEqual(WireCacheTag.anthropic_plain, tr.wire_cache.tag);
+    try std.testing.expect(tr.wire_cache.entries.items[0] == null);
+    try std.testing.expect(tr.wire_cache.entries.items[1] == null);
+
+    // 4. adoptDiskBytes invalidates both raw_items and wire_cache
+    _ = tr.wire_cache.put(0, try gpa.dupe(u8, "{\"x\":2}"));
+    var edit_arena = std.heap.ArenaAllocator.init(gpa);
+    defer edit_arena.deinit();
+    const out = try tr.adoptDiskBytes(edit_arena.allocator(), "{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"edited\"}]}]}\n");
+    try std.testing.expect(out == .adopted);
+    try std.testing.expectEqual(@as(usize, 0), tr.raw_items.items.len);
+    try std.testing.expectEqual(@as(usize, 0), tr.wire_cache.entries.items.len);
+
+    const s_edited = try tr.serialize(gpa);
+    defer gpa.free(s_edited);
+    const e_edited = try uncachedSerialize(gpa, tr.items.items);
+    defer gpa.free(e_edited);
+    try std.testing.expectEqualStrings(e_edited, s_edited);
+    try std.testing.expect(std.mem.indexOf(u8, s_edited, "\"edited\"") != null);
+
+    // 5. truncate invalidates tail only; clear resets all
+    tr.truncate(1);
+    try std.testing.expectEqual(@as(usize, 1), tr.items.items.len);
+    try std.testing.expectEqual(@as(usize, 1), tr.raw_items.items.len);
+    const s_trunc = try tr.serialize(gpa);
+    defer gpa.free(s_trunc);
+    const e_trunc = try uncachedSerialize(gpa, tr.items.items);
+    defer gpa.free(e_trunc);
+    try std.testing.expectEqualStrings(e_trunc, s_trunc);
+
+    // 6. revertToLastGood invalidates cache and restores original bytes
+    try std.testing.expect(try tr.revertToLastGood());
+    try std.testing.expectEqual(@as(usize, 0), tr.raw_items.items.len);
+    const s_rev = try tr.serialize(gpa);
+    defer gpa.free(s_rev);
+    try std.testing.expectEqualStrings(s1, s_rev);
+
+    tr.clear();
+    try std.testing.expectEqual(@as(usize, 0), tr.items.items.len);
+    try std.testing.expectEqual(@as(usize, 0), tr.raw_items.items.len);
+}
