@@ -1,17 +1,17 @@
 # handz (`hz`)
 
-A lightweight agent harness in Zig designed for performance and simplicity based loosely on Microsoft's FreeHand harness design. [Research paper here](https://arxiv.org/abs/2612.02442).
+A lightweight agent harness in Zig designed for speed, efficiency, and simplicity.
 
-Implemented in zero-dependency, pure **Zig 0.17.1 (`std`-only)** under the MIT license, and packaged both as a reusable sans-IO library (Zig module, C ABI `libhandz`, `wasm32-freestanding`, `wasm32-wasi`) and a single POSIX native binary (`hz`, macOS & Linux) hosting zero-UI-bloat surfaces.
+Built in zero-dependency, pure **Zig 0.17.1 (`std`-only)** under the MIT license, packaged both as a reusable sans-IO library (Zig module, C ABI `libhandz`, `wasm32-freestanding`, `wasm32-wasi`) and a single native binary (`hz` for macOS & Linux).
 
 ## Highlights
 
-- **Zero-tax minimal contract:** Concise KV-cache-aware prompt (omitting `transcript.json` editing text in `--persist ephemeral`), single `bash` tool (`command` + optional `timeout_s`, zero UI-only `description` field), editable `transcript.json` with SHA-256 edit detection & rollback, `AGENTS.md`-only instructions, and isolated content-addressed sibling `calltrace`.
-- **2-Stage Virtual Memory Pager & budget-aware meter:** Unified `ModelSpec` table with automatic 3-rule compaction trigger (`--compaction auto|mask_only|summarize|off`): Stage-1 zero-LLM observation masking evicts old large outputs to 1-line lossless pointers (`log/outputs/tNNN_cK.txt`), falling back to Stage-2 pointer-backed summarization (`log/journal.jsonl` + `log/outputs/`). Turn meter tracks `--max-turns`, `--max-cost`, and per-turn `% cached` telemetry.
-- **Multi-provider, zero SDKs:** Native `openai-responses` (SSE/JSON + `wss://` live steering), raw `anthropic` Messages API (rolling `cache_control` breakpoints), and `openai-chat` (Cerebras, OpenRouter, Gemini, DeepSeek, Kimi, Qwen, GLM, MiniMax, Mistral, plus local `qwengine`/SGLang/llama-server/vLLM over TCP or `AF_UNIX` with KV-cache-preserving tool-folded `[harness]` notes), plus cross-provider `--resume` (`--provider` on resume converts `transcript.json` & updates `config.json`).
-- **1k–5k tok/s runtime, shell hygiene & multimodal blobs:** DOM-free `WireCache` + zero-alloc SSE scanner, `--shell-mode fast` default (`bash --norc --noprofile -c` + Tier-1 NOFORK `~39 µs` + direct `$PATH` spawn) alongside `login` and warm `persistent` Bash, pure output hygiene (binary guard, bounded ANSI strip, `\r` collapse, 25%/75% line-aligned truncation), signal-safe `SIGINT`/`SIGTERM` + PGID teardown (`HANDZ_DEPTH` nested `hz -p` guard), immutable `hz attach <path>` image blobs, and optional zero-HTTP `dlopen` `EnginePlugin` (`-Dno-net=true`).
-- **Composable host surfaces in one binary (`-Dsurfaces=...`):** `hz` CLI, `hz serve` (HTTP+SSE / `AF_UNIX` daemon), `hz acp` (Zed/Neovim/JetBrains, supporting shared `--engine-plugin`), `hz mcp-serve`, `hz mcp` (CodeMode client + multiplexed `AF_UNIX` daemon), and `hz rpc` (NDJSON stdio). All five non-CLI surfaces combined add `247 KiB` on macOS (`304 KiB` static Linux).
-- **Tiny footprint:** `759 KiB`–`1.69 MiB` stripped binaries (`1.55 MiB` macOS ARM64 / `1.49 MiB` static ARM64 Linux / `1.69 MiB` static x86_64 Linux full; `778 KiB` macOS / `809 KiB` glibc Linux zero-network chat), `432 KiB` (`169 KiB` gz) all-provider WASM (`311 KiB` / `124 KiB` gz single-provider), `2.05 ms` cold startup, `3.40 MiB` peak RSS (`VmHWM`).
+- **Minimal, KV-cache-friendly contract:** A concise prompt, a single `bash` tool, editable `transcript.json` sessions with tamper detection, `AGENTS.md` instructions, and isolated session call traces.
+- **2-stage virtual memory & budget meter:** Automatically evicts old large tool outputs into lossless file pointers before falling back to pointer-backed summarization, while enforcing `--max-turns`, `--max-cost`, and reporting per-turn cache hit rate.
+- **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — including cross-provider `--resume`.
+- **Purpose-built for inference speeds exceeding 5k tok/s:** Fast shell execution (in-process NOFORK helpers, direct `$PATH` spawn, or warm persistent Bash), automatic terminal output hygiene, immutable `hz attach` image blobs, and an optional zero-HTTP `dlopen` `EnginePlugin` seam.
+- **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`), and NDJSON stdio (`hz rpc`) — with compile-time flags to strip unused surfaces, providers, TLS, or networking.
+- **Tiny footprint:** `778 KiB`–`1.69 MiB` stripped native binaries, `311`–`432 KiB` WASM core (`124`–`169 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
 
 See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/user-guide.md](docs/user-guide.md)** for workflows and flags, **[docs/benchmarks.md](docs/benchmarks.md)** for live GPU/cloud traces, and **[SECURITY.md](SECURITY.md)** for the threat model and hardening controls.
 
@@ -77,7 +77,7 @@ Full methodology, 6-surface live traces, effort sweeps, growing-context curves, 
 
 - **[docs/spec.md](docs/spec.md)** — Architecture, wire protocols, 2-stage virtual memory pager, output hygiene, `hz attach`, 3-Tier Bash Router, C/WASM ABI, Seam 5 `EnginePlugin`, build profiles.
 - **[docs/user-guide.md](docs/user-guide.md)** — Install/build profiles, auth, CLI flags, virtual memory compaction, `hz attach`, live `transcript.json` editing, daemon/ACP/MCP/RPC, lifecycle hooks & memory indexing.
-- **[docs/benchmarks.md](docs/benchmarks.md)** — Live RTX PRO 6000 Blackwell (`qwengine`) & Cerebras (`qwen-3.8-27b`, `gpt-oss-120b`) traces and 1k–5k tok/s bottleneck analysis.
+- **[docs/benchmarks.md](docs/benchmarks.md)** — Live RTX PRO 6000 Blackwell (`qwengine`) & Cerebras (`qwen-3.8-27b`, `gpt-oss-120b`) traces and high-throughput bottleneck analysis.
 - **[SECURITY.md](SECURITY.md)** — Execution threat model, host/network hardening (`--token`, `0600` `AF_UNIX`, `MAX_CONCURRENT_CONNS`), credential/blob confinement, and vulnerability reporting.
 - **[CHANGELOG.md](CHANGELOG.md)** — Release history and `v0.0.1` summary.
 - **[examples/README.md](examples/README.md)** — Runnable consumers (`c_embed.c`, `wasm_host.mjs`, `sys1_router.py`, `codemode_mcp.py`, `sqlite-memory-hook/`).
@@ -86,6 +86,15 @@ Verification suites (run in CI on both `macos-latest` and `ubuntu-latest`):
 - `zig build test` (unit tests across compile-time provider, surface, networking, and libc profiles)
 - `zig build sim -Doptimize=ReleaseSafe -- --seeds 10000` (10,000-seed deterministic VOPR-lite fault-injection simulator)
 - `python3 tests/wire_conformance.py` (17 suites), `tests/host_surfaces_e2e.py`, `tests/seams_e2e.py`, `tests/abi_smoke.py`
+
+## References
+
+`handz` draws inspiration from and builds on ideas from:
+
+- **[Microsoft FreeHand](https://github.com/microsoft/FreeHand)** — Original minimal coding-agent harness reference implementation.
+- **[FreeHand Research Paper](https://arxiv.org/abs/2612.02442)** — Design philosophy and evaluation behind minimal, editable-transcript agent harnesses.
+- **[The Bitter Lesson for Agent Memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)** (Hatchery) — Observation masking, pointer-backed compaction, and simple file-backed agent memory.
+- **[Pi](https://github.com/earendil-works/pi)** — Minimalist agent harness design, composability, and low-overhead ergonomics.
 
 ## License
 
