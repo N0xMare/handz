@@ -11,7 +11,7 @@ Built in zero-dependency, pure **Zig 0.17.1 (`std`-only)** under the MIT license
 - **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering; OpenAI & xAI Grok), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — with provider-bound sessions, zero-config single-credential auto-detect, and seamless same-provider `--model` switching on `--resume`.
 - **Purpose-built for inference speeds exceeding 5k tok/s:** Fast shell execution (in-process NOFORK helpers, direct `$PATH` spawn, or warm persistent Bash), automatic terminal output hygiene, immutable `hz attach` image blobs, and an optional zero-HTTP `dlopen` per-item `EnginePlugin` seam for O(1) KV prefix reuse.
 - **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`), and NDJSON stdio (`hz rpc`) — with compile-time flags to strip unused surfaces, providers, OAuth lanes (`-Doauth=all|chatgpt|grok|none`), TLS, or networking.
-- **Tiny footprint:** `669 KiB`–`1.60 MiB` stripped native binaries (`992 KiB` Grok-only CLI), `324`–`439 KiB` WASM core (`133`–`176 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
+- **Tiny footprint:** `669 KiB`–`1.60 MiB` stripped native binaries (`750`–`898 KiB` self-hosted local-GPU), `324`–`439 KiB` WASM core (`133`–`176 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
 
 See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/user-guide.md](docs/user-guide.md)** for workflows and flags, **[docs/benchmarks.md](docs/benchmarks.md)** for live GPU/cloud traces, and **[SECURITY.md](SECURITY.md)** for the threat model and hardening controls.
 
@@ -70,7 +70,7 @@ Full methodology, 6-surface live traces, effort sweeps, growing-context curves, 
 
 | Metric | Measured Result |
 | --- | --- |
-| Binary size (`ReleaseSmall`, stripped) | **1.28 MiB** macOS ARM64 (`1.47 MiB` raw) / **1.60 MiB** static x86_64 Linux / **1.30 MiB** static ARM64 Linux full; **992 KiB** macOS Grok-only CLI; **669 KiB** macOS (`763 KiB` raw) / **802 KiB** static x86_64 Linux zero-network chat (`-Dno-net`) |
+| Binary size (`ReleaseSmall`, stripped) | **1.28 MiB** macOS ARM64 (`1.47 MiB` raw) / **1.60 MiB** static x86_64 Linux / **1.30 MiB** static ARM64 Linux full; **750 KiB** macOS / **898 KiB** Linux self-hosted local-GPU; **669 KiB** macOS / **802 KiB** Linux zero-network (`-Dno-net`) |
 | WASM core (`handz.wasm`, `ReleaseSmall`) | **439 KiB** (**176 KiB** gz) all 3 providers / **324–334 KiB** (**133–137 KiB** gz) single-provider (`442 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
 | Cold startup & peak RSS (Xeon 6960P Linux) | **2.05 ms** cold start (52.5× faster than Python stdlib); **3.40 MiB** own `VmHWM` (`1.63 MiB/agent` in `hz serve` at `B=8`) |
 | 3-Tier Bash Router (`nl -ba \| sed -n`) | **39 µs** Tier-1 NOFORK / **122 µs** PersistentShell / `11,071 µs` cold bash (**284×**) |
