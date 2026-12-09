@@ -14,8 +14,9 @@
 ## Network & Host Surface Hardening
 
 - **Fail-closed non-loopback binding:** Both `hz serve` and `hz mcp-serve --http` refuse to start (exit code `2`) when bound to a non-loopback `--host` without `--token <SECRET>`, unless `--allow-unauthenticated` is explicitly passed.
+- **Loopback `Host` / `Origin` CSRF & DNS-rebinding guard (`403`):** On unauthenticated loopback TCP binds (`hz serve` and `hz mcp-serve --http` without `--token`), `src/host/http_server.zig` (`isLoopbackRequestOriginAllowed`) rejects non-loopback `Host` headers (blocking DNS rebinding such as `Host: evil.com:7842`) and non-loopback or opaque (`Origin: null`) `Origin` headers with `403 Forbidden` (`{"error":"forbidden_origin"}`), while allowing non-browser CLI/curl/SDK/MCP clients that omit `Origin`.
 - **Constant-time bearer authentication:** When `--token <SECRET>` is configured, every HTTP route except the unauthenticated `GET /health` liveness probe requires `Authorization: Bearer <SECRET>`, verified using SHA-256 hashing and constant-time comparison (`std.crypto.timing_safe.eql`).
-- **Prefer `0600` `AF_UNIX` sockets locally:** For local multi-session daemons (`hz serve --socket ~/.handz/daemon.sock`) and warm CodeMode MCP bridges (`hz mcp socket <name>`), prefer `AF_UNIX` sockets created with owner-only `0600` permissions rather than TCP listeners.
+- **Prefer `0600` `AF_UNIX` sockets locally (`BoundUnixListener`):** For local multi-session daemons (`hz serve --socket ~/.handz/daemon.sock`) and warm CodeMode MCP bridges (`hz mcp socket <name>`), prefer `AF_UNIX` sockets created with owner-only `0600` permissions rather than TCP listeners. `BoundUnixListener` (`src/host/http_server.zig`, used by `hz serve --socket`) acquires an exclusive non-blocking `0600` `<socket_path>.lock` lifetime lock *before* unlinking any stale socket (failing closed with `error.AddressInUse` if another live listener holds the path), binds under a mutex-clamped `0077` umask with `chmod 0600`, records the bound `(dev, ino)` identity via `lstat`/`statx` (`SYMLINK_NOFOLLOW`), and unlinks `<socket_path>` on cleanup only when `(dev, ino)` still matches (`hz mcp socket` follows the same lifetime-lock + inode-verified unlink pattern).
 - **Connection, timeout & buffer bounds:**
   - Both `hz serve` and `hz mcp-serve --http` enforce a hard concurrency cap of `MAX_CONCURRENT_CONNS = 64` (returning `503 Service Unavailable` when saturated), `30 s` poll-based read timeouts (`net_util.DeadlineIo`), and a `16 MiB` HTTP request body limit.
   - Shared HTTP framing (`src/host/http_server.zig`) enforces RFC 9112 framing checks and rejects header injection (`CR`/`LF`/`NUL`).
@@ -24,7 +25,7 @@
 ## Credentials, Blobs & Filesystem Confinement
 
 - **Secret storage & prompts:**
-  - `~/.handz/auth.json` is written atomically with owner-only `0600` permissions (guarded by `flock` during OAuth refresh-token rotation).
+  - `~/.handz/auth.json` is written atomically with owner-only `0600` permissions using `SyncMode.full` (`fcntl(F_FULLFSYNC)` on macOS, falling back to `fsync(2)` on Linux/`ENOTSUP`) and guarded by `flock` during OAuth refresh-token rotation.
   - `hz login` disables POSIX TTY echo (`termios` `ECHO = false`) when reading API keys interactively so credentials are not echoed to the terminal.
   - ChatGPT/Codex OAuth tokens are domain-guarded (`planSigns`) and are never automatically transmitted to custom `--api-base` URLs.
   - Configured MCP server definitions preserve unexpanded `${VAR}` references on disk and only expand them in memory at runtime.

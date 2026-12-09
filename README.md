@@ -6,10 +6,10 @@ Built in zero-dependency, pure **Zig 0.17.1 (`std`-only)** under the MIT license
 
 ## Highlights
 
-- **Minimal, KV-cache-friendly contract:** A concise prompt, a single `bash` tool, editable `transcript.json` sessions with tamper detection, `AGENTS.md` instructions, and isolated session call traces.
+- **Minimal, KV-cache-friendly contract:** A concise, unified prompt (invariant across headless and interactive resume), a single `bash` tool, editable `transcript.json` sessions with tamper detection, `AGENTS.md` instructions, and isolated session call traces.
 - **2-stage virtual memory & budget meter:** Automatically evicts old large tool outputs into lossless file pointers before falling back to pointer-backed summarization, while enforcing `--max-turns`, `--max-cost`, and reporting per-turn cache hit rate.
-- **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — including cross-provider `--resume`.
-- **Purpose-built for inference speeds exceeding 5k tok/s:** Fast shell execution (in-process NOFORK helpers, direct `$PATH` spawn, or warm persistent Bash), automatic terminal output hygiene, immutable `hz attach` image blobs, and an optional zero-HTTP `dlopen` `EnginePlugin` seam.
+- **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — with provider-bound sessions and seamless same-provider `--model` switching on `--resume`.
+- **Purpose-built for inference speeds exceeding 5k tok/s:** Fast shell execution (in-process NOFORK helpers, direct `$PATH` spawn, or warm persistent Bash), automatic terminal output hygiene, immutable `hz attach` image blobs, and an optional zero-HTTP `dlopen` per-item `EnginePlugin` seam for O(1) KV prefix reuse.
 - **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`), and NDJSON stdio (`hz rpc`) — with compile-time flags to strip unused surfaces, providers, TLS, or networking.
 - **Tiny footprint:** `778 KiB`–`1.69 MiB` stripped native binaries, `311`–`432 KiB` WASM core (`124`–`169 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
 
@@ -46,7 +46,7 @@ hz status
 # 2. Headless / scripted coding tasks with turn & cost budgets
 hz -p "fix the failing tests" --max-turns 20 --max-cost 1.00
 git diff | hz -p - --json
-hz --resume <id> --provider anthropic "continue with regression tests"  # Cross-provider resume
+hz --resume <id> --model gpt-6.2-sol "continue with regression tests"  # Same-provider model switch
 
 # 3. Cerebras wafer-scale inference or local OpenAI-compatible GPU server (no login needed)
 hz -p "fix the failing tests" --provider cerebras --effort xhigh
@@ -72,14 +72,14 @@ Full methodology, 6-surface live traces, effort sweeps, growing-context curves, 
 | Cold startup & peak RSS (Xeon 6960P Linux) | **2.05 ms** cold start (52.5× faster than Python stdlib); **3.40 MiB** own `VmHWM` (`1.63 MiB/agent` in `hz serve` at `B=8`) |
 | 3-Tier Bash Router (`nl -ba \| sed -n`) | **39 µs** Tier-1 NOFORK / **122 µs** PersistentShell / `11,071 µs` cold bash (**284×**) |
 | Live RTX PRO 6000 Blackwell (`qwengine` ~1,000 tok/s) | `-Dno-net` in-process `EnginePlugin` (`726 KiB` earlier baseline run; `809 KiB` current `0.0.1` glibc) passed 15/15 `minidb`; **0.56 ms** harness gap; **2.30–3.14 ms** mid-decode CUDA-graph cancel |
-| Live multi-provider `0.0.1` (`minidb` 14-test suite) | `gpt-6.2-sol` (`7.26 s`, `74%` cached), Cerebras `qwen-3.8-27b` (`2.56 s`, `50%` cached), Anthropic `claude-haiku-5-5` (`10.73 s`, `81%` cached, `$0.0024`) & `claude-sonnet-5-5` (`10.73 s`, `81%` cached), plus live 3-way cross-provider `--resume` |
+| Live multi-provider `0.0.1` (`minidb` 14-test suite) | `gpt-6.2-sol` (`7.26 s`, `74%` cached), Cerebras `qwen-3.8-27b` (`2.56 s`, `50%` cached), Anthropic `claude-haiku-5-5` (`10.73 s`, `81%` cached, `$0.0024`) & `claude-sonnet-5-5` (`10.73 s`, `81%` cached) |
 
 ## Documentation & Verification
 
 - **[docs/spec.md](docs/spec.md)** — Architecture, wire protocols, 2-stage virtual memory pager, output hygiene, `hz attach`, 3-Tier Bash Router, C/WASM ABI, Seam 5 `EnginePlugin`, build profiles.
 - **[docs/user-guide.md](docs/user-guide.md)** — Install/build profiles, auth, CLI flags, virtual memory compaction, `hz attach`, live `transcript.json` editing, daemon/ACP/MCP/RPC, lifecycle hooks & memory indexing.
 - **[docs/benchmarks.md](docs/benchmarks.md)** — Live RTX PRO 6000 Blackwell (`qwengine`) & Cerebras (`qwen-3.8-27b`, `gpt-oss-120b`) traces and high-throughput bottleneck analysis.
-- **[SECURITY.md](SECURITY.md)** — Execution threat model, host/network hardening (`--token`, `0600` `AF_UNIX`, `MAX_CONCURRENT_CONNS`), credential/blob confinement, and vulnerability reporting.
+- **[SECURITY.md](SECURITY.md)** — Execution threat model, host/network hardening (`--token`, loopback `Host`/`Origin` `403` guard, `0600` `AF_UNIX` lifetime locking, `MAX_CONCURRENT_CONNS`), credential/blob confinement, and vulnerability reporting.
 - **[CHANGELOG.md](CHANGELOG.md)** — Release history and `v0.0.1` summary.
 - **[examples/README.md](examples/README.md)** — Runnable consumers (`c_embed.c`, `wasm_host.mjs`, `sys1_router.py`, `codemode_mcp.py`, `sqlite-memory-hook/`).
 

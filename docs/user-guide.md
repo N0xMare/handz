@@ -119,11 +119,10 @@ hz "find and fix the race condition in worker.py"
 hz -p "summarize test failures" --max-turns 15 --max-cost 0.50
 git diff | hz -p - --json
 
-# Session continuation, resuming, cross-provider switching, and forking
+# Session continuation, resuming, same-provider model switching, and forking
 hz -c "now add regression tests"
 hz --resume <id-prefix> "continue"
-hz --resume <id-prefix> --provider anthropic "continue with Claude"          # Converts transcript.json & updates config.json
-hz --resume <id-prefix> --provider cerebras --model qwen-3.8-27b "continue"  # Switch provider & model cleanly
+hz --resume <id-prefix> --model gpt-6.2-sol "continue with a stronger model"  # Same-provider model switch
 hz --resume <id-prefix> --fork "try an alternative approach"
 hz sessions list
 hz sessions rm <id>
@@ -144,7 +143,7 @@ hz trace <id> --verify
 | --- | --- | --- |
 | `--shell-mode` | `fast` (default), `login`, `persistent` | `fast` runs `bash --norc --noprofile -c` fronted by Tier-1 NOFORK (`~39 µs`) and direct `$PATH` spawn (safe with `--parallel-tools`); `login` runs `bash -lc`; `persistent` keeps a warm GNU Bash co-process preserving cwd/env and emitting `[exit N, X.Xs, cwd=/path]` when cwd changes. |
 | `--parallel-tools` | `1..8` | Runs multi-call turns concurrently in deterministic `call_id` order (active in `fast` / `login` modes). |
-| `--persist` | `durable` (default), `fast`, `ephemeral` | `durable` writes full `transcript.json`, `log/journal.jsonl`, `log/outputs/`, and `calltrace`; `fast` skips per-turn `fsync`; `ephemeral` omits `transcript.json` editing instructions, writes nothing under `~/.handz`, still supports `hz attach`, and deletes its private `/tmp/hz-ephemeral-*` dir on exit/signal. |
+| `--persist` | `durable` (default), `fast`, `ephemeral` | `durable` writes full `transcript.json`, `log/journal.jsonl`, `log/outputs/`, and `calltrace` with turn-boundary `fsync`, final flush / `auth.json` / switched `config.json` `F_FULLFSYNC` on macOS (falling back to `fsync` on Linux/`ENOTSUP`), and final log `fdatasync`; `fast` skips `fsync`/`F_FULLFSYNC` while staying `SIGKILL`-safe via atomic temp-file rename; `ephemeral` omits `transcript.json` editing instructions, writes nothing under `~/.handz`, still supports `hz attach`, and deletes its private `/tmp/hz-ephemeral-*` dir on exit/signal. |
 | `--effort` | `off`, `low`, `medium`, `high`, `xhigh`, `max` | Mapped automatically to vendor-native reasoning fields. |
 | `--max-tokens` | positive integer | Caps per-turn output tokens (`max_completion_tokens` / `max_tokens` / `max_output_tokens`). |
 | `--max-turns` | positive integer | Caps turns per run (displayed in the turn meter as `turn X/N` or `turn X (Y/N this run)` on resumed sessions). |
@@ -167,9 +166,11 @@ hz --max-turns 10 -- "- check why negative flags failed"
 hz attach -- -weird-screenshot.png
 ```
 
-### Cross-Provider `--resume`
+### Resuming Sessions & Same-Provider `--model` Switching
 
-Pass `--provider <name>` (a wire provider like `openai-responses`, `anthropic`, `openai-chat`, or a service preset like `openai`, `cerebras`, `openrouter`, `gemini`) alongside `--resume`, `-c`, or `--session` to continue an existing session on a different provider. `handz` loads the prior `transcript.json` in its original provider format, converts it to the target provider, re-resolves endpoint/auth/context-window/compaction settings (honoring optional `--model`, `--api-base`, `--auth`, and `--context-window` overrides), and atomically updates `config.json`, `transcript.json`, and `prompt.md` so subsequent resumes stay on the new provider. Combine with `--fork` to keep the original session untouched.
+Each session is bound to one wire provider (`openai-responses`, `anthropic`, or `openai-chat`). Passing a different `--provider` alongside `--resume`, `-c`, or `--session` fails closed without modifying disk state — start a new session to use another provider.
+
+Switching `--model` on the **same provider** (or switching endpoints within `openai-chat`, such as `--provider cerebras` or `--api-base`) works seamlessly: `handz` re-resolves the model's context window and compaction thresholds (including `compaction.model_overrides`) and automatically strips incompatible reasoning items. The system prompt is unified and invariant across headless (`hz -p`) and interactive/daemon/MCP drivers, so resuming a headless session interactively (or vice versa) never mutates the system prompt or invalidates the prefix KV cache. Combine with `--fork` to keep the original session untouched.
 
 ### Signals & Nested `hz -p` Composition
 
@@ -211,7 +212,7 @@ Each durable session lives in `~/.handz/sessions/<id>/` with `config.json`, `ses
 
 ## 5. Host Surfaces
 
-> **Security note:** Both `hz serve` and `hz mcp-serve --http` enforce `MAX_CONCURRENT_CONNS = 64` (returning `503 Service Unavailable` when saturated), `30 s` receive timeouts, and fail closed with exit code **`2`** if bound to a non-loopback `--host` without `--token <SECRET>` (unless `--allow-unauthenticated` is explicitly passed). See [SECURITY.md](../SECURITY.md) for the full threat model and recommended sandboxing.
+> **Security note:** Both `hz serve` and `hz mcp-serve --http` enforce `MAX_CONCURRENT_CONNS = 64` (returning `503 Service Unavailable` when saturated), `30 s` receive timeouts, a loopback `Host`/`Origin` CSRF and DNS-rebinding `403` guard on unauthenticated loopback TCP binds, and fail closed with exit code **`2`** if bound to a non-loopback `--host` without `--token <SECRET>` (unless `--allow-unauthenticated` is explicitly passed). See [SECURITY.md](../SECURITY.md) for the full threat model and recommended sandboxing.
 
 ### Multi-Session Daemon (`hz serve`)
 
@@ -229,6 +230,7 @@ hz serve --host 0.0.0.0 --port 8765 --token "$HZ_TOKEN"
 Endpoints: `GET /health` (unauthenticated liveness probe), `POST /sessions`, `GET /sessions`, `GET /sessions/<id>`, `POST /sessions/<id>/turns` (`{"text": "..."}`), `PATCH/PUT /sessions/<id>/config`, `GET /sessions/<id>/events` (SSE), `POST /sessions/<id>/steer`, `POST /sessions/<id>/cancel`, `GET /sessions/<id>/transcript`.
 
 - **Bounded SSE event window:** Each managed session retains up to **`4,096`** recent events in memory (`MAX_SESSION_EVENTS`). Subscribers can resume via `?since=<seq>` (or the `Last-Event-ID` header); if the requested sequence predates the oldest retained event, `hz serve` first emits an `event: history_truncated` SSE frame (`data: {"dropped_through":<N>,"next_seq":<N+1>}`) before streaming from the oldest retained sequence.
+- **Warm session reuse & safe `AF_UNIX` sockets:** `hz serve` lazily attaches a stat-gated `WarmSession` to each managed session (keeping `harness.Session` / `WireCache`, HTTP/WS keep-alive, and `PersistentShell` warm across turns with a `5 min` idle TTL, invalidated cleanly on external disk edits or `PATCH/PUT /sessions/<id>/config`). `--socket` uses `BoundUnixListener` to acquire an exclusive `0600` `<socket>.lock` lifetime lock before unlinking stale paths (failing closed if a live daemon owns the path) and verifies the bound `(dev, ino)` before unlinking on shutdown.
 
 ### Editor Integration (`hz acp`)
 
@@ -246,7 +248,11 @@ hz mcp-serve --http 127.0.0.1:8766                      # Loopback Streamable HT
 hz mcp-serve --http 0.0.0.0:8766 --token "$HZ_TOKEN"    # Non-loopback HTTP (requires --token or --allow-unauthenticated)
 ```
 
-Exposes `hz_run`, `hz_start`, `hz_status`, `hz_steer`, and `hz_cancel`. When `--token <SECRET>` is set, all HTTP endpoints except `GET /health` require `Authorization: Bearer <SECRET>` (constant-time SHA-256 comparison). Non-loopback HTTP binds without `--token` fail closed with exit code `2` unless `--allow-unauthenticated` is passed.
+Exposes `hz_run`, `hz_start`, `hz_status`, `hz_steer`, and `hz_cancel`:
+
+- **Runtime override schema fields:** Alongside `task`, `cwd`, `model`, `provider`, `api_base`, `effort`, `shell_mode`, `session_id`, `auth`, `api_key_env`, `stream`, `steerable`, and `no_project_instructions`, both `hz_run` and `hz_start` accept `speed` (`standard|fast|ultrafast`), `service_tier` (`default|flex|priority|ultrafast|scale`), `max_turns`, `max_cost`, `parallel_tools` (`1..8`), `compaction` (`auto|mask_only|summarize|off`), `persist_mode` (`durable|fast|ephemeral`), `ws_mode` (`auto|on|off`), `max_output_tokens`, and `bash_timeout_s`.
+- **Live usage & warm pooling:** `hz_status` streams live incremental `usage` counters (`turns`, `model_calls`, `tool_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`) alongside `recent_events` while a background job runs. Resumed `session_id` calls share a bounded exclusive-lease `WarmPool` (up to `16` warm `WarmSession`s, `10 min` idle TTL) to keep `harness.Session` / `WireCache` and connections hot without concurrent collisions.
+- **HTTP hardening:** When `--token <SECRET>` is set, all HTTP endpoints except `GET /health` require `Authorization: Bearer <SECRET>` (constant-time SHA-256 comparison). Unauthenticated loopback HTTP binds enforce the `Host`/`Origin` `403` guard against DNS rebinding and cross-origin browser requests; non-loopback HTTP binds without `--token` fail closed with exit code `2` unless `--allow-unauthenticated` is passed.
 
 ### Lean MCP Client & CodeMode Bridge (`hz mcp`)
 
@@ -314,7 +320,7 @@ See [examples/sqlite-memory-hook/README.md](../examples/sqlite-memory-hook/READM
 
 ### Zero-HTTP Co-Located GPU Inference (`--engine-plugin`)
 
-Load a C-ABI `hz_engine_*` shared library directly in-process (zero HTTP/TCP to the GPU):
+Load a C-ABI `hz_engine_*` shared library directly in-process (zero HTTP/TCP to the GPU). `hz_engine_generate` uses a clean per-item `GenerateParams` ABI (no legacy v1 fallback) passing `session_id_ptr`/`session_id_len`, `prompt_ptr`/`prompt_len`/`prompt_sha256[32]`, `items_ptr`/`item_count` of `WireItem{json_ptr, json_len, sha256[32]}`, and `stable_prefix_count` directly from `BuiltRequest`, enabling O(1) engine-side KV prefix reuse without full-body JSON re-serialization:
 
 ```sh
 # Standalone zero-network CLI invocation

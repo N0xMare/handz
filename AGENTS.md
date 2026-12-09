@@ -1,28 +1,31 @@
-# handz (`hz`) — Agent Instructions
+This repo is **handz (`hz`)**, a zero-dependency coding-agent harness written in pure Zig 0.17.1 (`std`-only) for speed, efficiency, and simplicity. It ships as a reusable 100% sans-IO core library (Zig module, C ABI, `wasm32-freestanding`, `wasm32-wasi`) and a single native `hz` binary hosting a scrollback CLI, HTTP+SSE/`AF_UNIX` daemon (`serve`), ACP server, MCP delegation server (`mcp-serve`), lean MCP client (`mcp`), and stdio NDJSON RPC (`rpc`). The codebase is split into three strict layers: `src/core/` (pure sans-IO state machine and wire codecs — never takes `std.Io` or touches sockets, filesystems, or child processes; pure in-memory `std.Io.Writer` is allowed), `src/native/` (POSIX + `std` transport, store, execution, auth, `EnginePlugin`, and runner adapters), and `src/host/` (thin CLI/daemon protocol surfaces). Persistent state lives under `~/.handz` (`$HANDZ_HOME`, `$HANDZ_SESSION`). Normative architecture and wire contracts live in `docs/spec.md`.
 
-## Overview
-Zero-dependency, pure **Zig 0.17.1 (`std`-only)** coding-agent harness — based loosely on Microsoft's FreeHand design and evolved natively for KV-cache efficiency, virtual-memory context paging, and ultra-fast inference — packaged as a reusable sans-IO library (native Zig, C ABI, `wasm32-freestanding`, `wasm32-wasi`), plus the `hz` native binary hosting a scrollback CLI, HTTP+SSE/`AF_UNIX` agent daemon, ACP server, MCP delegation server, lean MCP client, and stdio NDJSON RPC.
+## Dev
+Zig `0.17.1` (`std`-only; zero external packages or C/Python/SQLite/CUDA runtime dependencies). Work on `main` unless told otherwise; run `zig build check` before committing or pushing. Run `zig build --help` to see all build steps and profile flags (`-Dsurfaces`, `-Dproviders`, `-Dno-net`, `-Dno-tls`, `-Dlink-libc`).
 
-## Architecture (3 Strict Layers)
-1. `src/core/` — **100% Sans-IO**. Never take an `std.Io` runtime handle or use sockets, filesystems, or child processes here (pure in-memory `std.Io.Writer` is allowed). Must compile cleanly to `wasm32-freestanding` and `wasm32-wasi`.
-2. `src/native/` — POSIX + `std` adapters (HTTP/TLS/`AF_UNIX`, RFC 6455 WS, ChatGPT OAuth PKCE & `auth.json`, POSIX `bash` runner with `pgid: 0` + hooks, atomic filesystem store, optional `dlopen` `hz_engine_*` plugin seam, sans-IO runner loop).
-3. `src/host/` — Single `hz` binary wrapping thin protocol adapters (`main.zig`, `cli.zig`, `server.zig`, `acp.zig`, `mcp_serve.zig`, `mcp_client.zig`, `rpc.zig`).
-
-## Hard Invariants
-- **Zig 0.17.1 `std` ONLY** — zero external packages or C/Python/SQLite/CUDA dependencies.
-- **Native `handz` model-facing contract:** Concise KV-cache-aware minimal prompt (omitting `transcript.json` editing instructions in `--persist ephemeral` mode), strictly singular `bash` tool (`command` + optional `timeout_s`, zero UI-only `description` field), editable provider-native `transcript.json` preserving unknown vendor fields with SHA-256 edit detection & rollback, budget-aware `[harness]` turn meter with `% cached` telemetry, and full 400 recovery ladder.
-- **Virtual-memory context, attachments & portability:** 2-stage virtual-memory pager (Stage-1 zero-LLM observation masking to lossless `log/outputs/` pointers + Stage-2 pointer-backed summarization), pure tool-output hygiene pipeline, immutable content-addressed `hz attach` image blobs (`.state/blobs/<sha256>.<ext>`), and seamless cross-provider `--resume` (converting `transcript.json` & atomically updating `config.json`).
-- **Project instructions:** Read `AGENTS.md` only (never `CLAUDE.md`) and strip Turn 0 `<context>` boilerplate from `log/journal.jsonl`.
-- **Isolated state:** `~/.handz` (`$HANDZ_HOME`, `$HANDZ_SESSION`).
-- **Self-contained tests:** Integration suites (`tests/`) run against local stdlib mock servers (`tests/mock_providers.py`) with zero external paths or dependencies.
-
-## Build & Verify
-```sh
-zig build check         # Format check, lint, unit tests, and 500-seed VOPR smoke
-zig build test          # All unit tests (core, abi, native, host)
-zig build sim           # Deterministic VOPR-lite fault-injection simulator (tools/sim.zig)
-zig build all           # Native hz, libhandz, wasm32-freestanding, wasm32-wasi
-zig build wasm -Doptimize=ReleaseSmall
-zig build linux -Doptimize=ReleaseSmall
-zig build -Doptimize=ReleaseSmall -Dcli-only=true
+```text
+zig build check                           # Format check, static lint, unit tests, and 500-seed VOPR smoke
+zig build                                 # Incremental build of native hz binary
+zig build -Doptimize=ReleaseSmall         # Size-optimized release binary
+zig build test [-Dtest-filter=NAME]       # All unit tests (core, abi, native, host) or filtered subset
+zig build fmt / zig build fmt-check       # Format Zig sources or verify formatting
+zig build lint                            # Static invariants (sans-IO boundary, forbidden patterns, version, links)
+zig build sim                             # Deterministic VOPR fault-injection simulator (tools/sim.zig)
+zig build all                             # Native hz, C ABI libs (libhandz), wasm32-freestanding, wasm32-wasi
+python3 tools/bench.py                    # Size budgets, cold-start, and microbenchmarks
+python3 tests/host_surfaces_e2e.py        # End-to-end host surface tests against local mock providers
+python3 tests/seams_e2e.py                # End-to-end seam tests (WireCache, NOFORK, parallel, CodeMode, EnginePlugin)
+python3 tests/abi_smoke.py                # C ABI and WASM/WASI host integration tests
 ```
+
+## Rules
+
+- Do not preserve backwards compatibility. Remove obsolete paths instead of adding compatibility layers, fallbacks, or migrations.
+- Choose the simplest implementation that fully meets the current architecture and requirements. Avoid speculative abstractions, configuration, and indirection.
+- Grow systems in layers: smallest working end-to-end slice first, then add capability on a system that already works. Never trade a working system for unfinished complexity.
+- Keep the three layers (`core` / `native` / `host`) strictly separated and modular so parallel work has minimal coupling. Make implicit state machines explicit.
+- Stay Zig 0.17.1 `std`-only and reuse existing in-tree modules (`core.json_util`, `native.store`, `host.http_server`, etc.). Never add external dependencies or reimplement helpers that already exist in `std` or the tree.
+- Make architectural decisions for the long term. Do not accept stopgap tech debt meant to be replaced later.
+- Keep core abstractions zero- or minimal-cost (value types, borrowed slices, direct writers, compile-time profile gates; avoid unnecessary heap copies and DOM round-trips on hot paths).
+- Use comments sparingly for non-obvious invariants or tradeoffs only; omit comments where the code is self-evident. Keep `docs/` accurate, concise, and free of duplication with `AGENTS.md` or `README.md`.
+- Test behavior, failure modes, OOM paths (`FailingAllocator`), crash recovery, and protocol edges comprehensively. Keep all tests deterministic and self-contained against local mocks (`tests/mock_providers.py`) with zero external network or path dependencies.
