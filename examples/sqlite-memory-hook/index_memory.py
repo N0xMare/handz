@@ -23,6 +23,7 @@ Database path precedence:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -37,6 +38,8 @@ from urllib.parse import quote
 INDEXED_KINDS = frozenset({"user", "assistant", "tool_call", "tool_result"})
 MAX_OUTPUT_BYTES = 512 * 1024  # 512 KiB max plain-text tool output indexed per call
 BINARY_PROBE_BYTES = 8192
+PREFIX_HASH_BYTES = 512
+SCHEMA_VERSION = 2
 
 # Strip ANSI CSI, OSC, and 2-byte ESC control sequences from raw tool outputs.
 ANSI_ESCAPE_RE = re.compile(
@@ -71,6 +74,10 @@ SCHEMA_STATEMENTS = (
         session_id TEXT PRIMARY KEY,
         journal_path TEXT,
         byte_offset INTEGER NOT NULL,
+        file_dev INTEGER,
+        file_ino INTEGER,
+        prefix_len INTEGER NOT NULL DEFAULT 0,
+        prefix_sha256 TEXT,
         updated_at REAL
     )
     """,
@@ -158,6 +165,8 @@ def open_db_rw(db_path: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
 
+    ver_row = conn.execute("PRAGMA user_version;").fetchone()
+    schema_version = int(ver_row[0]) if ver_row else 0
     placeholders = ",".join("?" for _ in SCHEMA_OBJECTS)
     existing = {
         row[0]
@@ -166,11 +175,19 @@ def open_db_rw(db_path: Path) -> sqlite3.Connection:
             SCHEMA_OBJECTS,
         )
     }
-    if len(existing) < len(SCHEMA_OBJECTS):
+    if schema_version != SCHEMA_VERSION or len(existing) < len(SCHEMA_OBJECTS):
         conn.execute("BEGIN IMMEDIATE;")
         try:
+            if schema_version != SCHEMA_VERSION:
+                conn.execute("DROP TRIGGER IF EXISTS events_ai;")
+                conn.execute("DROP TRIGGER IF EXISTS events_ad;")
+                conn.execute("DROP TRIGGER IF EXISTS events_au;")
+                conn.execute("DROP TABLE IF EXISTS events_fts;")
+                conn.execute("DROP TABLE IF EXISTS events;")
+                conn.execute("DROP TABLE IF EXISTS cursors;")
             for stmt in SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             conn.execute("COMMIT;")
         except Exception:
             _rollback_quietly(conn)
@@ -392,6 +409,32 @@ def extract_event(
     return (session_id, cwd, turn, ts, kind, tool, output_path, text)
 
 
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _cursor_matches_identity(
+    row: tuple[Any, ...],
+    *,
+    cur_dev: int,
+    cur_ino: int,
+    head_bytes: bytes,
+) -> bool:
+    saved_offset = int(row[0])
+    saved_dev = row[1]
+    saved_ino = row[2]
+    saved_plen = int(row[3]) if row[3] is not None else 0
+    saved_phash = row[4]
+
+    if saved_dev != cur_dev or saved_ino != cur_ino:
+        return False
+    if saved_offset == 0:
+        return True
+    if not isinstance(saved_phash, str) or len(head_bytes) < saved_plen:
+        return False
+    return _sha256_hex(head_bytes[:saved_plen]) == saved_phash
+
+
 def index_session(
     conn: sqlite3.Connection,
     *,
@@ -401,49 +444,79 @@ def index_session(
     session_dir: Path | None = None,
     outputs_dir: Path | None = None,
 ) -> int:
-    """Incrementally index complete lines from `journal_path` starting at saved byte_offset."""
+    """Incrementally index complete lines from `journal_path` starting at saved byte_offset.
+
+    Tracks `(st_dev, st_ino, prefix_len, prefix_sha256)` alongside `byte_offset` so replacing
+    or overwriting a journal with a different same-length file triggers full reindexing.
+    """
     try:
-        file_size = journal_path.stat().st_size
+        with open(journal_path, "rb") as pre_fh:
+            pre_st = os.fstat(pre_fh.fileno())
+            pre_head = pre_fh.read(PREFIX_HASH_BYTES)
     except OSError:
         return 0
 
     # Fast read-only check before acquiring a SQLite write lock.
     pre_row = conn.execute(
-        "SELECT byte_offset FROM cursors WHERE session_id = ?",
+        "SELECT byte_offset, file_dev, file_ino, prefix_len, prefix_sha256 "
+        "FROM cursors WHERE session_id = ?",
         (session_id,),
     ).fetchone()
-    if pre_row is not None and int(pre_row[0]) == file_size:
+    if (
+        pre_row is not None
+        and int(pre_row[0]) == pre_st.st_size
+        and _cursor_matches_identity(
+            pre_row,
+            cur_dev=pre_st.st_dev,
+            cur_ino=pre_st.st_ino,
+            head_bytes=pre_head,
+        )
+    ):
         return 0
 
     conn.execute("BEGIN IMMEDIATE;")
     try:
         row = conn.execute(
-            "SELECT byte_offset FROM cursors WHERE session_id = ?",
+            "SELECT byte_offset, file_dev, file_ino, prefix_len, prefix_sha256 "
+            "FROM cursors WHERE session_id = ?",
             (session_id,),
         ).fetchone()
         offset = int(row[0]) if row is not None else 0
 
         try:
-            current_size = journal_path.stat().st_size
+            fh = open(journal_path, "rb")
         except OSError:
             conn.execute("COMMIT;")
             return 0
 
-        if row is not None and current_size == offset:
-            conn.execute("COMMIT;")
-            return 0
+        with fh:
+            st = os.fstat(fh.fileno())
+            current_size = st.st_size
+            cur_dev = st.st_dev
+            cur_ino = st.st_ino
+            head_bytes = fh.read(PREFIX_HASH_BYTES)
 
-        reset = False
-        if current_size < offset:
-            # Journal was truncated or rewritten: drop stale events and re-index from byte 0.
-            conn.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
-            offset = 0
-            reset = True
+            identity_ok = row is not None and _cursor_matches_identity(
+                row,
+                cur_dev=cur_dev,
+                cur_ino=cur_ino,
+                head_bytes=head_bytes,
+            )
 
-        new_offset = offset
-        rows_to_insert: list[tuple[Any, ...]] = []
+            if row is not None and current_size == offset and identity_ok:
+                conn.execute("COMMIT;")
+                return 0
 
-        with open(journal_path, "rb") as fh:
+            reset = False
+            if row is not None and (current_size < offset or not identity_ok):
+                # Journal was truncated, replaced, or overwritten: drop stale events and re-index from byte 0.
+                conn.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
+                offset = 0
+                reset = True
+
+            new_offset = offset
+            rows_to_insert: list[tuple[Any, ...]] = []
+
             fh.seek(offset)
             while True:
                 raw_line = fh.readline()
@@ -472,6 +545,12 @@ def index_session(
                 if ev is not None:
                     rows_to_insert.append(ev)
 
+            new_plen = min(new_offset, PREFIX_HASH_BYTES)
+            if new_plen > len(head_bytes):
+                fh.seek(0)
+                head_bytes = fh.read(new_plen)
+            new_phash = _sha256_hex(head_bytes[:new_plen])
+
         if rows_to_insert:
             conn.executemany(
                 "INSERT INTO events(session_id, cwd, turn, ts, kind, tool, output_path, text) "
@@ -481,13 +560,18 @@ def index_session(
 
         if row is None or reset or new_offset != offset:
             conn.execute(
-                "INSERT INTO cursors(session_id, journal_path, byte_offset, updated_at) "
-                "VALUES (?, ?, ?, ?) "
+                "INSERT INTO cursors("
+                "session_id, journal_path, byte_offset, file_dev, file_ino, prefix_len, prefix_sha256, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(session_id) DO UPDATE SET "
                 "journal_path = excluded.journal_path, "
                 "byte_offset = excluded.byte_offset, "
+                "file_dev = excluded.file_dev, "
+                "file_ino = excluded.file_ino, "
+                "prefix_len = excluded.prefix_len, "
+                "prefix_sha256 = excluded.prefix_sha256, "
                 "updated_at = excluded.updated_at",
-                (session_id, str(journal_path), new_offset, time.time()),
+                (session_id, str(journal_path), new_offset, cur_dev, cur_ino, new_plen, new_phash, time.time()),
             )
 
         conn.execute("COMMIT;")

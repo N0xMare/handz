@@ -409,20 +409,6 @@ pub fn setErrDetailOwned(allocator: Allocator, err_detail: ?*?[]u8, msg: []u8) v
     slot.* = msg;
 }
 
-pub fn parseJsonRpcResult(allocator: Allocator, raw_json: []const u8, err_detail: ?*?[]u8) !std.json.Parsed(Value) {
-    var msg = json_util.parse(allocator, raw_json) catch {
-        setErrDetail(allocator, err_detail, "invalid JSON-RPC response from server");
-        return error.McpProtocolError;
-    };
-    errdefer msg.deinit();
-
-    if (msg.value != .object) {
-        setErrDetail(allocator, err_detail, "JSON-RPC response was not an object");
-        return error.McpProtocolError;
-    }
-    return unwrapJsonRpcResult(allocator, &msg, err_detail);
-}
-
 /// Extracts `result` from an already-parsed JSON-RPC response object in-place without
 /// stringifying and re-parsing. Transfers ownership of `msg.*` on success; on error the
 /// caller still owns and must `deinit` `msg`.
@@ -431,6 +417,10 @@ pub fn unwrapJsonRpcResult(
     msg: *std.json.Parsed(Value),
     err_detail: ?*?[]u8,
 ) !std.json.Parsed(Value) {
+    if (msg.value != .object) {
+        setErrDetail(allocator, err_detail, "JSON-RPC response was not an object");
+        return error.McpProtocolError;
+    }
     if (msg.value.object.get("error")) |err_val| {
         if (err_val != .null) {
             const err_msg = if (err_val == .object and json_util.getString(err_val, "message") != null)

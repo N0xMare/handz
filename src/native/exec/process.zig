@@ -235,6 +235,12 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
         null;
 
     if (opts.shell_mode == .fast and opts.env_policy == null) {
+        const start_ms = Io.Clock.awake.now(io).toMilliseconds();
+        const deadline_ms: ?i64 = if (opts.timeout_s > 0)
+            start_ms +| (@as(i64, opts.timeout_s) * std.time.ms_per_s)
+        else
+            null;
+        const cancel_flag: ?*const std.atomic.Value(bool) = if (opts.active_proc) |ap| &ap.cancelled else null;
         if (try nofork.tryRunNoFork(allocator, io, .{
             .command = opts.command,
             .cwd = opts.workdir,
@@ -242,12 +248,14 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
             .output_file_path = persist_out,
             .max_output_bytes = MAX_OUTPUT_READ_BYTES,
             .half_output_bytes = HALF_OUTPUT_READ_BYTES,
+            .cancel_flag = cancel_flag,
+            .deadline_ms = deadline_ms,
         })) |nf| {
             return .{
                 .output = nf.output,
                 .exit_code = nf.exit_code,
-                .timed_out = false,
-                .cancelled = false,
+                .timed_out = nf.timed_out,
+                .cancelled = nf.cancelled,
                 .duration_s = nf.duration_s,
             };
         }
@@ -1145,39 +1153,31 @@ pub const CappedMemCapture = struct {
         self.total_bytes +|= chunk.len;
     }
 
-    pub fn finish(self: *const CappedMemCapture, allocator: Allocator, label_path: []const u8) ![]u8 {
+    pub fn finish(self: *CappedMemCapture, allocator: Allocator, label_path: []const u8) ![]u8 {
         if (self.total_bytes <= self.max_bytes) {
-            return sanitizeUtf8Lossy(allocator, self.head.items);
+            const owned = try self.head.toOwnedSlice(allocator);
+            return sanitizeUtf8LossyOwned(allocator, owned, owned.len);
         }
-        const omitted: u64 = self.total_bytes - @as(u64, self.max_bytes);
-        const marker = try std.fmt.allocPrint(
-            allocator,
-            "\n\xe2\x80\xa6[{d} bytes omitted here; full output: {s}]\xe2\x80\xa6\n",
-            .{ omitted, label_path },
-        );
-        defer allocator.free(marker);
-
         const half = self.tail.len;
         const tail_len = self.tail_filled;
-        const combined = try allocator.alloc(u8, self.head.items.len + marker.len + tail_len);
-        defer allocator.free(combined);
-        var pos: usize = 0;
-        @memcpy(combined[pos .. pos + self.head.items.len], self.head.items);
-        pos += self.head.items.len;
-        @memcpy(combined[pos .. pos + marker.len], marker);
-        pos += marker.len;
-        if (tail_len > 0) {
-            if (tail_len < half) {
-                @memcpy(combined[pos .. pos + tail_len], self.tail[0..tail_len]);
-            } else {
-                const first_part = half - self.tail_pos;
-                @memcpy(combined[pos .. pos + first_part], self.tail[self.tail_pos..half]);
-                if (self.tail_pos > 0) {
-                    @memcpy(combined[pos + first_part .. pos + half], self.tail[0..self.tail_pos]);
-                }
-            }
-        }
-        return sanitizeUtf8Lossy(allocator, combined);
+        const tail_a: []const u8 = if (tail_len == 0)
+            &.{}
+        else if (tail_len < half)
+            self.tail[0..tail_len]
+        else
+            self.tail[self.tail_pos..half];
+        const tail_b: []const u8 = if (tail_len < half or self.tail_pos == 0)
+            &.{}
+        else
+            self.tail[0..self.tail_pos];
+        return finalizeCappedSlices(
+            allocator,
+            self.head.items,
+            tail_a,
+            tail_b,
+            self.total_bytes - @as(u64, self.max_bytes),
+            label_path,
+        );
     }
 };
 
@@ -2152,8 +2152,50 @@ pub fn readOutputCapped(
     return readOutputCappedFromFile(allocator, io, f, label_path, prefix, max_read_bytes, half_bytes);
 }
 
+fn formatOmissionMarker(allocator: Allocator, omitted: u64, label_path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "\n\xe2\x80\xa6[{d} bytes omitted here; full output: {s}]\xe2\x80\xa6\n",
+        .{ omitted, label_path },
+    );
+}
+
+fn finalizeCappedSlices(
+    allocator: Allocator,
+    head: []const u8,
+    tail_a: []const u8,
+    tail_b: []const u8,
+    omitted: u64,
+    label_path: []const u8,
+) ![]u8 {
+    const marker = try formatOmissionMarker(allocator, omitted, label_path);
+    defer allocator.free(marker);
+
+    const total = head.len + marker.len + tail_a.len + tail_b.len;
+    const combined = try allocator.alloc(u8, total);
+    var pos: usize = 0;
+    @memcpy(combined[pos .. pos + head.len], head);
+    pos += head.len;
+    @memcpy(combined[pos .. pos + marker.len], marker);
+    pos += marker.len;
+    @memcpy(combined[pos .. pos + tail_a.len], tail_a);
+    pos += tail_a.len;
+    @memcpy(combined[pos .. pos + tail_b.len], tail_b);
+    return sanitizeUtf8LossyOwned(allocator, combined, total);
+}
+
+fn stripPrefixInPlace(buf: []u8, len: usize, prefix: []const u8) usize {
+    if (prefix.len > 0 and std.mem.startsWith(u8, buf[0..len], prefix)) {
+        const stripped_len = len - prefix.len;
+        std.mem.copyForwards(u8, buf[0..stripped_len], buf[prefix.len..len]);
+        return stripped_len;
+    }
+    return len;
+}
+
 /// Reads an already-open `Io.File` (e.g. `PersistentShell` scratch FD) with the 4 MB head+tail cap
-/// and UTF-8 lossy sanitization, avoiding extra `open()`/`close()` syscalls.
+/// and UTF-8 lossy sanitization, avoiding extra `open()`/`close()` syscalls and reading directly
+/// into the final owned buffer so valid UTF-8 output requires zero re-duplication.
 pub fn readOutputCappedFromFile(
     allocator: Allocator,
     io: Io,
@@ -2168,45 +2210,34 @@ pub fn readOutputCappedFromFile(
 
     if (size <= max_read_bytes) {
         const buf = try allocator.alloc(u8, @intCast(size));
-        defer allocator.free(buf);
+        var owned = true;
+        errdefer if (owned) allocator.free(buf);
         const n = if (size > 0) try f.readPositionalAll(io, buf, 0) else 0;
-        const raw = buf[0..n];
-
-        const stripped = if (prefix.len > 0 and std.mem.startsWith(u8, raw, prefix))
-            raw[prefix.len..]
-        else
-            raw;
-        return sanitizeUtf8Lossy(allocator, stripped);
+        const content_len = stripPrefixInPlace(buf, n, prefix);
+        owned = false;
+        return sanitizeUtf8LossyOwned(allocator, buf, content_len);
     }
 
-    const head_buf = try allocator.alloc(u8, half_bytes);
-    defer allocator.free(head_buf);
-    const n_head = try f.readPositionalAll(io, head_buf, 0);
-
-    const tail_buf = try allocator.alloc(u8, half_bytes);
-    defer allocator.free(tail_buf);
-    const tail_offset: u64 = size - @as(u64, half_bytes);
-    const n_tail = try f.readPositionalAll(io, tail_buf, tail_offset);
-
+    const eff_half: usize = @min(half_bytes, @as(usize, @intCast(@min(size, std.math.maxInt(usize)))));
     const omitted: u64 = size - @as(u64, max_read_bytes);
-    const marker = try std.fmt.allocPrint(
-        allocator,
-        "\n\xe2\x80\xa6[{d} bytes omitted here; full output: {s}]\xe2\x80\xa6\n",
-        .{ omitted, label_path },
-    );
+    const marker = try formatOmissionMarker(allocator, omitted, label_path);
     defer allocator.free(marker);
 
-    const combined = try allocator.alloc(u8, n_head + marker.len + n_tail);
-    defer allocator.free(combined);
-    @memcpy(combined[0..n_head], head_buf[0..n_head]);
-    @memcpy(combined[n_head .. n_head + marker.len], marker);
-    @memcpy(combined[n_head + marker.len ..], tail_buf[0..n_tail]);
+    const buf = try allocator.alloc(u8, eff_half + marker.len + eff_half);
+    var owned = true;
+    errdefer if (owned) allocator.free(buf);
 
-    const stripped = if (prefix.len > 0 and std.mem.startsWith(u8, combined, prefix))
-        combined[prefix.len..]
+    const n_head = if (eff_half > 0) try f.readPositionalAll(io, buf[0..eff_half], 0) else 0;
+    @memcpy(buf[n_head .. n_head + marker.len], marker);
+    const tail_offset: u64 = size - @as(u64, eff_half);
+    const n_tail = if (eff_half > 0)
+        try f.readPositionalAll(io, buf[n_head + marker.len .. n_head + marker.len + eff_half], tail_offset)
     else
-        combined;
-    return sanitizeUtf8Lossy(allocator, stripped);
+        0;
+
+    const content_len = stripPrefixInPlace(buf, n_head + marker.len + n_tail, prefix);
+    owned = false;
+    return sanitizeUtf8LossyOwned(allocator, buf, content_len);
 }
 
 /// Applies a head+tail byte cap (`max_output_bytes`, `half_output_bytes` each) with the standard
@@ -2222,28 +2253,62 @@ pub fn capAndSanitize(
         return sanitizeUtf8Lossy(allocator, raw);
     }
     const half = @min(half_output_bytes, max_output_bytes / 2);
-    const omitted: u64 = raw.len - @as(u64, max_output_bytes);
-    const label = output_file_path orelse "(in-memory)";
-    const marker = try std.fmt.allocPrint(
+    return finalizeCappedSlices(
         allocator,
-        "\n\xe2\x80\xa6[{d} bytes omitted here; full output: {s}]\xe2\x80\xa6\n",
-        .{ omitted, label },
+        raw[0..half],
+        raw[raw.len - half ..],
+        &.{},
+        raw.len - @as(u64, max_output_bytes),
+        output_file_path orelse "(in-memory)",
     );
-    defer allocator.free(marker);
+}
 
-    const combined = try allocator.alloc(u8, half + marker.len + half);
-    defer allocator.free(combined);
-    @memcpy(combined[0..half], raw[0..half]);
-    @memcpy(combined[half .. half + marker.len], marker);
-    @memcpy(combined[half + marker.len ..], raw[raw.len - half ..]);
-    return sanitizeUtf8Lossy(allocator, combined);
+/// Ownership-taking variant of `capAndSanitize` that adopts `owned_raw` directly without copying
+/// when `owned_raw.len <= max_output_bytes` and its bytes are already valid UTF-8.
+pub fn capAndSanitizeOwned(
+    allocator: Allocator,
+    owned_raw: []u8,
+    output_file_path: ?[]const u8,
+    max_output_bytes: usize,
+    half_output_bytes: usize,
+) ![]u8 {
+    if (owned_raw.len <= max_output_bytes) {
+        return sanitizeUtf8LossyOwned(allocator, owned_raw, owned_raw.len);
+    }
+    defer allocator.free(owned_raw);
+    const half = @min(half_output_bytes, max_output_bytes / 2);
+    return finalizeCappedSlices(
+        allocator,
+        owned_raw[0..half],
+        owned_raw[owned_raw.len - half ..],
+        &.{},
+        owned_raw.len - @as(u64, max_output_bytes),
+        output_file_path orelse "(in-memory)",
+    );
+}
+
+/// Takes ownership of `owned_buf` (exact allocation from `allocator`, with `content_len <= owned_buf.len`)
+/// and returns valid UTF-8 owned by `allocator`. Adopts `owned_buf` directly (shrinking via `realloc`
+/// when `content_len < owned_buf.len` for subslice-free safety) when bytes are valid UTF-8.
+pub fn sanitizeUtf8LossyOwned(allocator: Allocator, owned_buf: []u8, content_len: usize) ![]u8 {
+    std.debug.assert(content_len <= owned_buf.len);
+    if (std.unicode.utf8ValidateSlice(owned_buf[0..content_len])) {
+        if (content_len == owned_buf.len) return owned_buf;
+        errdefer allocator.free(owned_buf);
+        return try allocator.realloc(owned_buf, content_len);
+    }
+    defer allocator.free(owned_buf);
+    return sanitizeUtf8LossySlow(allocator, owned_buf[0..content_len]);
 }
 
 pub fn sanitizeUtf8Lossy(allocator: Allocator, bytes: []const u8) ![]u8 {
     if (std.unicode.utf8ValidateSlice(bytes)) {
         return allocator.dupe(u8, bytes);
     }
+    return sanitizeUtf8LossySlow(allocator, bytes);
+}
 
+fn sanitizeUtf8LossySlow(allocator: Allocator, bytes: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, bytes.len);
@@ -3203,4 +3268,130 @@ test "runBash with output_file_path=null captures in memory with zero /tmp files
         try std.testing.expect(bg_ms < 1000);
         try std.testing.expect(std.mem.indexOf(u8, r.output, "BG_PIPE_OK") != null);
     }
+}
+
+test "readOutputCappedFromFile and CappedMemCapture preserve subslice-free safety across prefix strip and invalid UTF-8" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = try makeTestDir(gpa, io, "cap-utf8");
+    defer {
+        deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    // 1. Under cap, valid UTF-8 with prefix stripped -> exact shrunk slice freed cleanly by gpa.
+    const small_ok = try std.fmt.allocPrint(gpa, "{s}/small_ok.txt", .{tmp_root});
+    defer gpa.free(small_ok);
+    {
+        const f = try createFileAuto(io, small_ok, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "$ echo hi\nhello world\n");
+    }
+    {
+        const out = try readOutputCapped(gpa, io, small_ok, "$ echo hi\n", 1024, 512);
+        defer gpa.free(out);
+        try std.testing.expectEqualStrings("hello world\n", out);
+    }
+
+    // 2. Under cap, invalid UTF-8 with prefix stripped -> replaced with U+FFFD and freed cleanly.
+    const small_bad = try std.fmt.allocPrint(gpa, "{s}/small_bad.txt", .{tmp_root});
+    defer gpa.free(small_bad);
+    {
+        const f = try createFileAuto(io, small_bad, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "$ raw\nab\xffcd");
+    }
+    {
+        const out = try readOutputCapped(gpa, io, small_bad, "$ raw\n", 1024, 512);
+        defer gpa.free(out);
+        try std.testing.expectEqualStrings("ab\xef\xbf\xbdcd", out);
+    }
+
+    // 3. Over cap, invalid UTF-8 + prefix stripped.
+    const big_bad = try std.fmt.allocPrint(gpa, "{s}/big_bad.txt", .{tmp_root});
+    defer gpa.free(big_bad);
+    {
+        const f = try createFileAuto(io, big_bad, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "$ cmd\n");
+        var head: [60]u8 = undefined;
+        @memset(&head, 'H');
+        head[59] = 0xff;
+        try f.writeStreamingAll(io, &head);
+        var mid: [100]u8 = undefined;
+        @memset(&mid, 'M');
+        try f.writeStreamingAll(io, &mid);
+        var tail: [60]u8 = undefined;
+        @memset(&tail, 'T');
+        tail[0] = 0xfe;
+        try f.writeStreamingAll(io, &tail);
+    }
+    {
+        const out = try readOutputCapped(gpa, io, big_bad, "$ cmd\n", 100, 50);
+        defer gpa.free(out);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+        try std.testing.expect(std.mem.startsWith(u8, out, "HHHH"));
+        try std.testing.expect(std.mem.endsWith(u8, out, "TTTT"));
+        try std.testing.expect(std.mem.indexOf(u8, out, "bytes omitted here") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "MMMM") == null);
+    }
+
+    // 4. CappedMemCapture under-cap valid and invalid UTF-8.
+    {
+        var cap: CappedMemCapture = .{ .max_bytes = 256, .half_bytes = 128 };
+        defer cap.deinit(gpa);
+        try cap.append(gpa, "valid utf8 ok");
+        const out = try cap.finish(gpa, "(ephemeral)");
+        defer gpa.free(out);
+        try std.testing.expectEqualStrings("valid utf8 ok", out);
+    }
+    {
+        var cap: CappedMemCapture = .{ .max_bytes = 256, .half_bytes = 128 };
+        defer cap.deinit(gpa);
+        try cap.append(gpa, "bad\xffbyte");
+        const out = try cap.finish(gpa, "(ephemeral)");
+        defer gpa.free(out);
+        try std.testing.expectEqualStrings("bad\xef\xbf\xbdbyte", out);
+    }
+
+    // 5. runBash fast mode threads ActiveProcess cancellation into Tier-1 NOFORK scans.
+    const big_nl = try std.fmt.allocPrint(gpa, "{s}/big_nl.txt", .{tmp_root});
+    defer gpa.free(big_nl);
+    {
+        const f = try createFileAuto(io, big_nl, .{ .truncate = true });
+        defer f.close(io);
+        var blk_buf: [64 * 1024]u8 = undefined;
+        @memset(&blk_buf, '\n');
+        for (0..64) |_| {
+            try f.writeStreamingAll(io, &blk_buf);
+        }
+    }
+    var base_env = try std.testing.environ.createMap(gpa);
+    defer base_env.deinit();
+
+    var active = ActiveProcess{};
+    const Canceller = struct {
+        fn run(c_io: Io, ap: *ActiveProcess) void {
+            c_io.sleep(Io.Duration.fromMilliseconds(2), .awake) catch {};
+            ap.cancel();
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Canceller.run, .{ io, &active });
+    defer th.join();
+
+    var res = try runBash(gpa, io, .{
+        .command = "wc -l big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt big_nl.txt",
+        .workdir = tmp_root,
+        .output_file_path = null,
+        .session_dir = tmp_root,
+        .timeout_s = 15,
+        .shell_mode = .fast,
+        .base_environ = &base_env,
+        .active_proc = &active,
+    });
+    defer res.deinit(gpa);
+    try std.testing.expect(res.cancelled);
+    try std.testing.expect(!res.timed_out);
+    try std.testing.expectEqual(@as(i32, -9), res.exit_code);
 }

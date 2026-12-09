@@ -19,7 +19,7 @@ const PendingSlot = struct {
     in_use: bool = false,
     id: i64 = 0,
     done: bool = false,
-    response_json: ?[]u8 = null,
+    response: ?std.json.Parsed(Value) = null,
     err_msg: ?[]u8 = null,
     cond: Io.Condition = .init,
 };
@@ -177,6 +177,8 @@ pub const DaemonMux = struct {
     upstream_dead: std.atomic.Value(bool) = .init(false),
 
     send_mutex: Io.Mutex = .init,
+    send_cond: Io.Condition = .init,
+    send_busy: bool = false,
     in_flight_reply: ?[]u8 = null,
     in_flight_offset: usize = 0,
     has_in_flight_reply: std.atomic.Value(bool) = .init(false),
@@ -268,11 +270,18 @@ pub const DaemonMux = struct {
         }
         self.pending_mutex.unlock(self.io);
 
-        // Close child stdin under send_mutex so the stdio child sees EOF and exits promptly,
-        // or abort all in-flight HTTP upstream sockets immediately so workers unblock.
+        // Close child stdin after waiting for any active send permit to finish so the stdio
+        // child sees EOF and exits promptly without closing an fd mid-write/poll, or abort
+        // all in-flight HTTP upstream sockets immediately so workers unblock.
         switch (self.upstream) {
             .stdio => |*st| {
                 self.send_mutex.lockUncancelable(self.io);
+                self.send_cond.broadcast(self.io);
+                while (self.send_busy) {
+                    self.send_cond.waitTimeout(self.io, &self.send_mutex, .{
+                        .duration = .{ .raw = .fromMilliseconds(25), .clock = .awake },
+                    }) catch {};
+                }
                 if (st.child.stdin) |f| {
                     f.close(self.io);
                     st.child.stdin = null;
@@ -307,9 +316,9 @@ pub const DaemonMux = struct {
         self.pending_reply_count.store(0, .release);
 
         for (&self.slots) |*slot| {
-            if (slot.response_json) |r| self.allocator.free(r);
+            if (slot.response) |*r| r.deinit();
             if (slot.err_msg) |e| self.allocator.free(e);
-            slot.response_json = null;
+            slot.response = null;
             slot.err_msg = null;
             slot.in_use = false;
         }
@@ -347,7 +356,13 @@ pub const DaemonMux = struct {
                     try self.mux.notifyHttp(self.err_alloc, config.protocol.INITIALIZED_NOTIFICATION, self.timeout_ms, self.err_detail);
                 },
                 .stdio => {
-                    try self.mux.sendStdioRaw(config.protocol.INITIALIZED_NOTIFICATION);
+                    const deadline_ns = Io.Clock.awake.now(self.mux.io).nanoseconds + config.timeoutMsToNs(self.timeout_ms);
+                    self.mux.sendStdioRaw(config.protocol.INITIALIZED_NOTIFICATION, deadline_ns) catch |err| {
+                        if (err == error.Timeout) {
+                            setTimeoutErrDetail(self.err_alloc, self.timeout_ms, self.err_detail);
+                        }
+                        return err;
+                    };
                 },
             }
         }
@@ -427,23 +442,87 @@ pub const DaemonMux = struct {
         }
     }
 
-    fn writeAllWithPollLocked(self: *DaemonMux, stdin_file: Io.File, data: []const u8) !void {
+    fn setTimeoutErrDetail(allocator: Allocator, timeout_ms: u32, err_detail: ?*?[]u8) void {
+        const secs = @as(f64, @floatFromInt(timeout_ms)) / 1000.0;
+        if (std.fmt.allocPrint(allocator, "no answer from the server in {d:.1} seconds", .{secs})) |m| {
+            config.setErrDetailOwned(allocator, err_detail, m);
+        } else |_| {
+            // OOM formatting timeout message; caller falls back to @errorName(error.Timeout).
+        }
+    }
+
+    fn acquireSendPermit(self: *DaemonMux, deadline_ns: i96) !void {
+        self.send_mutex.lockUncancelable(self.io);
+        defer self.send_mutex.unlock(self.io);
+
+        while (self.send_busy) {
+            if (self.shutting_down.load(.seq_cst) or self.upstream_dead.load(.seq_cst)) {
+                return error.ServerExited;
+            }
+            const now_ns = Io.Clock.awake.now(self.io).nanoseconds;
+            if (now_ns >= deadline_ns) return error.Timeout;
+            const rem_ns: i64 = @intCast(@min(deadline_ns - now_ns, @as(i96, 50 * std.time.ns_per_ms)));
+            self.send_cond.waitTimeout(self.io, &self.send_mutex, .{
+                .duration = .{ .raw = .fromNanoseconds(@max(rem_ns, 1)), .clock = .awake },
+            }) catch {};
+        }
+        if (self.shutting_down.load(.seq_cst) or self.upstream_dead.load(.seq_cst)) {
+            return error.ServerExited;
+        }
+        self.send_busy = true;
+    }
+
+    fn releaseSendPermit(self: *DaemonMux) void {
+        self.send_mutex.lockUncancelable(self.io);
+        std.debug.assert(self.send_busy);
+        self.send_busy = false;
+        self.send_cond.broadcast(self.io);
+        self.send_mutex.unlock(self.io);
+    }
+
+    fn poisonStdioTransportLocked(self: *DaemonMux, reason: []const u8) void {
+        // Caller owns the exclusive send permit (`send_busy == true`).
+        self.clearInFlightReplyLocked();
+        self.clearPendingServerReplies();
+        if (self.upstream.stdio.child.stdin) |f| {
+            f.close(self.io);
+            self.upstream.stdio.child.stdin = null;
+        }
+        self.upstream_dead.store(true, .seq_cst);
+        self.markUpstreamClosed(reason);
+    }
+
+    fn writeUntilDeadlineLocked(
+        self: *DaemonMux,
+        stdin_file: Io.File,
+        data: []const u8,
+        offset: *usize,
+        deadline_ns: i96,
+    ) !void {
         if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) {
-            stdin_file.writeStreamingAll(self.io, data) catch return error.ServerExited;
+            if (Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) return error.Timeout;
+            stdin_file.writeStreamingAll(self.io, data[offset.*..]) catch return error.ServerExited;
+            offset.* = data.len;
             return;
         }
-        var written: usize = 0;
-        while (written < data.len) {
+        while (offset.* < data.len) {
             if (self.shutting_down.load(.seq_cst)) return error.ServerExited;
-            switch (writeNonBlockingOnce(stdin_file.handle, data[written..])) {
-                .wrote => |n| written += n,
+            if (Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) return error.Timeout;
+            switch (writeNonBlockingOnce(stdin_file.handle, data[offset.*..])) {
+                .wrote => |n| offset.* += n,
                 .would_block => {
+                    const now_ns = Io.Clock.awake.now(self.io).nanoseconds;
+                    if (now_ns >= deadline_ns) return error.Timeout;
+                    const rem_ns = deadline_ns - now_ns;
+                    const rem_ms_i96 = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                    const poll_ms: i32 = @intCast(@max(@as(i96, 1), @min(rem_ms_i96, @as(i96, 50))));
+
                     var pfds = [_]std.posix.pollfd{.{
                         .fd = stdin_file.handle,
                         .events = std.posix.POLL.OUT,
                         .revents = 0,
                     }};
-                    const ready = std.posix.poll(&pfds, 50) catch return error.ServerExited;
+                    const ready = std.posix.poll(&pfds, poll_ms) catch return error.ServerExited;
                     if (ready == 0) continue;
                     if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
                         return error.ServerExited;
@@ -454,22 +533,37 @@ pub const DaemonMux = struct {
         }
     }
 
+    fn writeAllWithPollLocked(self: *DaemonMux, stdin_file: Io.File, data: []const u8, deadline_ns: i96) !void {
+        var written: usize = 0;
+        self.writeUntilDeadlineLocked(stdin_file, data, &written, deadline_ns) catch |err| {
+            if (err == error.Timeout and written > 0) {
+                // Partial bytes of an NDJSON frame were already written to stdin; poison the
+                // stdio transport so subsequent callers never corrupt framing and trigger reconnect.
+                self.poisonStdioTransportLocked("stdio write timed out mid-frame");
+            }
+            return err;
+        };
+    }
+
     fn hasPendingReplies(self: *const DaemonMux) bool {
         return self.has_in_flight_reply.load(.acquire) or self.pending_reply_count.load(.acquire) > 0;
     }
 
-    fn sendStdioRaw(self: *DaemonMux, message_json: []const u8) !void {
+    fn sendStdioRaw(self: *DaemonMux, message_json: []const u8, deadline_ns: i96) !void {
         const line = try std.fmt.allocPrint(self.allocator, "{s}\n", .{message_json});
         defer self.allocator.free(line);
 
-        self.send_mutex.lockUncancelable(self.io);
-        defer self.send_mutex.unlock(self.io);
+        try self.acquireSendPermit(deadline_ns);
+        defer self.releaseSendPermit();
 
-        if (self.shutting_down.load(.seq_cst)) return error.ServerExited;
+        if (self.shutting_down.load(.seq_cst) or self.upstream_dead.load(.seq_cst)) return error.ServerExited;
         const stdin_file = self.upstream.stdio.child.stdin orelse return error.ServerExited;
-        try self.drainPendingServerRepliesLocked(stdin_file);
-        try self.writeAllWithPollLocked(stdin_file, line);
-        try self.drainPendingServerRepliesLocked(stdin_file);
+        try self.drainPendingServerRepliesLocked(stdin_file, deadline_ns);
+        try self.writeAllWithPollLocked(stdin_file, line, deadline_ns);
+        self.drainPendingServerRepliesLocked(stdin_file, deadline_ns) catch |err| switch (err) {
+            error.Timeout => {},
+            else => return err,
+        };
     }
 
     fn enqueueStdioServerReply(self: *DaemonMux, reply_json: []const u8) void {
@@ -507,32 +601,33 @@ pub const DaemonMux = struct {
         self.has_in_flight_reply.store(false, .release);
     }
 
-    fn drainPendingServerRepliesLocked(self: *DaemonMux, stdin_file: Io.File) !void {
-        // First finish any partially-written reply line to preserve JSON-RPC line framing.
-        if (self.in_flight_reply) |rem_line| {
-            self.writeAllWithPollLocked(stdin_file, rem_line[self.in_flight_offset..]) catch |err| {
-                self.clearInFlightReplyLocked();
-                self.clearPendingServerReplies();
+    fn drainPendingServerRepliesLocked(self: *DaemonMux, stdin_file: Io.File, deadline_ns: i96) !void {
+        while (true) {
+            if (self.in_flight_reply == null) {
+                self.pending_replies_mutex.lockUncancelable(self.io);
+                if (self.pending_server_replies.items.len == 0) {
+                    self.pending_reply_count.store(0, .release);
+                    self.pending_replies_mutex.unlock(self.io);
+                    return;
+                }
+                const item = self.pending_server_replies.orderedRemove(0);
+                self.pending_reply_count.store(self.pending_server_replies.items.len, .release);
+                self.pending_replies_mutex.unlock(self.io);
+
+                self.in_flight_reply = item;
+                self.in_flight_offset = 0;
+                self.has_in_flight_reply.store(true, .release);
+            }
+
+            const active = self.in_flight_reply.?;
+            self.writeUntilDeadlineLocked(stdin_file, active, &self.in_flight_offset, deadline_ns) catch |err| {
+                if (err != error.Timeout) {
+                    self.clearInFlightReplyLocked();
+                    self.clearPendingServerReplies();
+                }
                 return err;
             };
             self.clearInFlightReplyLocked();
-        }
-
-        var batch: std.ArrayList([]u8) = .empty;
-        {
-            self.pending_replies_mutex.lockUncancelable(self.io);
-            defer self.pending_replies_mutex.unlock(self.io);
-            if (self.pending_server_replies.items.len == 0) return;
-            batch = self.pending_server_replies;
-            self.pending_server_replies = .empty;
-            self.pending_reply_count.store(0, .release);
-        }
-        defer {
-            for (batch.items) |item| self.allocator.free(item);
-            batch.deinit(self.allocator);
-        }
-        for (batch.items) |item| {
-            try self.writeAllWithPollLocked(stdin_file, item);
         }
     }
 
@@ -541,11 +636,16 @@ pub const DaemonMux = struct {
     /// Uses `O_NONBLOCK` + partial-write offset tracking (`in_flight_reply`/`in_flight_offset`).
     fn tryFlushPendingServerReplies(self: *DaemonMux) void {
         if (!self.hasPendingReplies()) return;
-        if (self.shutting_down.load(.seq_cst)) return;
+        if (self.shutting_down.load(.seq_cst) or self.upstream_dead.load(.seq_cst)) return;
         if (!self.send_mutex.tryLock()) return;
-        defer self.send_mutex.unlock(self.io);
+        if (self.send_busy or self.shutting_down.load(.seq_cst) or self.upstream_dead.load(.seq_cst)) {
+            self.send_mutex.unlock(self.io);
+            return;
+        }
+        self.send_busy = true;
+        self.send_mutex.unlock(self.io);
+        defer self.releaseSendPermit();
 
-        if (self.shutting_down.load(.seq_cst)) return;
         const stdin_file = self.upstream.stdio.child.stdin orelse return;
 
         while (true) {
@@ -602,9 +702,9 @@ pub const DaemonMux = struct {
         defer self.pending_mutex.unlock(self.io);
         const slot = &self.slots[slot_idx];
         std.debug.assert(slot.in_use);
-        if (slot.response_json) |r| self.allocator.free(r);
+        if (slot.response) |*r| r.deinit();
         if (slot.err_msg) |e| self.allocator.free(e);
-        slot.response_json = null;
+        slot.response = null;
         slot.err_msg = null;
         slot.done = false;
         slot.id = 0;
@@ -619,6 +719,11 @@ pub const DaemonMux = struct {
         timeout_ms: u32,
         err_detail: ?*?[]u8,
     ) !std.json.Parsed(Value) {
+        // Establish one absolute per-request deadline at entry covering send queuing,
+        // non-blocking stdin writes, and the response wait loop.
+        const timeout_ns = config.timeoutMsToNs(timeout_ms);
+        const deadline_ns: i96 = Io.Clock.awake.now(self.io).nanoseconds + timeout_ns;
+
         const wanted_id = self.next_id.fetchAdd(1, .monotonic) + 1;
         const req_json = try config.encodeJsonRpcRequest(allocator, wanted_id, method, params);
         defer allocator.free(req_json);
@@ -640,7 +745,7 @@ pub const DaemonMux = struct {
                     s.in_use = true;
                     s.id = wanted_id;
                     s.done = false;
-                    s.response_json = null;
+                    s.response = null;
                     s.err_msg = null;
                     found = idx;
                     break;
@@ -653,7 +758,11 @@ pub const DaemonMux = struct {
         }
         defer self.releaseSlot(slot_idx);
 
-        self.sendStdioRaw(req_json) catch |err| {
+        self.sendStdioRaw(req_json, deadline_ns) catch |err| {
+            if (err == error.Timeout) {
+                setTimeoutErrDetail(allocator, timeout_ms, err_detail);
+                return error.Timeout;
+            }
             self.pending_mutex.lockUncancelable(self.io);
             const detail = self.upstream_close_err orelse "the server stopped";
             config.setErrDetail(allocator, err_detail, detail);
@@ -661,12 +770,9 @@ pub const DaemonMux = struct {
             return err;
         };
 
-        const start_ts = Io.Clock.awake.now(self.io);
-        const timeout_ns = config.timeoutMsToNs(timeout_ms);
-
-        var resp_json: ?[]u8 = null;
+        var resp_parsed: ?std.json.Parsed(Value) = null;
         var slot_err: ?[]u8 = null;
-        defer if (resp_json) |r| self.allocator.free(r);
+        defer if (resp_parsed) |*r| r.deinit();
         defer if (slot_err) |e| self.allocator.free(e);
 
         {
@@ -679,25 +785,20 @@ pub const DaemonMux = struct {
                     config.setErrDetail(allocator, err_detail, self.upstream_close_err orelse "the server stopped");
                     return error.ServerExited;
                 }
-                const elapsed_ns = start_ts.untilNow(self.io, .awake).nanoseconds;
-                if (elapsed_ns >= timeout_ns) {
-                    const secs = @as(f64, @floatFromInt(timeout_ms)) / 1000.0;
-                    if (std.fmt.allocPrint(allocator, "no answer from the server in {d:.1} seconds", .{secs})) |m| {
-                        config.setErrDetailOwned(allocator, err_detail, m);
-                    } else |_| {
-                        // OOM formatting timeout message; caller falls back to @errorName(error.Timeout).
-                    }
+                const now_ns = Io.Clock.awake.now(self.io).nanoseconds;
+                if (now_ns >= deadline_ns) {
+                    setTimeoutErrDetail(allocator, timeout_ms, err_detail);
                     return error.Timeout;
                 }
-                const rem_ns: i64 = @intCast(@min(timeout_ns - elapsed_ns, @as(i96, 250 * std.time.ns_per_ms)));
+                const rem_ns: i64 = @intCast(@min(deadline_ns - now_ns, @as(i96, 250 * std.time.ns_per_ms)));
                 // Periodic timeout wakes waiter to re-check deadline and shutdown state.
                 slot.cond.waitTimeout(self.io, &self.pending_mutex, .{
                     .duration = .{ .raw = .fromNanoseconds(@max(rem_ns, 1)), .clock = .awake },
                 }) catch {};
             }
 
-            resp_json = slot.response_json;
-            slot.response_json = null;
+            resp_parsed = slot.response;
+            slot.response = null;
             slot_err = slot.err_msg;
             slot.err_msg = null;
         }
@@ -707,12 +808,14 @@ pub const DaemonMux = struct {
             return error.ServerExited;
         }
 
-        const raw = resp_json orelse {
-            config.setErrDetail(allocator, err_detail, "out of memory receiving MCP response");
-            return error.OutOfMemory;
-        };
+        if (resp_parsed) |*msg| {
+            const out = try config.unwrapJsonRpcResult(allocator, msg, err_detail);
+            resp_parsed = null;
+            return out;
+        }
 
-        return config.parseJsonRpcResult(allocator, raw, err_detail);
+        config.setErrDetail(allocator, err_detail, "missing MCP response");
+        return error.McpProtocolError;
     }
 
     const HttpExchange = struct {
@@ -869,7 +972,8 @@ pub const DaemonMux = struct {
             self.upstream.stdio.appendErrTail("\n");
             return;
         };
-        defer parsed.deinit();
+        var transferred = false;
+        defer if (!transferred) parsed.deinit();
 
         if (parsed.value != .object) {
             self.upstream.stdio.appendErrTail(trimmed);
@@ -898,7 +1002,9 @@ pub const DaemonMux = struct {
 
         for (&self.slots) |*slot| {
             if (slot.in_use and !slot.done and slot.id == resp_id) {
-                slot.response_json = self.allocator.dupe(u8, trimmed) catch null;
+                std.debug.assert(slot.response == null);
+                slot.response = parsed;
+                transferred = true;
                 slot.done = true;
                 slot.cond.signal(self.io);
                 return;
@@ -926,3 +1032,299 @@ pub const DaemonMux = struct {
         }
     }
 };
+
+fn testCloseFd(fd: std.posix.fd_t) void {
+    _ = std.posix.system.close(fd);
+}
+
+fn testWriteAllFd(fd: std.posix.fd_t, data: []const u8) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = std.posix.system.write(fd, data[off..].ptr, data.len - off);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const n: usize = @intCast(rc);
+                if (n == 0) return error.WriteFailed;
+                off += n;
+            },
+            .INTR => continue,
+            else => return error.WriteFailed,
+        }
+    }
+}
+
+fn testCreatePipeMux(allocator: Allocator, io: Io) !struct {
+    mux: *DaemonMux,
+    stdin_read_fd: std.posix.fd_t,
+    stdout_write_fd: std.posix.fd_t,
+} {
+    var stdin_fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.pipe(&stdin_fds)));
+    errdefer {
+        testCloseFd(stdin_fds[0]);
+        testCloseFd(stdin_fds[1]);
+    }
+    var stdout_fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.pipe(&stdout_fds)));
+    errdefer {
+        testCloseFd(stdout_fds[0]);
+        testCloseFd(stdout_fds[1]);
+    }
+
+    try native.exec.process.setNonBlocking(stdin_fds[1]);
+
+    const mux = try allocator.create(DaemonMux);
+    errdefer allocator.destroy(mux);
+    const owned_name = try allocator.dupe(u8, "pipe-test");
+    errdefer allocator.free(owned_name);
+
+    mux.* = .{
+        .allocator = allocator,
+        .io = io,
+        .name = owned_name,
+        .upstream = .{
+            .stdio = .{
+                .allocator = allocator,
+                .io = io,
+                .child = .{
+                    .id = null,
+                    .thread_handle = if (builtin.os.tag == .windows) undefined else {},
+                    .stdin = .{ .handle = stdin_fds[1], .flags = .{ .nonblocking = true } },
+                    .stdout = .{ .handle = stdout_fds[0], .flags = .{ .nonblocking = false } },
+                    .stderr = null,
+                    .request_resource_usage_statistics = false,
+                },
+            },
+        },
+    };
+    mux.reader_thread = try std.Thread.spawn(.{}, DaemonMux.readerThreadMain, .{mux});
+
+    return .{
+        .mux = mux,
+        .stdin_read_fd = stdin_fds[0],
+        .stdout_write_fd = stdout_fds[1],
+    };
+}
+
+test "DaemonMux: requestStdio honors deadline on paused pipe (0 bytes keeps stream alive; partial write poisons transport)" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const h = try testCreatePipeMux(gpa, io);
+    var stdin_read_open = true;
+    var stdout_write_open = true;
+    defer {
+        if (stdout_write_open) testCloseFd(h.stdout_write_fd);
+        if (stdin_read_open) testCloseFd(h.stdin_read_fd);
+        h.mux.destroy();
+    }
+
+    // 1. Pre-fill stdin pipe to capacity so write() immediately returns EAGAIN (0 bytes written).
+    const stdin_fd = h.mux.upstream.stdio.child.stdin.?.handle;
+    const fill_chunk: [4096]u8 = @splat('Z');
+    var filled_bytes: usize = 0;
+    while (true) {
+        switch (DaemonMux.writeNonBlockingOnce(stdin_fd, &fill_chunk)) {
+            .wrote => |n| filled_bytes += n,
+            .would_block => break,
+            .broken => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect(filled_bytes > 0);
+
+    // requestStdio must hit error.Timeout cleanly without hanging or poisoning the stream.
+    var err_detail: ?[]u8 = null;
+    defer if (err_detail) |d| gpa.free(d);
+    const t0 = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.Timeout, h.mux.request(gpa, "ping", null, 60, &err_detail));
+    const elapsed_0_ms: i64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
+    try std.testing.expect(elapsed_0_ms < 1_000);
+    try std.testing.expect(err_detail != null);
+    try std.testing.expect(!h.mux.isDead());
+    try std.testing.expect(h.mux.upstream.stdio.child.stdin != null);
+
+    // Drain the pre-filled bytes from the paused pipe, then verify a normal request still succeeds.
+    var drained: usize = 0;
+    var drain_buf: [4096]u8 = undefined;
+    while (drained < filled_bytes) {
+        const want = @min(drain_buf.len, filled_bytes - drained);
+        const n = try std.posix.read(h.stdin_read_fd, drain_buf[0..want]);
+        try std.testing.expect(n > 0);
+        drained += n;
+    }
+
+    const Responder = struct {
+        read_fd: std.posix.fd_t,
+        write_fd: std.posix.fd_t,
+        fn run(ctx: *@This()) void {
+            var buf: [4096]u8 = undefined;
+            var total: usize = 0;
+            while (total < buf.len) {
+                const n = std.posix.read(ctx.read_fd, buf[total..]) catch return;
+                if (n == 0) return;
+                total += n;
+                if (std.mem.indexOfScalar(u8, buf[0..total], '\n') != null) break;
+            }
+            const reply = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"recovered\":true}}\n";
+            testWriteAllFd(ctx.write_fd, reply) catch {};
+        }
+    };
+    var resp_ctx = Responder{ .read_fd = h.stdin_read_fd, .write_fd = h.stdout_write_fd };
+    const resp_th = try std.Thread.spawn(.{}, Responder.run, .{&resp_ctx});
+    defer resp_th.join();
+
+    var recovered = try h.mux.request(gpa, "ping", null, 2_000, null);
+    defer recovered.deinit();
+    try std.testing.expectEqual(true, json_util.getBool(recovered.value, "recovered") orelse false);
+
+    // 2. Now pause reading again and send a payload much larger than OS pipe capacity so
+    //    partial bytes (>0) are written before EAGAIN -> must time out AND poison transport.
+    const big_payload = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(big_payload);
+    @memset(big_payload, 'A');
+    var params_obj: json_util.ObjectMap = .empty;
+    defer params_obj.deinit(gpa);
+    try params_obj.put(gpa, "blob", .{ .string = big_payload });
+
+    var err_detail2: ?[]u8 = null;
+    defer if (err_detail2) |d| gpa.free(d);
+    const t1 = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.Timeout, h.mux.request(gpa, "big_write", .{ .object = params_obj }, 60, &err_detail2));
+    const elapsed_1_ms: i64 = @intCast(@divTrunc(t1.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
+    try std.testing.expect(elapsed_1_ms < 1_000);
+    try std.testing.expect(h.mux.isDead());
+    try std.testing.expect(h.mux.upstream.stdio.child.stdin == null);
+
+    // Subsequent caller must immediately observe ServerExited rather than corrupting framing.
+    var err_detail3: ?[]u8 = null;
+    defer if (err_detail3) |d| gpa.free(d);
+    try std.testing.expectError(error.ServerExited, h.mux.request(gpa, "after_poison", null, 2_000, &err_detail3));
+    try std.testing.expect(err_detail3 != null);
+
+    testCloseFd(h.stdout_write_fd);
+    stdout_write_open = false;
+    testCloseFd(h.stdin_read_fd);
+    stdin_read_open = false;
+}
+
+test "DaemonMux: requestStdio honors deadline against stalled real stdio child" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const stall_script =
+        \\IFS= read -r line
+        \\id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
+        \\sleep 30
+    ;
+
+    var env_map = try std.testing.environ.createMap(gpa);
+    defer env_map.deinit();
+
+    var spec = ServerSpec{
+        .command = try gpa.dupe(u8, "/bin/sh"),
+        .args = blk: {
+            var a = try gpa.alloc([]u8, 2);
+            a[0] = try gpa.dupe(u8, "-c");
+            a[1] = try gpa.dupe(u8, stall_script);
+            break :blk a;
+        },
+    };
+    defer spec.deinit(gpa);
+
+    const mux = try DaemonMux.create(gpa, io, "stalled-child", &spec, &env_map, 5_000, null);
+    defer mux.destroy();
+
+    const big_payload = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(big_payload);
+    @memset(big_payload, 'B');
+    var args_obj: json_util.ObjectMap = .empty;
+    defer args_obj.deinit(gpa);
+    try args_obj.put(gpa, "data", .{ .string = big_payload });
+
+    var err_detail: ?[]u8 = null;
+    defer if (err_detail) |d| gpa.free(d);
+    const start_ts = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.Timeout, mux.callTool(gpa, "stall", .{ .object = args_obj }, 80, &err_detail));
+    const elapsed_ms: i64 = @intCast(@divTrunc(start_ts.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
+    try std.testing.expect(elapsed_ms < 1_000);
+    try std.testing.expect(mux.isDead());
+}
+
+test "DaemonMux: direct parsed reply ownership leaks nothing across matched, error, abandoned, parse-error, and shutdown paths" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const h = try testCreatePipeMux(gpa, io);
+    defer {
+        testCloseFd(h.stdout_write_fd);
+        testCloseFd(h.stdin_read_fd);
+        h.mux.destroy();
+    }
+
+    // Feed non-JSON garbage, non-object JSON, and unsolicited reply before real requests.
+    const noise = "not valid json\n[1,2,3]\n{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":{\"unmatched\":true}}\n";
+    try testWriteAllFd(h.stdout_write_fd, noise);
+
+    // 1. Matched success reply (id = 1).
+    const ok_sender = struct {
+        write_fd: std.posix.fd_t,
+        io: Io,
+        fn run(ctx: *@This()) void {
+            ctx.io.sleep(.fromMilliseconds(15), .awake) catch {};
+            testWriteAllFd(ctx.write_fd, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"nested\":{\"msg\":\"zero-double-parse\"}}}\n") catch {};
+        }
+    };
+    var s1 = ok_sender{ .write_fd = h.stdout_write_fd, .io = io };
+    const th1 = try std.Thread.spawn(.{}, ok_sender.run, .{&s1});
+    var ok_res = try h.mux.request(gpa, "ok_method", null, 2_000, null);
+    th1.join();
+    defer ok_res.deinit();
+    const nested = json_util.getObject(ok_res.value, "nested").?;
+    try std.testing.expectEqualStrings("zero-double-parse", json_util.getString(.{ .object = nested }, "msg").?);
+
+    // 2. Matched JSON-RPC error reply (id = 2) -> must return McpServerError and free parsed reply.
+    const err_sender = struct {
+        write_fd: std.posix.fd_t,
+        io: Io,
+        fn run(ctx: *@This()) void {
+            ctx.io.sleep(.fromMilliseconds(15), .awake) catch {};
+            testWriteAllFd(ctx.write_fd, "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32001,\"message\":\"server exploded\"}}\n") catch {};
+        }
+    };
+    var s2 = err_sender{ .write_fd = h.stdout_write_fd, .io = io };
+    const th2 = try std.Thread.spawn(.{}, err_sender.run, .{&s2});
+    var err_detail: ?[]u8 = null;
+    defer if (err_detail) |d| gpa.free(d);
+    try std.testing.expectError(error.McpServerError, h.mux.request(gpa, "err_method", null, 2_000, &err_detail));
+    th2.join();
+    try std.testing.expectEqualStrings("server exploded", err_detail.?);
+
+    // 3. Timed-out / abandoned slot (id = 3) followed by a late reply after slot release.
+    try std.testing.expectError(error.Timeout, h.mux.request(gpa, "slow_method", null, 40, null));
+    try testWriteAllFd(h.stdout_write_fd, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"late\":true}}\n");
+    io.sleep(.fromMilliseconds(40), .awake) catch {};
+
+    // 4. Pending request woken by beginShutdown() (id = 4).
+    const ShutdownTrigger = struct {
+        mux: *DaemonMux,
+        io: Io,
+        fn run(ctx: *@This()) void {
+            ctx.io.sleep(.fromMilliseconds(25), .awake) catch {};
+            ctx.mux.beginShutdown();
+        }
+    };
+    var st = ShutdownTrigger{ .mux = h.mux, .io = io };
+    const th4 = try std.Thread.spawn(.{}, ShutdownTrigger.run, .{&st});
+    var shut_detail: ?[]u8 = null;
+    defer if (shut_detail) |d| gpa.free(d);
+    try std.testing.expectError(error.ServerExited, h.mux.request(gpa, "shutdown_method", null, 5_000, &shut_detail));
+    th4.join();
+    try std.testing.expect(shut_detail != null);
+}

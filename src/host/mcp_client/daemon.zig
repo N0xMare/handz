@@ -298,16 +298,10 @@ fn isDaemonLockHeld(io: Io, lock_path: []const u8) bool {
     return true;
 }
 
-fn statSocketInode(io: Io, sock_path: []const u8) ?u64 {
-    const st = Io.Dir.cwd().statFile(io, sock_path, .{}) catch return null;
-    return @intCast(st.inode);
-}
-
-fn unlinkSocketIfSameInode(io: Io, sock_path: []const u8, expected_inode: ?u64) void {
-    if (expected_inode) |want_ino| {
-        const cur = statSocketInode(io, sock_path) orelse return;
-        if (cur != want_ino) return;
-    }
+fn unlinkSocketIfSameIdentity(io: Io, sock_path: []const u8, expected_id: ?http_server.SocketIdentity) void {
+    const want = expected_id orelse return;
+    const cur = http_server.statPathIdentity(io, sock_path) orelse return;
+    if (!cur.eql(want)) return;
     store.deleteFileAuto(io, sock_path);
 }
 
@@ -332,28 +326,24 @@ pub fn serveDaemon(
 
     // Hold a lifetime non-blocking exclusive lockfile so concurrent daemon startups
     // can never race past the ping check and unlink a live daemon's socket.
+    // Fail closed on any acquisition error (PermissionDenied, AccessDenied, InputOutput, etc.);
+    // only ordinary WouldBlock contention (`null`) indicates another daemon already holds the lock.
     const daemon_lock_path = try std.fmt.allocPrint(allocator, "{s}.daemon.lock", .{sock_path});
     defer allocator.free(daemon_lock_path);
 
-    var daemon_lock: ?Io.File = blk: {
-        const res = tryAcquireExclusiveLockFile(io, daemon_lock_path) catch |err| {
-            var wbuf: [256]u8 = undefined;
-            if (std.fmt.bufPrint(&wbuf, "hz mcp: warning: failed to acquire daemon lifetime lock '{s}' ({s})\n", .{ daemon_lock_path, @errorName(err) })) |msg| {
-                config.writeStderr(io, msg);
-            } else |_| {}
-            break :blk null;
-        };
-        if (res == null) {
-            return 0;
-        }
-        break :blk res.?;
-    };
-    defer if (daemon_lock) |*lf| {
-        lf.unlock(io);
-        lf.close(io);
-    };
+    var daemon_lock = (tryAcquireExclusiveLockFile(io, daemon_lock_path) catch |err| {
+        var wbuf: [256]u8 = undefined;
+        if (std.fmt.bufPrint(&wbuf, "hz mcp: error: failed to acquire daemon lifetime lock '{s}' ({s})\n", .{ daemon_lock_path, @errorName(err) })) |msg| {
+            config.writeStderr(io, msg);
+        } else |_| {}
+        return err;
+    }) orelse return 0;
+    defer {
+        daemon_lock.unlock(io);
+        daemon_lock.close(io);
+    }
 
-    // If another daemon is already serving this socket (e.g. lockfile unavailable), exit cleanly.
+    // If another daemon is already serving this socket, exit cleanly.
     if (sockCall(allocator, io, sock_path, "{\"op\":\"ping\"}", 1_000, null)) |p_val| {
         var p = p_val;
         p.deinit();
@@ -366,13 +356,13 @@ pub fn serveDaemon(
     defer mux.destroy();
 
     var server = try http_server.bindUnixSocket0600(io, sock_path, 64);
-    const bound_inode = statSocketInode(io, sock_path);
+    const bound_id = http_server.statPathIdentity(io, sock_path);
     const nonblock_listener = setFdNonBlocking(server.socket.handle, true);
 
     var server_open = true;
     defer if (server_open) {
         server.deinit(io);
-        unlinkSocketIfSameInode(io, sock_path, bound_inode);
+        unlinkSocketIfSameIdentity(io, sock_path, bound_id);
     };
 
     var state = DaemonServeState{
@@ -381,12 +371,12 @@ pub fn serveDaemon(
         .mux = mux,
     };
     defer {
-        // Close listener & unlink socket (only if inode still matches) first so no new clients
+        // Close listener & unlink socket (only if identity still matches) first so no new clients
         // connect during shutdown, wake blocked workers via `beginShutdown`, then join all workers
         // BEFORE `mux.destroy()` runs.
         if (server_open) {
             server.deinit(io);
-            unlinkSocketIfSameInode(io, sock_path, bound_inode);
+            unlinkSocketIfSameIdentity(io, sock_path, bound_id);
             server_open = false;
         }
         mux.beginShutdown();
@@ -1010,4 +1000,84 @@ test "sockCall times out cleanly via DeadlineIo without panicking on stalled AF_
 
     const res = sockCall(gpa, io, sock_path, "{\"op\":\"ping\"}", 60, null);
     try std.testing.expectError(error.ConnectionTimedOut, res);
+}
+
+test "serveDaemon fails closed on lifetime lock acquisition error and treats WouldBlock contention cleanly" {
+    if (comptime !is_posix_daemon) return;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_home = try std.fmt.allocPrint(gpa, "/tmp/hz-dfail-{s}", .{&hex});
+    defer {
+        store.deleteTreeAuto(io, tmp_home);
+        gpa.free(tmp_home);
+    }
+
+    var env_map = try std.testing.environ.createMap(gpa);
+    defer env_map.deinit();
+
+    var spec = ServerSpec{
+        .command = try gpa.dupe(u8, "/bin/sh"),
+        .args = blk: {
+            var a = try gpa.alloc([]u8, 2);
+            a[0] = try gpa.dupe(u8, "-c");
+            a[1] = try gpa.dupe(u8, "exit 0");
+            break :blk a;
+        },
+        .persistent = true,
+    };
+    defer spec.deinit(gpa);
+
+    const spath = try socketPath(gpa, io, tmp_home, "failclosed", &spec, &env_map);
+    defer gpa.free(spath);
+
+    // Place a sentinel file at sock_path to verify neither error nor contention clobbers it.
+    {
+        const sf = try store.createFileAuto(io, spath, .{
+            .truncate = true,
+            .permissions = Io.File.Permissions.fromMode(0o600),
+        });
+        sf.close(io);
+    }
+    const sentinel_id = http_server.statPathIdentity(io, spath).?;
+
+    const lock_path = try std.fmt.allocPrint(gpa, "{s}.daemon.lock", .{spath});
+    defer gpa.free(lock_path);
+
+    // 1. Obstruct lock_path with a directory so opening the lifetime lock fails with IsDir ->
+    //    serveDaemon MUST fail closed (return error) and leave sock_path untouched.
+    try store.ensureDir(io, lock_path);
+    try std.testing.expectError(error.IsDir, serveDaemon(gpa, io, tmp_home, "failclosed", &spec, &env_map, 1_000));
+    try std.testing.expect(sentinel_id.eql(http_server.statPathIdentity(io, spath).?));
+
+    // Remove obstructing directory and also verify AccessDenied fails closed when non-root.
+    store.deleteTreeAuto(io, lock_path);
+    if (config.getUid() != 0) {
+        const ro_f = try store.createFileAuto(io, lock_path, .{
+            .truncate = true,
+            .permissions = Io.File.Permissions.fromMode(0o000),
+        });
+        ro_f.close(io);
+        defer {
+            Io.Dir.cwd().setFilePermissions(io, lock_path, Io.File.Permissions.fromMode(0o600), .{}) catch {};
+            store.deleteFileAuto(io, lock_path);
+        }
+        try std.testing.expectError(error.AccessDenied, serveDaemon(gpa, io, tmp_home, "failclosed", &spec, &env_map, 1_000));
+        try std.testing.expect(sentinel_id.eql(http_server.statPathIdentity(io, spath).?));
+    }
+
+    // 2. Hold an ordinary exclusive flock on lock_path (WouldBlock contention) ->
+    //    serveDaemon MUST treat it as an already-running daemon and exit 0 without clobbering sock_path.
+    const held = (try tryAcquireExclusiveLockFile(io, lock_path)).?;
+    defer {
+        held.unlock(io);
+        held.close(io);
+    }
+    const rc = try serveDaemon(gpa, io, tmp_home, "failclosed", &spec, &env_map, 1_000);
+    try std.testing.expectEqual(@as(u8, 0), rc);
+    try std.testing.expect(sentinel_id.eql(http_server.statPathIdentity(io, spath).?));
 }

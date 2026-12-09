@@ -20,10 +20,11 @@ const PERSISTENT_CTRL_RETAIN_TAIL: usize = 8 * 1024;
 ///   and every child/background job cleanly via `-pgid`.
 /// - `fd 0` = stdin command pipe, `fd 1`/`fd 2` = `/dev/null`, `fd 3` = private control pipe
 ///   (`ctrl_wr` -> parent `ctrl_rd`).
-/// - Each command executes inside `{ \builtin eval '\n<quoted>'; } >| '<turn_out>' 2>&1 3>&-` (or
-///   `{ eval '\n<quoted>'; }` on `/bin/sh`; ephemeral per-turn `0600` file, unlinked after reading)
-///   or `>> '<output_file_path>' 2>&1 3>&-` (after creating a fresh inode with the `$ <cmd>\n` header)
-///   so background jobs from prior turns can never corrupt later turns and user code never touches `fd 3`.
+/// - Each command executes inside `{ \builtin eval '\n<quoted>'; } </dev/null >| '<turn_out>' 2>&1 3>&-` (or
+///   `{ eval '\n<quoted>'; } </dev/null` on `/bin/sh`; ephemeral per-turn `0600` file, unlinked after reading)
+///   or `</dev/null >> '<output_file_path>' 2>&1 3>&-` (after creating a fresh inode with the `$ <cmd>\n` header)
+///   so stdin-reading commands never steal the control trailer from fd 0, background jobs from prior turns
+///   can never corrupt later turns, and user code never touches `fd 3`.
 /// - Emits `<sentinel> <exit_code> <$PWD>\0` (NUL-terminated) on `fd 3` so directories containing
 ///   spaces, `\r`, or newlines round-trip cleanly into `last_cwd`.
 /// - Tracks `has_shell_overrides` (`alias`, `unalias`, `function`, `() {`, `PATH=`, `source`, `.`,
@@ -114,6 +115,12 @@ pub const PersistentShell = struct {
             const has_tracked_cwd = self.last_cwd.items.len > 0;
             const eff_cwd = if (has_tracked_cwd) self.last_cwd.items else self.workdir;
             if (eff_cwd.len == 0 or process.dirExists(self.io, eff_cwd)) {
+                const start_ms = Io.Clock.awake.now(self.io).toMilliseconds();
+                const deadline_ms: ?i64 = if (timeout_s > 0)
+                    start_ms +| (@as(i64, timeout_s) * std.time.ms_per_s)
+                else
+                    null;
+                const cancel_flag: ?*const std.atomic.Value(bool) = if (active_proc) |ap| &ap.cancelled else null;
                 if (try nofork.tryRunNoFork(allocator, self.io, .{
                     .command = command,
                     .cwd = eff_cwd,
@@ -121,12 +128,14 @@ pub const PersistentShell = struct {
                     .output_file_path = persist_out,
                     .max_output_bytes = process.MAX_OUTPUT_READ_BYTES,
                     .half_output_bytes = process.HALF_OUTPUT_READ_BYTES,
+                    .cancel_flag = cancel_flag,
+                    .deadline_ms = deadline_ms,
                 })) |nf| {
                     return .{
                         .output = nf.output,
                         .exit_code = nf.exit_code,
-                        .timed_out = false,
-                        .cancelled = false,
+                        .timed_out = nf.timed_out,
+                        .cancelled = nf.cancelled,
                         .duration_s = nf.duration_s,
                     };
                 }
@@ -918,9 +927,9 @@ fn buildPersistentCommandFrame(
     try appendShellSingleQuotedInner(allocator, &out, command);
     try out.append(allocator, '\'');
     if (append_output) {
-        try out.appendSlice(allocator, "\n} >> ");
+        try out.appendSlice(allocator, "\n} </dev/null >> ");
     } else {
-        try out.appendSlice(allocator, "\n} >| ");
+        try out.appendSlice(allocator, "\n} </dev/null >| ");
     }
     try appendShellSingleQuoted(allocator, &out, turn_output_path);
     if (is_bash) {
@@ -1471,5 +1480,73 @@ test "PersistentShell resists command()/eval() function hijacking, set -e across
         defer r6.deinit(gpa);
         try std.testing.expectEqual(@as(i32, 0), r6.exit_code);
         try std.testing.expectEqualStrings("RETRIED_OK\n", r6.output);
+    }
+}
+
+test "PersistentShell isolates stdin (</dev/null) so read/cat/head never consume __hz_rc or sentinel trailer" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = try process.makeTestDir(gpa, io, "stdin-iso");
+    defer {
+        process.deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+
+    var base_env = try std.testing.environ.createMap(gpa);
+    defer base_env.deinit();
+
+    var sh = PersistentShell.init(gpa, io, tmp_root, tmp_root, null, &base_env);
+    defer sh.deinit();
+
+    const persist_out = try std.fmt.allocPrint(gpa, "{s}/stdin_out.txt", .{tmp_root});
+    defer gpa.free(persist_out);
+
+    // Test both ephemeral (`>|`) and persistent (`>>`) redirection branches.
+    const outputs = [_][]const u8{ "", persist_out };
+    for (outputs) |out_path| {
+        {
+            var r_read = try sh.run(gpa, "IFS= read -r x; echo \"got=[$x]\"; false", out_path, 5, null);
+            defer r_read.deinit(gpa);
+            try std.testing.expectEqual(@as(i32, 1), r_read.exit_code);
+            try std.testing.expect(!r_read.timed_out);
+            try std.testing.expect(!r_read.cancelled);
+            try std.testing.expectEqualStrings("got=[]\n", r_read.output);
+            try std.testing.expect(std.mem.indexOf(u8, r_read.output, "__hz_rc") == null);
+            try std.testing.expect(std.mem.indexOf(u8, r_read.output, "___HZ_") == null);
+        }
+
+        {
+            const t0 = Io.Clock.awake.now(io);
+            var r_cat = try sh.run(gpa, "cat", out_path, 5, null);
+            defer r_cat.deinit(gpa);
+            const elapsed_ms = t0.untilNow(io, .awake).toMilliseconds();
+            try std.testing.expectEqual(@as(i32, 0), r_cat.exit_code);
+            try std.testing.expect(!r_cat.timed_out);
+            try std.testing.expect(!r_cat.cancelled);
+            try std.testing.expectEqualStrings("", r_cat.output);
+            try std.testing.expect(std.mem.indexOf(u8, r_cat.output, "___HZ_") == null);
+            try std.testing.expect(elapsed_ms < 2000);
+        }
+
+        {
+            const t0 = Io.Clock.awake.now(io);
+            var r_head = try sh.run(gpa, "head -c 16", out_path, 5, null);
+            defer r_head.deinit(gpa);
+            const elapsed_ms = t0.untilNow(io, .awake).toMilliseconds();
+            try std.testing.expectEqual(@as(i32, 0), r_head.exit_code);
+            try std.testing.expect(!r_head.timed_out);
+            try std.testing.expect(!r_head.cancelled);
+            try std.testing.expectEqualStrings("", r_head.output);
+            try std.testing.expect(elapsed_ms < 2000);
+        }
+
+        // Verify shell remains healthy and pipelines/heredocs still get their own stdin.
+        {
+            var r_pipe = try sh.run(gpa, "printf 'hello_stdin\\n' | cat", out_path, 5, null);
+            defer r_pipe.deinit(gpa);
+            try std.testing.expectEqual(@as(i32, 0), r_pipe.exit_code);
+            try std.testing.expectEqualStrings("hello_stdin\n", r_pipe.output);
+        }
     }
 }

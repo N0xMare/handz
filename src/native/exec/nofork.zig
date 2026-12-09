@@ -19,16 +19,67 @@ pub const NoForkOptions = struct {
     output_file_path: ?[]const u8 = null,
     max_output_bytes: usize = 4_000_000,
     half_output_bytes: usize = 2_000_000,
+    /// Optional cooperative cancellation flag polled during file/dir scan loops.
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// Optional absolute monotonic deadline in milliseconds (`Io.Clock.awake.now(io).toMilliseconds()`).
+    deadline_ms: ?i64 = null,
 };
 
 pub const NoForkResult = struct {
     output: []u8,
     exit_code: i32,
+    timed_out: bool = false,
+    cancelled: bool = false,
     duration_s: f64,
 
     pub fn deinit(self: *NoForkResult, allocator: Allocator) void {
         allocator.free(self.output);
         self.output = &.{};
+    }
+};
+
+const AbortReason = enum { cancelled, timed_out };
+
+const ScanControl = struct {
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+    deadline_ms: ?i64 = null,
+    step: usize = 0,
+
+    fn check(self: *ScanControl, io: Io) ?AbortReason {
+        if (self.cancel_flag) |cf| {
+            if (cf.load(.acquire)) return .cancelled;
+        }
+        if (self.deadline_ms) |dl| {
+            if (Io.Clock.awake.now(io).toMilliseconds() >= dl) return .timed_out;
+        }
+        return null;
+    }
+
+    fn checkPeriodic(self: *ScanControl, io: Io) ?AbortReason {
+        if (self.cancel_flag) |cf| {
+            if (cf.load(.acquire)) return .cancelled;
+        }
+        if (self.deadline_ms) |dl| {
+            self.step +%= 1;
+            if ((self.step & 63) == 0) {
+                if (Io.Clock.awake.now(io).toMilliseconds() >= dl) return .timed_out;
+            }
+        }
+        return null;
+    }
+};
+
+const ExecOutput = union(enum) {
+    ok: []u8,
+    fail_open,
+    cancelled,
+    timed_out,
+
+    fn fromAbort(reason: AbortReason) ExecOutput {
+        return switch (reason) {
+            .cancelled => .cancelled,
+            .timed_out => .timed_out,
+        };
     }
 };
 
@@ -376,27 +427,63 @@ fn isSafePathArg(s: []const u8) bool {
     return s.len > 0 and s[0] != '-';
 }
 
+fn elapsedSeconds(io: Io, start_ts: Io.Timestamp) f64 {
+    const elapsed_ns = start_ts.untilNow(io, .awake).nanoseconds;
+    return if (elapsed_ns > 0)
+        @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s))
+    else
+        0.0;
+}
+
+fn makeAbortedResult(allocator: Allocator, io: Io, start_ts: Io.Timestamp, reason: AbortReason) !NoForkResult {
+    return .{
+        .output = try allocator.dupe(u8, ""),
+        .exit_code = -9,
+        .timed_out = reason == .timed_out,
+        .cancelled = reason == .cancelled,
+        .duration_s = elapsedSeconds(io, start_ts),
+    };
+}
+
 /// Attempts to execute `opts.command` purely in-process in Zig without `fork`/`exec`.
 /// Returns `null` (fail-open) if the command is not whitelisted OR if any file/dir lookup
 /// fails (so Bash produces 100% authentic OS error text and exit codes).
+/// Returns an aborted `NoForkResult` (`.cancelled` or `.timed_out`, `exit_code = -9`)
+/// if `opts.cancel_flag` or `opts.deadline_ms` triggers before or during execution.
 pub fn tryRunNoFork(allocator: Allocator, io: Io, opts: NoForkOptions) !?NoForkResult {
     var parsed: ParsedCommand = .{};
     if (!classify(opts.command, &parsed)) return null;
 
     const start_ts = Io.Clock.awake.now(io);
+    var ctrl: ScanControl = .{
+        .cancel_flag = opts.cancel_flag,
+        .deadline_ms = opts.deadline_ms,
+    };
+    if (ctrl.check(io)) |reason| {
+        return try makeAbortedResult(allocator, io, start_ts, reason);
+    }
 
-    const raw_opt: ?[]u8 = switch (parsed.kind) {
+    const exec_out: ExecOutput = switch (parsed.kind) {
         .pwd => |p| try execPwd(allocator, io, opts.cwd, opts.cwd_is_logical, p.physical),
-        .cat => |c| try execCat(allocator, io, opts.cwd, c.number_lines, c.files),
-        .head => |h| try execHead(allocator, io, opts.cwd, h.lines, h.file),
-        .tail => |t| try execTail(allocator, io, opts.cwd, t.lines, t.file),
-        .wc_lines => |w| try execWcLines(allocator, io, opts.cwd, w.files, w.show_filename),
-        .sed_range => |s| try execSedRange(allocator, io, opts.cwd, s.start_line, s.end_line, s.file, s.number_lines),
-        .ls => |l| try execLs(allocator, io, opts.cwd, l.show_all, l.dir_path),
+        .cat => |c| try execCat(allocator, io, opts.cwd, c.number_lines, c.files, &ctrl),
+        .head => |h| try execHead(allocator, io, opts.cwd, h.lines, h.file, &ctrl),
+        .tail => |t| try execTail(allocator, io, opts.cwd, t.lines, t.file, &ctrl),
+        .wc_lines => |w| try execWcLines(allocator, io, opts.cwd, w.files, w.show_filename, &ctrl),
+        .sed_range => |s| try execSedRange(allocator, io, opts.cwd, s.start_line, s.end_line, s.file, s.number_lines, &ctrl),
+        .ls => |l| try execLs(allocator, io, opts.cwd, l.show_all, l.dir_path, &ctrl),
     };
 
-    const raw = raw_opt orelse return null;
-    defer allocator.free(raw);
+    const raw = switch (exec_out) {
+        .ok => |buf| buf,
+        .fail_open => return null,
+        .cancelled => return try makeAbortedResult(allocator, io, start_ts, .cancelled),
+        .timed_out => return try makeAbortedResult(allocator, io, start_ts, .timed_out),
+    };
+
+    if (ctrl.check(io)) |reason| {
+        allocator.free(raw);
+        return try makeAbortedResult(allocator, io, start_ts, reason);
+    }
 
     // If caller requested persistent output file logging, write "$ <cmd>\n" + full raw output.
     // Skip creating ephemeral files (null, empty, or `/tmp/hz-ephem-*`) and display "(ephemeral)"
@@ -407,11 +494,12 @@ pub fn tryRunNoFork(allocator: Allocator, io: Io, opts: NoForkOptions) !?NoForkR
         null;
 
     if (persist_out) |out_path| {
+        errdefer allocator.free(raw);
         try writeOutputLogFile(allocator, io, out_path, opts.command, raw);
     }
 
     const label_path: ?[]const u8 = persist_out orelse "(ephemeral)";
-    const capped = try process.capAndSanitize(
+    const capped = try process.capAndSanitizeOwned(
         allocator,
         raw,
         label_path,
@@ -419,40 +507,36 @@ pub fn tryRunNoFork(allocator: Allocator, io: Io, opts: NoForkOptions) !?NoForkR
         opts.half_output_bytes,
     );
 
-    const elapsed_ns = start_ts.untilNow(io, .awake).nanoseconds;
-    const duration_s: f64 = if (elapsed_ns > 0)
-        @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s))
-    else
-        0.0;
-
     return .{
         .output = capped,
         .exit_code = 0,
-        .duration_s = duration_s,
+        .timed_out = false,
+        .cancelled = false,
+        .duration_s = elapsedSeconds(io, start_ts),
     };
 }
 
-fn execPwd(allocator: Allocator, io: Io, cwd: []const u8, cwd_is_logical: bool, physical: bool) !?[]u8 {
+fn execPwd(allocator: Allocator, io: Io, cwd: []const u8, cwd_is_logical: bool, physical: bool) !ExecOutput {
     if (!physical and cwd_is_logical and cwd.len > 0 and std.fs.path.isAbsolute(cwd)) {
         const out = try allocator.alloc(u8, cwd.len + 1);
         @memcpy(out[0..cwd.len], cwd);
         out[cwd.len] = '\n';
-        return out;
+        return .{ .ok = out };
     }
 
     var path_buf: [std.posix.PATH_MAX]u8 = undefined;
     const resolved_len: usize = if (cwd.len == 0) blk: {
-        break :blk Io.Dir.cwd().realPath(io, &path_buf) catch return null;
+        break :blk Io.Dir.cwd().realPath(io, &path_buf) catch return .fail_open;
     } else if (std.fs.path.isAbsolute(cwd)) blk: {
-        break :blk Io.Dir.realPathFileAbsolute(io, cwd, &path_buf) catch return null;
+        break :blk Io.Dir.realPathFileAbsolute(io, cwd, &path_buf) catch return .fail_open;
     } else blk: {
-        break :blk Io.Dir.cwd().realPathFile(io, cwd, &path_buf) catch return null;
+        break :blk Io.Dir.cwd().realPathFile(io, cwd, &path_buf) catch return .fail_open;
     };
 
     const out = try allocator.alloc(u8, resolved_len + 1);
     @memcpy(out[0..resolved_len], path_buf[0..resolved_len]);
     out[resolved_len] = '\n';
-    return out;
+    return .{ .ok = out };
 }
 
 const OpenedRegularFile = struct {
@@ -555,7 +639,8 @@ fn execCat(
     cwd: []const u8,
     number_lines: bool,
     files: []const []const u8,
-) !?[]u8 {
+    ctrl: *ScanControl,
+) !ExecOutput {
     // Pre-open and verify all files so partial reads never occur if a later file fails to open.
     var opened: [MAX_STAGE_TOKENS]OpenedRegularFile = undefined;
     var opened_count: usize = 0;
@@ -563,11 +648,12 @@ fn execCat(
 
     var total_size: u64 = 0;
     for (files) |f| {
-        const of = openRegularFile(io, cwd, f) orelse return null;
+        if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
+        const of = openRegularFile(io, cwd, f) orelse return .fail_open;
         opened[opened_count] = of;
         opened_count += 1;
         total_size +|= of.size;
-        if (total_size > MAX_NOFORK_RAW_BYTES) return null;
+        if (total_size > MAX_NOFORK_RAW_BYTES) return .fail_open;
     }
 
     if (!number_lines) {
@@ -576,18 +662,23 @@ fn execCat(
         defer if (!keep_out) allocator.free(out);
         var pos: usize = 0;
         for (opened[0..opened_count]) |of| {
-            const want: usize = @intCast(of.size);
-            if (want == 0) continue;
-            const n = of.file.readPositionalAll(io, out[pos .. pos + want], 0) catch return null;
-            pos += n;
+            var offset: u64 = 0;
+            while (offset < of.size) {
+                if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
+                const want: usize = @intCast(@min(@as(u64, STREAM_CHUNK_BYTES), of.size - offset));
+                const n = of.file.readPositionalAll(io, out[pos .. pos + want], offset) catch return .fail_open;
+                if (n == 0) break;
+                offset += n;
+                pos += n;
+            }
         }
         if (pos == out.len) {
             keep_out = true;
-            return out;
+            return .{ .ok = out };
         }
         const shrunk = try allocator.realloc(out, pos);
         keep_out = true;
-        return shrunk;
+        return .{ .ok = shrunk };
     }
 
     // `cat -n`: 6-char right-aligned 1-based line numbers + '\t' + line.
@@ -605,8 +696,9 @@ fn execCat(
         var file_had_bytes = false;
         var file_ended_nl = true;
         while (offset < of.size) {
+            if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
             const want: usize = @intCast(@min(@as(u64, chunk.len), of.size - offset));
-            const n = of.file.readPositionalAll(io, chunk[0..want], offset) catch return null;
+            const n = of.file.readPositionalAll(io, chunk[0..want], offset) catch return .fail_open;
             if (n == 0) break;
             offset += n;
             file_had_bytes = true;
@@ -615,21 +707,21 @@ fn execCat(
             var i: usize = 0;
             while (i < n) {
                 if (at_line_start) {
-                    const hdr = std.fmt.bufPrint(&num_buf, "{d: >6}\t", .{line_no}) catch return null;
-                    if (out.items.len + hdr.len > MAX_NOFORK_RAW_BYTES) return null;
+                    const hdr = std.fmt.bufPrint(&num_buf, "{d: >6}\t", .{line_no}) catch return .fail_open;
+                    if (out.items.len + hdr.len > MAX_NOFORK_RAW_BYTES) return .fail_open;
                     try out.appendSlice(allocator, hdr);
                     line_no += 1;
                     at_line_start = false;
                 }
                 if (std.mem.indexOfScalarPos(u8, chunk[0..n], i, '\n')) |nl| {
                     const seg = chunk[i .. nl + 1];
-                    if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return null;
+                    if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return .fail_open;
                     try out.appendSlice(allocator, seg);
                     at_line_start = true;
                     i = nl + 1;
                 } else {
                     const seg = chunk[i..n];
-                    if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return null;
+                    if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return .fail_open;
                     try out.appendSlice(allocator, seg);
                     i = n;
                 }
@@ -637,15 +729,15 @@ fn execCat(
         }
         // Fail open if a non-final file lacked a trailing newline (BSD vs GNU `cat -n` diverge there).
         if (file_had_bytes and !file_ended_nl and file_idx + 1 < opened_count) {
-            return null;
+            return .fail_open;
         }
     }
 
-    return try out.toOwnedSlice(allocator);
+    return .{ .ok = try out.toOwnedSlice(allocator) };
 }
 
-fn execHead(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, file_path: []const u8) !?[]u8 {
-    const of = openRegularFile(io, cwd, file_path) orelse return null;
+fn execHead(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, file_path: []const u8, ctrl: *ScanControl) !ExecOutput {
+    const of = openRegularFile(io, cwd, file_path) orelse return .fail_open;
     defer of.file.close(io);
 
     var out: std.ArrayList(u8) = .empty;
@@ -656,8 +748,9 @@ fn execHead(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
     var lines_seen: usize = 0;
 
     while (offset < of.size and lines_seen < max_lines) {
+        if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
         const want: usize = @intCast(@min(@as(u64, chunk.len), of.size - offset));
-        const n = of.file.readPositionalAll(io, chunk[0..want], offset) catch return null;
+        const n = of.file.readPositionalAll(io, chunk[0..want], offset) catch return .fail_open;
         if (n == 0) break;
         offset += n;
 
@@ -665,27 +758,27 @@ fn execHead(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
         while (i < n and lines_seen < max_lines) {
             if (std.mem.indexOfScalarPos(u8, chunk[0..n], i, '\n')) |nl| {
                 const seg = chunk[i .. nl + 1];
-                if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return null;
+                if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return .fail_open;
                 try out.appendSlice(allocator, seg);
                 lines_seen += 1;
                 i = nl + 1;
             } else {
                 const seg = chunk[i..n];
-                if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return null;
+                if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return .fail_open;
                 try out.appendSlice(allocator, seg);
                 i = n;
             }
         }
     }
 
-    return try out.toOwnedSlice(allocator);
+    return .{ .ok = try out.toOwnedSlice(allocator) };
 }
 
-fn execTail(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, file_path: []const u8) !?[]u8 {
-    const of = openRegularFile(io, cwd, file_path) orelse return null;
+fn execTail(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, file_path: []const u8, ctrl: *ScanControl) !ExecOutput {
+    const of = openRegularFile(io, cwd, file_path) orelse return .fail_open;
     defer of.file.close(io);
 
-    if (of.size == 0) return try allocator.dupe(u8, "");
+    if (of.size == 0) return .{ .ok = try allocator.dupe(u8, "") };
 
     var chunk: [STREAM_CHUNK_BYTES]u8 = undefined;
     var scan_end: u64 = of.size;
@@ -693,8 +786,8 @@ fn execTail(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
     // Check if the last byte is '\n'; if so, start counting backwards strictly before it.
     // If the file shrank or reported a bogus virtual size (`ln != 1`), fail open to Bash.
     var last_byte: [1]u8 = undefined;
-    const ln = of.file.readPositionalAll(io, &last_byte, of.size - 1) catch return null;
-    if (ln != 1) return null;
+    const ln = of.file.readPositionalAll(io, &last_byte, of.size - 1) catch return .fail_open;
+    if (ln != 1) return .fail_open;
     if (last_byte[0] == '\n') {
         scan_end = of.size - 1;
     }
@@ -704,10 +797,11 @@ fn execTail(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
     var cursor: u64 = scan_end;
 
     outer: while (cursor > 0) {
+        if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
         const step: usize = @intCast(@min(cursor, @as(u64, chunk.len)));
         const read_off = cursor - step;
-        const n = of.file.readPositionalAll(io, chunk[0..step], read_off) catch return null;
-        if (n != step) return null;
+        const n = of.file.readPositionalAll(io, chunk[0..step], read_off) catch return .fail_open;
+        if (n != step) return .fail_open;
 
         var idx: usize = n;
         while (idx > 0) {
@@ -724,7 +818,7 @@ fn execTail(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
     }
 
     const out_len_u64 = of.size - start_offset;
-    if (out_len_u64 > MAX_NOFORK_RAW_BYTES) return null;
+    if (out_len_u64 > MAX_NOFORK_RAW_BYTES) return .fail_open;
     const out_len: usize = @intCast(out_len_u64);
 
     const out = try allocator.alloc(u8, out_len);
@@ -732,12 +826,18 @@ fn execTail(allocator: Allocator, io: Io, cwd: []const u8, max_lines: usize, fil
     defer if (!keep_out) allocator.free(out);
     if (out_len == 0) {
         keep_out = true;
-        return out;
+        return .{ .ok = out };
     }
-    const got = of.file.readPositionalAll(io, out, start_offset) catch return null;
-    if (got != out.len) return null;
+    var filled: usize = 0;
+    while (filled < out_len) {
+        if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
+        const want = @min(STREAM_CHUNK_BYTES, out_len - filled);
+        const got = of.file.readPositionalAll(io, out[filled .. filled + want], start_offset + filled) catch return .fail_open;
+        if (got != want) return .fail_open;
+        filled += got;
+    }
     keep_out = true;
-    return out;
+    return .{ .ok = out };
 }
 
 fn execWcLines(
@@ -746,20 +846,23 @@ fn execWcLines(
     cwd: []const u8,
     files: []const []const u8,
     show_filename: bool,
-) !?[]u8 {
+    ctrl: *ScanControl,
+) !ExecOutput {
     var counts: [MAX_STAGE_TOKENS]u64 = undefined;
     var total: u64 = 0;
     var chunk: [STREAM_CHUNK_BYTES]u8 = undefined;
 
     for (files, 0..) |file_path, idx| {
-        const of = openRegularFile(io, cwd, file_path) orelse return null;
+        if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
+        const of = openRegularFile(io, cwd, file_path) orelse return .fail_open;
         defer of.file.close(io);
 
         var c: u64 = 0;
         var offset: u64 = 0;
         while (offset < of.size) {
+            if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
             const want: usize = @intCast(@min(@as(u64, chunk.len), of.size - offset));
-            const n = of.file.readPositionalAll(io, chunk[0..want], offset) catch return null;
+            const n = of.file.readPositionalAll(io, chunk[0..want], offset) catch return .fail_open;
             if (n == 0) break;
             offset += n;
             c += countNewlines(chunk[0..n]);
@@ -773,26 +876,26 @@ fn execWcLines(
     var line_buf: [64]u8 = undefined;
 
     if (!show_filename) {
-        const line = std.fmt.bufPrint(&line_buf, "{d}\n", .{counts[0]}) catch return null;
+        const line = std.fmt.bufPrint(&line_buf, "{d}\n", .{counts[0]}) catch return .fail_open;
         try out.appendSlice(allocator, line);
-        return try out.toOwnedSlice(allocator);
+        return .{ .ok = try out.toOwnedSlice(allocator) };
     }
 
     if (files.len == 1) {
-        const num = std.fmt.bufPrint(&line_buf, "{d} ", .{counts[0]}) catch return null;
+        const num = std.fmt.bufPrint(&line_buf, "{d} ", .{counts[0]}) catch return .fail_open;
         try out.appendSlice(allocator, num);
         try out.appendSlice(allocator, files[0]);
         try out.append(allocator, '\n');
-        return try out.toOwnedSlice(allocator);
+        return .{ .ok = try out.toOwnedSlice(allocator) };
     }
 
     // Multi-file POSIX `wc -l`: right-aligned column width based on total + trailing `total` line.
-    const total_str = std.fmt.bufPrint(&line_buf, "{d}", .{total}) catch return null;
+    const total_str = std.fmt.bufPrint(&line_buf, "{d}", .{total}) catch return .fail_open;
     const width = total_str.len;
     var num_buf: [64]u8 = undefined;
 
     for (files, 0..) |file_path, idx| {
-        const s = std.fmt.bufPrint(&num_buf, "{d}", .{counts[idx]}) catch return null;
+        const s = std.fmt.bufPrint(&num_buf, "{d}", .{counts[idx]}) catch return .fail_open;
         if (s.len < width) {
             try out.appendNTimes(allocator, ' ', width - s.len);
         }
@@ -803,7 +906,7 @@ fn execWcLines(
     }
     try out.appendSlice(allocator, total_str);
     try out.appendSlice(allocator, " total\n");
-    return try out.toOwnedSlice(allocator);
+    return .{ .ok = try out.toOwnedSlice(allocator) };
 }
 
 fn countNewlines(buf: []const u8) u64 {
@@ -824,8 +927,9 @@ fn execSedRange(
     end_line: usize,
     file_path: []const u8,
     number_lines: bool,
-) !?[]u8 {
-    const of = openRegularFile(io, cwd, file_path) orelse return null;
+    ctrl: *ScanControl,
+) !ExecOutput {
+    const of = openRegularFile(io, cwd, file_path) orelse return .fail_open;
     defer of.file.close(io);
 
     var out: std.ArrayList(u8) = .empty;
@@ -838,8 +942,9 @@ fn execSedRange(
     var at_line_start = true;
 
     while (offset < of.size and line_no <= end_line) {
+        if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
         const want: usize = @intCast(@min(@as(u64, chunk.len), of.size - offset));
-        const n = of.file.readPositionalAll(io, chunk[0..want], offset) catch return null;
+        const n = of.file.readPositionalAll(io, chunk[0..want], offset) catch return .fail_open;
         if (n == 0) break;
         offset += n;
 
@@ -847,8 +952,8 @@ fn execSedRange(
         while (i < n and line_no <= end_line) {
             const in_range = line_no >= start_line and line_no <= end_line;
             if (in_range and at_line_start and number_lines) {
-                const hdr = std.fmt.bufPrint(&num_buf, "{d: >6}\t", .{line_no}) catch return null;
-                if (out.items.len + hdr.len > MAX_NOFORK_RAW_BYTES) return null;
+                const hdr = std.fmt.bufPrint(&num_buf, "{d: >6}\t", .{line_no}) catch return .fail_open;
+                if (out.items.len + hdr.len > MAX_NOFORK_RAW_BYTES) return .fail_open;
                 try out.appendSlice(allocator, hdr);
                 at_line_start = false;
             } else if (at_line_start) {
@@ -858,7 +963,7 @@ fn execSedRange(
             if (std.mem.indexOfScalarPos(u8, chunk[0..n], i, '\n')) |nl| {
                 if (in_range) {
                     const seg = chunk[i .. nl + 1];
-                    if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return null;
+                    if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return .fail_open;
                     try out.appendSlice(allocator, seg);
                 }
                 line_no += 1;
@@ -867,7 +972,7 @@ fn execSedRange(
             } else {
                 if (in_range) {
                     const seg = chunk[i..n];
-                    if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return null;
+                    if (out.items.len + seg.len > MAX_NOFORK_RAW_BYTES) return .fail_open;
                     try out.appendSlice(allocator, seg);
                 }
                 i = n;
@@ -879,10 +984,10 @@ fn execSedRange(
     // trailing '\n'. Fail open to real Bash/system `nl`/`sed` in that edge case so output always
     // matches the host tools byte-for-byte.
     if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') {
-        return null;
+        return .fail_open;
     }
 
-    return try out.toOwnedSlice(allocator);
+    return .{ .ok = try out.toOwnedSlice(allocator) };
 }
 
 fn execLs(
@@ -891,10 +996,11 @@ fn execLs(
     cwd: []const u8,
     show_all: bool,
     dir_path_opt: ?[]const u8,
-) !?[]u8 {
+    ctrl: *ScanControl,
+) !ExecOutput {
     var path_buf: [std.posix.PATH_MAX]u8 = undefined;
     const target_path: []const u8 = if (dir_path_opt) |dp|
-        resolvePathInto(&path_buf, cwd, dp) orelse return null
+        resolvePathInto(&path_buf, cwd, dp) orelse return .fail_open
     else if (cwd.len > 0)
         cwd
     else
@@ -903,7 +1009,7 @@ fn execLs(
     var dir = (if (std.fs.path.isAbsolute(target_path))
         Io.Dir.openDirAbsolute(io, target_path, .{ .iterate = true })
     else
-        Io.Dir.cwd().openDir(io, target_path, .{ .iterate = true })) catch return null;
+        Io.Dir.cwd().openDir(io, target_path, .{ .iterate = true })) catch return .fail_open;
     defer dir.close(io);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -920,7 +1026,8 @@ fn execLs(
     }
 
     var it = dir.iterateAssumeFirstIteration();
-    while (it.next(io) catch return null) |entry| {
+    while (it.next(io) catch return .fail_open) |entry| {
+        if (ctrl.checkPeriodic(io)) |reason| return ExecOutput.fromAbort(reason);
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) {
             continue;
         }
@@ -930,10 +1037,12 @@ fn execLs(
         const dup = try aa.dupe(u8, entry.name);
         try names.append(aa, dup);
         total_bytes += dup.len + 1;
-        if (total_bytes > MAX_NOFORK_RAW_BYTES) return null;
+        if (total_bytes > MAX_NOFORK_RAW_BYTES) return .fail_open;
     }
 
-    std.mem.sort([]const u8, names.items, {}, struct {
+    if (ctrl.check(io)) |reason| return ExecOutput.fromAbort(reason);
+
+    std.sort.heap([]const u8, names.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }
@@ -947,7 +1056,7 @@ fn execLs(
         out[pos] = '\n';
         pos += 1;
     }
-    return out;
+    return .{ .ok = out };
 }
 
 fn writeOutputLogFile(allocator: Allocator, io: Io, path: []const u8, command: []const u8, raw: []const u8) !void {
@@ -1348,5 +1457,84 @@ test "nofork fails open non-blockingly on FIFOs, devices, and /proc|/sys virtual
             _ = try ln_child.wait(io);
             try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "cat cpu_link", .cwd = tmp })) == null);
         }
+    }
+}
+
+test "nofork interrupts multi-MiB scans promptly on mid-scan cancellation and expired deadlines" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp = try process.makeTestDir(gpa, io, "nofork-cancel");
+    defer {
+        process.deleteTreeAuto(io, tmp);
+        gpa.free(tmp);
+    }
+
+    // Create a 4 MiB newline-dense file so `wc -l` repeated across 14 args scans 56 MiB
+    // (~58M newlines) — plenty of loop iterations to observe mid-scan cancellation cleanly.
+    const big_path = try std.fmt.allocPrint(gpa, "{s}/big.txt", .{tmp});
+    defer gpa.free(big_path);
+    {
+        const f = try process.createFileAuto(io, big_path, .{ .truncate = true });
+        defer f.close(io);
+        var block: [64 * 1024]u8 = undefined;
+        @memset(&block, '\n');
+        for (0..64) |_| {
+            try f.writeStreamingAll(io, &block);
+        }
+    }
+
+    // 1. Pre-cancelled flag aborts immediately with cancelled=true and exit_code=-9.
+    {
+        var flag = std.atomic.Value(bool).init(true);
+        var r = (try tryRunNoFork(gpa, io, .{
+            .command = "cat big.txt",
+            .cwd = tmp,
+            .cancel_flag = &flag,
+        })) orelse return error.TestExpectedEqual;
+        defer r.deinit(gpa);
+        try std.testing.expect(r.cancelled);
+        try std.testing.expect(!r.timed_out);
+        try std.testing.expectEqual(@as(i32, -9), r.exit_code);
+        try std.testing.expectEqualStrings("", r.output);
+    }
+
+    // 2. Expired deadline aborts immediately with timed_out=true and exit_code=-9.
+    {
+        const past_ms = Io.Clock.awake.now(io).toMilliseconds() - 1;
+        var r = (try tryRunNoFork(gpa, io, .{
+            .command = "wc -l big.txt",
+            .cwd = tmp,
+            .deadline_ms = past_ms,
+        })) orelse return error.TestExpectedEqual;
+        defer r.deinit(gpa);
+        try std.testing.expect(r.timed_out);
+        try std.testing.expect(!r.cancelled);
+        try std.testing.expectEqual(@as(i32, -9), r.exit_code);
+        try std.testing.expectEqualStrings("", r.output);
+    }
+
+    // 3. Genuine mid-scan cancellation from a background thread during a multi-MiB scan.
+    {
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const Canceller = struct {
+            fn run(c_io: Io, cf: *std.atomic.Value(bool)) void {
+                c_io.sleep(Io.Duration.fromMilliseconds(2), .awake) catch {};
+                cf.store(true, .release);
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Canceller.run, .{ io, &cancel_flag });
+        defer th.join();
+
+        const cmd = "wc -l big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt";
+        var r = (try tryRunNoFork(gpa, io, .{
+            .command = cmd,
+            .cwd = tmp,
+            .cancel_flag = &cancel_flag,
+        })) orelse return error.TestExpectedEqual;
+        defer r.deinit(gpa);
+        try std.testing.expect(r.cancelled);
+        try std.testing.expect(!r.timed_out);
+        try std.testing.expectEqual(@as(i32, -9), r.exit_code);
     }
 }
