@@ -82,7 +82,7 @@ hz status                     # Inspect active OAuth logins (ChatGPT & Grok) and
 hz logout grok                # Clear Grok OAuth session (or `hz logout <service>` for ChatGPT / API keys)
 ```
 
-For `hz login grok`, `hz` requests a device code from `https://auth.x.ai`, prints the verification URL and user code, and polls until approved. Use `--auth auto|chatgpt|grok|api_key|none` to control authentication mode explicitly (under `--auth auto`, ChatGPT and Grok OAuth tokens are host-pinned to their official endpoints and never sent to custom `--api-base` URLs).
+For `hz login grok`, `hz` requests a device code from `https://auth.x.ai`, prints the verification URL and user code, and polls until approved — keeping Grok credentials isolated in `~/.handz/auth.json` (never touching `~/.grok/auth.json`). Use `--auth auto|chatgpt|grok|api_key|none` to control authentication mode explicitly: under `--auth auto`, ChatGPT and Grok OAuth tokens are strictly origin-pinned to their official `https://` endpoints, and explicit `--auth chatgpt` / `--auth grok` fail closed on cross-provider, untrusted remote, or non-loopback plaintext URLs (permitting only the matching official origin or loopback mocks).
 
 ### Built-In Model Registry & Defaults
 

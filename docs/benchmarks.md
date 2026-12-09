@@ -12,22 +12,25 @@ This document consolidates `handz` (`hz`) measurements across five complementary
 
 ## 1. Binary, WASM & Footprint Overview
 
-### Compile-Time Profile Size Matrix (`0.0.1`, `ReleaseSmall`, Zig `0.17.1`, `-Dstrip=true`)
+### Compile-Time Profile Size Matrix (Current `HEAD` / post-`0.0.2`, `ReleaseSmall`, Zig `0.17.1`, stripped)
 
-| Profile / Artifact | `aarch64-macos` | `x86_64-linux` | `aarch64-linux` |
+| Profile / Artifact | `aarch64-macos` (stripped / raw) | `x86_64-linux` (`-Dstrip=true`) | `aarch64-linux` (`-Dstrip=true`) |
 | --- | ---: | ---: | ---: |
-| Full `hz` (all 3 providers, all 6 surfaces, TLS, WS, OAuth) | **1.55 MiB** (`1,629,952 B`) / `x86_64`: **1.63 MiB** (`1,712,641 B`) | **1.69 MiB** static (`1,776,648 B`) / **1.71 MiB** glibc (`1,787,872 B`) | **1.49 MiB** static (`1,560,520 B`) / **1.49 MiB** glibc (`1,560,392 B`) |
-| `-Dsurfaces=cli` (`-Dcli-only=true`, all 3 providers + TLS + OAuth) | **1.31 MiB** (`1,377,248 B`) | **1.40 MiB** static (`1,465,512 B`) | — |
-| Local GPU HTTP/`AF_UNIX` (`-Dsurfaces=cli -Dproviders=chat -Dno-tls -Doauth=none`) | **885 KiB** (`906,256 B`) | **919 KiB** static (`941,088 B`) | — |
-| Stdio IDE/RPC Chat `EnginePlugin` (`-Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net`) | **834 KiB** (`853,680 B`) | **863 KiB** static (`883,400 B`) | — |
-| Zero-Network Chat `EnginePlugin` (`-Dsurfaces=cli -Dproviders=chat -Dno-net`) | **778 KiB** (`796,752 B`) | **813 KiB** static (`832,536 B`) / **809 KiB** glibc (`828,912 B`) | — |
-| Zero-Network Responses `EnginePlugin` (`-Dsurfaces=cli -Dproviders=responses -Dno-net`) | **759 KiB** (`777,056 B`) | **796 KiB** static (`815,608 B`) / **793 KiB** glibc (`811,792 B`) | — |
-| `libhandz.{dylib,so}` (C ABI shared, PIE-safe) | **454 KiB** (`464,544 B`) | **443 KiB** (`453,128 B`) | **404 KiB** (`413,960 B`) |
-| `handz.wasm` (all 3 providers + full streaming ABI) | **432 KiB** (`441,997 B`) / **169 KiB** gz | **432 KiB** (`441,997 B`) | — |
-| `handz.wasm` (`-Dproviders=responses` / `-Dproviders=chat`) | **311 KiB** (`124 KiB` gz) / **326 KiB** (`131 KiB` gz) | — | — |
-| `handz-wasi.wasm` (`wasm32-wasi`, all 3 providers) | **435 KiB** (`445,208 B`) / **171 KiB** gz | **435 KiB** (`445,208 B`) | — |
+| Full `hz` (all 3 providers, all 6 surfaces, TLS, WS, `-Doauth=all`) | **1.28 MiB** (`1,345,656 B`) / `1.47 MiB` raw; `x86_64`: **1.64 MiB** (`1,721,459 B`) | **1.60 MiB** static (`1,681,864 B`) / **1.61 MiB** glibc (`1,691,808 B`) | **1.30 MiB** static (`1,367,016 B`) / **1.30 MiB** glibc (`1,364,720 B`) |
+| `-Dsurfaces=cli` (`-Dcli-only=true`, all 3 providers + TLS + `-Doauth=all`) | **1.08 MiB** (`1,130,872 B`) / `1.23 MiB` raw | **1.33 MiB** static (`1,394,944 B`) | — |
+| Grok-only CLI (`-Dsurfaces=cli -Dproviders=responses -Doauth=grok`) | **992 KiB** (`1,015,288 B`) / `1.10 MiB` raw | **1.20 MiB** static (`1,253,808 B`) | — |
+| ChatGPT-only CLI (`-Dsurfaces=cli -Dproviders=responses -Doauth=chatgpt`) | **1,008 KiB** (`1,031,784 B`) / `1.12 MiB` raw | **1.21 MiB** static (`1,267,976 B`) | — |
+| Anthropic-only CLI (`-Dsurfaces=cli -Dproviders=anthropic`, OAuth auto-off) | **975 KiB** (`998,744 B`) / `1.08 MiB` raw | **1.17 MiB** static (`1,225,536 B`) | — |
+| Local GPU HTTP/`AF_UNIX` (`-Dsurfaces=cli -Dproviders=chat -Dno-tls -Doauth=none`) | **750 KiB** (`767,544 B`) / `856 KiB` raw | **898 KiB** static (`919,184 B`) | — |
+| Stdio IDE/RPC Chat `EnginePlugin` (`-Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net`) | **717 KiB** (`734,408 B`) / `821 KiB` raw | **862 KiB** static (`882,464 B`) | — |
+| Zero-Network Chat `EnginePlugin` (`-Dsurfaces=cli -Dproviders=chat -Dno-net`) | **669 KiB** (`684,872 B`) / `763 KiB` raw | **802 KiB** static (`821,320 B`) / **801 KiB** glibc (`819,928 B`) | — |
+| Zero-Network Responses `EnginePlugin` (`-Dsurfaces=cli -Dproviders=responses -Dno-net`) | **669 KiB** (`684,872 B`) / `761 KiB` raw | **790 KiB** static (`809,320 B`) | — |
+| `libhandz.{dylib,so}` (C ABI shared, PIE-safe) | **456 KiB** (`466,592 B`) | **466 KiB** (`477,200 B`) | **414 KiB** (`423,440 B`) |
+| `handz.wasm` (all 3 providers + full streaming ABI) | **439 KiB** (`449,248 B`) / **176 KiB** gz | **439 KiB** (`449,248 B`) | — |
+| `handz.wasm` single-provider (`responses` / `anthropic` / `chat`) | **324 KiB** (`133 KiB` gz) / **325 KiB** (`134 KiB` gz) / **334 KiB** (`137 KiB` gz) | — | — |
+| `handz-wasi.wasm` (`wasm32-wasi`, all 3 providers) | **442 KiB** (`452,504 B`) / **178 KiB** gz | **442 KiB** (`452,504 B`) | — |
 
-*All 5 non-CLI host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, `rpc`) combined add `247 KiB` on `aarch64-macos` (`304 KiB` on static `x86_64-linux`).*
+*All 5 non-CLI host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, `rpc`) combined add `210 KiB` stripped on `aarch64-macos` (`280 KiB` on static `x86_64-linux`). On macOS ARM64, `strip -x` + ad-hoc `codesign` removes ~13% of Mach-O symbol metadata (`1.47 MiB` raw → `1.28 MiB` stripped).*
 
 ### Cold Startup & True Own Process Peak RSS (`VmHWM`, Xeon 6960P Linux)
 
@@ -210,7 +213,21 @@ Controlled benchmarks (`aarch64-macos`, `ReleaseSmall`) and live multi-provider 
 | `SIGINT` during nested grandchild command | `exit=-2`, `grandchild_orphaned=True` | **`exit=130`**, `22.6 ms` cancel, **`grandchild_orphaned=False`** | Leak fixed |
 | Full `ReleaseSmall` binary (`aarch64-macos`) | `1,536,272 B` (`1.46 MiB`) | `1,629,952 B` (`1.55 MiB`) | `+91.5 KiB` (`+6.1%`) |
 
-### Live Multi-Provider `0.0.1` Verification (`minidb` 4-Module / 14-Test Suite, Pager, Vision & 3-Way `--resume`)
+### Live Multi-Provider `HEAD` Cloud Benchmark (Post-`0.0.2`, WAN HTTPS from macOS ARM64)
+
+Apples-to-apples pure decode probe (`--effort low`, no tools, `--persist ephemeral`, identical ~120-line Python rate-limiter prompt) and full 4-module / 14-test `minidb` bug-fix suite (`hz` `ReleaseSmall`, all traces verified with `hz trace <id> --verify`):
+
+| Provider & Model | Pure Decode (Visible / E2E, TTFT) | `minidb` Pass | `minidb` Wall | Calls / Tools | Input (Cached) | Output (Reason) | Est. Cost | Trace Verify |
+| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **Cerebras `qwen-3.8-27b`** (`high`, persistent) | **2,452** / 1,305 tok/s (`0.42 s`) | **14/14** | **4.61 s** | 6 / 6 | `33,944` (**60.3%**) | 5,494 (2,538) | `$0.0418` | **6/6 identical** |
+| **Anthropic `claude-opus-5-5`** (`medium`, `--speed fast`) | **408** / 357 tok/s (`0.55 s`) | **14/14** | **7.94 s** | 4 / 3 | `20,285` (**55.2%**) | 1,947 (0) | `$0.0866` | **4/4 identical** |
+| **OpenAI `gpt-6.2-sol`** (`medium`, `ultrafast`, ChatGPT OAuth, WS) | **371** / 197 tok/s (`2.27 s`) | **14/14** | **10.17 s** | 5 / 4 | `31,144` (**38.6%**) | 2,324 (111) | `$0.0627` | **5/5 identical** |
+| **Anthropic `claude-sonnet-5-5`** (`medium`) | **199** / 183 tok/s (`0.66 s`) | **14/14** | **13.67 s** | 4 / 3 | `19,292` (**56.3%**) | 1,507 (0) | `$0.0383` | **4/4 identical** |
+| **xAI Grok `grok-4.7-build-fast`** (`medium`, Grok OAuth) | **208** / 165 tok/s (`2.03 s`)* | **14/14** | **27.09 s** | 4 / 3 | `28,059` (**20.5%**) | 4,365 (1,904) | `$0.1473` *(plan)* | **4/4 identical** |
+
+*\*On longer sustained Zig code-generation runs (`2.5k–3.1k` visible tokens, `8k–59k` total output including reasoning), `grok-4.7-build-fast` sustained **271–282 tok/s** visible decode (**160–202 tok/s** all-in including reasoning) with **0.95–1.15 s** first-delta TTFT across `low`/`medium`/`high` efforts. Live Grok OAuth also passed `hz attach` PNG vision (`1.47 s`), `--parallel-tools 4` (`3.17 s`, 4 tools in 1 turn, `76.5%` cached), `--fork` (`0.85 s`, `68.5%` cached), 2-stage pager compaction (`93.4%` cached, 7/7 identical traces), and all host surfaces (`hz rpc` WarmSession `90.6%`/`82.7%` cached, `hz mcp-serve`, `hz serve`, `hz acp`).*
+
+### Historical Multi-Provider `0.0.1` Verification (`minidb` 4-Module / 14-Test Suite, Pager & Vision)
 
 | Scenario & Provider / Model | Pass | Wall | Turns / Tools | Final Context (Prompt Reuse) | Output tok | Est. Cost |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -220,7 +237,7 @@ Controlled benchmarks (`aarch64-macos`, `ReleaseSmall`) and live multi-provider 
 | Anthropic `claude-sonnet-5-5` (`medium`) — 14-test `minidb` | **14/14** | **10.73 s** | 4 / 3 | `7,014` (**80.7% cached**) | 1,078 | `$0.0303` |
 | OpenAI OAuth `gpt-6.2-sol` (`low` + `ultrafast`) — Live 2-Stage Virtual Memory Pager | **Exact marker** | 15.86 s | 5 / 4 | `5,647` (**90.7% cached**) | 1,352 | `$0.0357` |
 | OpenAI OAuth `gpt-6.2-sol` (`--persist ephemeral`, `hz attach` vision) | **Pass (`"blue"`)** | **2.88 s** | 2 / 1 | Immutable blob survived `rm swatch.png` | 37 | `$0.0025` |
-| **Live 3-way cross-provider `--resume`:** `gpt-6.2-sol` (`ultrafast`, `4.39 s`) → `claude-sonnet-5-5` (`6.47 s`, auto-cleared `speed`) → Cerebras `qwen-3.8-27b` (`1.50 s`) | **4/4** | **12.36 s** | 8 / 5 | Seamless 3-format `transcript.json` + `config.json` switch | 1,921 | `$0.0391` |
+| *Historical `0.0.1` only — cross-provider `--resume` (removed in `0.0.2` in favor of provider-bound sessions):* `gpt-6.2-sol` → `claude-sonnet-5-5` → Cerebras `qwen-3.8-27b` | **4/4** | **12.36 s** | 8 / 5 | 3-format switch (superseded by same-provider `--model` switching in `0.0.2`) | 1,921 | `$0.0391` |
 
 ### Earlier Controlled Live Delta vs. `4a483e4` (`ledger.py` 5-Test Task)
 

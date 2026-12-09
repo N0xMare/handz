@@ -11,7 +11,7 @@ Built in zero-dependency, pure **Zig 0.17.1 (`std`-only)** under the MIT license
 - **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering; OpenAI & xAI Grok), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — with provider-bound sessions, zero-config single-credential auto-detect, and seamless same-provider `--model` switching on `--resume`.
 - **Purpose-built for inference speeds exceeding 5k tok/s:** Fast shell execution (in-process NOFORK helpers, direct `$PATH` spawn, or warm persistent Bash), automatic terminal output hygiene, immutable `hz attach` image blobs, and an optional zero-HTTP `dlopen` per-item `EnginePlugin` seam for O(1) KV prefix reuse.
 - **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`), and NDJSON stdio (`hz rpc`) — with compile-time flags to strip unused surfaces, providers, OAuth lanes (`-Doauth=all|chatgpt|grok|none`), TLS, or networking.
-- **Tiny footprint:** `778 KiB`–`1.69 MiB` stripped native binaries, `311`–`432 KiB` WASM core (`124`–`169 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
+- **Tiny footprint:** `669 KiB`–`1.60 MiB` stripped native binaries (`992 KiB` Grok-only CLI), `324`–`439 KiB` WASM core (`133`–`176 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
 
 See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/user-guide.md](docs/user-guide.md)** for workflows and flags, **[docs/benchmarks.md](docs/benchmarks.md)** for live GPU/cloud traces, and **[SECURITY.md](SECURITY.md)** for the threat model and hardening controls.
 
@@ -70,12 +70,12 @@ Full methodology, 6-surface live traces, effort sweeps, growing-context curves, 
 
 | Metric | Measured Result |
 | --- | --- |
-| Binary size (`ReleaseSmall`, stripped) | **1.26 MiB** macOS ARM64 (`1.45 MiB` unstripped) / **1.54 MiB** static x86_64 Linux full; **761 KiB** macOS / **780 KiB** static x86_64 Linux zero-network chat (`-Dno-net`) |
-| WASM core (`handz.wasm`, `ReleaseSmall`) | **435 KiB** (**174 KiB** gz) all 3 providers / **320 KiB** (**131 KiB** gz) single-provider (`438 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
+| Binary size (`ReleaseSmall`, stripped) | **1.28 MiB** macOS ARM64 (`1.47 MiB` raw) / **1.60 MiB** static x86_64 Linux / **1.30 MiB** static ARM64 Linux full; **992 KiB** macOS Grok-only CLI; **669 KiB** macOS (`763 KiB` raw) / **802 KiB** static x86_64 Linux zero-network chat (`-Dno-net`) |
+| WASM core (`handz.wasm`, `ReleaseSmall`) | **439 KiB** (**176 KiB** gz) all 3 providers / **324–334 KiB** (**133–137 KiB** gz) single-provider (`442 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
 | Cold startup & peak RSS (Xeon 6960P Linux) | **2.05 ms** cold start (52.5× faster than Python stdlib); **3.40 MiB** own `VmHWM` (`1.63 MiB/agent` in `hz serve` at `B=8`) |
 | 3-Tier Bash Router (`nl -ba \| sed -n`) | **39 µs** Tier-1 NOFORK / **122 µs** PersistentShell / `11,071 µs` cold bash (**284×**) |
-| Live RTX PRO 6000 Blackwell (`qwengine` ~1,000 tok/s) | `-Dno-net` in-process `EnginePlugin` (`726 KiB` earlier baseline run; `809 KiB` current `0.0.1` glibc) passed 15/15 `minidb`; **0.56 ms** harness gap; **2.30–3.14 ms** mid-decode CUDA-graph cancel |
-| Live multi-provider `0.0.1` (`minidb` 14-test suite) | `gpt-6.2-sol` (`7.26 s`, `74%` cached), Cerebras `qwen-3.8-27b` (`2.56 s`, `50%` cached), Anthropic `claude-haiku-5-5` (`10.73 s`, `81%` cached, `$0.0024`) & `claude-sonnet-5-5` (`10.73 s`, `81%` cached) |
+| Live RTX PRO 6000 Blackwell (`qwengine` ~1,000 tok/s) | `-Dno-net` in-process `EnginePlugin` passed 15/15 `minidb`; **0.56 ms** harness gap; **2.30–3.14 ms** mid-decode CUDA-graph cancel |
+| Live multi-provider `minidb` (14-test suite, `HEAD`) | Cerebras `qwen-3.8-27b` (`4.61 s`, `2,452 tok/s` decode), Anthropic `claude-opus-5-5` fast (`7.94 s`, `408 tok/s`), OpenAI `gpt-6.2-sol` ultrafast (`10.17 s`, `371 tok/s`), Anthropic `claude-sonnet-5-5` (`13.67 s`, `199 tok/s`), xAI Grok `grok-4.7-build-fast` OAuth (`27.09 s`, `208–282 tok/s`) — all **14/14** & **23/23** byte-identical traces |
 
 ## Documentation & Verification
 
