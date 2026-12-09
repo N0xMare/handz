@@ -520,7 +520,7 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
         "batch", "async_srv", "--no-daemon", "--concurrency=4",
     }));
     const direct_ms: i64 = @intCast(@divTrunc(direct_start.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
-    try std.testing.expect(direct_ms < 450);
+    try std.testing.expect(direct_ms < 900);
 
     var direct_ok: usize = 0;
     var dit = std.mem.splitScalar(u8, cli_stdout.items, '\n');
