@@ -59,11 +59,16 @@ jobs:
       - name: "Unit tests (profile: responses only)"
         run: zig build test -Dproviders=responses
 
+      - name: "Unit tests (profile: granular OAuth — chatgpt & grok)"
+        run: |
+          zig build test -Dproviders=responses -Doauth=chatgpt
+          zig build test -Dproviders=responses -Doauth=grok
+
       - name: "Unit tests (profile: anthropic only)"
         run: zig build test -Dproviders=anthropic
 
-      - name: "Unit tests (profile: chat, no-tls, no-oauth)"
-        run: zig build test -Dproviders=chat -Dno-tls=true -Dno-oauth=true
+      - name: "Unit tests (profile: chat, no-tls, oauth=none)"
+        run: zig build test -Dproviders=chat -Dno-tls=true -Doauth=none
 
       - name: "Unit tests (profile: responses, no-net)"
         run: zig build test -Dproviders=responses -Dno-net=true

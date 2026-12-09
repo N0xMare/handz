@@ -8,9 +8,9 @@ Built in zero-dependency, pure **Zig 0.17.1 (`std`-only)** under the MIT license
 
 - **Minimal, KV-cache-friendly contract:** A concise, unified prompt (invariant across headless and interactive resume), a single `bash` tool, editable `transcript.json` sessions with tamper detection, `AGENTS.md` instructions, and isolated session call traces.
 - **2-stage virtual memory & budget meter:** Automatically evicts old large tool outputs into lossless file pointers before falling back to pointer-backed summarization, while enforcing `--max-turns`, `--max-cost`, and reporting per-turn cache hit rate.
-- **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — with provider-bound sessions and seamless same-provider `--model` switching on `--resume`.
+- **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering; OpenAI & xAI Grok), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — with provider-bound sessions, zero-config single-credential auto-detect, and seamless same-provider `--model` switching on `--resume`.
 - **Purpose-built for inference speeds exceeding 5k tok/s:** Fast shell execution (in-process NOFORK helpers, direct `$PATH` spawn, or warm persistent Bash), automatic terminal output hygiene, immutable `hz attach` image blobs, and an optional zero-HTTP `dlopen` per-item `EnginePlugin` seam for O(1) KV prefix reuse.
-- **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`), and NDJSON stdio (`hz rpc`) — with compile-time flags to strip unused surfaces, providers, TLS, or networking.
+- **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`), and NDJSON stdio (`hz rpc`) — with compile-time flags to strip unused surfaces, providers, OAuth lanes (`-Doauth=all|chatgpt|grok|none`), TLS, or networking.
 - **Tiny footprint:** `778 KiB`–`1.69 MiB` stripped native binaries, `311`–`432 KiB` WASM core (`124`–`169 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
 
 See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/user-guide.md](docs/user-guide.md)** for workflows and flags, **[docs/benchmarks.md](docs/benchmarks.md)** for live GPU/cloud traces, and **[SECURITY.md](SECURITY.md)** for the threat model and hardening controls.
@@ -33,14 +33,17 @@ See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/use
 Add `hz` to your `$PATH` (or `export PATH="$PWD/zig-out/bin:$PATH"`), authenticate with environment variables or `hz login`, and run:
 
 ```sh
-# 1. Authenticate via environment variables (takes precedence over saved keys)
+# 1. Authenticate via environment variables (takes precedence over saved keys;
+#    a single configured credential auto-detects its provider & default model)
 export OPENAI_API_KEY="sk-..."        # openai-responses (default model: gpt-6.2-sol)
-export ANTHROPIC_API_KEY="sk-ant-..." # anthropic
-export CEREBRAS_API_KEY="csk-..."     # cerebras (default model: qwen-3.8-27b)
+export ANTHROPIC_API_KEY="sk-ant-..." # anthropic        (default model: claude-opus-5-5)
+export XAI_API_KEY="xai-..."          # grok / xai       (default model: grok-4.7-build-fast)
+export CEREBRAS_API_KEY="csk-..."     # cerebras         (default model: qwen-3.8-27b)
 
-# Or save keys to ~/.handz/auth.json (mode 0600; TTY no-echo prompt) or use ChatGPT OAuth PKCE:
+# Or sign in with OAuth (first login auto-sets default) or save keys (~/.handz/auth.json, 0600):
 hz login                              # ChatGPT/Codex OAuth PKCE (default)
-hz login openai                       # Also supports: anthropic, cerebras, openrouter, gemini
+hz login grok                         # Grok Premium/Ultra OAuth device code (auth.x.ai)
+hz login xai                          # Also supports: openai, anthropic, cerebras, openrouter, gemini
 hz status
 
 # 2. Headless / scripted coding tasks with turn & cost budgets

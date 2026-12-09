@@ -259,7 +259,7 @@ def collect_local_sizes(
                     "-Dsurfaces=cli",
                     "-Dproviders=chat",
                     "-Dno-tls=true",
-                    "-Dno-oauth=true",
+                    "-Doauth=none",
                     "-Doptimize=ReleaseSmall",
                 ],
                 p_gpu,

@@ -17,7 +17,7 @@ zig build -Doptimize=ReleaseFast
 zig build -Doptimize=ReleaseSmall
 
 # Local GPU only (HTTP / AF_UNIX, no TLS, no OAuth, CLI only)
-zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=chat -Dno-tls=true -Dno-oauth=true
+zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=chat -Dno-tls=true -Doauth=none
 
 # Dedicated ACP editor binary (CLI + ACP only, no daemon/MCP)
 zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,acp
@@ -28,6 +28,17 @@ zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=chat -Dno-net=true 
 # Zero-network air-gapped ACP/RPC editor/orchestrator binary with dlopen EnginePlugin
 zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net=true -Dlink-libc=true
 ```
+
+### Build Only What You Use
+
+Strip unused providers, host surfaces, and OAuth flows at compile time via `-Dproviders=all|responses|anthropic|chat|none`, `-Dsurfaces=all|cli,...`, `-Doauth=all|chatgpt|grok|none`, `-Dno-tls=true`, and `-Dno-net=true`. OAuth is automatically compiled out whenever `responses` or `net` is disabled:
+
+| Profile | Build Command (`ReleaseSmall`) | Included Stack |
+| --- | --- | --- |
+| **Anthropic-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=anthropic` | CLI + Anthropic Messages + TLS (OAuth auto-disabled) |
+| **ChatGPT-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=responses -Doauth=chatgpt` | CLI + OpenAI Responses + TLS + ChatGPT OAuth PKCE |
+| **Grok-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=responses -Doauth=grok` | CLI + xAI Grok Responses + TLS + Grok device-code OAuth |
+| **Local-GPU-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=chat -Dno-tls=true -Doauth=none` | CLI + OpenAI Chat over HTTP/`AF_UNIX` (add `-Dno-net=true -Dlink-libc=true` for zero-network `EnginePlugin`) |
 
 See [docs/benchmarks.md](benchmarks.md) for verified binary, library, and WASM sizes across all compile-time profiles.
 
@@ -42,43 +53,56 @@ Environment variables are the fastest way to authenticate and always take preced
 ```sh
 export OPENAI_API_KEY="sk-..."          # OpenAI Responses API (default model: gpt-6.2-sol)
 export ANTHROPIC_API_KEY="sk-ant-..."   # Anthropic Messages API (default model: claude-opus-5-5)
+export XAI_API_KEY="xai-..."            # xAI Grok Responses API (default model: grok-4.7-build-fast)
 export CEREBRAS_API_KEY="csk-..."       # Cerebras Inference     (default model: qwen-3.8-27b)
 export OPENROUTER_API_KEY="sk-or-..."   # OpenRouter Chat API    (default model: anthropic/claude-opus-5.5)
 export GEMINI_API_KEY="..."             # Google Gemini API      (default model: gemini-4-neon)
 ```
 
-Override defaults globally in `~/.handz/config.json` or per shell with `HANDZ_PROVIDER`, `HANDZ_MODEL`, `HANDZ_API_BASE`, `HANDZ_API_KEY_ENV`, and `HANDZ_SHELL_MODE`.
+**Zero-config auto-detect & first-login default:** When `~/.handz/config.json` has no saved default provider and neither `--provider` nor `HANDZ_PROVIDER` is passed, having a single configured credential (one exported API key, one saved API key, or one OAuth login) automatically selects that provider and its default model. Your first successful `hz login` also saves that service as the default provider automatically (subsequent logins require `--default` to change an existing default).
 
-### Saved Keys & ChatGPT OAuth (`hz login`)
+Override defaults globally in `~/.handz/config.json` or per shell with `HANDZ_PROVIDER`, `HANDZ_MODEL`, `HANDZ_API_BASE`, `HANDZ_API_KEY_ENV`, `HANDZ_SHELL_MODE`, and `HANDZ_GROK_CLIENT_VERSION`.
+
+### Saved Keys & OAuth (`hz login`)
 
 When prompting for an API key on an interactive terminal, `hz login` disables POSIX TTY echo so secrets are never printed to screen or scrollback, and writes `~/.handz/auth.json` atomically with `0600` permissions:
 
 ```sh
 hz login                      # ChatGPT / Codex OAuth 2.0 + PKCE (default)
+hz login grok                 # Grok Premium / Ultra RFC 8628 device-code OAuth (https://auth.x.ai)
+hz login xai                  # Saves XAI_API_KEY        (openai-responses -> api.x.ai, default: grok-4.7-build-fast)
 hz login openai               # Saves OPENAI_API_KEY     (openai-responses, default: gpt-6.2-sol)
 hz login anthropic            # Saves ANTHROPIC_API_KEY  (anthropic)
 hz login cerebras             # Saves CEREBRAS_API_KEY   (openai-chat -> api.cerebras.ai)
 hz login openrouter           # Saves OPENROUTER_API_KEY (openai-chat -> openrouter.ai)
 hz login gemini               # Saves GEMINI_API_KEY     (openai-chat -> generativelanguage.googleapis.com)
 
-hz login cerebras --default   # Save key AND set Cerebras as default provider
-hz status                     # Inspect active credentials and default provider
-hz logout cerebras            # Remove saved key
+hz login cerebras --default   # Save key AND switch default provider in ~/.handz/config.json
+hz status                     # Inspect active OAuth logins (ChatGPT & Grok) and API keys
+hz logout grok                # Clear Grok OAuth session (or `hz logout <service>` for ChatGPT / API keys)
 ```
+
+For `hz login grok`, `hz` requests a device code from `https://auth.x.ai`, prints the verification URL and user code, and polls until approved. Use `--auth auto|chatgpt|grok|api_key|none` to control authentication mode explicitly (under `--auth auto`, ChatGPT and Grok OAuth tokens are host-pinned to their official endpoints and never sent to custom `--api-base` URLs).
 
 ### Built-In Model Registry & Defaults
 
-The OpenAI provider defaults to **`gpt-6.2-sol`** (`1,050,000` context window, tiered pricing above `272,000` tokens). `handz`'s unified built-in `ModelSpec` registry (`src/core/meter.zig`) provides automatic context windows, tiered/flat cost metering, and 3-rule compaction thresholds for:
+The OpenAI provider defaults to **`gpt-6.2-sol`** (`1,050,000` context window, tiered pricing above `272,000` tokens), and the xAI Grok preset (`--provider grok` / `--provider xai`) defaults to **`grok-4.7-build-fast`** (`high` reasoning effort, `256,000` context window). `handz`'s unified built-in `ModelSpec` registry (`src/core/meter.zig`) provides automatic context windows, tiered/flat cost metering, and 3-rule compaction thresholds for:
 
 - **OpenAI:** `gpt-6.2-sol` (default), `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-{astra,sol,luna}`, `gpt-5.6-{sol,terra,luna}`, `gpt-5.4`, `gpt-5.2`, `gpt-5`, `gpt-5-mini`, `gpt-4.1`, `o3`, and `o4-mini`.
+- **xAI Grok:** `grok-4.7-build-fast` (default, `256k` ctx, `200k` pricing cliff), `grok-4.7` (`256k` ctx, `200k` pricing cliff), `grok-4.6`, `grok-4.5`, and `grok-4` (`256k` ctx).
 - **Anthropic:** `claude-opus-5-5` (default), `claude-fable-5*`, `claude-opus-4-5..5`, `claude-sonnet-4-5..5-5`, and `claude-haiku-4-5`/`5-5` (with automatic dotted-slug normalization such as `anthropic/claude-sonnet-4.6`).
-- **Gemini, Qwen & Open-Weight Cloud/Local:** `gemini-4-*`, `gemini-3.8-flash`, `gemini-3.1-pro-preview`, `gemini-2.5-*`, `qwen4-max`, `qwen4-35b-a3b` (`262,144` ctx), `qwen3.8-{max,flash}`, `qwen-3.8-27b` (`131,072` ctx on `cerebras.ai`), `gpt-oss-120b`, `deepseek-*`, `kimi-*`, `glm-*`, `minimax-*`, `mistral-large-4`, `devstral-2512`, and `grok-4*`.
+- **Gemini, Qwen & Open-Weight Cloud/Local:** `gemini-4-*`, `gemini-3.8-flash`, `gemini-3.1-pro-preview`, `gemini-2.5-*`, `qwen4-max`, `qwen4-35b-a3b` (`262,144` ctx), `qwen3.8-{max,flash}`, `qwen-3.8-27b` (`131,072` ctx on `cerebras.ai`), `gpt-oss-120b`, `deepseek-*`, `kimi-*`, `glm-*`, `minimax-*`, `mistral-large-4`, and `devstral-2512`.
 
 For unlisted or custom-hosted models, pass `--context-window N` or configure custom `"pricing"` in `~/.handz/config.json`.
 
 ### Provider Usage Examples
 
 ```sh
+# xAI Grok Responses (uses Grok OAuth from `hz login grok` or `XAI_API_KEY`; default: grok-4.7-build-fast, high effort)
+hz -p "fix failing tests" --provider grok
+# Override x-grok-client-version header (default: 1.0.106) if xAI raises its minimum CLI version:
+HANDZ_GROK_CLIENT_VERSION=1.0.199 hz -p "fix failing tests" --provider grok --auth grok
+
 # Cerebras wafer-scale inference (default: qwen-3.8-27b; also supports gpt-oss-120b)
 hz -p "fix failing tests" --provider cerebras --effort xhigh
 hz -p "fix failing tests" --provider cerebras --model gpt-oss-120b --effort medium --max-tokens 8192

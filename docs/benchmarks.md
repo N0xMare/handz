@@ -18,7 +18,7 @@ This document consolidates `handz` (`hz`) measurements across five complementary
 | --- | ---: | ---: | ---: |
 | Full `hz` (all 3 providers, all 6 surfaces, TLS, WS, OAuth) | **1.55 MiB** (`1,629,952 B`) / `x86_64`: **1.63 MiB** (`1,712,641 B`) | **1.69 MiB** static (`1,776,648 B`) / **1.71 MiB** glibc (`1,787,872 B`) | **1.49 MiB** static (`1,560,520 B`) / **1.49 MiB** glibc (`1,560,392 B`) |
 | `-Dsurfaces=cli` (`-Dcli-only=true`, all 3 providers + TLS + OAuth) | **1.31 MiB** (`1,377,248 B`) | **1.40 MiB** static (`1,465,512 B`) | — |
-| Local GPU HTTP/`AF_UNIX` (`-Dsurfaces=cli -Dproviders=chat -Dno-tls -Dno-oauth`) | **885 KiB** (`906,256 B`) | **919 KiB** static (`941,088 B`) | — |
+| Local GPU HTTP/`AF_UNIX` (`-Dsurfaces=cli -Dproviders=chat -Dno-tls -Doauth=none`) | **885 KiB** (`906,256 B`) | **919 KiB** static (`941,088 B`) | — |
 | Stdio IDE/RPC Chat `EnginePlugin` (`-Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net`) | **834 KiB** (`853,680 B`) | **863 KiB** static (`883,400 B`) | — |
 | Zero-Network Chat `EnginePlugin` (`-Dsurfaces=cli -Dproviders=chat -Dno-net`) | **778 KiB** (`796,752 B`) | **813 KiB** static (`832,536 B`) / **809 KiB** glibc (`828,912 B`) | — |
 | Zero-Network Responses `EnginePlugin` (`-Dsurfaces=cli -Dproviders=responses -Dno-net`) | **759 KiB** (`777,056 B`) | **796 KiB** static (`815,608 B`) / **793 KiB** glibc (`811,792 B`) | — |

@@ -9,7 +9,7 @@
 - **Command interception & recursion limits:**
   - `pre_bash` hooks in `~/.handz/config.json` can inspect, rewrite, or block commands before execution (`pre_bash` defaults to `on_error: "block"` so hook failures fail closed).
   - Nested `hz -p` invocations propagate `HANDZ_DEPTH` into child shell environments and fail closed with exit code `2` once `HANDZ_DEPTH >= HANDZ_MAX_DEPTH` (default `3`, clamped to `1..16`), preventing recursive agent fork bombs.
-- **Air-gapped builds:** Compile with `-Dno-net=true` (and `-Dproviders=chat -Dlink-libc=true`) to strip all TCP/HTTP/TLS/WebSocket/DNS/OAuth networking at compile time for strictly local `--engine-plugin` deployments.
+- **Air-gapped & minimal-OAuth builds:** Compile with `-Dno-net=true` (and `-Dproviders=chat -Dlink-libc=true`) to strip all TCP/HTTP/TLS/WebSocket/DNS/OAuth networking at compile time for strictly local `--engine-plugin` deployments. Compile with `-Doauth=all|chatgpt|grok|none` to strip unused OAuth code paths (OAuth is automatically disabled whenever `responses` or `net` is compiled out).
 
 ## Network & Host Surface Hardening
 
@@ -28,6 +28,7 @@
   - `~/.handz/auth.json` is written atomically with owner-only `0600` permissions using `SyncMode.full` (`fcntl(F_FULLFSYNC)` on macOS, falling back to `fsync(2)` on Linux/`ENOTSUP`) and guarded by `flock` during OAuth refresh-token rotation.
   - `hz login` disables POSIX TTY echo (`termios` `ECHO = false`) when reading API keys interactively so credentials are not echoed to the terminal.
   - ChatGPT/Codex OAuth tokens are domain-guarded (`planSigns`) and are never automatically transmitted to custom `--api-base` URLs.
+  - Grok OAuth tokens (`hz login grok`, RFC 8628 device-code flow against `https://auth.x.ai`) are host-pinned to official xAI/Grok hosts and are never automatically transmitted to custom `--api-base` URLs under `--auth auto` (explicit `--auth grok` is required to target a non-default `--api-base`, e.g. local test mocks); refresh-token rotation uses the same `flock`-guarded, atomic `0600` `SyncMode.full` `~/.handz/auth.json` store.
   - Configured MCP server definitions preserve unexpanded `${VAR}` references on disk and only expand them in memory at runtime.
 - **Attachments (`hz attach`) & session forking (`forkSession`):**
   - Source images are opened via a single POSIX descriptor (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`) and validated with `fstat` (regular files only — FIFO-safe, zero TOCTOU), size caps (`4,000,000` bytes default), and 12-byte magic-byte MIME sniffing (PNG, JPEG, GIF, WEBP only) before atomic `0600` storage under `0700` `.state/blobs/<sha256>.<ext>`.

@@ -1,7 +1,7 @@
 This repo is **handz (`hz`)**, a zero-dependency coding-agent harness written in pure Zig 0.17.1 (`std`-only) for speed, efficiency, and simplicity. It ships as a reusable 100% sans-IO core library (Zig module, C ABI, `wasm32-freestanding`, `wasm32-wasi`) and a single native `hz` binary hosting a scrollback CLI, HTTP+SSE/`AF_UNIX` daemon (`serve`), ACP server, MCP delegation server (`mcp-serve`), lean MCP client (`mcp`), and stdio NDJSON RPC (`rpc`). The codebase is split into three strict layers: `src/core/` (pure sans-IO state machine and wire codecs — never takes `std.Io` or touches sockets, filesystems, or child processes; pure in-memory `std.Io.Writer` is allowed), `src/native/` (POSIX + `std` transport, store, execution, auth, `EnginePlugin`, and runner adapters), and `src/host/` (thin CLI/daemon protocol surfaces). Persistent state lives under `~/.handz` (`$HANDZ_HOME`, `$HANDZ_SESSION`). Normative architecture and wire contracts live in `docs/spec.md`.
 
 ## Dev
-Zig `0.17.1` (`std`-only; zero external packages or C/Python/SQLite/CUDA runtime dependencies). Work on `main` unless told otherwise; run `zig build check` before committing or pushing. Run `zig build --help` to see all build steps and profile flags (`-Dsurfaces`, `-Dproviders`, `-Dno-net`, `-Dno-tls`, `-Dlink-libc`).
+Zig `0.17.1` (`std`-only; zero external packages or C/Python/SQLite/CUDA runtime dependencies). Work on `main` unless told otherwise; run `zig build check` before committing or pushing. Run `zig build --help` to see all build steps and profile flags (`-Dsurfaces`, `-Dproviders`, `-Doauth`, `-Dno-net`, `-Dno-tls`, `-Dlink-libc`).
 
 ```text
 zig build check                           # Format check, static lint, unit tests, and 500-seed VOPR smoke
