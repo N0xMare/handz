@@ -957,35 +957,27 @@ pub const SessionTransport = struct {
         var prep = try prepareHttpHeaders(self.allocator, opts.headers, opts.expect_stream);
         defer prep.deinit(self.allocator);
 
-        var retry_stale = false;
-        return executeHttpAttempt(
-            self.allocator,
-            self.io,
-            client,
-            method,
-            uri,
-            &prep,
-            true,
-            opts,
-            &retry_stale,
-        ) catch |err| {
-            if (retry_stale and (opts.guard == null or !opts.guard.?.isAborted())) {
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            var stale_retry = false;
+            return executeHttpAttempt(
+                self.allocator,
+                self.io,
+                client,
+                method,
+                uri,
+                &prep,
+                true,
+                opts,
+                if (attempt == 0) &stale_retry else null,
+            ) catch |err| {
+                if (attempt != 0 or !stale_retry or (opts.guard != null and opts.guard.?.isAborted())) return err;
                 // Drop remaining idle sockets on this client so the single retry uses a fresh connection.
                 closeIdleConnections(client);
-                return executeHttpAttempt(
-                    self.allocator,
-                    self.io,
-                    client,
-                    method,
-                    uri,
-                    &prep,
-                    true,
-                    opts,
-                    null,
-                );
-            }
-            return err;
-        };
+                continue;
+            };
+        }
+        unreachable;
     }
 };
 
@@ -2038,40 +2030,29 @@ fn executePooledHttp1WithRetry(
     keep_alive: bool,
     opts: RequestOptions,
 ) !HttpResponse {
-    var retry_stale = false;
-    return executePooledHttp1Attempt(
-        PoolType,
-        allocator,
-        io,
-        pool_opt,
-        pool_key,
-        dialer,
-        method,
-        req_target,
-        default_host,
-        keep_alive,
-        opts,
-        &retry_stale,
-    ) catch |err| {
-        if (retry_stale and (opts.guard == null or !opts.guard.?.isAborted())) {
+    var attempt: u8 = 0;
+    while (attempt < 2) : (attempt += 1) {
+        var stale_retry = false;
+        return executePooledHttp1Attempt(
+            PoolType,
+            allocator,
+            io,
+            pool_opt,
+            pool_key,
+            dialer,
+            method,
+            req_target,
+            default_host,
+            keep_alive,
+            opts,
+            if (attempt == 0) &stale_retry else null,
+        ) catch |err| {
+            if (attempt != 0 or !stale_retry or (opts.guard != null and opts.guard.?.isAborted())) return err;
             if (pool_opt) |p| p.close(io);
-            return executePooledHttp1Attempt(
-                PoolType,
-                allocator,
-                io,
-                pool_opt,
-                pool_key,
-                dialer,
-                method,
-                req_target,
-                default_host,
-                keep_alive,
-                opts,
-                null,
-            );
-        }
-        return err;
-    };
+            continue;
+        };
+    }
+    unreachable;
 }
 
 fn executePooledHttp1Attempt(

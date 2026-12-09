@@ -1253,6 +1253,25 @@ fn waitChildInternal(
     }
 }
 
+fn finishChildWait(
+    io: Io,
+    child: *std.process.Child,
+    active_proc: ?*ActiveProcess,
+    pipe_cap_opt: ?*PipeCapture,
+    timed_out: bool,
+    was_cancelled: bool,
+) !ChildWaitOutcome {
+    const term = if (was_cancelled or timed_out)
+        try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS)
+    else blk: {
+        if (active_proc) |ap| ap.clearPid();
+        break :blk try child.wait(io);
+    };
+    // Final non-blocking drain after child exit (never blocks on orphaned background jobs holding stdout).
+    if (pipe_cap_opt) |pc| try pc.drainNonBlocking();
+    return .{ .term = term, .timed_out = timed_out, .cancelled = was_cancelled };
+}
+
 fn waitChildKqueue(
     io: Io,
     child: *std.process.Child,
@@ -1438,23 +1457,7 @@ fn waitChildKqueue(
         }
     }
 
-    const term = if (was_cancelled or timed_out)
-        try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS)
-    else blk: {
-        if (active_proc) |ap| {
-            ap.clearPid();
-        }
-        break :blk try child.wait(io);
-    };
-    // Final non-blocking drain after child exit (never blocks on orphaned background jobs holding stdout).
-    if (pipe_cap_opt) |pc| {
-        try pc.drainNonBlocking();
-    }
-    return .{
-        .term = term,
-        .timed_out = timed_out,
-        .cancelled = was_cancelled,
-    };
+    return finishChildWait(io, child, active_proc, pipe_cap_opt, timed_out, was_cancelled);
 }
 
 fn waitChildLinux(
@@ -1554,33 +1557,9 @@ fn waitChildLinux(
                 }
             }
 
-            const term = if (was_cancelled or timed_out)
-                try terminateAndReapChild(io, child, active_proc, DEFAULT_GRACEFUL_TERM_MS)
-            else blk: {
-                if (active_proc) |ap| {
-                    ap.clearPid();
-                }
-                break :blk try child.wait(io);
-            };
-            if (pipe_cap_opt) |pc| {
-                try pc.drainNonBlocking();
-            }
-            return .{
-                .term = term,
-                .timed_out = timed_out,
-                .cancelled = was_cancelled,
-            };
+            return finishChildWait(io, child, active_proc, pipe_cap_opt, timed_out, was_cancelled);
         },
-        .SRCH => {
-            if (active_proc) |ap| {
-                ap.clearPid();
-            }
-            const term = try child.wait(io);
-            if (pipe_cap_opt) |pc| {
-                try pc.drainNonBlocking();
-            }
-            return .{ .term = term, .timed_out = false, .cancelled = false };
-        },
+        .SRCH => return finishChildWait(io, child, active_proc, pipe_cap_opt, false, false),
         else => {
             // ENOSYS on pre-5.3 kernels or restricted seccomp: fall back to waitpid(WNOHANG) + poll(5ms).
             return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
