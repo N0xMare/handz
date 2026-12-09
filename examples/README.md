@@ -17,7 +17,7 @@ Run from the repository root:
 ```sh
 # 1. C11 static embedding
 zig build clib -Doptimize=ReleaseSmall
-cc -std=c11 -Wall -Wextra -Iinclude examples/c_embed.c zig-out/lib/libhandz.a -lpthread -o /tmp/c_embed
+cc -std=c11 -Wall -Wextra -Iinclude examples/c_embed.c zig-out/lib/libhandz.a -lpthread -lm -o /tmp/c_embed
 /tmp/c_embed
 
 # 2. Freestanding WebAssembly host (Node.js)

@@ -209,9 +209,9 @@ pub const BashResult = struct {
 ///   resolved via direct `PATH` scan with `pgid: 0` + combined stdout/stderr, skipping
 ///   shell process startup entirely.
 /// - **Tier 3 (Full Bash):** GNU Bash 5.x discovery priority (`HANDZ_BASH` -> `/opt/homebrew/bin/bash`
-///   -> `/usr/local/bin/bash` -> `/usr/bin/bash` -> `/bin/bash`), `pgid: 0`, filtered environment
-///   (`shell_environment_policy` + `HANDZ_SESSION` + optional `HANDZ_DEPTH`), event-driven
-///   `kqueue` / `pidfd_open`+`poll` watchdog with graceful SIGTERM->300ms->SIGKILL, and 4 MB cap.
+///   -> `/usr/local/bin/bash` -> `/usr/bin/bash` -> `/bin/bash` -> `$PATH` -> `/bin/sh`), `pgid: 0`,
+///   filtered environment (`shell_environment_policy` + `HANDZ_SESSION` + optional `HANDZ_DEPTH`),
+///   event-driven `kqueue` / `pidfd_open`+`poll` watchdog with graceful SIGTERM->300ms->SIGKILL, and 4 MB cap.
 pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
     if (opts.active_proc) |ap| {
         if (ap.cancelled.load(.seq_cst)) {
@@ -234,8 +234,6 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
     else
         null;
 
-    // Tier 1: Ultra-strict read-only Zig NOFORK builtins (strictly `.fast` non-login mode
-    // when no custom `env_policy` overrides PATH or environment).
     if (opts.shell_mode == .fast and opts.env_policy == null) {
         if (try nofork.tryRunNoFork(allocator, io, .{
             .command = opts.command,
@@ -308,12 +306,10 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
 
     var maybe_child: ?std.process.Child = null;
 
-    // Tier 2: Direct `posix_spawn` / `fork`+`execve` bypass (`.fast` non-login mode only) with SIGPIPE=SIG_DFL.
     if (opts.shell_mode == .fast) {
         maybe_child = trySpawnDirect(allocator, io, opts.command, opts.workdir, spawn_cwd, &env_map, out_file);
     }
 
-    // Tier 3: GNU Bash 5.x (or fallback `/bin/sh`) with SIGPIPE=SIG_DFL.
     var child = if (maybe_child) |c|
         c
     else
@@ -440,10 +436,6 @@ fn spawnTier3Bash(
     };
 }
 
-// ---------------------------------------------------------------------------
-// Tier 2: Direct `posix_spawn` / `std.process.spawn` Bypass + Direct PATH Lookup
-// ---------------------------------------------------------------------------
-
 pub const DirectCommand = struct {
     unquoted_buf: [MAX_DIRECT_CMD_BYTES]u8 = undefined,
     argv_buf: [MAX_DIRECT_ARGS][]const u8 = undefined,
@@ -523,9 +515,7 @@ pub fn tryParseDirectCommand(command: []const u8, out: *DirectCommand) bool {
     if (argc == 0) return false;
     const prog = out.argv_buf[0];
     if (prog.len == 0) return false;
-    // Reject variable assignments like `FOO=bar cmd` or `FOO=bar`.
     if (std.mem.indexOfScalar(u8, prog, '=') != null) return false;
-    // Reject Bash builtins and shell keywords.
     if (isBashBuiltinOrKeyword(prog)) return false;
 
     out.argc = argc;
@@ -534,7 +524,6 @@ pub fn tryParseDirectCommand(command: []const u8, out: *DirectCommand) bool {
 
 pub fn isBashBuiltinOrKeyword(name: []const u8) bool {
     const builtins = std.StaticStringMap(void).initComptime(.{
-        // Prompt-specified builtins
         .{ "cd", {} },
         .{ "export", {} },
         .{ "unset", {} },
@@ -577,7 +566,6 @@ pub fn isBashBuiltinOrKeyword(name: []const u8) bool {
         .{ "readonly", {} },
         .{ "let", {} },
         .{ "times", {} },
-        // Additional Bash builtins & reserved keywords
         .{ ":", {} },
         .{ "!", {} },
         .{ "[[", {} },
@@ -701,10 +689,6 @@ fn trySpawnDirect(
     }) catch null;
 }
 
-// ---------------------------------------------------------------------------
-// GNU Bash 5.x Discovery Priority
-// ---------------------------------------------------------------------------
-
 pub const ResolvedShell = struct {
     exe_z: [:0]const u8,
     is_bash: bool,
@@ -781,10 +765,6 @@ pub fn isExecutableFile(io: Io, path: []const u8) bool {
 pub fn isEphemeralOutputPath(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "/tmp/hz-ephem-");
 }
-
-// ---------------------------------------------------------------------------
-// Spawn With SIGPIPE Reset to SIG_DFL + Darwin Spawn/Pipe Serialization
-// ---------------------------------------------------------------------------
 
 var darwin_spawn_mutex: if (builtin.os.tag.isDarwin() and builtin.link_libc) std.c.pthread_mutex_t else void =
     if (builtin.os.tag.isDarwin() and builtin.link_libc) .{} else {};
@@ -1058,7 +1038,6 @@ fn spawnPosixForkWithSigPipeDefault(
         writeErrByteAndExit(child_err_wr, errnoToChildErrCode(std.posix.errno(exec_rc)));
     }
 
-    // Parent process
     closeOptFd(&err_w);
     if (opts.pgid) |pgid| {
         _ = std.posix.system.setpgid(pid, if (pgid == 0) pid else pgid);
@@ -1082,11 +1061,6 @@ fn spawnPosixForkWithSigPipeDefault(
         .request_resource_usage_statistics = false,
     };
 }
-
-// ---------------------------------------------------------------------------
-// Event-Driven Child Waiting (`kqueue` on Darwin/BSD, `pidfd_open`+`poll` on Linux)
-// & Low-Level POSIX Helpers
-// ---------------------------------------------------------------------------
 
 pub const ChildWaitOutcome = struct {
     term: std.process.Child.Term,
@@ -2071,10 +2045,6 @@ pub fn truncateAndRewindFd(fd: std.posix.fd_t) !void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Environment Building & Filtering
-// ---------------------------------------------------------------------------
-
 pub fn buildFilteredEnvMap(
     allocator: Allocator,
     io: Io,
@@ -2165,10 +2135,6 @@ fn putNullTerminatedEnvp(map: *std.process.Environ.Map, envp: [*:null]?[*:0]u8) 
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Output Reading (4 MB Head+Tail Cap) & UTF-8 Sanitization
-// ---------------------------------------------------------------------------
 
 /// Reads `output_file_path` with a head+tail cap (`max_read_bytes`, `half_bytes` each) and strips
 /// `prefix` (`$ <cmd>\n`) if present at the start.
@@ -2311,10 +2277,6 @@ pub fn utf8TakeCodepoints(s: []const u8, max_chars: usize) usize {
     return i;
 }
 
-// ---------------------------------------------------------------------------
-// File & Directory Helpers (shared with `native.store`)
-// ---------------------------------------------------------------------------
-
 pub const ensureDir = store.ensureDir;
 pub const openFileAuto = store.openFileAuto;
 pub const createFileAuto = store.createFileAuto;
@@ -2340,10 +2302,6 @@ pub fn makeTestDir(allocator: Allocator, io: Io, tag: []const u8) ![]u8 {
     return dir;
 }
 
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
-
 test "GNU Bash 5.x discovery priority honors HANDZ_BASH and prefers Homebrew/local bash over /bin/bash" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2352,7 +2310,6 @@ test "GNU Bash 5.x discovery priority honors HANDZ_BASH and prefers Homebrew/loc
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. Default discovery resolves a valid executable bash (or sh) and prefers /opt/homebrew/bin/bash when present.
     var empty_env = std.process.Environ.Map.init(gpa);
     defer empty_env.deinit();
 
@@ -2371,7 +2328,6 @@ test "GNU Bash 5.x discovery priority honors HANDZ_BASH and prefers Homebrew/loc
         try std.testing.expect(r1.is_bash);
     }
 
-    // 2. HANDZ_BASH absolute executable override wins over everything.
     if (isExecutableFile(io, "/bin/bash")) {
         try empty_env.put("HANDZ_BASH", "/bin/bash");
         const r2 = try resolveBashExecutable(aa, io, &empty_env, null);
@@ -2379,7 +2335,6 @@ test "GNU Bash 5.x discovery priority honors HANDZ_BASH and prefers Homebrew/loc
         try std.testing.expect(r2.is_bash);
     }
 
-    // 3. Relative or non-existent HANDZ_BASH is ignored safely.
     try empty_env.put("HANDZ_BASH", "relative/bash");
     const r3 = try resolveBashExecutable(aa, io, &empty_env, null);
     try std.testing.expect(std.fs.path.isAbsolute(r3.exe_z));
@@ -2399,7 +2354,6 @@ test "Tier-2 DirectCommand parser, builtin filter, PATH cache, and runBash direc
     try std.testing.expectEqual(@as(usize, 2), d.argc);
     try std.testing.expectEqualStrings("-s", d.argv()[1]);
 
-    // Rejects builtins, keywords, variable assignments, metacharacters, unclosed quotes
     const rejected = [_][]const u8{
         "",
         "cd /tmp",
@@ -2420,7 +2374,6 @@ test "Tier-2 DirectCommand parser, builtin filter, PATH cache, and runBash direc
         try std.testing.expect(!tryParseDirectCommand(cmd, &d));
     }
 
-    // Exercise direct PATH resolution + live Tier-2 direct spawn via runBash(.fast)
     const tmp_root = try makeTestDir(gpa, io, "tier2");
     defer {
         deleteTreeAuto(io, tmp_root);
@@ -2447,7 +2400,6 @@ test "Tier-2 DirectCommand parser, builtin filter, PATH cache, and runBash direc
         try std.testing.expect(r.output.len > 0);
     }
 
-    // Non-existent binary transparently falls back to Tier 3 Bash with authentic exit 127
     var r_missing = try runBash(gpa, io, .{
         .command = "definitely_not_a_real_binary_xyz_999 --version",
         .workdir = tmp_root,
@@ -2466,13 +2418,11 @@ test "resolveCommandInPath fails open on empty or relative PATH components prior
 
     var buf: [std.posix.PATH_MAX]u8 = undefined;
 
-    // Leading empty PATH component (`:`), middle empty (`::`), or relative (`.`, `rel/bin`) prior to match must fail open.
     try std.testing.expect(resolveCommandInPath(io, ":/usr/bin:/bin", "sh", &buf) == null);
     try std.testing.expect(resolveCommandInPath(io, "/nonexistent_hz_dir::/usr/bin:/bin", "sh", &buf) == null);
     try std.testing.expect(resolveCommandInPath(io, ".:/usr/bin:/bin", "sh", &buf) == null);
     try std.testing.expect(resolveCommandInPath(io, "relative/bin:/usr/bin:/bin", "sh", &buf) == null);
 
-    // Trailing relative component AFTER an absolute match still resolves safely.
     const found = resolveCommandInPath(io, "/bin:/usr/bin:.", "sh", &buf) orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.endsWith(u8, found, "/sh"));
 }
@@ -2556,7 +2506,6 @@ test "runBash login and fast modes, combined stdout+stderr, env_policy, HANDZ_SE
     const session_dir = try std.fmt.allocPrint(gpa, "{s}/session", .{tmp_root});
     defer gpa.free(session_dir);
 
-    // 1. Login mode: combined stdout+stderr + $HANDZ_SESSION + env_policy
     const out_login = try std.fmt.allocPrint(gpa, "{s}/log/outputs/t001_c1.txt", .{tmp_root});
     defer gpa.free(out_login);
 
@@ -2595,7 +2544,6 @@ test "runBash login and fast modes, combined stdout+stderr, env_policy, HANDZ_SE
     defer gpa.free(raw_file);
     try std.testing.expect(std.mem.startsWith(u8, raw_file, "$ shopt -q login_shell"));
 
-    // 2. Fast mode (--norc --noprofile -c) + non-zero exit code
     const out_fast = try std.fmt.allocPrint(gpa, "{s}/log/outputs/t001_c2.txt", .{tmp_root});
     defer gpa.free(out_fast);
 
@@ -2616,7 +2564,6 @@ test "runBash login and fast modes, combined stdout+stderr, env_policy, HANDZ_SE
     try std.testing.expect(std.mem.indexOf(u8, res_fast.output, "MODE=fast") != null);
     try std.testing.expect(std.mem.indexOf(u8, res_fast.output, "FAST_ERR") != null);
 
-    // 3. Fallback environment when base_environ == null still injects HANDZ_SESSION
     const out_null_env = try std.fmt.allocPrint(gpa, "{s}/log/outputs/t001_c3.txt", .{tmp_root});
     defer gpa.free(out_null_env);
 
@@ -2635,7 +2582,6 @@ test "runBash login and fast modes, combined stdout+stderr, env_policy, HANDZ_SE
     defer gpa.free(expected_null_sess);
     try std.testing.expect(std.mem.indexOf(u8, res_null_env.output, expected_null_sess) != null);
 
-    // 4. HANDZ_DEPTH propagation + raw ANSI pass-through
     const out_depth = try std.fmt.allocPrint(gpa, "{s}/log/outputs/t001_c4.txt", .{tmp_root});
     defer gpa.free(out_depth);
     var res_depth = try runBash(gpa, io, .{
@@ -2882,7 +2828,6 @@ test "terminateProcessGroupGraceful gives SIGTERM grace then falls back to SIGKI
         }
     };
 
-    // 1. Child that catches SIGTERM runs its trap handler and exits cleanly during the 300ms grace period.
     {
         const ready1 = try std.fmt.allocPrint(gpa, "{s}/ready1", .{tmp_root});
         defer gpa.free(ready1);
@@ -2917,7 +2862,6 @@ test "terminateProcessGroupGraceful gives SIGTERM grace then falls back to SIGKI
         try std.testing.expect(std.mem.indexOf(u8, res1.output, "CAUGHT_SIGTERM") != null);
     }
 
-    // 2. Stubborn child that ignores SIGTERM (`trap '' TERM`) is escalated to SIGKILL after ~300ms grace.
     {
         const ready2 = try std.fmt.allocPrint(gpa, "{s}/ready2", .{tmp_root});
         defer gpa.free(ready2);
@@ -3010,7 +2954,6 @@ test "resolveCommandInPath picks up newly installed binary earlier in PATH witho
         try std.testing.expectEqualStrings("LATE_VERSION\n", r1.output);
     }
 
-    // Install a newer binary in the earlier PATH directory without calling any cache invalidation.
     const early_tool = try std.fmt.allocPrint(gpa, "{s}/hz_probe_tool", .{bin_early});
     defer gpa.free(early_tool);
     {
@@ -3044,8 +2987,6 @@ test "pgid-only helpers never fall back to signaling positive pid (prevents PID-
     if (comptime !isPosixPlatform()) return;
     const io = std.testing.io;
 
-    // Spawn a child inheriting the parent's pgid (NOT a process group leader), so `-child_pid`
-    // does not exist as a process group while positive `child_pid` is a live process.
     var child = try std.process.spawn(io, .{
         .argv = &.{ "/bin/sh", "-c", "sleep 10" },
         .stdin = .ignore,
@@ -3060,7 +3001,6 @@ test "pgid-only helpers never fall back to signaling positive pid (prevents PID-
     terminateProcessGroupGraceful(pid, 50);
     killProcessGroupOnly(pid, .KILL);
 
-    // The unrelated live process at positive `pid` must still be alive and untouched.
     const probe_sig: std.posix.SIG = @fromBackingInt(0);
     try std.posix.kill(pid, probe_sig);
 }
@@ -3079,7 +3019,6 @@ test "runBash resets SIGPIPE to SIG_DFL in Tier-2 and Tier-3 children even when 
     var base_env = try std.testing.environ.createMap(gpa);
     defer base_env.deinit();
 
-    // Simulate `hz serve` / `hz mcp-serve` setting SIGPIPE = SIG_IGN in the parent process.
     const ign_act: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.IGN },
         .mask = std.posix.sigemptyset(),
@@ -3089,7 +3028,6 @@ test "runBash resets SIGPIPE to SIG_DFL in Tier-2 and Tier-3 children even when 
     std.posix.sigaction(std.posix.SIG.PIPE, &ign_act, &prev_act);
     defer std.posix.sigaction(std.posix.SIG.PIPE, &prev_act, null);
 
-    // 1. Tier-3 Bash pipeline: `yes | head -n 1` must terminate cleanly via SIGPIPE (no EPIPE noise / hang).
     const out_t3 = try std.fmt.allocPrint(gpa, "{s}/sigpipe_t3.txt", .{tmp_root});
     defer gpa.free(out_t3);
     {
@@ -3110,7 +3048,6 @@ test "runBash resets SIGPIPE to SIG_DFL in Tier-2 and Tier-3 children even when 
         try std.testing.expect(r.duration_s < 3.0);
     }
 
-    // 2. Verify upstream writer actually died from SIGPIPE (128 + 13 = 141) rather than catching EPIPE.
     const out_ps = try std.fmt.allocPrint(gpa, "{s}/sigpipe_ps.txt", .{tmp_root});
     defer gpa.free(out_ps);
     {
@@ -3129,7 +3066,6 @@ test "runBash resets SIGPIPE to SIG_DFL in Tier-2 and Tier-3 children even when 
         try std.testing.expectEqualStrings("y\nps=141\n", r.output);
     }
 
-    // 3. Tier-2 direct spawn of an executable script running `yes | head -n 1`.
     const tier2_script = try std.fmt.allocPrint(gpa, "{s}/pipe_t2.sh", .{tmp_root});
     defer gpa.free(tier2_script);
     {
@@ -3159,7 +3095,6 @@ test "runBash resets SIGPIPE to SIG_DFL in Tier-2 and Tier-3 children even when 
         try std.testing.expectEqualStrings("y\n", r.output);
     }
 
-    // 4. Ephemeral output path uses "(ephemeral)" label in truncation marker instead of deleted temp path.
     const ephem_dir = try std.fmt.allocPrint(gpa, "/tmp/hz-ephem-captest-{d}", .{@as(u64, @intCast(Io.Clock.awake.now(io).nanoseconds & 0xffffffff))});
     defer {
         deleteTreeAuto(io, ephem_dir);
@@ -3185,7 +3120,6 @@ test "runBash with output_file_path=null captures in memory with zero /tmp files
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. CappedMemCapture head+tail exactness across chunk boundaries
     {
         var cap: CappedMemCapture = .{ .max_bytes = 200, .half_bytes = 100 };
         defer cap.deinit(gpa);
@@ -3220,7 +3154,6 @@ test "runBash with output_file_path=null captures in memory with zero /tmp files
     var base_env = try std.testing.environ.createMap(gpa);
     defer base_env.deinit();
 
-    // 2. Tier-1 NOFORK with output_file_path = null
     {
         var r = try runBash(gpa, io, .{
             .command = "cat hello.txt",
@@ -3236,7 +3169,6 @@ test "runBash with output_file_path=null captures in memory with zero /tmp files
         try std.testing.expectEqualStrings("nofork_mem_ok\n", r.output);
     }
 
-    // 3. Tier-3 Bash emitting >128 KiB stdout+stderr (exceeds 64 KiB pipe buffer -> must not deadlock)
     {
         var r = try runBash(gpa, io, .{
             .command = "dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'X'; echo END_PIPE >&2",
@@ -3253,7 +3185,6 @@ test "runBash with output_file_path=null captures in memory with zero /tmp files
         try std.testing.expect(std.mem.endsWith(u8, r.output, "END_PIPE\n"));
     }
 
-    // 4. Backgrounded child holding stdout open must NOT hang pipe capture
     {
         const bg_start = Io.Clock.awake.now(io);
         var r = try runBash(gpa, io, .{

@@ -186,7 +186,6 @@ pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const 
     return out;
 }
 
-/// Unified 3-rule effective compaction threshold delegating to `meter.effectiveCompactionThreshold`.
 pub fn effectiveThreshold(
     api_base: []const u8,
     model: []const u8,
@@ -196,7 +195,6 @@ pub fn effectiveThreshold(
     return effectiveThresholdWithPricing(api_base, model, context_window, resolved, null);
 }
 
-/// Unified 3-rule effective compaction threshold honoring configured `pricing_override`.
 pub fn effectiveThresholdWithPricing(
     api_base: []const u8,
     model: []const u8,
@@ -708,7 +706,6 @@ test "compaction settings validation, cut point preserving tool pairs, and split
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // Default auto (enabled in native handz)
     const def = try parseSettings(null, "openai-responses", "gpt-6-astra");
     try std.testing.expectEqual(CompactionMode.auto, def.mode);
     try std.testing.expect(def.enabled);
@@ -717,7 +714,6 @@ test "compaction settings validation, cut point preserving tool pairs, and split
     try std.testing.expectEqual(@as(?u64, 255_616), threshold(272_000, def));
     try std.testing.expectEqual(@as(u64, 244_800), effectiveThreshold("", "gpt-6.2-sol", null, def));
 
-    // Mode parsing + legacy enabled compatibility
     try std.testing.expectEqual(CompactionMode.auto, CompactionMode.fromString("auto").?);
     try std.testing.expectEqual(CompactionMode.mask_only, CompactionMode.fromString("mask_only").?);
     try std.testing.expectEqual(CompactionMode.mask_only, CompactionMode.fromString("mask-only").?);
@@ -748,13 +744,11 @@ test "compaction settings validation, cut point preserving tool pairs, and split
     try std.testing.expectEqual(CompactionMode.summarize, mode_and_enabled.mode);
     try std.testing.expect(mode_and_enabled.isEnabled());
 
-    // Invalid compaction setting rejected
     const bad = try json_util.parseLeaky(aa, "{\"enabled\":\"yes\"}");
     try std.testing.expectError(error.InvalidCompactionConfig, parseSettings(bad, "openai-responses", "gpt-6-astra"));
     const bad_mode = try json_util.parseLeaky(aa, "{\"mode\":\"invalid\"}");
     try std.testing.expectError(error.InvalidCompactionConfig, parseSettings(bad_mode, "openai-responses", "gpt-6-astra"));
 
-    // Model override (including mode override)
     const cfg = try json_util.parseLeaky(
         aa,
         "{\"enabled\":true,\"reserve_tokens\":10000,\"model_overrides\":{\"openai-chat/qwen4\":{\"threshold_tokens\":50000,\"mode\":\"mask_only\"}}}",
@@ -764,7 +758,6 @@ test "compaction settings validation, cut point preserving tool pairs, and split
     try std.testing.expectEqual(CompactionMode.mask_only, resolved.mode);
     try std.testing.expectEqual(@as(?u64, 50_000), resolved.threshold_tokens);
 
-    // Parallel tool calls cannot be split between call and results
     const items = try json_util.parseLeaky(aa,
         \\[{"type":"message","role":"user","content":[{"type":"input_text","text":"task 1"}]},
         \\ {"type":"function_call","call_id":"c1","name":"bash","arguments":"{\"command\":\"echo 1\"}"},
@@ -777,10 +770,8 @@ test "compaction settings validation, cut point preserving tool pairs, and split
     );
     var prep = (try prepare(gpa, items.array.items, 10)).?;
     defer prep.deinit(gpa);
-    // Cut must be on a valid boundary (index 5, 6, or 7 — never index 2, 3, or 4!)
     try std.testing.expect(prep.cut >= 5);
 
-    // 200-level deep tree does not stack overflow countChars / estimateValue
     var deep: Value = .{ .string = "hello world" };
     for (0..200) |_| {
         var wrap = json_util.Array.init(aa);
@@ -796,7 +787,6 @@ test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, build
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. O(1) contextTokensFast: append preserves prefix_stamp; prefix edit or request_sha change falls back
     {
         var tr = transcript.Transcript.init(gpa);
         defer tr.deinit();
@@ -810,7 +800,6 @@ test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, build
             .tokens = 5000,
         };
 
-        // Append new item (400 chars -> 100 tokens delta) -> uses O(delta) checkpoint!
         const delta_txt = try aa.alloc(u8, 400);
         @memset(delta_txt, 'a');
         var new_item: json_util.ObjectMap = .empty;
@@ -823,19 +812,16 @@ test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, build
         const expected_delta = try tr.estimateItemsCached(1);
         try std.testing.expectEqual(@as(u64, 5000) + expected_delta, fast_est);
 
-        // Request fingerprint change falls back to prompt_and_tools_tokens + full estimate
         var other_sha = req_sha;
         other_sha[0] ^= 1;
         const req_changed_est = try contextTokensFast(&tr, cp, other_sha, 100);
         try std.testing.expectEqual(@as(u64, 100) + try tr.estimateItemsCached(0), req_changed_est);
 
-        // Prefix edit (invalidateItem(0)) invalidates stamp and falls back cleanly
         tr.invalidateItem(0);
         const edited_est = try contextTokensFast(&tr, cp, req_sha, 100);
         try std.testing.expectEqual(@as(u64, 100) + try tr.estimateItemsCached(0), edited_est);
     }
 
-    // 2. Stage-1 maskOldToolOutputs across Responses, Anthropic, and Chat (preserving hot tail & Chat harness notes!)
     const LookupImpl = struct {
         fn get(_: *const anyopaque, cid: []const u8) ?[]const u8 {
             if (std.mem.eql(u8, cid, "old_c1")) return "/tmp/state/outputs/old_c1.txt";
@@ -856,7 +842,6 @@ test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, build
         try tr.appendClone(try responses.toolResult(aa, "old_c1", big_out));
         try tr.appendClone(try responses.toolResult(aa, "hot_c2", hot_out));
 
-        // keep_recent_tokens=400 keeps hot_c2 (500 tok) intact and masks old_c1
         const res = try maskOldToolOutputs(&tr, .openai_responses, 400, 1000, lookup, 50);
         try std.testing.expectEqual(@as(usize, 1), res.masked_count);
         try std.testing.expect(res.chars_saved > 1800);
@@ -866,7 +851,6 @@ test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, build
         );
         try std.testing.expectEqualStrings(hot_out, json_util.getString(tr.items.items[1], "output").?);
 
-        // Second pass is idempotent (0 masked)
         const res2 = try maskOldToolOutputs(&tr, .openai_responses, 400, 1000, lookup, 50);
         try std.testing.expectEqual(@as(usize, 0), res2.masked_count);
     }
@@ -909,7 +893,6 @@ test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, build
         try std.testing.expectEqualStrings(hot_out, json_util.getString(tr.items.items[1], "content").?);
     }
 
-    // 3. buildPointerFooter
     {
         const with_dir = try buildPointerFooter(gpa, "/tmp/sess/.state/", true);
         defer gpa.free(with_dir);
@@ -934,13 +917,11 @@ test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, build
         try std.testing.expectEqualStrings("", null_dir);
     }
 
-    // 4. UTF-8 multi-byte safe truncation at byte 2000 in serializeForSummary
     if (comptime build_options.enable_responses) {
-        // 1999 ASCII bytes + 4-byte emoji (straddles byte 2000!) + trailing text
         var utf8_out: std.ArrayList(u8) = .empty;
         defer utf8_out.deinit(gpa);
         try utf8_out.appendNTimes(gpa, 'a', 1999);
-        try utf8_out.appendSlice(gpa, "🔥"); // bytes 1999..2003
+        try utf8_out.appendSlice(gpa, "🔥");
         try utf8_out.appendNTimes(gpa, 'b', 100);
 
         const fco = try responses.toolResult(aa, "c_utf8", utf8_out.items);

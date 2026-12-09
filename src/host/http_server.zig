@@ -96,11 +96,6 @@ pub const RequestHeadSnapshot = struct {
     }
 };
 
-// =============================================================================
-// Header & Target Helpers
-// =============================================================================
-
-/// Case-insensitive header lookup returning the first matching header value (trimmed of OWS).
 pub fn findHeader(headers: []const Header, name: []const u8) ?[]const u8 {
     for (headers) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, name)) {
@@ -110,7 +105,6 @@ pub fn findHeader(headers: []const Header, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Validates an HTTP header field name (non-empty, no whitespace, ':', control chars, or non-ASCII).
 pub fn isValidHeaderName(name: []const u8) bool {
     if (name.len == 0) return false;
     for (name) |c| {
@@ -119,7 +113,6 @@ pub fn isValidHeaderName(name: []const u8) bool {
     return true;
 }
 
-/// Validates an HTTP header field value (no CR, LF, or NUL to prevent header injection).
 pub fn isSafeHeaderValue(value: []const u8) bool {
     for (value) |c| {
         if (c == '\r' or c == '\n' or c == 0) return false;
@@ -127,7 +120,6 @@ pub fn isSafeHeaderValue(value: []const u8) bool {
     return true;
 }
 
-/// Splits a request target into `path`, `query` (after `?`), and `fragment` (after `#`).
 pub fn splitTarget(target: []const u8) TargetParts {
     const before_frag, const fragment = if (std.mem.indexOfScalar(u8, target, '#')) |h|
         .{ target[0..h], target[h + 1 ..] }
@@ -147,14 +139,12 @@ pub fn splitTarget(target: []const u8) TargetParts {
     };
 }
 
-/// Strips trailing `/` from non-root paths (`/sessions/` -> `/sessions`, `/` -> `/`).
 pub fn normalizePath(path: []const u8) []const u8 {
     if (path.len <= 1) return path;
     const trimmed = std.mem.trimEnd(u8, path, "/");
     return if (trimmed.len == 0) "/" else trimmed;
 }
 
-/// Extracts the raw value of query parameter `name` (or `null` if absent).
 pub fn getQueryParam(query: []const u8, name: []const u8) ?[]const u8 {
     if (query.len == 0) return null;
     var it = std.mem.splitScalar(u8, query, '&');
@@ -171,7 +161,6 @@ pub fn getQueryParam(query: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Extracts and percent-decodes (`+` -> space, `%XX` -> byte) query parameter `name`.
 pub fn getQueryParamDecoded(allocator: Allocator, query: []const u8, name: []const u8) !?[]u8 {
     const raw = getQueryParam(query, name) orelse return null;
     var out: std.ArrayList(u8) = .empty;
@@ -199,17 +188,11 @@ pub fn getQueryParamDecoded(allocator: Allocator, query: []const u8, name: []con
     return try out.toOwnedSlice(allocator);
 }
 
-// =============================================================================
-// Best-Effort I/O Helpers
-// =============================================================================
-
-/// Intentional best-effort write+flush (for disconnected sockets or terminal diagnostics).
 pub fn writeBestEffort(writer: *Io.Writer, data: []const u8) void {
     writer.writeAll(data) catch return;
     writer.flush() catch {};
 }
 
-/// Writes `data` completely to an `Io.net.Stream` and flushes.
 pub fn writeAllStream(io: Io, stream: Io.net.Stream, data: []const u8) !void {
     var wbuf: [4096]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
@@ -217,30 +200,23 @@ pub fn writeAllStream(io: Io, stream: Io.net.Stream, data: []const u8) !void {
     try sw.interface.flush();
 }
 
-/// Intentional best-effort stream write (peer disconnect / EPIPE is non-fatal).
 pub fn writeStreamBestEffort(io: Io, stream: Io.net.Stream, data: []const u8) void {
     var wbuf: [4096]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
     writeBestEffort(&sw.interface, data);
 }
 
-/// Intentional best-effort write to stderr for diagnostic / warning messages.
 pub fn writeStderrBestEffort(io: Io, text: []const u8) void {
     var buf: [2048]u8 = undefined;
     var w: Io.File.Writer = .init(.stderr(), io, &buf);
     writeBestEffort(&w.interface, text);
 }
 
-/// Intentional best-effort write to stdout.
 pub fn writeStdoutBestEffort(io: Io, text: []const u8) void {
     var buf: [2048]u8 = undefined;
     var w: Io.File.Writer = .init(.stdout(), io, &buf);
     writeBestEffort(&w.interface, text);
 }
-
-// =============================================================================
-// `std.http.Server.Request` Shared Framing Adapters (TCP + AF_UNIX + SSE)
-// =============================================================================
 
 /// Reads a bounded HTTP request body from `std.http.Server.Request`, sending `100 Continue`
 /// when requested and capping allocations at `max_bytes`.
@@ -267,7 +243,6 @@ pub fn readServerRequestBody(
     };
 }
 
-/// Responds to a `std.http.Server.Request` with explicit status, keep-alive, and extra headers.
 pub fn respond(
     req: *std.http.Server.Request,
     status: std.http.Status,
@@ -287,7 +262,6 @@ pub fn respond(
     });
 }
 
-/// Best-effort variant of `respond` for handlers where client disconnect (EPIPE/ECONNRESET) is non-fatal.
 pub fn respondBestEffort(
     req: *std.http.Server.Request,
     status: std.http.Status,
@@ -301,7 +275,6 @@ pub fn respondBestEffort(
     };
 }
 
-/// Responds with `Content-Type: application/json`.
 pub fn respondJson(
     req: *std.http.Server.Request,
     status: std.http.Status,
@@ -314,7 +287,6 @@ pub fn respondJson(
     try respond(req, status, keep_alive, &headers, json_body);
 }
 
-/// Best-effort JSON response for HTTP handlers where client disconnect is non-fatal.
 pub fn respondJsonBestEffort(
     req: *std.http.Server.Request,
     status: std.http.Status,
@@ -327,7 +299,6 @@ pub fn respondJsonBestEffort(
     };
 }
 
-/// Responds with `Content-Type: application/json` plus arbitrary caller-supplied headers.
 pub fn respondJsonWithHeaders(
     req: *std.http.Server.Request,
     status: std.http.Status,
@@ -395,7 +366,6 @@ pub fn beginSseStream(req: *std.http.Server.Request, body_buf: []u8) !SseStream 
     return .{ .bw = bw, .chunked = use_chunked };
 }
 
-/// Writes one complete SSE frame (chunked on HTTP/1.1, raw on HTTP/1.0) and flushes immediately.
 pub fn writeSseChunk(sse: *SseStream, data: []const u8) !void {
     if (data.len == 0) return;
     if (sse.chunked) {
@@ -407,7 +377,6 @@ pub fn writeSseChunk(sse: *SseStream, data: []const u8) !void {
     try sse.bw.flush();
 }
 
-/// Terminates a chunked HTTP/1.1 SSE stream cleanly with `0\r\n\r\n` (no-op for HEAD or HTTP/1.0).
 pub fn endSseStream(sse: *SseStream) !void {
     if (sse.bw.isEliding() or !sse.chunked) return;
     try sse.bw.writer.writeAll("0\r\n\r\n");
@@ -513,19 +482,13 @@ pub fn pollListenerReadable(fd: std.posix.fd_t, timeout_ms: i32) PollAcceptResul
     return .ready;
 }
 
-/// Sends a static `503 Service Unavailable` JSON response and closes `stream`.
 pub fn rejectServerBusy(io: Io, stream: Io.net.Stream) void {
     writeStreamBestEffort(io, stream, SERVER_BUSY_HTTP_RESPONSE);
     stream.close(io);
 }
 
-// =============================================================================
-// Shared Socket Lifecycle Helpers (TCP_NODELAY, AF_UNIX 0600 Bind, Wakeup)
-// =============================================================================
-
 var g_umask_mutex: Io.Mutex = .init;
 
-/// Disables Nagle's algorithm (`TCP_NODELAY`) on a TCP socket (delegated to `native.net_util`).
 pub const setTcpNoDelay = native.net_util.setTcpNoDelay;
 
 pub fn setProcessUmask(mask: u32) u32 {
@@ -566,7 +529,6 @@ pub fn bindUnixSocket0600(io: Io, socket_path: []const u8, kernel_backlog: u31) 
     return net_srv;
 }
 
-/// Unblocks a blocking TCP `accept()` call reliably across macOS and Linux via best-effort self-connect.
 pub fn pokeTcpListener(io: Io, ip: Io.net.IpAddress) void {
     const connect_addr: Io.net.IpAddress = switch (ip) {
         .ip4 => |v4| if (std.mem.allEqual(u8, &v4.bytes, 0))
@@ -585,7 +547,6 @@ pub fn pokeTcpListener(io: Io, ip: Io.net.IpAddress) void {
     }
 }
 
-/// Unblocks a blocking `AF_UNIX` `accept()` call via best-effort self-connect.
 pub fn pokeUnixListener(io: Io, socket_path: []const u8) void {
     const ua = Io.net.UnixAddress.init(socket_path) catch return;
     if (ua.connect(io)) |s| {
@@ -594,10 +555,6 @@ pub fn pokeUnixListener(io: Io, socket_path: []const u8) void {
         // Intentional: socket may already be closed or unlinked during shutdown.
     }
 }
-
-// =============================================================================
-// Unit Tests
-// =============================================================================
 
 test "http_server: findHeader, target splitting, query decoding, header validation" {
     const gpa = std.testing.allocator;
@@ -677,7 +634,6 @@ test "http_server: readServerRequestBody rejects oversized Content-Length before
 test "http_server: beginSseStream omits Transfer-Encoding: chunked on HTTP/1.0" {
     const gpa = std.testing.allocator;
 
-    // HTTP/1.0: raw stream without chunked header or chunk framing
     {
         var in_r = Io.Reader.fixed("GET /events HTTP/1.0\r\nHost: localhost\r\n\r\n");
         var out_w: Io.Writer.Allocating = .init(gpa);
@@ -697,7 +653,6 @@ test "http_server: beginSseStream omits Transfer-Encoding: chunked on HTTP/1.0" 
         try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\ndata: hi\n\n"));
     }
 
-    // HTTP/1.1: chunked framing preserved
     {
         var in_r = Io.Reader.fixed("GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
         var out_w: Io.Writer.Allocating = .init(gpa);

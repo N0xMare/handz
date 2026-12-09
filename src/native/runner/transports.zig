@@ -580,7 +580,6 @@ pub fn executeEnginePluginRequest(
         .user_data = @ptrCast(&tctx),
     };
 
-    // Check cancellation before waiting on `SharedEngine`.
     if (tctx_in.control) |ctrl| {
         if (ctrl.isCancelled()) {
             sess.cancel();

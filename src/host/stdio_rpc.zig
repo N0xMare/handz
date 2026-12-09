@@ -1,5 +1,5 @@
 //! Bounded NDJSON stdio reader and mutex-serialized line writer shared by
-//! `hz rpc` (`rpc.zig`) and `hz mcp-serve` (`mcp_serve.zig`).
+//! `hz rpc` (`rpc.zig`), `hz mcp-serve` (`mcp_serve.zig`), and `hz acp` (`acp.zig`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -261,10 +261,6 @@ pub const LockedLineWriter = struct {
     }
 };
 
-// =============================================================================
-// Unit Tests
-// =============================================================================
-
 test "readLineBounded handles LF, CRLF, empty lines, trailing EOF line, and clean EOF" {
     const gpa = std.testing.allocator;
     const input = "{\"id\":1}\n{\"id\":2}\r\n\n\r\n{\"id\":3}";
@@ -309,22 +305,18 @@ test "readLineBounded rejects oversized lines and recovers framing on subsequent
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
 
-    // Exact 8-byte payload with CRLF passes.
     switch (try readLineBounded(gpa, &r, &buf, 8)) {
         .line => |s| try std.testing.expectEqualStrings("12345678", s),
         else => return error.TestUnexpectedResult,
     }
-    // 32-byte line is drained through '\n' and reported as .too_long without unbounded growth.
     try std.testing.expectEqual(ReadLineResult.too_long, try readLineBounded(gpa, &r, &buf, 8));
     try std.testing.expectEqual(@as(usize, 0), buf.items.len);
 
-    // Next line framing is completely intact.
     switch (try readLineBounded(gpa, &r, &buf, 8)) {
         .line => |s| try std.testing.expectEqualStrings("{\"ok\":1}", s),
         else => return error.TestUnexpectedResult,
     }
 
-    // Oversized final line without trailing '\n' also returns .too_long, followed by .eof.
     try std.testing.expectEqual(ReadLineResult.too_long, try readLineBounded(gpa, &r, &buf, 8));
     try std.testing.expectEqual(ReadLineResult.eof, try readLineBounded(gpa, &r, &buf, 8));
 }
@@ -339,12 +331,10 @@ test "readLineBounded handles multi-chunk split CRLF boundary and oversized drai
     const wf: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
     defer rf.close(io);
 
-    // Write across small pipe chunks (with a tiny 4-byte reader buffer!) to force splits
-    // right between '\r' and '\n' and across an oversized line > 16 bytes.
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(gpa);
-    try payload.appendSlice(gpa, "abcdefgh\r\n"); // exact 8 bytes + CRLF split across 4-byte reads
-    for (0..64) |_| try payload.append(gpa, 'Z'); // 64 bytes > 8
+    try payload.appendSlice(gpa, "abcdefgh\r\n");
+    for (0..64) |_| try payload.append(gpa, 'Z');
     try payload.appendSlice(gpa, "\r\n");
     try payload.appendSlice(gpa, "{\"ok\":2}\n");
 
@@ -384,7 +374,6 @@ test "writeLineLocked and LockedLineWriter serialize concurrent NDJSON writes cl
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. In-memory LockedLineWriter
     {
         var mem: std.ArrayList(u8) = .empty;
         defer mem.deinit(gpa);
@@ -394,7 +383,6 @@ test "writeLineLocked and LockedLineWriter serialize concurrent NDJSON writes cl
         try std.testing.expectEqualStrings("{\"a\":1}\n{\"b\":2}\n", mem.items);
     }
 
-    // 2. Concurrent writeLineLocked into a real POSIX pipe
     const fds = try native.exec.process.createPipe(true, false);
     const rf: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     const wf: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };

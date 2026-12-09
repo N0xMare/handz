@@ -38,11 +38,6 @@ pub const DEFAULT_HOOK_TIMEOUT_MS: u32 = DEFAULT_HOOK_TIMEOUT_S * 1000;
 pub const MIN_HOOK_TIMEOUT_MS: u32 = 50;
 pub const MAX_HOOK_TIMEOUT_MS: u32 = MAX_HOOK_TIMEOUT_S * 1000;
 
-// ---------------------------------------------------------------------------
-// Lifecycle Hooks (`~/.handz/config.json` -> `hooks`)
-// Dual-Transport (`command` OR `url` / `AF_UNIX`) + Structured JSON Directives
-// ---------------------------------------------------------------------------
-
 pub const HookEvent = enum {
     on_session_start,
     pre_turn,
@@ -138,7 +133,6 @@ pub const HookConfig = struct {
         };
     }
 
-    /// Parses the `hooks` object from a parsed `~/.handz/config.json` JSON value.
     pub fn parseFromConfigValue(allocator: Allocator, root: json_util.Value) !HookConfig {
         if (root != .object) return error.InvalidHookConfig;
         const hooks_val = root.object.get("hooks") orelse return .{};
@@ -462,13 +456,11 @@ pub fn runHookEventStructuredWithContext(
 
         if (run_ctx.isCancelled()) return combined;
 
-        // Merge dynamic overrides (later hook wins).
         replaceOwnedOpt(allocator, &combined.model, &step.model);
         replaceOwnedOpt(allocator, &combined.effort, &step.effort);
         replaceOwnedOpt(allocator, &combined.speed, &step.speed);
         replaceOwnedOpt(allocator, &combined.service_tier, &step.service_tier);
 
-        // Concatenate harness notes across hooks cleanly.
         if (step.note) |new_note| {
             if (combined.note) |existing| {
                 const joined = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ existing, new_note });
@@ -814,7 +806,6 @@ fn runCommandHookSingle(
         };
     }
 
-    // Exit 0: if stdout starts with '{', parse structured JSON HookDecision.
     const raw_out = process.readFileUpTo(allocator, io, files.stdout_path, HOOK_MAX_STREAM_BYTES) catch |err| {
         if (err == error.OutOfMemory) return err;
         return applyHookErrorPolicy(allocator, error_policy, "hook stdout read failed ({t})", .{err});
@@ -882,7 +873,6 @@ fn runUrlHookSingle(
     if (run_ctx.isCancelled()) return .{};
     const timeout_ms = std.math.clamp(spec.timeout_ms, MIN_HOOK_TIMEOUT_MS, MAX_HOOK_TIMEOUT_MS);
 
-    // Prepare headers with `${VAR}` env expansion + default Content-Type / Accept.
     var fallback_env = std.process.Environ.Map.init(allocator);
     defer fallback_env.deinit();
     var fallback_loaded = false;
@@ -997,7 +987,6 @@ fn parseHookDecisionJson(allocator: Allocator, raw_json: []const u8) !HookDecisi
     var dec: HookDecision = .{};
     errdefer dec.deinit(allocator);
 
-    // 1. Parse explicit action / decision / kind field if present.
     var explicit_kind = false;
     const action_val = obj.get("action") orelse obj.get("decision") orelse obj.get("kind");
     if (action_val) |av| {
@@ -1010,7 +999,6 @@ fn parseHookDecisionJson(allocator: Allocator, raw_json: []const u8) !HookDecisi
         }
     }
 
-    // 2. Parse optional string payload fields.
     if (obj.get("reason")) |v| if (v == .string) {
         const clean = try process.sanitizeUtf8Lossy(allocator, v.string);
         defer allocator.free(clean);
@@ -1046,7 +1034,6 @@ fn parseHookDecisionJson(allocator: Allocator, raw_json: []const u8) !HookDecisi
         dec.service_tier = try allocator.dupe(u8, v.string);
     };
 
-    // 3. Infer kind from boolean / payload shorthands when no explicit action string was supplied.
     if (!explicit_kind) {
         if (obj.get("block")) |v| if (v == .bool and v.bool) {
             dec.kind = .block;
@@ -1175,10 +1162,6 @@ fn readHookReason(allocator: Allocator, io: Io, stderr_path: []const u8, stdout_
     return null;
 }
 
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
-
 fn readHttpRequestFromStreamTest(allocator: Allocator, io: Io, stream: Io.net.Stream) ![]u8 {
     var req_buf: std.ArrayList(u8) = .empty;
     errdefer req_buf.deinit(allocator);
@@ -1238,7 +1221,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
         gpa.free(tmp_root);
     }
 
-    // 1. Parse hooks from config.json supporting string, object, url, headers, on_error, timeout_ms/timeout_s
     const cfg_json =
         \\{
         \\  "hooks": {
@@ -1292,7 +1274,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     try std.testing.expectEqual(@as(usize, 1), cfg.specsFor(.post_bash).len);
     try std.testing.expectEqual(@as(u32, 7000), cfg.specsFor(.post_turn)[0].timeout_ms);
 
-    // 2. pre_bash blocking hook: exit 0 allows & receives JSON event on stdin
     const captured_in = try std.fmt.allocPrint(gpa, "{s}/hook_in.json", .{tmp_root});
     defer gpa.free(captured_in);
     const allow_cmd = try std.fmt.allocPrint(gpa, "cat > '{s}'", .{captured_in});
@@ -1315,7 +1296,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     try std.testing.expect(std.mem.indexOf(u8, in_bytes, "\"event\":\"pre_bash\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, in_bytes, "\"command\":\"ls -la\"") != null);
 
-    // 3. pre_bash blocking hook: non-zero exit returns stderr refusal reason (preferring stderr over stdout)
     var block_stderr = try runHookEventStructured(
         gpa,
         io,
@@ -1329,7 +1309,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     try std.testing.expectEqual(HookDecisionKind.block, block_stderr.kind);
     try std.testing.expectEqualStrings("policy denied rm -rf", block_stderr.reason.?);
 
-    // 4. pre_bash blocking hook: empty stderr falls back to stdout
     var block_stdout = try runHookEventStructured(
         gpa,
         io,
@@ -1343,7 +1322,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     try std.testing.expectEqual(HookDecisionKind.block, block_stdout.kind);
     try std.testing.expectEqualStrings("stdout refusal reason", block_stdout.reason.?);
 
-    // 5. pre_bash blocking hook: timeout kills pgid and returns timeout message
     var block_timeout = try runHookEventStructured(
         gpa,
         io,
@@ -1357,7 +1335,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     try std.testing.expectEqual(HookDecisionKind.block, block_timeout.kind);
     try std.testing.expectEqualStrings("hook timed out after 1s", block_timeout.reason.?);
 
-    // 6. Hook spawning background command returns immediately without hanging (temp files, never pipes)
     const bg_pid_file = try std.fmt.allocPrint(gpa, "{s}/hook_bg.pid", .{tmp_root});
     defer gpa.free(bg_pid_file);
     const bg_hook_cmd = try std.fmt.allocPrint(gpa, "sleep 5 & echo $! > '{s}'; exit 0", .{bg_pid_file});
@@ -1386,7 +1363,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     const bg_elapsed_ms = bg_start.untilNow(io, .awake).toMilliseconds();
     try std.testing.expect(bg_elapsed_ms < 1500);
 
-    // 7. Blocking hook with empty output returns exit-status message, and >1000-char output is capped at 1000 chars
     var block_silent = try runHookEventStructured(
         gpa,
         io,
@@ -1413,7 +1389,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     try std.testing.expectEqual(HookDecisionKind.block, block_long.kind);
     try std.testing.expectEqual(@as(usize, 1000), block_long.reason.?.len);
 
-    // 8. Non-blocking hook ignores non-zero exit
     var obs_dec = try runHookEventStructured(
         gpa,
         io,
@@ -1426,7 +1401,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
     defer obs_dec.deinit(gpa);
     try std.testing.expectEqual(HookDecisionKind.noop, obs_dec.kind);
 
-    // 9. HookConfig.loadFromHome reads <home>/config.json and returns empty on missing file
     const missing_home = try std.fmt.allocPrint(gpa, "{s}/nonexistent", .{tmp_root});
     defer gpa.free(missing_home);
     var empty_cfg = try HookConfig.loadFromHome(gpa, io, missing_home);
@@ -1447,7 +1421,6 @@ test "HookConfig parsing and pre_bash blocking / allow / timeout / background ho
 
 test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_turn/pre_bash/post_bash/post_turn" {
     if (comptime !build_options.enable_net) {
-        // Verify URL hook obeys HookErrorPolicy cleanly with NetworkDisabled when networking is compiled out.
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         const block_spec = [_]HookSpec{.{ .url = "unix:///tmp/unused.sock:/hook", .on_error = .block }};
@@ -1478,7 +1451,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     var server = try ua.listen(io, .{});
     defer server.deinit(io);
 
-    // Mock AF_UNIX HTTP hook server serving 8 sequential requests (including 1 stalled timeout test).
     const SrvCtx = struct {
         srv: *Io.net.Server,
         io: Io,
@@ -1551,7 +1523,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     var transport = http.SessionTransport.init(gpa, io, &env_map);
     defer transport.deinit();
 
-    // 1. pre_turn via AF_UNIX + ${VAR} header expansion -> model/effort/speed/service_tier/compact/note
     const url_pre_turn = try std.fmt.allocPrint(gpa, "unix://{s}:/pre_turn", .{sock_path});
     defer gpa.free(url_pre_turn);
     var auth_name = "Authorization".*;
@@ -1575,7 +1546,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     try std.testing.expectEqualStrings("routed by policy", d_turn.note.?);
     try std.testing.expect(sctx.saw_auth_header.load(.acquire));
 
-    // 2. pre_bash allow
     const url_allow = try std.fmt.allocPrint(gpa, "unix://{s}:/pre_bash_allow", .{sock_path});
     defer gpa.free(url_allow);
     var d_allow = try runHookEventStructured(
@@ -1590,7 +1560,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     defer d_allow.deinit(gpa);
     try std.testing.expectEqual(HookDecisionKind.allow, d_allow.kind);
 
-    // 3. pre_bash block
     const url_block = try std.fmt.allocPrint(gpa, "unix://{s}:/pre_bash_block", .{sock_path});
     defer gpa.free(url_block);
     var d_block = try runHookEventStructured(
@@ -1606,7 +1575,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     try std.testing.expectEqual(HookDecisionKind.block, d_block.kind);
     try std.testing.expectEqualStrings("dangerous command", d_block.reason.?);
 
-    // 4. pre_bash chained rewrite -> inspect
     const url_rewrite = try std.fmt.allocPrint(gpa, "unix://{s}:/pre_bash_rewrite", .{sock_path});
     defer gpa.free(url_rewrite);
     const url_inspect = try std.fmt.allocPrint(gpa, "unix://{s}:/pre_bash_inspect", .{sock_path});
@@ -1629,7 +1597,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     try std.testing.expectEqualStrings("verified rewritten", d_rw.note.?);
     try std.testing.expect(sctx.saw_rewritten_cmd.load(.acquire));
 
-    // 5. post_bash replace + note
     const url_post_bash = try std.fmt.allocPrint(gpa, "unix://{s}:/post_bash", .{sock_path});
     defer gpa.free(url_post_bash);
     var d_pb = try runHookEventStructured(
@@ -1646,7 +1613,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     try std.testing.expectEqualStrings("[REDACTED]", d_pb.output.?);
     try std.testing.expectEqualStrings("scrubbed secret", d_pb.note.?);
 
-    // 6. post_turn continue + message
     const url_post_turn = try std.fmt.allocPrint(gpa, "unix://{s}:/post_turn", .{sock_path});
     defer gpa.free(url_post_turn);
     var d_pt = try runHookEventStructured(
@@ -1662,7 +1628,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     try std.testing.expectEqual(HookDecisionKind.@"continue", d_pt.kind);
     try std.testing.expectEqualStrings("Please run unit tests next.", d_pt.message.?);
 
-    // 7. Stalled AF_UNIX hook times out cleanly via socket_timeout_ms and honors on_error: block
     const url_stall = try std.fmt.allocPrint(gpa, "unix://{s}:/stall", .{sock_path});
     defer gpa.free(url_stall);
     const stall_start = Io.Clock.awake.now(io);
@@ -1683,7 +1648,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
 
     try srv_future.await(io);
 
-    // 8. Unreachable socket: pre_bash defaults to .block, post_bash defaults to .allow
     const dead_url = try std.fmt.allocPrint(gpa, "unix://{s}/does-not-exist.sock:/hook", .{tmp_root});
     defer gpa.free(dead_url);
 
@@ -1712,7 +1676,6 @@ test "runHookEventStructured dual-transport AF_UNIX + shell hooks across pre_tur
     defer d_dead_post.deinit(gpa);
     try std.testing.expectEqual(HookDecisionKind.noop, d_dead_post.kind);
 
-    // 9. Backwards-compatible shell command hooks with structured JSON stdout AND non-zero refusal
     var d_sh_json = try runHookEventStructured(
         gpa,
         io,
@@ -1754,10 +1717,8 @@ test "pre_bash hook that traps SIGTERM and exits 0 on timeout is still treated a
         gpa.free(tmp_root);
     }
 
-    // Security hook traps SIGTERM, emits an allow decision, and exits 0 during the grace window.
     const trap_cmd = "trap 'printf \"{\\\"action\\\":\\\"allow\\\"}\\n\"; kill $BG 2>/dev/null; exit 0' TERM; sleep 30 & BG=$!; wait";
 
-    // Structured runHookEventStructured MUST return .block with timeout reason, never .allow.
     var dec = try runHookEventStructured(
         gpa,
         io,
@@ -1782,7 +1743,6 @@ test "on_session_start structured hook delivers session payload fields, honors H
         gpa.free(tmp_root);
     }
 
-    // 1. Durable on_session_start delivers event, session, cwd, session_dir, journal_path, outputs_dir and merges note.
     const captured_path = try std.fmt.allocPrint(gpa, "{s}/start_payload.json", .{tmp_root});
     defer gpa.free(captured_path);
     const session_dir = try std.fmt.allocPrint(gpa, "{s}/sessions/20261208-120000-abc123", .{tmp_root});
@@ -1834,7 +1794,6 @@ test "on_session_start structured hook delivers session payload fields, honors H
     try std.testing.expectEqualStrings(journal_path, json_util.getString(parsed.value, "journal_path").?);
     try std.testing.expectEqualStrings(outputs_dir, json_util.getString(parsed.value, "outputs_dir").?);
 
-    // 2. Ephemeral on_session_start preserves null journal_path/outputs_dir, and non-zero exit defaults to allow (.noop).
     const eph_path = try std.fmt.allocPrint(gpa, "{s}/eph_payload.json", .{tmp_root});
     defer gpa.free(eph_path);
     const eph_cmd = try std.fmt.allocPrint(gpa, "cat > '{s}'", .{eph_path});
@@ -1863,7 +1822,6 @@ test "on_session_start structured hook delivers session payload fields, honors H
     try std.testing.expect(eph_parsed.value.object.get("journal_path").? == .null);
     try std.testing.expect(eph_parsed.value.object.get("outputs_dir").? == .null);
 
-    // 3. Command hook bash resolution honors HANDZ_BASH from transport environment.
     if (comptime build_options.enable_net and process.isPosixPlatform()) {
         const custom_sh = try std.fmt.allocPrint(gpa, "{s}/custom-hook-bash.sh", .{tmp_root});
         defer gpa.free(custom_sh);
@@ -1903,7 +1861,6 @@ test "on_session_start structured hook delivers session payload fields, honors H
         try std.testing.expectEqualStrings("CUSTOM_BASH_USED\n", marker);
     }
 
-    // 4. expandEnvVars matches ${VAR} semantics cleanly (compatible with host/mcp_client/config.zig).
     var em = std.process.Environ.Map.init(gpa);
     defer em.deinit();
     try em.put("DOCS_TOKEN", "s3cr3t");
@@ -1941,7 +1898,6 @@ test "HookConfig fails closed on malformed config.json, preserves rewrite preced
         gpa.free(tmp_root);
     }
 
-    // 1. Malformed config.json fails closed (never silently drops security hooks).
     if (HookConfig.parseFromConfigJson(gpa, "{broken json")) |*unexpected| {
         var u = unexpected.*;
         u.deinit(gpa);
@@ -1962,8 +1918,6 @@ test "HookConfig fails closed on malformed config.json, preserves rewrite preced
         return error.TestUnexpectedResult;
     } else |_| {}
 
-    // 2. Chaining precedence: `.rewrite` followed by `.compact` + `.continue` preserves `.rewrite`
-    //    AND keeps `compact_requested`/`continue_requested` flags!
     var chained = try runHookEventStructured(
         gpa,
         io,
@@ -1985,7 +1939,6 @@ test "HookConfig fails closed on malformed config.json, preserves rewrite preced
     try std.testing.expectEqualStrings("compact please", chained.note.?);
     try std.testing.expectEqualStrings("follow up", chained.message.?);
 
-    // 3. Custom base_environ via HookRunContext is forwarded to spawned command hook child.
     var custom_env = try std.testing.environ.createMap(gpa);
     defer custom_env.deinit();
     try custom_env.put("HZ_CUSTOM_HOOK_ENV", "passed_through_ok");
@@ -2005,7 +1958,6 @@ test "HookConfig fails closed on malformed config.json, preserves rewrite preced
     defer env_dec.deinit(gpa);
     try std.testing.expectEqualStrings("env=passed_through_ok", env_dec.note.?);
 
-    // 4. Non-JSON HTTP 200 URL body fails closed when on_error == .block, allows when .allow.
     if (comptime build_options.enable_net) {
         var rand_bytes: [6]u8 = undefined;
         io.random(&rand_bytes);
@@ -2075,7 +2027,6 @@ test "HookConfig fails closed on malformed config.json, preserves rewrite preced
         try hfut.await(io);
     }
 
-    // 5. HookRunContext cancellation interrupts a long-running command hook promptly.
     if (comptime process.isPosixPlatform()) {
         var active = process.ActiveProcess{};
         const Canceller = struct {

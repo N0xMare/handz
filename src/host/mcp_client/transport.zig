@@ -13,10 +13,6 @@ const http_mod = native.http;
 const KV = config.KV;
 const ServerSpec = config.ServerSpec;
 
-// =============================================================================
-// Stdio Transport
-// =============================================================================
-
 pub const StdioTransport = struct {
     allocator: Allocator,
     io: Io,
@@ -207,7 +203,6 @@ pub const StdioTransport = struct {
         return .timeout;
     }
 
-    /// Pops the next `\n`-delimited raw line from `read_buf`, returning `null` if incomplete.
     pub fn popRawLine(self: *StdioTransport, allocator: Allocator) !?[]u8 {
         const nl = std.mem.indexOfScalar(u8, self.read_buf.items, '\n') orelse return null;
         const raw_line = try allocator.dupe(u8, self.read_buf.items[0..nl]);
@@ -398,7 +393,6 @@ pub const StdioTransport = struct {
             return;
         };
 
-        // Graceful shutdown: wait up to 1.5s for child to exit upon stdin EOF.
         var step: usize = 0;
         while (step < 75) : (step += 1) {
             if (config.tryWaitChildPosix(pid) != null) {
@@ -409,7 +403,6 @@ pub const StdioTransport = struct {
             self.io.sleep(.fromMilliseconds(20), .awake) catch {};
         }
 
-        // Send SIGTERM to process group and wait up to 500ms.
         config.killProcessGroup(pid, .TERM);
         step = 0;
         while (step < 25) : (step += 1) {
@@ -421,15 +414,10 @@ pub const StdioTransport = struct {
             self.io.sleep(.fromMilliseconds(20), .awake) catch {};
         }
 
-        // Force kill process group and reap.
         config.killProcessGroup(pid, .KILL);
         self.child.kill(self.io);
     }
 };
-
-// =============================================================================
-// Streamable HTTP Transport (JSON + SSE via core.sse.Parser)
-// =============================================================================
 
 pub const HttpTransport = struct {
     allocator: Allocator,
@@ -949,10 +937,6 @@ fn isMatchingRpcResponse(val: Value, wanted_id: ?i64) bool {
     return val.object.get("result") != null or val.object.get("error") != null;
 }
 
-// =============================================================================
-// Unified MCP JSON-RPC 2.0 Client (`McpClient`)
-// =============================================================================
-
 pub const McpClient = struct {
     pub const Transport = union(enum) {
         stdio: StdioTransport,
@@ -1018,7 +1002,6 @@ pub const McpClient = struct {
         }
     }
 
-    // Protocol & exchange adapter hooks for `config.protocol`.
     pub fn send(self: *McpClient, json_text: []const u8, wanted_id: ?i64, timeout_ms: u32) !void {
         switch (self.transport) {
             .stdio => |*st| st.send(json_text) catch |err| {
@@ -1088,7 +1071,6 @@ pub const McpClient = struct {
         try self.send(config.protocol.INITIALIZED_NOTIFICATION, null, self.timeout_ms);
     }
 
-    /// Performs the MCP `initialize` handshake and sends `notifications/initialized`.
     pub fn initialize(self: *McpClient) !void {
         return config.protocol.initialize(self, self.allocator);
     }
@@ -1116,7 +1098,6 @@ pub const McpClient = struct {
         return config.protocol.listTools(self, allocator);
     }
 
-    /// Invokes `tools/call` with the given tool name and JSON object arguments.
     pub fn callTool(
         self: *McpClient,
         allocator: Allocator,
@@ -1228,7 +1209,6 @@ test "HttpTransport SSE stops streaming early via StopStream and captures Mcp-Se
             try sw.interface.print("{x}\r\n{s}\r\n", .{ ev.len, ev });
             try sw.interface.flush();
 
-            // Hold socket open without sending 0\r\n\r\n until client closes after StopStream.
             var drain: [64]u8 = undefined;
             var slices = [_][]u8{&drain};
             while (true) {

@@ -308,11 +308,9 @@ pub fn checkIdToken(
     };
     if (claims != .object) return error.AuthFailed;
 
-    // 1. Issuer must match expected_iss
     const iss = json_util.getString(claims, "iss") orelse return error.AuthFailed;
     if (!std.mem.eql(u8, iss, expected_iss)) return error.AuthFailed;
 
-    // 2. Audience must match expected_aud (either string or array containing string)
     const aud_val = claims.object.get("aud") orelse return error.AuthFailed;
     const aud_ok = switch (aud_val) {
         .string => |s| std.mem.eql(u8, s, expected_aud),
@@ -328,15 +326,12 @@ pub fn checkIdToken(
     };
     if (!aud_ok) return error.AuthFailed;
 
-    // 3. Expiration with 60s skew leeway
     const exp = json_util.getFloat(claims, "exp") orelse 0.0;
     if (!std.math.isFinite(exp) or exp < now_s - 60.0) return error.AuthFailed;
 
-    // 4. Nonce must match
     const nonce = json_util.getString(claims, "nonce") orelse return error.AuthFailed;
     if (!std.mem.eql(u8, nonce, expected_nonce)) return error.AuthFailed;
 
-    // 5. Subject must be non-empty
     const sub = json_util.getString(claims, "sub") orelse return error.AuthFailed;
     if (sub.len == 0) return error.AuthFailed;
 
@@ -680,7 +675,6 @@ pub const AuthStore = struct {
         var seen_token: ?[]u8 = null;
         defer if (seen_token) |s| self.allocator.free(s);
 
-        // Unlocked fast path
         {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
@@ -791,7 +785,6 @@ pub const AuthStore = struct {
     }
 
     fn refreshLocked(self: AuthStore, force_refresh: bool, margin_s: f64, seen_token: ?[]const u8) AuthError![]u8 {
-        // Serialized refresh path
         const lp = try self.lockPath(self.allocator);
         defer self.allocator.free(lp);
         var lk = store.FileLock.acquire(self.io, lp) catch return error.AuthFailed;
@@ -988,7 +981,6 @@ pub const AuthStore = struct {
             }
         }
 
-        // PKCE S256 verifier/challenge + CSRF state + OIDC nonce
         var verifier_raw: [32]u8 = undefined;
         var state_raw: [32]u8 = undefined;
         var nonce_raw: [32]u8 = undefined;
@@ -1103,7 +1095,6 @@ pub const AuthStore = struct {
         const raw_code = cb_ctx.code orelse return error.AuthFailed;
         if (raw_code.len == 0) return error.AuthFailed;
 
-        // Verify issued client_id rules
         const issued: []const u8 = if (flow.reauth) blk: {
             if (cb_ctx.client_id) |cb_cid| {
                 if (cb_cid.len > 0 and !std.mem.eql(u8, cb_cid, flow.client_id)) {
@@ -1619,7 +1610,6 @@ const CallbackServer = struct {
             }
         }
 
-        // Validate state before anything else
         if (q_state == null or !std.mem.eql(u8, q_state.?, self.expected_state)) {
             sendHtmlPage(self.io, conn, 400, "Bad Request", "This sign-in link does not match the pending handz sign-in.");
             return false;
@@ -1666,10 +1656,6 @@ fn sendHtmlPage(io: Io, conn: Io.net.Stream, status: u16, reason: []const u8, te
     ) catch return;
     w.flush() catch {};
 }
-
-// ============================================================================
-// Unit Tests
-// ============================================================================
 
 fn testTmpHome(allocator: Allocator, io: Io, tag: []const u8) ![]u8 {
     var r: [6]u8 = undefined;
@@ -1768,12 +1754,10 @@ test "hostId persistence, urn:uuid format, and 0600 permissions" {
     try std.testing.expectEqual(@as(u8, '-'), u[18]);
     try std.testing.expectEqual(@as(u8, '-'), u[23]);
 
-    // Stable across subsequent calls
     const id2 = try st.hostId();
     defer alloc.free(id2);
     try std.testing.expectEqualStrings(id1, id2);
 
-    // File permissions are 0600
     const hid_path = try std.fmt.allocPrint(alloc, "{s}/host_id", .{home});
     defer alloc.free(hid_path);
     const f = try store.openFileAuto(io, hid_path, .{ .mode = .read_only });
@@ -1808,7 +1792,6 @@ test "setApiKey, getSavedApiKey, listSavedApiKeyNames, and resolveApiKey env pre
     try std.testing.expect(try st.setApiKey("GEMINI_API_KEY", "saved-gemini-key"));
     try std.testing.expect(try st.setApiKey("MY_CUSTOM_KEY", "saved-custom-key"));
 
-    // auth.json has 0600 permissions
     const apath = try st.authPath(alloc);
     defer alloc.free(apath);
     {
@@ -1818,27 +1801,22 @@ test "setApiKey, getSavedApiKey, listSavedApiKeyNames, and resolveApiKey env pre
         try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
     }
 
-    // Saved lookup returns saved value directly
     const saved_oai = (try st.getSavedApiKey("OPENAI_API_KEY")).?;
     defer alloc.free(saved_oai);
     try std.testing.expectEqualStrings("saved-openai-key", saved_oai);
 
-    // Env var takes precedence over saved key when non-empty
     const res_oai = (try st.resolveApiKey("OPENAI_API_KEY")).?;
     defer alloc.free(res_oai);
     try std.testing.expectEqualStrings("env-openai-key", res_oai);
 
-    // Empty env var falls back to saved key
     const res_anth = (try st.resolveApiKey("ANTHROPIC_API_KEY")).?;
     defer alloc.free(res_anth);
     try std.testing.expectEqualStrings("saved-anthropic-key", res_anth);
 
-    // Unset env var uses saved key
     const res_custom = (try st.resolveApiKey("MY_CUSTOM_KEY")).?;
     defer alloc.free(res_custom);
     try std.testing.expectEqualStrings("saved-custom-key", res_custom);
 
-    // Listed names sorted alphabetically
     const names = try st.listSavedApiKeyNames();
     defer {
         for (names) |n| alloc.free(n);
@@ -1851,7 +1829,6 @@ test "setApiKey, getSavedApiKey, listSavedApiKeyNames, and resolveApiKey env pre
     try std.testing.expectEqualStrings("OPENAI_API_KEY", names[3]);
     try std.testing.expectEqualStrings("OPENROUTER_API_KEY", names[4]);
 
-    // Remove saved key
     try std.testing.expect(try st.setApiKey("MY_CUSTOM_KEY", null));
     try std.testing.expect((try st.getSavedApiKey("MY_CUSTOM_KEY")) == null);
     try std.testing.expect((try st.resolveApiKey("MY_CUSTOM_KEY")) == null);
@@ -1874,14 +1851,12 @@ test "planSigns and resolveCredentials never leak ChatGPT token to custom api_ba
 
     const st = AuthStore.init(alloc, io, home, &env_map);
 
-    // Without ChatGPT login: auto returns false, explicit chatgpt returns true for responses only
     try std.testing.expect(!st.hasChatGptLogin());
     try std.testing.expect(!st.planSigns(.openai_responses, .auto, RESOURCE, "OPENAI_API_KEY"));
     try std.testing.expect(st.planSigns(.openai_responses, .chatgpt, RESOURCE, "OPENAI_API_KEY"));
     try std.testing.expect(!st.planSigns(.anthropic, .chatgpt, "https://api.anthropic.com", "ANTHROPIC_API_KEY"));
     try std.testing.expect(!st.planSigns(.openai_chat, .chatgpt, RESOURCE, "OPENAI_API_KEY"));
 
-    // Write active ChatGPT plan login into auth.json
     const apath = try st.authPath(alloc);
     defer alloc.free(apath);
     const future_exp = @as(f64, @floatFromInt(store.nowMs(io))) / 1000.0 + 3600.0;
@@ -1908,29 +1883,22 @@ test "planSigns and resolveCredentials never leak ChatGPT token to custom api_ba
     try std.testing.expect(st.hasChatGptLogin());
 
     if (comptime build_options.enable_oauth) {
-        // Default OpenAI base + auto -> uses ChatGPT plan even when default OPENAI_API_KEY is set
         try std.testing.expect(st.planSigns(.openai_responses, .auto, "https://api.openai.com/v1", "OPENAI_API_KEY"));
         try std.testing.expect(st.planSigns(.openai_responses, .auto, "https://api.openai.com/v1/", "OPENAI_API_KEY"));
 
-        // Custom api_base MUST NOT get ChatGPT token in auto mode!
         try std.testing.expect(!st.planSigns(.openai_responses, .auto, "https://my-gateway.local/v1", "OPENAI_API_KEY"));
         try std.testing.expect(!st.planSigns(.openai_responses, .auto, "http://127.0.0.1:8080/v1", "OPENAI_API_KEY"));
 
-        // Custom api_key_env set -> does NOT use ChatGPT plan in auto mode
         try std.testing.expect(!st.planSigns(.openai_responses, .auto, "https://api.openai.com/v1", "GATEWAY_KEY"));
 
-        // Custom api_key_env NOT set -> falls back to ChatGPT plan in auto mode
         try std.testing.expect(st.planSigns(.openai_responses, .auto, "https://api.openai.com/v1", "UNSET_CUSTOM_KEY"));
 
-        // Non-responses providers never get ChatGPT token
         try std.testing.expect(!st.planSigns(.anthropic, .auto, "https://api.openai.com/v1", "OPENAI_API_KEY"));
         try std.testing.expect(!st.planSigns(.openai_chat, .auto, "https://api.openai.com/v1", "OPENAI_API_KEY"));
 
-        // api_key and none modes never use ChatGPT plan
         try std.testing.expect(!st.planSigns(.openai_responses, .api_key, RESOURCE, "OPENAI_API_KEY"));
         try std.testing.expect(!st.planSigns(.openai_responses, .none, RESOURCE, "OPENAI_API_KEY"));
 
-        // resolveCredentials end-to-end checks
         {
             var c = try st.resolveCredentials(.openai_responses, .auto, RESOURCE, "OPENAI_API_KEY", false);
             defer c.deinit(alloc);
@@ -1939,7 +1907,6 @@ test "planSigns and resolveCredentials never leak ChatGPT token to custom api_ba
             try std.testing.expectEqualStrings("chatgpt-access-tok", c.token.?);
         }
     } else {
-        // OAuth disabled: auto falls through cleanly to API key; explicit chatgpt / login return OAuthDisabled
         try std.testing.expect(!st.planSigns(.openai_responses, .auto, "https://api.openai.com/v1", "OPENAI_API_KEY"));
         {
             var c = try st.resolveCredentials(.openai_responses, .auto, RESOURCE, "OPENAI_API_KEY", false);
@@ -1991,14 +1958,11 @@ test "accessToken cached hit, expiry refresh, and terminal refresh_token_reused 
     try env_map.put("HANDZ_AUTH_BASE", base_url);
 
     const st = AuthStore.init(alloc, io, home, &env_map);
-    // authBase strips trailing slash
     const expected_base = base_url[0 .. base_url.len - 1];
     try std.testing.expectEqualStrings(expected_base, st.authBase());
 
-    // Without auth.json -> NeedLogin
     try std.testing.expectError(error.NeedLogin, st.accessToken(false));
 
-    // 1. Cached hit (expires well past ASYNC_REFRESH_MARGIN_S)
     const apath = try st.authPath(alloc);
     defer alloc.free(apath);
     const now_s = @as(f64, @floatFromInt(store.nowMs(io))) / 1000.0;
@@ -2031,7 +1995,6 @@ test "accessToken cached hit, expiry refresh, and terminal refresh_token_reused 
         try std.testing.expectEqualStrings("cached-tok-1", tok);
     }
 
-    // 2. Expiry-triggered sync refresh (within SYNC_REFRESH_MARGIN_S = 60s) rotates tokens atomically
     {
         const near_raw = try std.fmt.allocPrint(alloc,
             \\{{
@@ -2087,14 +2050,12 @@ test "accessToken cached hit, expiry refresh, and terminal refresh_token_reused 
         try std.testing.expect(std.mem.indexOf(u8, sctx.captured.?, "client_id=issued-cid") != null);
         try std.testing.expect(std.mem.indexOf(u8, sctx.captured.?, "refresh_token=rt-1") != null);
 
-        // Verify persisted rotated token is now cached and plan_usage preserved
         const tok2_cached = try st.accessToken(false);
         defer alloc.free(tok2_cached);
         try std.testing.expectEqualStrings("rotated-tok-2", tok2_cached);
         try std.testing.expect(st.hasChatGptLogin());
     }
 
-    // 2b. Non-terminal 500 refresh error preserves tokens and returns AuthFailed
     {
         const SrvCtx = struct {
             srv: *Io.net.Server,
@@ -2124,7 +2085,6 @@ test "accessToken cached hit, expiry refresh, and terminal refresh_token_reused 
         try std.testing.expect(st.hasChatGptLogin());
     }
 
-    // 3. Terminal `refresh_token_reused` clears tokens (preserving client_id) & returns NeedLogin
     {
         const SrvCtx = struct {
             srv: *Io.net.Server,
@@ -2152,7 +2112,6 @@ test "accessToken cached hit, expiry refresh, and terminal refresh_token_reused 
         try fut.await(io);
         try std.testing.expectError(error.NeedLogin, res);
 
-        // Verify tokens cleared locally, hasChatGptLogin is false, client_id preserved!
         try std.testing.expect(!st.hasChatGptLogin());
         var summary = (try st.activeAccountSummary()).?;
         defer summary.deinit(alloc);
@@ -2172,7 +2131,6 @@ test "checkIdToken valid claims and rejected iss, aud, nonce, expiry, sub" {
     const alloc = std.testing.allocator;
     const now_s: f64 = 1_700_000_000.0;
 
-    // Valid token with string aud + email
     {
         const tok = try testMakeJwt(
             alloc,
@@ -2186,7 +2144,6 @@ test "checkIdToken valid claims and rejected iss, aud, nonce, expiry, sub" {
         try std.testing.expectEqualStrings("a@b.com", claims.email.?);
     }
 
-    // Valid token with array aud + within 60s skew leeway
     {
         const tok = try testMakeJwt(
             alloc,
@@ -2200,7 +2157,6 @@ test "checkIdToken valid claims and rejected iss, aud, nonce, expiry, sub" {
         try std.testing.expect(claims.email == null);
     }
 
-    // Bad nonce
     {
         const tok = try testMakeJwt(
             alloc,
@@ -2210,7 +2166,6 @@ test "checkIdToken valid claims and rejected iss, aud, nonce, expiry, sub" {
         try std.testing.expectError(error.AuthFailed, checkIdToken(alloc, tok, "https://auth.openai.com", "cid-1", "n-123", now_s));
     }
 
-    // Bad aud
     {
         const tok = try testMakeJwt(
             alloc,
@@ -2220,7 +2175,6 @@ test "checkIdToken valid claims and rejected iss, aud, nonce, expiry, sub" {
         try std.testing.expectError(error.AuthFailed, checkIdToken(alloc, tok, "https://auth.openai.com", "cid-1", "n-123", now_s));
     }
 
-    // Bad iss
     {
         const tok = try testMakeJwt(
             alloc,
@@ -2230,7 +2184,6 @@ test "checkIdToken valid claims and rejected iss, aud, nonce, expiry, sub" {
         try std.testing.expectError(error.AuthFailed, checkIdToken(alloc, tok, "https://auth.openai.com", "cid-1", "n-123", now_s));
     }
 
-    // Expired beyond 60s skew
     {
         const tok = try testMakeJwt(
             alloc,
@@ -2240,7 +2193,6 @@ test "checkIdToken valid claims and rejected iss, aud, nonce, expiry, sub" {
         try std.testing.expectError(error.AuthFailed, checkIdToken(alloc, tok, "https://auth.openai.com", "cid-1", "n-123", now_s));
     }
 
-    // Missing sub & malformed JWT
     {
         const tok = try testMakeJwt(
             alloc,
@@ -2310,7 +2262,6 @@ test "logoutChatGpt OIDC discovery, token revocation, and local token clear pres
         revoke_req: ?[]u8 = null,
 
         fn run(ctx: *@This()) !void {
-            // 1. OIDC discovery GET
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -2323,7 +2274,6 @@ test "logoutChatGpt OIDC discovery, token revocation, and local token clear pres
                 defer ctx.alloc.free(body);
                 try testWriteHttpResponse(ctx.io, conn, "200 OK", body);
             }
-            // 2. Revocation POST
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -2348,7 +2298,6 @@ test "logoutChatGpt OIDC discovery, token revocation, and local token clear pres
     try std.testing.expect(std.mem.indexOf(u8, sctx.revoke_req.?, "token_type_hint=refresh_token") != null);
     try std.testing.expect(std.mem.indexOf(u8, sctx.revoke_req.?, "client_id=cid-keep-me") != null);
 
-    // Tokens cleared locally while preserving client_id and host_id
     try std.testing.expect(!st.hasChatGptLogin());
     const hid_after = try st.hostId();
     defer alloc.free(hid_after);
@@ -2444,14 +2393,12 @@ test "loginChatGpt end-to-end loopback PKCE callback, code exchange, and JWT ver
 
             const tr = http.Transport.init(ctx.alloc, ctx.io, null);
 
-            // Send bad state first (should get 400 and keep waiting)
             const bad_url = try std.fmt.allocPrint(ctx.alloc, "{s}?code=bad&state=wrong&client_id=cid-issued", .{redirect_uri.?});
             defer ctx.alloc.free(bad_url);
             var bad_resp = try tr.get(bad_url, &.{}, null);
             defer bad_resp.deinit(ctx.alloc);
             if (bad_resp.status != 400) return error.ExpectedBadState400;
 
-            // Send valid callback
             const good_url = try std.fmt.allocPrint(ctx.alloc, "{s}?code=auth-code-xyz&state={s}&client_id=cid-issued", .{ redirect_uri.?, state.? });
             defer ctx.alloc.free(good_url);
             var good_resp = try tr.get(good_url, &.{}, null);
@@ -2521,7 +2468,6 @@ test "loginChatGpt end-to-end loopback PKCE callback, code exchange, and JWT ver
     try std.testing.expect(res.first_sign_in);
     try std.testing.expect(st.hasChatGptLogin());
 
-    // Verify PKCE code_verifier in token exchange hashes to code_challenge sent to browser!
     const cap = token_srv.captured.?;
     const body_start = (std.mem.indexOf(u8, cap, "\r\n\r\n") orelse unreachable) + 4;
     const form_body = cap[body_start..];
@@ -2556,7 +2502,6 @@ test "urlEncode and loginChatGpt busy port fallback + timeout cleanup" {
         alloc.free(home);
     }
 
-    // Occupy a loopback port so loginChatGpt must fall back to an ephemeral port
     const busy_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var busy_srv = try busy_addr.listen(io, .{});
     defer busy_srv.deinit(io);
@@ -2583,7 +2528,6 @@ test "urlEncode and loginChatGpt busy port fallback + timeout cleanup" {
         .notify_fn = Capture.cb,
     }));
 
-    // Verify it notified a redirect_uri on a DIFFERENT port than busy_port
     try std.testing.expect(cap.msg != null);
     const busy_needle = try std.fmt.allocPrint(alloc, "127.0.0.1%3A{d}%2Fauth%2Fcallback", .{busy_port});
     defer alloc.free(busy_needle);
@@ -2622,7 +2566,6 @@ test "two-tier async OAuth refresh returns immediately for 180s TTL and updates 
     const apath = try st.authPath(alloc);
     defer alloc.free(apath);
 
-    // Seed auth.json with TTL = 180s (SYNC_REFRESH_MARGIN_S=60 < 180 < ASYNC_REFRESH_MARGIN_S=600)
     const now_s = @as(f64, @floatFromInt(store.nowMs(io))) / 1000.0;
     const seed_raw = try std.fmt.allocPrint(alloc,
         \\{{
@@ -2657,7 +2600,6 @@ test "two-tier async OAuth refresh returns immediately for 180s TTL and updates 
             defer conn.close(ctx.io);
             const req = try testReadHttpRequest(ctx.alloc, ctx.io, conn);
             defer ctx.alloc.free(req);
-            // Artificial 100ms server latency: synchronous caller would stall >=100ms.
             ctx.io.sleep(.fromMilliseconds(100), .awake) catch {};
             try testWriteHttpResponse(
                 ctx.io,
@@ -2682,29 +2624,24 @@ test "two-tier async OAuth refresh returns immediately for 180s TTL and updates 
     defer alloc.free(tok1);
     const elapsed_ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
 
-    // Must return the existing valid token immediately without waiting for FakeAuth's 100ms delay!
     try std.testing.expectEqualStrings("existing-valid-tok", tok1);
     try std.testing.expect(elapsed_ms < 80);
     try std.testing.expect(!server_responded.load(.acquire));
 
-    // A second call while in-flight also returns immediately and does not spawn a duplicate refresh
     const tok1_dup = try st.accessToken(false);
     defer alloc.free(tok1_dup);
     try std.testing.expectEqualStrings("existing-valid-tok", tok1_dup);
 
-    // Wait for background refresh + fake server to finish
     waitForAsyncRefresh();
     try fut.await(io);
     try std.testing.expect(server_responded.load(.acquire));
     try std.testing.expect(!isAsyncRefreshInflight());
 
-    // auth.json now holds the rotated token with fresh 3600s TTL
     const tok2 = try st.accessToken(false);
     defer alloc.free(tok2);
     try std.testing.expectEqualStrings("async-rotated-tok", tok2);
     try std.testing.expect(!isAsyncRefreshInflight());
 
-    // Failed async refresh enters 30s cooldown so repeated calls don't spam background threads.
     {
         const fail_home = try testTmpHome(alloc, io, "async-cooldown");
         defer {
@@ -2715,7 +2652,6 @@ test "two-tier async OAuth refresh returns immediately for 180s TTL and updates 
         }
         var fail_env = std.process.Environ.Map.init(alloc);
         defer fail_env.deinit();
-        // Bind then close to get a guaranteed-refused loopback port.
         var dead_srv = try listen_addr.listen(io, .{ .reuse_address = true });
         const dead_port = dead_srv.socket.address.getPort();
         dead_srv.deinit(io);
@@ -2736,7 +2672,6 @@ test "two-tier async OAuth refresh returns immediately for 180s TTL and updates 
         waitForAsyncRefresh();
         try std.testing.expect(async_refresh_last_fail_s.load(.acquire) > 0);
 
-        // Second call within 30s cooldown must NOT spawn another background refresh.
         const ft2 = try fst.accessToken(false);
         defer alloc.free(ft2);
         try std.testing.expectEqualStrings("existing-valid-tok", ft2);
@@ -2749,7 +2684,6 @@ test "CallbackServer times out stalled speculative preconnects, aborts active cl
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. revocation_endpoint validation enforces https:// + same origin (loopback http allowed only if issuer is same loopback origin).
     try std.testing.expect(isValidRevocationEndpoint("https://auth.openai.com", "https://auth.openai.com/oauth/revoke"));
     try std.testing.expect(!isValidRevocationEndpoint("https://auth.openai.com", "http://auth.openai.com/oauth/revoke"));
     try std.testing.expect(!isValidRevocationEndpoint("https://auth.openai.com", "https://evil.example.com/oauth/revoke"));
@@ -2757,7 +2691,6 @@ test "CallbackServer times out stalled speculative preconnects, aborts active cl
     try std.testing.expect(isValidRevocationEndpoint("http://127.0.0.1:9999", "http://127.0.0.1:9999/oauth/revoke"));
     try std.testing.expect(!isValidRevocationEndpoint("http://127.0.0.1:9999", "http://127.0.0.1:8888/oauth/revoke"));
 
-    // 2. Speculative idle TCP preconnect times out after read_timeout_ms so real callback succeeds.
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var server = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2775,12 +2708,10 @@ test "CallbackServer times out stalled speculative preconnects, aborts active cl
 
         var cb_fut = try io.concurrent(CallbackServer.serve, .{&cb_ctx});
 
-        // Open a stalled preconnect socket that sends nothing.
         const connect_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
         const preconn = try connect_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
         defer preconn.close(io);
 
-        // Real callback arrives right after preconnect; CallbackServer must drop preconnect after 80ms and accept this.
         const tr = http.Transport.init(alloc, io, null);
         const cb_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}{s}?code=good-code&state=st-ok&client_id=cid-1", .{ port, CALLBACK_PATH });
         defer alloc.free(cb_url);
@@ -2792,7 +2723,6 @@ test "CallbackServer times out stalled speculative preconnects, aborts active cl
         try std.testing.expectEqualStrings("good-code", cb_ctx.code.?);
     }
 
-    // 3. stopAndAbort immediately unblocks a stalled preconnect without waiting for read_timeout_ms.
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var server = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2814,7 +2744,6 @@ test "CallbackServer times out stalled speculative preconnects, aborts active cl
         const stalled = try connect_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
         defer stalled.close(io);
 
-        // Give server a moment to accept `stalled` and enter handleConn.
         io.sleep(.fromMilliseconds(25), .awake) catch {};
 
         const t0 = Io.Clock.awake.now(io);

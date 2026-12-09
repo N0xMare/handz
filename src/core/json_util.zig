@@ -24,7 +24,6 @@ pub fn parseLeaky(allocator: Allocator, input: []const u8) !Value {
     });
 }
 
-/// Returns true if `val` contains nested arrays/objects deeper than `max_depth`.
 pub fn exceedsMaxDepth(val: Value, max_depth: u16) bool {
     return exceedsMaxDepthRec(val, max_depth, 0);
 }
@@ -113,7 +112,6 @@ pub fn formatFixed(buf: []u8, val: f64, comptime decimals: u8) []const u8 {
     return w.buffered();
 }
 
-/// Formats `val` using `writeCompactFloat` into `buf` (zero `std.fmt.float` / Dragonbox).
 pub fn formatCompactFloat(buf: []u8, val: f64) []const u8 {
     std.debug.assert(buf.len >= 32);
     var w: std.Io.Writer = .fixed(buf);
@@ -141,7 +139,6 @@ pub fn writeCompactFloat(writer: *std.Io.Writer, val: f64) std.Io.Writer.Error!v
         abs_v = -abs_v;
     }
 
-    // Fast path for exact integers in [1, 1e15)
     if (abs_v >= 1.0 and abs_v < 1.0e15 and @floor(abs_v) == abs_v) {
         const iv: u64 = @intFromFloat(abs_v);
         try writer.print("{d}", .{iv});
@@ -201,8 +198,8 @@ pub fn writeCompactFloat(writer: *std.Io.Writer, val: f64) std.Io.Writer.Error!v
     }
 
     // 15 significant digits fits cleanly inside both u64 and IEEE-754 f64 exact integer range (<= 9.007e15).
-    const scale14: u64 = 100_000_000_000_000; // 10^14
-    const limit15: u64 = 1_000_000_000_000_000; // 10^15
+    const scale14: u64 = 100_000_000_000_000;
+    const limit15: u64 = 1_000_000_000_000_000;
     var scaled: u64 = @intFromFloat(@round(mant * @as(f64, @floatFromInt(scale14))));
     if (scaled >= limit15) {
         scaled /= 10;
@@ -269,7 +266,6 @@ fn copyTrunc(buf: []u8, src: []const u8) []const u8 {
     return buf[0..n];
 }
 
-/// Writes an RFC 8259 compliant JSON quoted string.
 pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     try writer.writeByte('"');
     var start: usize = 0;
@@ -440,8 +436,6 @@ fn writeObjectExcludingKey(
     try writer.writeByte('}');
 }
 
-/// Writes a minified JSON object preserving exact key order, substituting `raw_key`'s value
-/// with a JSON array assembled via linear memcpy of pre-serialized element byte slices.
 pub fn writeObjectWithRawArray(
     writer: *std.Io.Writer,
     obj: ObjectMap,
@@ -484,7 +478,6 @@ pub fn writeObjectWithRawArrayAndField(
     try writer.writeByte('}');
 }
 
-/// Allocates and serializes `obj` as minified JSON with `raw_key` replaced by `[raw_items...]`.
 pub fn stringifyObjectWithRawArray(
     allocator: Allocator,
     obj: ObjectMap,
@@ -494,8 +487,6 @@ pub fn stringifyObjectWithRawArray(
     return stringifyObjectWithRawArrayAndField(allocator, obj, raw_key, raw_items, null, null);
 }
 
-/// Allocates and serializes `obj` as minified JSON with `raw_array_key` replaced by `[raw_items...]`
-/// and optional `raw_field_key` replaced by pre-serialized `raw_field_json`.
 pub fn stringifyObjectWithRawArrayAndField(
     allocator: Allocator,
     obj: ObjectMap,
@@ -517,7 +508,6 @@ pub fn stringifyObjectWithRawArrayAndField(
     return out.toOwnedSlice();
 }
 
-/// Allocates and serializes `obj` as minified JSON with `raw_field_key` replaced by `raw_field_json`.
 pub fn stringifyObjectWithRawField(
     allocator: Allocator,
     obj: ObjectMap,
@@ -580,7 +570,6 @@ pub fn scanStringInto(scanner: *std.json.Scanner, buf: []u8) ?[]const u8 {
     }
 }
 
-/// Reads a base-10 integer number token without allocation. Returns `null` for non-integers or syntax errors.
 pub fn scanInt(scanner: *std.json.Scanner) ?i64 {
     const tok = scanner.next() catch return null;
     return switch (tok) {
@@ -756,19 +745,16 @@ pub fn getArray(val: Value, key: []const u8) ?[]const Value {
     return if (v == .array) v.array.items else null;
 }
 
-/// ASCII case-insensitive prefix check.
 pub fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
     if (prefix.len > haystack.len) return false;
     return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
 }
 
-/// ASCII case-insensitive suffix check.
 pub fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
     if (suffix.len > haystack.len) return false;
     return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
 }
 
-/// ASCII case-insensitive substring search (returns `0` when `needle.len == 0`).
 pub fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
     if (needle.len == 0) return 0;
     if (needle.len > haystack.len) return null;
@@ -865,7 +851,6 @@ test "json_util preserves key order and sorted stringify is deterministic" {
 test "formatFixed and writeCompactFloat edge cases without std.fmt.float" {
     var buf: [64]u8 = undefined;
 
-    // formatFixed: zero, -0.0, negatives, rounding half-away-from-zero, NaN/Inf, large values
     try std.testing.expectEqualStrings("0", formatFixed(&buf, 0.0, 0));
     try std.testing.expectEqualStrings("0", formatFixed(&buf, -0.0, 0));
     try std.testing.expectEqualStrings("0.0", formatFixed(&buf, -0.0, 1));
@@ -892,7 +877,6 @@ test "formatFixed and writeCompactFloat edge cases without std.fmt.float" {
     try std.testing.expectEqualStrings("-1234.123456789", formatFixed(&min_buf, -1234.123456789, 9));
     try std.testing.expectEqualStrings("-1.23456789012346e-300", formatCompactFloat(&min_buf, -1.234567890123456e-300));
 
-    // writeCompactFloat: non-finite -> null, exact ints, trimmed fractions, scientific notation
     try std.testing.expectEqualStrings("null", formatCompactFloat(&buf, std.math.nan(f64)));
     try std.testing.expectEqualStrings("null", formatCompactFloat(&buf, std.math.inf(f64)));
     try std.testing.expectEqualStrings("null", formatCompactFloat(&buf, -std.math.inf(f64)));
@@ -926,7 +910,6 @@ test "writeJsonValue escaping round-trip and 200-level deep tree bound" {
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // RFC 8259 string escaping + round-trip + pretty + sorted
     const weird = "a\"b\\c\x08\x0c\n\r\t\x00\x1f日本語🚀";
     var obj: ObjectMap = .empty;
     try putString(aa, &obj, "s", weird);
@@ -953,7 +936,6 @@ test "writeJsonValue escaping round-trip and 200-level deep tree bound" {
     const parsed_sorted = try parseLeaky(aa, sorted_json);
     try std.testing.expectEqualStrings(weird, getString(parsed_sorted, "s").?);
 
-    // Build a 200-level nested programmatic JSON tree -> all walkers terminate safely at MAX_JSON_DEPTH
     var deep: Value = .{ .string = "leaf" };
     for (0..200) |_| {
         var wrap = Array.init(aa);
@@ -973,7 +955,6 @@ test "writeJsonValue escaping round-trip and 200-level deep tree bound" {
     try std.testing.expect(std.mem.indexOf(u8, deep_pretty, "null") != null);
     try std.testing.expect(std.mem.indexOf(u8, deep_sorted, "null") != null);
 
-    // Every bounded output is valid parseable JSON
     _ = try parseLeaky(aa, deep_min);
     _ = try parseLeaky(aa, deep_pretty);
     _ = try parseLeaky(aa, deep_sorted);
@@ -985,7 +966,6 @@ test "stringifyObjectExcludingKey, stringifyObjectWithRawArray, and zero-alloc s
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // stringifyObjectExcludingKey matches DOM clone+remove byte-for-byte
     const src = try parseLeaky(aa, "{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}");
     const excluded = try stringifyObjectExcludingKey(gpa, src.object, "id");
     defer gpa.free(excluded);
@@ -994,7 +974,6 @@ test "stringifyObjectExcludingKey, stringifyObjectWithRawArray, and zero-alloc s
         excluded,
     );
 
-    // stringifyObjectWithRawArray preserves exact field order and splices raw items verbatim
     var frame: ObjectMap = .empty;
     try putString(aa, &frame, "model", "gpt-6");
     try putString(aa, &frame, "input", "<items>");
@@ -1009,7 +988,6 @@ test "stringifyObjectExcludingKey, stringifyObjectWithRawArray, and zero-alloc s
         spliced,
     );
 
-    // Zero-alloc scanner helpers: unescaped slice, escaped string with \n/\"/\u2014, int, overflow -> null
     const sample = "{\"k\":\"plain\",\"e\":\"hi\\n\\\"world\\\"\\u2014ok\",\"n\":42}";
     var fba_buf: [SCANNER_STACK_BYTES]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
@@ -1019,7 +997,6 @@ test "stringifyObjectExcludingKey, stringifyObjectWithRawArray, and zero-alloc s
     var str_buf: [64]u8 = undefined;
     const plain = scanStringInto(&scanner, &str_buf).?;
     try std.testing.expectEqualStrings("plain", plain);
-    // Unescaped string returns zero-copy slice inside `sample`
     try std.testing.expect(@intFromPtr(plain.ptr) >= @intFromPtr(sample.ptr) and
         @intFromPtr(plain.ptr) < @intFromPtr(sample.ptr) + sample.len);
 
@@ -1032,7 +1009,6 @@ test "stringifyObjectExcludingKey, stringifyObjectWithRawArray, and zero-alloc s
     try std.testing.expectEqual(std.json.Token.object_end, try scanner.next());
     try std.testing.expectEqual(std.json.Token.end_of_document, try scanner.next());
 
-    // Overflow of tiny stack buffer cleanly returns null
     var fba2 = std.heap.FixedBufferAllocator.init(&fba_buf);
     var s2 = std.json.Scanner.initCompleteInput(fba2.allocator(), "\"a\\nb\\nc\\nd\"");
     var tiny_buf: [3]u8 = undefined;
@@ -1073,4 +1049,95 @@ test "getInt bounds non-finite and out-of-range floats and case-insensitive help
     try std.testing.expectEqual(@as(?usize, 3), indexOfIgnoreCase("gw-Claude-5", "claude-"));
     try std.testing.expectEqual(@as(?usize, 0), indexOfIgnoreCase("abc", ""));
     try std.testing.expectEqual(@as(?usize, null), indexOfIgnoreCase("abc", "abcd"));
+}
+
+test "fuzz json_util parse, stringify, depth cap, and scanStringInto on arbitrary bytes" {
+    const Context = struct {
+        fn seed(comptime data: []const u8) []const u8 {
+            const encoded = comptime blk: {
+                var out: [4 + data.len]u8 = undefined;
+                std.mem.writeInt(u32, out[0..4], @intCast(data.len), .little);
+                @memcpy(out[4..], data);
+                break :blk out;
+            };
+            return &encoded;
+        }
+
+        fn seedNested(
+            comptime open: []const u8,
+            comptime mid: []const u8,
+            comptime close: []const u8,
+            comptime depth: usize,
+        ) []const u8 {
+            const raw = comptime blk: {
+                var out: [(open.len + close.len) * depth + mid.len]u8 = undefined;
+                var pos: usize = 0;
+                for (0..depth) |_| {
+                    @memcpy(out[pos..][0..open.len], open);
+                    pos += open.len;
+                }
+                @memcpy(out[pos..][0..mid.len], mid);
+                pos += mid.len;
+                for (0..depth) |_| {
+                    @memcpy(out[pos..][0..close.len], close);
+                    pos += close.len;
+                }
+                break :blk out;
+            };
+            return seed(&raw);
+        }
+
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            const gpa = std.testing.allocator;
+            var buf: [512]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+
+            var fba_buf: [SCANNER_STACK_BYTES]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+            var scanner = std.json.Scanner.initCompleteInput(fba.allocator(), input);
+            var str_buf: [64]u8 = undefined;
+            _ = scanStringInto(&scanner, &str_buf);
+
+            var fba2 = std.heap.FixedBufferAllocator.init(&fba_buf);
+            var scanner2 = std.json.Scanner.initCompleteInput(fba2.allocator(), input);
+            _ = scanSimpleKey(&scanner2);
+            _ = scanInt(&scanner2);
+
+            var parsed = parse(gpa, input) catch return;
+            defer parsed.deinit();
+
+            _ = exceedsMaxDepth(parsed.value, MAX_JSON_DEPTH);
+
+            const min_json = try stringify(gpa, parsed.value);
+            defer gpa.free(min_json);
+
+            const pretty_json = try stringifyPretty(gpa, parsed.value);
+            defer gpa.free(pretty_json);
+
+            const sorted_json = try stringifySorted(gpa, parsed.value);
+            defer gpa.free(sorted_json);
+
+            var reparsed = try parse(gpa, min_json);
+            defer reparsed.deinit();
+            try std.testing.expect(!exceedsMaxDepth(reparsed.value, MAX_JSON_DEPTH));
+
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const cloned = try clone(arena.allocator(), parsed.value);
+            try std.testing.expect(!exceedsMaxDepth(cloned, MAX_JSON_DEPTH));
+        }
+    };
+
+    try std.testing.fuzz(Context{}, Context.testOne, .{
+        .corpus = &.{
+            Context.seed(""),
+            Context.seed("null"),
+            Context.seed("{\"z\":1,\"a\":[true,false,-0.0,1.25,1e-308,1e308],\"s\":\"hi\\n\\\"\\\\\\u2014\\u0000\"}"),
+            Context.seed("\"escaped\\t\\r\\n\\b\\f\\\\\\\"\\u0041\""),
+            Context.seedNested("[", "1", "]", 70),
+            Context.seedNested("{\"a\":", "0", "}", 70),
+            Context.seed("{\"unterminated\":\"abc\\"),
+            Context.seed("[1,2,,]"),
+        },
+    });
 }

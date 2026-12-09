@@ -111,10 +111,6 @@ pub fn printServeUsage(w: *Io.Writer) !void {
     );
 }
 
-// =============================================================================
-// Event Log & Managed Session
-// =============================================================================
-
 pub const RecordedEvent = struct {
     seq: u64,
     turn_gen: u64,
@@ -525,7 +521,6 @@ pub const ManagedSession = struct {
         meta: core.meter.Meta,
         err_name: ?[]const u8,
     ) void {
-        // Update status & summary under lock, then append terminal turn_end event.
         self.mutex.lockUncancelable(self.io);
         self.last_status = status;
         if (self.last_summary.len > 0) self.allocator.free(self.last_summary);
@@ -577,10 +572,6 @@ pub const ManagedSession = struct {
         }, true);
     }
 };
-
-// =============================================================================
-// DaemonHub (reusable in unit tests without spawning a subprocess)
-// =============================================================================
 
 pub const DaemonHub = struct {
     allocator: Allocator,
@@ -874,7 +865,6 @@ pub const DaemonHub = struct {
     }
 
     fn sweepMaintenanceExcluding(self: *DaemonHub, exclude: ?*const ManagedSession) void {
-        // 1. Reap completed turn worker threads outside locks (pinning `active_refs` during join).
         const WorkerJoin = struct { sess: *ManagedSession, thread: std.Thread };
         var pass: usize = 0;
         while (pass < 64) : (pass += 1) {
@@ -908,7 +898,6 @@ pub const DaemonHub = struct {
             if (batch_len < batch.len) break;
         }
 
-        // 2. Evict idle-expired `WarmSession`s outside locks.
         pass = 0;
         while (pass < 64) : (pass += 1) {
             var expired: [16]*runner.WarmSession = undefined;
@@ -941,7 +930,6 @@ pub const DaemonHub = struct {
             if (expired_len < expired.len) break;
         }
 
-        // 3. Evict least-recently-used unreferenced idle sessions beyond `max_idle_sessions`.
         pass = 0;
         while (pass < 64) : (pass += 1) {
             var victims: [16]*ManagedSession = undefined;
@@ -1210,7 +1198,6 @@ pub const DaemonHub = struct {
         const path = http_server.normalizePath(head.path);
         const query = head.query;
 
-        // 1. GET /health (exempt from bearer auth)
         if (std.mem.eql(u8, path, "/health")) {
             if (method != .GET and method != .HEAD) {
                 http_server.respondJsonBestEffort(req, .method_not_allowed, false, "{\"error\":\"method not allowed\"}");
@@ -1221,7 +1208,6 @@ pub const DaemonHub = struct {
             return;
         }
 
-        // 2. Bearer token enforcement on all other routes (close without draining unread body)
         if (!self.isAuthorized(auth_header)) {
             http_server.respondBestEffort(req, .unauthorized, false, &.{
                 .{ .name = "content-type", .value = "application/json" },
@@ -1230,7 +1216,6 @@ pub const DaemonHub = struct {
             return;
         }
 
-        // 3. /sessions
         if (std.mem.eql(u8, path, "/sessions")) {
             switch (method) {
                 .GET => {
@@ -1246,7 +1231,6 @@ pub const DaemonHub = struct {
             return;
         }
 
-        // 4. /sessions/<id>[/<subroute>]
         const prefix = "/sessions/";
         if (std.mem.startsWith(u8, path, prefix)) {
             const rest = path[prefix.len..];
@@ -1851,7 +1835,6 @@ pub const DaemonHub = struct {
             }
         }
 
-        // Send HTTP 200 SSE headers with immediate per-event flushing.
         var body_buf: [1024]u8 = undefined;
         var sse = http_server.beginSseStream(req, &body_buf) catch {
             req.server.reader.state = .closing;
@@ -2060,10 +2043,6 @@ pub const DaemonHub = struct {
     }
 };
 
-// =============================================================================
-// DaemonServer (TCP or AF_UNIX listener + concurrent per-connection threads)
-// =============================================================================
-
 pub const ListenBind = union(enum) {
     tcp: struct {
         host: []const u8 = DEFAULT_HOST,
@@ -2170,7 +2149,6 @@ pub const DaemonServer = struct {
         self.hub.shared_engine = &self.shared_engine.?;
     }
 
-    /// Runs the accept loop synchronously on the current thread until `stop()` is called.
     pub fn serveLoop(self: *DaemonServer) void {
         while (!self.stopping.load(.seq_cst)) {
             switch (http_server.pollListenerReadable(self.listener.socket.handle, 1_000)) {
@@ -2237,7 +2215,6 @@ pub const DaemonServer = struct {
         self.conn_mutex.unlock(self.io);
     }
 
-    /// Spawns `serveLoop` in a background thread (convenient for unit tests and in-process daemons).
     pub fn startBackground(self: *DaemonServer) !void {
         self.accept_thread = try std.Thread.spawn(.{}, serveLoop, .{self});
     }
@@ -2250,10 +2227,8 @@ pub const DaemonServer = struct {
         self.hub.cancelAll();
         self.hub.wakeAllSubscribers();
 
-        // Wake any keep-alive or stalled connection handlers cleanly.
         self.open_fds.shutdownAll(self.io);
 
-        // Unblock `listener.accept()` reliably across macOS and Linux via self-connect.
         self.pokeListener();
     }
 
@@ -2273,7 +2248,6 @@ pub const DaemonServer = struct {
             self.accept_thread = null;
         }
 
-        // Wait for all detached connection threads to finish before freeing resources.
         self.conn_mutex.lockUncancelable(self.io);
         while (self.active_conns.load(.seq_cst) > 0) {
             // Periodic timeout wakeup to re-check active_conns count.
@@ -2346,10 +2320,6 @@ pub const DaemonServer = struct {
         }
     }
 };
-
-// =============================================================================
-// CLI Entry Point: `hz serve`
-// =============================================================================
 
 pub fn cmdServe(
     allocator: Allocator,
@@ -2426,7 +2396,6 @@ pub fn cmdServe(
     sig_guard.install();
     defer sig_guard.deinit();
 
-    // Emit readiness announcement so orchestrators / tests know the exact bound address/port.
     if (flags.as_json) {
         var aa = std.heap.ArenaAllocator.init(allocator);
         defer aa.deinit();
@@ -2452,10 +2421,6 @@ pub fn cmdServe(
     srv.serveLoop();
     return 0;
 }
-
-// =============================================================================
-// HTTP & Path Helpers
-// =============================================================================
 
 fn logServeStderr(io: Io, comptime fmt: []const u8, args: anytype) void {
     var msg_buf: [512]u8 = undefined;
@@ -2500,10 +2465,6 @@ fn isValidSessionId(id: []const u8) bool {
     if (std.mem.indexOf(u8, id, "..") != null) return false;
     return true;
 }
-
-// =============================================================================
-// Unit Tests
-// =============================================================================
 
 test {
     _ = http_server;
@@ -2590,7 +2551,6 @@ test "TCP daemon: GET /health, POST /sessions, GET /sessions, GET /sessions/<id>
     const transport = native.http.Transport.init(gpa, io, null);
     const base = srv.url;
 
-    // 1. GET /health
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/health", .{base});
         defer gpa.free(url);
@@ -2604,7 +2564,6 @@ test "TCP daemon: GET /health, POST /sessions, GET /sessions, GET /sessions/<id>
         try std.testing.expectEqual(@as(i64, 0), json_util.getInt(p.value, "sessions").?);
     }
 
-    // 2. POST /sessions
     const create_body = try std.fmt.allocPrint(
         gpa,
         "{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"auth\":\"none\",\"extra_headers\":{{\"X-Test\":\"yes\"}}}}",
@@ -2628,7 +2587,6 @@ test "TCP daemon: GET /health, POST /sessions, GET /sessions, GET /sessions/<id>
     };
     defer gpa.free(sid);
 
-    // 3. GET /sessions
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
         defer gpa.free(url);
@@ -2642,7 +2600,6 @@ test "TCP daemon: GET /health, POST /sessions, GET /sessions, GET /sessions/<id>
         try std.testing.expectEqualStrings(sid, json_util.getString(arr[0], "id").?);
     }
 
-    // 4. GET /sessions/<id> and 404 on unknown id
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}", .{ base, sid });
         defer gpa.free(url);
@@ -2662,7 +2619,6 @@ test "TCP daemon: GET /health, POST /sessions, GET /sessions, GET /sessions/<id>
         try std.testing.expectEqual(@as(u16, 404), r404.status);
     }
 
-    // 5. GET /sessions/<id>/transcript before any turn -> {"items":[]}
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/transcript", .{ base, sid });
         defer gpa.free(url);
@@ -2672,7 +2628,6 @@ test "TCP daemon: GET /health, POST /sessions, GET /sessions, GET /sessions/<id>
         try std.testing.expectEqualStrings("{\"items\":[]}", resp.body);
     }
 
-    // 6. GET /sessions/<id>/events?follow=0 on idle session closes cleanly immediately
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?follow=0", .{ base, sid });
         defer gpa.free(url);
@@ -2703,7 +2658,6 @@ test "AF_UNIX daemon: stale unlink, 0600 permissions, CRUD routes, and socket re
         gpa.free(sock_path);
     }
 
-    // Create a stale file at sock_path to confirm DaemonServer unlinks it before binding.
     try store.writeFileAtomic(gpa, io, sock_path, "stale", false);
 
     {
@@ -2714,13 +2668,11 @@ test "AF_UNIX daemon: stale unlink, 0600 permissions, CRUD routes, and socket re
         defer srv.deinit();
         try srv.startBackground();
 
-        // Verify socket mode is 0600 on POSIX.
         const st = try Io.Dir.cwd().statFile(io, sock_path, .{});
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 
         const transport = native.http.Transport.init(gpa, io, null);
 
-        // GET /health over unix://
         {
             const url = try std.fmt.allocPrint(gpa, "unix://{s}:/health", .{sock_path});
             defer gpa.free(url);
@@ -2730,7 +2682,6 @@ test "AF_UNIX daemon: stale unlink, 0600 permissions, CRUD routes, and socket re
             try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"ok\":true") != null);
         }
 
-        // POST /sessions over unix://
         const sid: []u8 = blk: {
             const url = try std.fmt.allocPrint(gpa, "unix://{s}:/sessions", .{sock_path});
             defer gpa.free(url);
@@ -2743,7 +2694,6 @@ test "AF_UNIX daemon: stale unlink, 0600 permissions, CRUD routes, and socket re
         };
         defer gpa.free(sid);
 
-        // GET /sessions/<id>/transcript over unix://
         {
             const url = try std.fmt.allocPrint(gpa, "unix://{s}:/sessions/{s}/transcript", .{ sock_path, sid });
             defer gpa.free(url);
@@ -2754,7 +2704,6 @@ test "AF_UNIX daemon: stale unlink, 0600 permissions, CRUD routes, and socket re
         }
     }
 
-    // Socket file must be removed on exit.
     try std.testing.expect(!store.fileExists(io, sock_path));
 }
 
@@ -2769,7 +2718,6 @@ test "Full POST /turns + live SSE /events streaming against mock OpenAI Response
         gpa.free(home);
     }
 
-    // Local mock OpenAI Responses HTTP server
     const mock_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var mock_listener = try mock_addr.listen(io, .{ .reuse_address = true });
     defer mock_listener.deinit(io);
@@ -2827,7 +2775,6 @@ test "Full POST /turns + live SSE /events streaming against mock OpenAI Response
     const transport = native.http.Transport.init(gpa, io, null);
     const base = srv.url;
 
-    // 1. Create session pointing at local mock OpenAI Responses server
     const create_body = try std.fmt.allocPrint(
         gpa,
         "{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\"}}",
@@ -2847,7 +2794,6 @@ test "Full POST /turns + live SSE /events streaming against mock OpenAI Response
     };
     defer gpa.free(sid);
 
-    // 2. Submit turn -> 202 Accepted
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/turns", .{ base, sid });
         defer gpa.free(url);
@@ -2861,7 +2807,6 @@ test "Full POST /turns + live SSE /events streaming against mock OpenAI Response
         try std.testing.expectEqualStrings("running", json_util.getString(p.value, "status").?);
     }
 
-    // 3. Stream live events via GET /sessions/<id>/events until turn_end
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events", .{ base, sid });
         defer gpa.free(url);
@@ -2880,7 +2825,6 @@ test "Full POST /turns + live SSE /events streaming against mock OpenAI Response
 
     try mock_future.await(io);
 
-    // 4. Verify ?since=N skips earlier events and replays remaining events cleanly
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?since=1&follow=0", .{ base, sid });
         defer gpa.free(url);
@@ -2891,7 +2835,6 @@ test "Full POST /turns + live SSE /events streaming against mock OpenAI Response
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "event: turn_end\ndata: ") != null);
     }
 
-    // 5. Verify GET /sessions/<id>/transcript contains the persisted assistant reply
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/transcript", .{ base, sid });
         defer gpa.free(url);
@@ -2901,7 +2844,6 @@ test "Full POST /turns + live SSE /events streaming against mock OpenAI Response
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "Hello world!") != null);
     }
 
-    // 6. Verify GET /sessions/<id> shows status=replied and summary
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}", .{ base, sid });
         defer gpa.free(url);
@@ -2925,7 +2867,6 @@ test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and 
         gpa.free(home);
     }
 
-    // Mock server that receives the LLM request, sends one partial SSE delta, and then stalls until client disconnects.
     const mock_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var mock_listener = try mock_addr.listen(io, .{ .reuse_address = true });
     defer mock_listener.deinit(io);
@@ -2960,7 +2901,6 @@ test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and 
 
             ctx.got_req.store(true, .release);
 
-            // Wait until the cancelled runner closes its socket.
             var drain: [64]u8 = undefined;
             var slices = [_][]u8{&drain};
             while (true) {
@@ -2988,7 +2928,6 @@ test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and 
     const transport = native.http.Transport.init(gpa, io, null);
     const base = srv.url;
 
-    // 1. Create session
     const create_body = try std.fmt.allocPrint(
         gpa,
         "{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\"}}",
@@ -3008,7 +2947,6 @@ test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and 
     };
     defer gpa.free(sid);
 
-    // 2. Start turn -> 202
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/turns", .{ base, sid });
         defer gpa.free(url);
@@ -3017,12 +2955,10 @@ test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and 
         try std.testing.expectEqual(@as(u16, 202), resp.status);
     }
 
-    // Wait until mock server is actively mid-stream
     while (!mock_got_req.load(.acquire)) {
         io.sleep(.fromMilliseconds(5), .awake) catch {};
     }
 
-    // 3. Second concurrent POST /turns must return 409 Conflict
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/turns", .{ base, sid });
         defer gpa.free(url);
@@ -3031,7 +2967,6 @@ test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and 
         try std.testing.expectEqual(@as(u16, 409), resp.status);
     }
 
-    // 4. POST /steer returns 200 {"ok":true}
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/steer", .{ base, sid });
         defer gpa.free(url);
@@ -3041,7 +2976,6 @@ test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and 
         try std.testing.expectEqualStrings("{\"ok\":true}", resp.body);
     }
 
-    // 5. POST /cancel interrupts the active turn immediately -> 200 {"ok":true}
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/cancel", .{ base, sid });
         defer gpa.free(url);
@@ -3051,7 +2985,6 @@ test "POST /cancel interrupts an active turn, 409 rejects concurrent turns, and 
         try std.testing.expectEqualStrings("{\"ok\":true}", resp.body);
     }
 
-    // 6. SSE stream receives the partial delta and terminal turn_end with status="interrupted"
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events", .{ base, sid });
         defer gpa.free(url);
@@ -3085,7 +3018,6 @@ test "Optional --token bearer auth allows GET /health and enforces 401/200 on pr
     const transport = native.http.Transport.init(gpa, io, null);
     const base = srv.url;
 
-    // 1. GET /health succeeds WITHOUT token
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/health", .{base});
         defer gpa.free(url);
@@ -3094,7 +3026,6 @@ test "Optional --token bearer auth allows GET /health and enforces 401/200 on pr
         try std.testing.expectEqual(@as(u16, 200), resp.status);
     }
 
-    // 2. GET /sessions fails with 401 WITHOUT token
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
         defer gpa.free(url);
@@ -3103,7 +3034,6 @@ test "Optional --token bearer auth allows GET /health and enforces 401/200 on pr
         try std.testing.expectEqual(@as(u16, 401), resp.status);
     }
 
-    // 3. GET /sessions fails with 401 with WRONG token
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
         defer gpa.free(url);
@@ -3115,7 +3045,6 @@ test "Optional --token bearer auth allows GET /health and enforces 401/200 on pr
         try std.testing.expectEqual(@as(u16, 401), resp.status);
     }
 
-    // 4. GET /sessions and POST /sessions succeed WITH valid Bearer token
     const good_hdrs = [_]core.providers.mod.Header{
         .{ .name = @constCast("Authorization"), .value = @constCast("Bearer super-secret-token") },
     };
@@ -3178,7 +3107,6 @@ test "PATCH/PUT /sessions/<id>/config (200 idle, 409 running) and per-turn POST 
         gpa.free(home);
     }
 
-    // Mock OpenAI Responses server capturing the full incoming HTTP request body so we can verify per-turn overrides.
     const mock_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var mock_listener = try mock_addr.listen(io, .{ .reuse_address = true });
     defer mock_listener.deinit(io);
@@ -3239,7 +3167,6 @@ test "PATCH/PUT /sessions/<id>/config (200 idle, 409 running) and per-turn POST 
     const transport = native.http.Transport.init(gpa, io, null);
     const base = srv.url;
 
-    // 1. Create session
     const create_body = try std.fmt.allocPrint(
         gpa,
         "{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6-initial\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\"}}",
@@ -3262,7 +3189,6 @@ test "PATCH/PUT /sessions/<id>/config (200 idle, 409 running) and per-turn POST 
     const cfg_url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/config", .{ base, sid });
     defer gpa.free(cfg_url);
 
-    // 2. PATCH /sessions/<id>/config when idle -> 200 OK with updated config JSON
     {
         const res = try testSendJsonMethod(
             gpa,
@@ -3286,7 +3212,6 @@ test "PATCH/PUT /sessions/<id>/config (200 idle, 409 running) and per-turn POST 
         try std.testing.expectEqualStrings(home, json_util.getString(p.value, "workdir").?);
     }
 
-    // 3. PUT /sessions/<id>/config alias also works when idle -> 200 OK
     {
         const res = try testSendJsonMethod(gpa, io, .PUT, cfg_url, "{\"parallel_tools\":3}");
         defer gpa.free(res.body);
@@ -3296,7 +3221,6 @@ test "PATCH/PUT /sessions/<id>/config (200 idle, 409 running) and per-turn POST 
         try std.testing.expectEqual(@as(i64, 3), json_util.getInt(p.value, "parallel_tools").?);
     }
 
-    // 4. PATCH /sessions/<id>/config while session is running -> 409 Conflict
     {
         const ms = hub.getManagedSession(sid).?;
         ms.running.store(true, .seq_cst);
@@ -3307,7 +3231,6 @@ test "PATCH/PUT /sessions/<id>/config (200 idle, 409 running) and per-turn POST 
         try std.testing.expectEqual(@as(u16, 409), res.status);
     }
 
-    // 5. POST /sessions/<id>/turns with per-turn override fields -> verify wire request reflects them!
     {
         const turns_url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/turns", .{ base, sid });
         defer gpa.free(turns_url);
@@ -3323,7 +3246,6 @@ test "PATCH/PUT /sessions/<id>/config (200 idle, 409 running) and per-turn POST 
         try std.testing.expectEqual(@as(u16, 202), resp.status);
     }
 
-    // Wait for turn to finish via SSE stream
     {
         const ev_url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events", .{ base, sid });
         defer gpa.free(ev_url);
@@ -3358,7 +3280,6 @@ test "H5: early 401/404/405 rejections close immediately without 100 Continue or
 
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(srv.port()) };
 
-    // 1. Unauthenticated POST with Expect: 100-continue and 1 GiB Content-Length (body never sent)
     {
         const conn = try addr.connect(io, .{ .mode = .stream });
         defer conn.close(io);
@@ -3387,7 +3308,6 @@ test "H5: early 401/404/405 rejections close immediately without 100 Continue or
         try std.testing.expect(core.errors.containsIgnoreCase(resp_buf.items, "connection: close"));
     }
 
-    // 2. Authorized POST to unknown route with Expect: 100-continue and 1 GiB Content-Length
     {
         const conn = try addr.connect(io, .{ .mode = .stream });
         defer conn.close(io);
@@ -3417,7 +3337,6 @@ test "H5: early 401/404/405 rejections close immediately without 100 Continue or
         try std.testing.expect(core.errors.containsIgnoreCase(resp_buf.items, "connection: close"));
     }
 
-    // 3. Method not allowed on /health with 1 GiB Content-Length
     {
         const conn = try addr.connect(io, .{ .mode = .stream });
         defer conn.close(io);
@@ -3462,8 +3381,6 @@ test "ManagedSession bounded event window caps retained events leak-free and emi
     const sess = created.session;
     sess.max_events = 5;
 
-    // Push 7 streaming text deltas + 1 terminal turn_end = 8 total events.
-    // With max_events = 5, seqs 1..3 must be evicted and freed cleanly while seqs 4..8 are retained.
     var msg_buf: [32]u8 = undefined;
     for (1..8) |i| {
         const delta = try std.fmt.bufPrint(&msg_buf, "chunk-{d}", .{i});
@@ -3488,7 +3405,6 @@ test "ManagedSession bounded event window caps retained events leak-free and emi
     const transport = native.http.Transport.init(gpa, io, null);
     const base = srv.url;
 
-    // 1. ?since=0&follow=0 must emit history_truncated BEFORE retained events 4..8.
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?since=0&follow=0", .{ base, created.id });
         defer gpa.free(url);
@@ -3504,7 +3420,6 @@ test "ManagedSession bounded event window caps retained events leak-free and emi
         const seq4_pos = std.mem.indexOf(u8, resp.body, "id: 4\nevent: text\n") orelse return error.TestUnexpectedResult;
         try std.testing.expect(trunc_pos < seq4_pos);
 
-        // Evicted events 1..3 must not appear as normal text events; retained 4..8 must appear.
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 1\n") == null);
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 2\n") == null);
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"delta\":\"chunk-3\"") == null);
@@ -3513,7 +3428,6 @@ test "ManagedSession bounded event window caps retained events leak-free and emi
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 8\nevent: turn_end\n") != null);
     }
 
-    // 2. Last-Event-ID: 1 (< dropped_through_seq 3) also emits history_truncated before 4..8.
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?follow=0", .{ base, created.id });
         defer gpa.free(url);
@@ -3527,7 +3441,6 @@ test "ManagedSession bounded event window caps retained events leak-free and emi
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "id: 4\nevent: text\n") != null);
     }
 
-    // 3. ?since=3&follow=0 missed nothing (3 == dropped_through_seq) -> no history_truncated, streams 4..8.
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events?since=3&follow=0", .{ base, created.id });
         defer gpa.free(url);
@@ -3544,27 +3457,20 @@ test "non-loopback bind requires --token or --allow-unauthenticated; AF_UNIX and
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // Loopback hosts allowed without token
     try std.testing.expect(!requiresTokenForBind(.{ .host = "127.0.0.1" }));
     try std.testing.expect(!requiresTokenForBind(.{ .host = "localhost" }));
     try std.testing.expect(!requiresTokenForBind(.{ .host = "::1" }));
     try std.testing.expect(!requiresTokenForBind(.{ .host = "[::1]" }));
 
-    // Non-loopback hosts rejected without token or --allow-unauthenticated
     try std.testing.expect(requiresTokenForBind(.{ .host = "0.0.0.0" }));
     try std.testing.expect(requiresTokenForBind(.{ .host = "::" }));
     try std.testing.expect(requiresTokenForBind(.{ .host = "192.168.1.10" }));
-    // Empty token must NOT bypass non-loopback guard
     try std.testing.expect(requiresTokenForBind(.{ .host = "0.0.0.0", .token = "" }));
 
-    // --token allows non-loopback
     try std.testing.expect(!requiresTokenForBind(.{ .host = "0.0.0.0", .token = "secret" }));
-    // --allow-unauthenticated allows non-loopback
     try std.testing.expect(!requiresTokenForBind(.{ .host = "0.0.0.0", .allow_unauthenticated = true }));
-    // AF_UNIX socket mode is unaffected by host
     try std.testing.expect(!requiresTokenForBind(.{ .host = "0.0.0.0", .socket = "/tmp/hz.sock" }));
 
-    // cmdServe fails closed with exit code 2 on non-loopback without auth
     try std.testing.expectEqual(@as(u8, 2), try cmdServe(gpa, io, null, &.{ "--host", "0.0.0.0", "--port", "0" }));
     try std.testing.expectEqual(@as(u8, 2), try cmdServe(gpa, io, null, &.{ "--host", "0.0.0.0", "--token", "" }));
 }
@@ -3589,7 +3495,6 @@ test "DaemonServer caps concurrent connections at max_concurrent_conns and repli
 
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(srv.port()) };
 
-    // Hold 1 active connection slot open
     const held = try addr.connect(io, .{ .mode = .stream });
     defer held.close(io);
     var waited: usize = 0;
@@ -3598,7 +3503,6 @@ test "DaemonServer caps concurrent connections at max_concurrent_conns and repli
     }
     try std.testing.expectEqual(@as(usize, 1), srv.active_conns.load(.seq_cst));
 
-    // Second concurrent connection must immediately receive 503 Service Unavailable
     {
         const extra = try addr.connect(io, .{ .mode = .stream });
         defer extra.close(io);
@@ -3641,7 +3545,6 @@ test "DaemonServer reclaims connection slot promptly when SSE client disconnects
 
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(srv.port()) };
 
-    // Open and abruptly close 4 SSE follow=true streams on an idle session (exceeding max_concurrent_conns=2).
     for (0..4) |_| {
         const s = try addr.connect(io, .{ .mode = .stream });
         const req_str = try std.fmt.allocPrint(
@@ -3652,7 +3555,6 @@ test "DaemonServer reclaims connection slot promptly when SSE client disconnects
         defer gpa.free(req_str);
         try http_server.writeAllStream(io, s, req_str);
 
-        // Read SSE headers so we know routeEvents entered the wait loop.
         var hdr_buf: [512]u8 = undefined;
         var slices = [_][]u8{&hdr_buf};
         var dl = native.net_util.DeadlineIo.init(io, 5_000);
@@ -3660,10 +3562,8 @@ test "DaemonServer reclaims connection slot promptly when SSE client disconnects
         try std.testing.expect(n > 0);
         try std.testing.expect(std.mem.indexOf(u8, hdr_buf[0..n], "text/event-stream") != null);
 
-        // Abruptly close client TCP socket.
         s.close(io);
 
-        // Connection slot must be reclaimed promptly (well within 2s).
         var waited: usize = 0;
         while (srv.active_conns.load(.seq_cst) > 0 and waited < 200) : (waited += 1) {
             io.sleep(.fromMilliseconds(10), .awake) catch {};
@@ -3694,7 +3594,6 @@ test "GET /sessions?cwd=... excludes non-matching in-memory sessions and POST /s
 
     const transport = native.http.Transport.init(gpa, io, null);
 
-    // 1. GET /sessions?cwd=%2Ftmp%2Fproj-a must return ONLY s_a, NOT s_b.
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions?cwd=%2Ftmp%2Fproj-a", .{srv.url});
         defer gpa.free(url);
@@ -3705,7 +3604,6 @@ test "GET /sessions?cwd=... excludes non-matching in-memory sessions and POST /s
         try std.testing.expect(std.mem.indexOf(u8, resp.body, s_b.id) == null);
     }
 
-    // 2. POST /steer while idle must return 409 Conflict.
     {
         const url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/steer", .{ srv.url, s_a.id });
         defer gpa.free(url);
@@ -3728,7 +3626,6 @@ test "DaemonHub routes respond 500 with keep_alive=false on OOM instead of skipp
     var hub = try DaemonHub.init(gpa, io, home, null, null);
     defer hub.deinit();
 
-    // Use a 0-budget FailingAllocator for the per-route arena so routeHealth hits OOM.
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     var in_r = Io.Reader.fixed("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     var out_w: Io.Writer.Allocating = .init(gpa);
@@ -3757,7 +3654,6 @@ test "ManagedSession direct SSE event formatting emits valid single-line JSON an
     defer hub.deinit();
     hub.max_idle_sessions = 2;
 
-    // 1. Direct JSON formatting for tool_start (pretty JSON + raw fallback), retry, compaction, delivered, turn_end.
     const s1 = try hub.createSession(home, true, .{});
     const sess = s1.session;
 
@@ -3808,7 +3704,6 @@ test "ManagedSession direct SSE event formatting emits valid single-line JSON an
 
     try std.testing.expectEqual(@as(usize, 5), sess.retainedCount());
     for (sess.events.items) |ev| {
-        // SSE data payloads must never contain raw newlines.
         try std.testing.expect(std.mem.indexOfScalar(u8, ev.data_json, '\n') == null);
         var parsed = try json_util.parse(gpa, ev.data_json);
         defer parsed.deinit();
@@ -3828,7 +3723,6 @@ test "ManagedSession direct SSE event formatting emits valid single-line JSON an
         try std.testing.expectEqual(@as(i64, 100), json_util.getInt(p4.value.object.get("usage").?, "input_tokens").?);
     }
 
-    // 2. Bounded idle session eviction respects `max_idle_sessions` and active ref pinning.
     const s1_id = try gpa.dupe(u8, s1.id);
     defer gpa.free(s1_id);
     const pinned = (try hub.acquireSession(s1_id)).?;
@@ -3845,13 +3739,11 @@ test "ManagedSession direct SSE event formatting emits valid single-line JSON an
     const s4_id = try gpa.dupe(u8, s4.id);
     defer gpa.free(s4_id);
 
-    // s1 is pinned (`active_refs == 1`), s3 and s4 are the 2 newest idle sessions, so s2 must be evicted.
     try std.testing.expect(hub.getManagedSession(s1_id) != null);
     try std.testing.expect(hub.getManagedSession(s2_id) == null);
     try std.testing.expect(hub.getManagedSession(s3_id) != null);
     try std.testing.expect(hub.getManagedSession(s4_id) != null);
 
-    // After releasing s1, an explicit sweep enforces `max_idle_sessions == 2` cleanly.
     hub.releaseSession(pinned);
     pinned_held = false;
     hub.sweepMaintenance();

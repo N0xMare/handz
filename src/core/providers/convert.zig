@@ -750,7 +750,6 @@ test "cross-provider conversion sanitizes Anthropic tool IDs and drops reasoning
     try std.testing.expect(isValidAnthropicId(tid));
     try std.testing.expectEqualStrings(tid, json_util.getString(tr, "tool_use_id").?);
 
-    // Round-trip Anthropic -> Chat
     const chat_msgs = try convert(aa, ant.items, .anthropic, .openai_chat);
     try std.testing.expectEqual(@as(usize, 3), chat_msgs.items.len);
     try std.testing.expectEqualStrings("tool", json_util.getString(chat_msgs.items[2], "role").?);
@@ -772,7 +771,6 @@ test "cross-provider conversion preserves immutable path image blobs across Resp
         \\]
     );
 
-    // Responses -> Anthropic
     const ant = try convert(aa, resp_items.array.items, .openai_responses, .anthropic);
     const ant_parts = json_util.getArray(ant.items[0], "content").?;
     try std.testing.expectEqual(@as(usize, 2), ant_parts.len);
@@ -780,7 +778,6 @@ test "cross-provider conversion preserves immutable path image blobs across Resp
     try std.testing.expectEqualStrings("/tmp/fake.png", json_util.getString(ant_parts[1], "path").?);
     try std.testing.expectEqual(@as(?bool, true), json_util.getBool(ant_parts[1], "immutable"));
 
-    // Anthropic -> Chat
     const chat_msgs = try convert(aa, ant.items, .anthropic, .openai_chat);
     const chat_parts = json_util.getArray(chat_msgs.items[0], "content").?;
     try std.testing.expectEqual(@as(usize, 2), chat_parts.len);
@@ -788,7 +785,6 @@ test "cross-provider conversion preserves immutable path image blobs across Resp
     try std.testing.expectEqualStrings("/tmp/fake.png", json_util.getString(chat_parts[1], "path").?);
     try std.testing.expectEqual(@as(?bool, true), json_util.getBool(chat_parts[1], "immutable"));
 
-    // Chat -> Responses
     const back_resp = try convert(aa, chat_msgs.items, .openai_chat, .openai_responses);
     const resp_parts = json_util.getArray(back_resp.items[0], "content").?;
     try std.testing.expectEqual(@as(usize, 2), resp_parts.len);
@@ -796,14 +792,12 @@ test "cross-provider conversion preserves immutable path image blobs across Resp
     try std.testing.expectEqualStrings("/tmp/fake.png", json_util.getString(resp_parts[1], "path").?);
     try std.testing.expectEqual(@as(?bool, true), json_util.getBool(resp_parts[1], "immutable"));
 
-    // Responses -> Chat directly + Chat -> Anthropic directly
     const r2c = try convert(aa, resp_items.array.items, .openai_responses, .openai_chat);
     const c2a = try convert(aa, r2c.items, .openai_chat, .anthropic);
     const c2a_parts = json_util.getArray(c2a.items[0], "content").?;
     try std.testing.expectEqualStrings("/tmp/fake.png", json_util.getString(c2a_parts[1], "path").?);
     try std.testing.expectEqual(@as(?bool, true), json_util.getBool(c2a_parts[1], "immutable"));
 
-    // Anthropic tool_result containing immutable path image survives Anthropic -> Responses
     const ant_tr = try json_util.parseLeaky(aa,
         \\[
         \\ {"role":"user","content":[
@@ -828,8 +822,6 @@ test "cross-provider conversion keeps Chat tool_calls merged and tool_result ima
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // Trigger (a) & (b): interleaved assistant [text1, tool_use(t1), text2, tool_use(t2)] +
-    // user [tool_result(t1, [text, image]), tool_result(t2, text)] -> Anthropic -> Chat
     const ant_msgs = try json_util.parseLeaky(aa,
         \\[
         \\ {"role":"assistant","content":[
@@ -849,7 +841,6 @@ test "cross-provider conversion keeps Chat tool_calls merged and tool_result ima
     );
 
     const chat_msgs = try convert(aa, ant_msgs.array.items, .anthropic, .openai_chat);
-    // Must be: [assistant(content="step1 step2", tool_calls=[tu1, tu2]), tool(tu1), tool(tu2), user([img])]
     try std.testing.expectEqual(@as(usize, 4), chat_msgs.items.len);
     try std.testing.expectEqualStrings("assistant", json_util.getString(chat_msgs.items[0], "role").?);
     try std.testing.expectEqualStrings("step1 step2", json_util.getString(chat_msgs.items[0], "content").?);

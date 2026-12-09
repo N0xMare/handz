@@ -516,8 +516,6 @@ fn readSecretStdinLine(allocator: Allocator, io: Io) ![]u8 {
     return readSecretLineFromFile(allocator, io, Io.File.stdin());
 }
 
-// ---- NDJSON & Scrollback Event Sinks ----
-
 const JsonEventSink = struct {
     allocator: Allocator,
     io: Io,
@@ -654,8 +652,6 @@ const ScrollbackSink = struct {
         }
     }
 };
-
-// ---- Provider & Session Config Helpers ----
 
 fn parseProviderKind(raw: []const u8) ?pmod.ProviderKind {
     if (pmod.ProviderKind.fromString(raw)) |pk| return pk;
@@ -803,8 +799,6 @@ fn readExistingSessionEndpoint(allocator: Allocator, io: Io, session_dir: []cons
     return out;
 }
 
-// ---- Session Config Builder ----
-
 const SavedConfigEndpoint = struct {
     provider: ?pmod.ProviderKind = null,
     api_base: ?[]const u8 = null,
@@ -824,7 +818,6 @@ fn loadGlobalDefaults(a: Allocator, io: Io, home: []const u8, cfg: *json_util.Ob
     }
     var it = v.object.iterator();
     while (it.next()) |e| {
-        // Copy session-relevant settings (skip hooks/mcp_servers)
         if (std.mem.eql(u8, e.key_ptr.*, "hooks") or std.mem.eql(u8, e.key_ptr.*, "mcp_servers")) continue;
         try cfg.put(a, e.key_ptr.*, e.value_ptr.*);
     }
@@ -1005,8 +998,9 @@ pub fn parsePersistModeFromConfigJson(allocator: Allocator, cfg_json: []const u8
 }
 
 /// Reads `<session_dir>/config.json`, merges allowed safe fields (`model`, `reasoning_effort`/`effort`,
-/// `speed`, `service_tier`, `shell_mode`, `ws_mode`, `persist_mode`, `parallel_tools`), writes
-/// `<session_dir>/config.json` atomically, and returns the updated config JSON string.
+/// `speed`, `service_tier`, `shell_mode`, `ws_mode`, `persist_mode`, `parallel_tools`,
+/// `max_output_tokens`/`max_tokens`), writes `<session_dir>/config.json` atomically, and returns
+/// the updated config JSON string.
 pub fn patchSessionConfigFile(
     allocator: Allocator,
     io: Io,
@@ -1111,8 +1105,6 @@ pub fn patchSessionConfigFile(
     return json_util.stringify(allocator, Value{ .object = cfg });
 }
 
-// ---- Recursion Guard ----
-
 pub const DEFAULT_MAX_DEPTH: u32 = 3;
 pub const MIN_MAX_DEPTH: u32 = 1;
 pub const MAX_MAX_DEPTH: u32 = 16;
@@ -1148,8 +1140,6 @@ pub fn checkRecursionDepth(environ_map: ?*const std.process.Environ.Map) Recursi
         .exceeded = depth >= max_depth,
     };
 }
-
-// ---- Subcommand Handlers ----
 
 const ResumeLookup = union(enum) {
     none,
@@ -1282,7 +1272,6 @@ pub fn cmdRunTask(
         }
     }
 
-    // Direct session directory mode (`hz run` or `--session DIR`)
     if (flags.session_dir) |sdir| {
         const msg_opt: ?[]const u8 = if (task_owned) |t| blk: {
             const trimmed = std.mem.trim(u8, t, " \t\r\n");
@@ -1313,7 +1302,6 @@ pub fn cmdRunTask(
         return 2;
     }
 
-    // Resolve resumed session if `-c` / `--resume`
     switch (try resolveResumedSessionDir(allocator, io, home, cwd, flags)) {
         .not_found_error => return 2,
         .found => |rdir| {
@@ -1335,7 +1323,6 @@ pub fn cmdRunTask(
         .none => {},
     }
 
-    // Build session config JSON
     const cfg_json = buildSessionConfigJson(allocator, io, home, cwd, environ_map, flags.overrides) catch |err| switch (err) {
         error.UnknownProvider => {
             const bad_prov = flags.overrides.provider orelse
@@ -1379,7 +1366,6 @@ pub fn cmdRunTask(
         return runEphemeralTask(allocator, io, home, environ_map, cfg_json, full_task, flags);
     }
 
-    // Create a persistent session directory under `~/.handz/sessions/<id>`
     const sdir = try store.createSessionDir(allocator, io, home, cwd, false, cfg_json);
     defer allocator.free(sdir);
 
@@ -1716,7 +1702,6 @@ pub fn cmdLogin(
         return 0;
     }
 
-    // ChatGPT / Codex OAuth PKCE browser sign-in
     var io_ctx = io;
     var res = astore.loginChatGpt(.{
         .port = port,
@@ -2393,7 +2378,6 @@ test "buildSessionConfigJson defaults provider=openai-chat and auth=none for eng
     }
     try store.ensureDir(io, home);
 
-    // 1. --engine-plugin without --provider or --auth defaults to openai-chat + none
     const cfg1 = try buildSessionConfigJson(gpa, io, home, "/tmp", null, .{
         .engine_plugin = "/tmp/libmock_engine_plugin.dylib",
         .engine_config = "{\"delay_ms\":5}",
@@ -2417,7 +2401,6 @@ test "buildSessionConfigJson defaults provider=openai-chat and auth=none for eng
     try std.testing.expectEqualStrings("/tmp/libmock_engine_plugin.dylib", json_util.getString(p1.value, "engine_plugin").?);
     try std.testing.expectEqualStrings("{\"delay_ms\":5}", json_util.getString(p1.value, "engine_config").?);
 
-    // 2. Explicit --provider and --auth are preserved alongside --engine-plugin
     const cfg2 = try buildSessionConfigJson(gpa, io, home, "/tmp", null, .{
         .engine_plugin = "/tmp/libmock_engine_plugin.dylib",
         .provider = "openai-responses",
@@ -2430,7 +2413,6 @@ test "buildSessionConfigJson defaults provider=openai-chat and auth=none for eng
     try std.testing.expectEqualStrings("openai-responses", json_util.getString(p2.value, "provider").?);
     try std.testing.expectEqualStrings("api_key", json_util.getString(p2.value, "auth").?);
 
-    // 3. Friendly `--provider cerebras` resolves api_base, CEREBRAS_API_KEY, and qwen-3.8-27b even over saved OpenAI defaults
     try store.saveSetting(gpa, io, home, "provider", .{ .string = "openai-responses" });
     try store.saveSetting(gpa, io, home, "api_base", .{ .string = "https://api.openai.com/v1" });
     try store.saveSetting(gpa, io, home, "api_key_env", .{ .string = "OPENAI_API_KEY" });
@@ -2447,7 +2429,6 @@ test "buildSessionConfigJson defaults provider=openai-chat and auth=none for eng
     try std.testing.expectEqualStrings("CEREBRAS_API_KEY", json_util.getString(p3.value, "api_key_env").?);
     try std.testing.expectEqualStrings("qwen-3.8-27b", json_util.getString(p3.value, "model").?);
 
-    // Explicit `--model gpt-oss-120b` is respected alongside `--provider cerebras`
     const cfg4 = try buildSessionConfigJson(gpa, io, home, "/tmp", null, .{
         .provider = "cerebras",
         .model = "gpt-oss-120b",
@@ -2458,7 +2439,6 @@ test "buildSessionConfigJson defaults provider=openai-chat and auth=none for eng
     try std.testing.expectEqualStrings("gpt-oss-120b", json_util.getString(p4.value, "model").?);
     try std.testing.expectEqualStrings("https://api.cerebras.ai/v1", json_util.getString(p4.value, "api_base").?);
 
-    // 4. All service presets (`openrouter`, `gemini`/`google`, `anthropic`, `openai`) share `store.findServicePreset` defaults
     const cfg_or = try buildSessionConfigJson(gpa, io, home, "/tmp", null, .{ .provider = "openrouter" });
     defer gpa.free(cfg_or);
     var p_or = try json_util.parse(gpa, cfg_or);
@@ -2488,7 +2468,6 @@ test "buildSessionConfigJson defaults provider=openai-chat and auth=none for eng
     try std.testing.expectEqualStrings("claude-opus-5-5", json_util.getString(p_ant.value, "model").?);
     try std.testing.expect(json_util.getString(p_ant.value, "auth") == null);
 
-    // 5. Unknown provider fails closed instead of silently falling back to default
     try std.testing.expectError(error.UnknownProvider, buildSessionConfigJson(gpa, io, home, "/tmp", null, .{ .provider = "anthropci" }));
 }
 
@@ -2528,11 +2507,9 @@ test "patchSessionConfigFile merges allowed safe fields and ignores unsafe field
     try std.testing.expectEqualStrings("off", json_util.getString(u.value, "ws_mode").?);
     try std.testing.expectEqualStrings("fast", json_util.getString(u.value, "persist_mode").?);
     try std.testing.expectEqual(@as(i64, 6), json_util.getInt(u.value, "parallel_tools").?);
-    // Unsafe fields MUST remain untouched
     try std.testing.expectEqualStrings("/safe", json_util.getString(u.value, "workdir").?);
     try std.testing.expectEqualStrings("none", json_util.getString(u.value, "auth").?);
 
-    // Invalid enum value rejected
     var bad = try json_util.parse(gpa, "{\"persist_mode\":\"bogus\"}");
     defer bad.deinit();
     try std.testing.expectError(error.InvalidConfigValue, patchSessionConfigFile(gpa, io, sdir, bad.value));
@@ -2563,7 +2540,6 @@ test "buildSessionConfigJson writes budget/compaction/raw-output overrides and d
     });
     defer gpa.free(cfg);
 
-    // Default shell_mode when omitted from config.json is `.fast`.
     try std.testing.expectEqual(core.prompt.ShellMode.fast, store.parseShellModeFromConfigJson(gpa, cfg));
 
     var p = try json_util.parse(gpa, cfg);
@@ -2579,7 +2555,6 @@ test "buildSessionConfigJson writes budget/compaction/raw-output overrides and d
     try std.testing.expectEqual(true, json_util.getBool(comp, "enabled").?);
     try std.testing.expectEqual(@as(i64, 48_000), json_util.getInt(comp, "threshold_tokens").?);
 
-    // Huge u64 overrides (> maxInt(i64)) clamp cleanly without @intCast panic.
     const cfg_huge = try buildSessionConfigJson(gpa, io, home, "/tmp", null, .{
         .max_output_tokens = std.math.maxInt(u64),
         .max_turns = std.math.maxInt(u64),
@@ -2627,7 +2602,6 @@ test "cmdAttach stores PNG blob, queues attachment, prints confirmation, and han
     try store.writeFileAtomicOpts(gpa, io, img_path, &png_bytes, false, false);
     try store.writeFileAtomicOpts(gpa, io, txt_path, "not an image\n", false, false);
 
-    // 1. Missing $HANDZ_SESSION and --session -> exit 2
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -2640,7 +2614,6 @@ test "cmdAttach stores PNG blob, queues attachment, prints confirmation, and han
         try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "HANDZ_SESSION") != null);
     }
 
-    // 2. Valid PNG via $HANDZ_SESSION -> exit 0, blob created, queued, confirmation printed with dims
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -2667,7 +2640,6 @@ test "cmdAttach stores PNG blob, queues attachment, prints confirmation, and han
         try std.testing.expect(store.fileExists(io, drained[0].blob_path));
     }
 
-    // 3. Invalid image format via --session DIR -> exit 1
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -2678,7 +2650,6 @@ test "cmdAttach stores PNG blob, queues attachment, prints confirmation, and han
         try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "unsupported image format") != null);
     }
 
-    // 4. Missing file -> exit 1
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -2691,7 +2662,6 @@ test "cmdAttach stores PNG blob, queues attachment, prints confirmation, and han
         try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "file not found") != null);
     }
 
-    // 5. Missing --session value -> exit 2 with explicit error message
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -2702,7 +2672,6 @@ test "cmdAttach stores PNG blob, queues attachment, prints confirmation, and han
         try std.testing.expectEqualStrings("hz attach: --session requires a directory path\n", err_buf.written());
     }
 
-    // 6. Empty --session= value -> exit 2 (does NOT silently fall back to $HANDZ_SESSION)
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -2716,7 +2685,6 @@ test "cmdAttach stores PNG blob, queues attachment, prints confirmation, and han
         try std.testing.expectEqualStrings("hz attach: --session requires a non-empty directory path\n", err_buf.written());
     }
 
-    // 7. `--` end-of-options allows attaching filenames starting with `-` (not treated as options/help)
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -2741,7 +2709,6 @@ test "HANDZ_DEPTH recursion guard enforces max depth, clamps HANDZ_MAX_DEPTH, an
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. checkRecursionDepth defaults and clamping (1..16)
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();
     const d0 = checkRecursionDepth(&env);
@@ -2758,11 +2725,9 @@ test "HANDZ_DEPTH recursion guard enforces max depth, clamps HANDZ_MAX_DEPTH, an
     try std.testing.expectEqual(@as(u32, 3), d3.depth);
     try std.testing.expectEqual(@as(u32, 3), d3.max_depth);
 
-    // cmdRunTask returns exit code 2 immediately when recursion depth is reached
     const rc = try cmdRunTask(gpa, io, &env, .{ .task = "nested task" });
     try std.testing.expectEqual(@as(u8, 2), rc);
 
-    // Custom HANDZ_MAX_DEPTH clamps to 1..16
     try env.put("HANDZ_MAX_DEPTH", "0");
     try std.testing.expectEqual(@as(u32, 1), checkRecursionDepth(&env).max_depth);
     try env.put("HANDZ_MAX_DEPTH", "99");
@@ -2770,7 +2735,6 @@ test "HANDZ_DEPTH recursion guard enforces max depth, clamps HANDZ_MAX_DEPTH, an
     try std.testing.expectEqual(@as(u32, 16), d_high.max_depth);
     try std.testing.expect(!d_high.exceeded);
 
-    // Malformed or overflowing HANDZ_DEPTH fails closed (maxInt(u32) -> exceeded)
     try env.put("HANDZ_DEPTH", "not-a-number");
     const d_bad = checkRecursionDepth(&env);
     try std.testing.expectEqual(std.math.maxInt(u32), d_bad.depth);
@@ -2786,7 +2750,6 @@ test "HANDZ_DEPTH recursion guard enforces max depth, clamps HANDZ_MAX_DEPTH, an
     try std.testing.expectEqual(std.math.maxInt(u32), d_neg.depth);
     try std.testing.expect(d_neg.exceeded);
 
-    // 2. Shared signal_guard.SignalGuard forwards SIGINT to RunControl and maps exit codes cleanly
     if (comptime signal_guard.is_posix_signals) {
         var ctrl = runner.RunControl.init(gpa, io);
         defer ctrl.deinit();
@@ -2809,8 +2772,6 @@ test "HANDZ_DEPTH recursion guard enforces max depth, clamps HANDZ_MAX_DEPTH, an
 test "resolveResumeOverrides handles cross-provider presets, wire names, preserved sessions, and headers without leaks" {
     const gpa = std.testing.allocator;
 
-    // 1. Omitting `--provider` keeps provider_override == null and preserves existing model/provider,
-    //    while forwarding runtime overrides (--no-stream, --max-tokens, --header).
     {
         const hdrs = [_]HeaderKV{
             .{ .name = " X-Trace ", .value = " abc123 " },
@@ -2839,7 +2800,6 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
         try std.testing.expectEqualStrings("resume", hslice[1].value);
     }
 
-    // 2. `--provider cerebras` on an OpenAI Responses session fills all preset defaults automatically.
     {
         var r = try resolveResumeOverrides(gpa, .{
             .provider = "cerebras",
@@ -2854,7 +2814,6 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
         try std.testing.expect(r.extraHeadersSlice() == null);
     }
 
-    // 3. Switching services within `openai-chat` (openrouter -> cerebras) still fills target preset model/endpoint/key/auth.
     {
         var r = try resolveResumeOverrides(gpa, .{
             .provider = "cerebras",
@@ -2868,7 +2827,6 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
         try std.testing.expectEqual(@as(?harness.AuthMode, .api_key), r.auth_mode_override);
     }
 
-    // 4. Same preset without `--model` preserves existing session model (does not overwrite with default_model).
     {
         var r = try resolveResumeOverrides(gpa, .{
             .provider = "anthropic",
@@ -2882,7 +2840,6 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
         try std.testing.expect(r.auth_mode_override == null);
     }
 
-    // 5. `--provider openai` from Anthropic uses `.auto` auth so ChatGPT OAuth or OPENAI_API_KEY both work.
     {
         var r = try resolveResumeOverrides(gpa, .{
             .provider = "openai",
@@ -2896,7 +2853,6 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
         try std.testing.expectEqual(@as(?harness.AuthMode, .auto), r.auth_mode_override);
     }
 
-    // 6. Explicit flags override preset defaults; direct wire names pass through cleanly.
     {
         var r = try resolveResumeOverrides(gpa, .{
             .provider = "gemini",
@@ -2928,7 +2884,6 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
         try std.testing.expectEqual(@as(?harness.AuthMode, .none), r.auth_mode_override);
     }
 
-    // 7. Unknown `--provider` returns error.UnknownProvider.
     try std.testing.expectError(
         error.UnknownProvider,
         resolveResumeOverrides(gpa, .{ .provider = "not-a-provider" }, .openai_responses, null),
@@ -2953,7 +2908,6 @@ test "cmdLogout, cmdSessions, and cmdTrace fail closed with exit 2 on bad flags 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. cmdLogout bad flags & missing --key-env value
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -2982,7 +2936,6 @@ test "cmdLogout, cmdSessions, and cmdTrace fail closed with exit 2 on bad flags 
         try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "unexpected argument") != null);
     }
 
-    // 2. cmdSessions bad flags & missing/invalid --limit
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -3020,7 +2973,6 @@ test "cmdLogout, cmdSessions, and cmdTrace fail closed with exit 2 on bad flags 
         try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "invalid --limit") != null);
     }
 
-    // 3. cmdTrace bad flags & missing/invalid --request
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -3127,7 +3079,6 @@ test "CliOverrides.applyJson merges host JSON overrides while preserving unset d
     try std.testing.expectEqual(@as(?u64, 50000), ovr.compaction_threshold);
     try std.testing.expect(ovr.raw_output);
     try std.testing.expect(ovr.no_stream);
-    // Unset / empty fields must keep prior defaults.
     try std.testing.expectEqualStrings("https://keep.example/v1", ovr.api_base.?);
     try std.testing.expect(ovr.steerable);
 }

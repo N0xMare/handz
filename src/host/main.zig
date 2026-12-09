@@ -43,7 +43,6 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    // Check top-level subcommands first
     const cmd = args[0];
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
         var buf: [128]u8 = undefined;
@@ -126,7 +125,6 @@ pub fn main(init: std.process.Init) !u8 {
         return try cli.cmdRunTask(gpa, io, environ_map, flags);
     }
 
-    // Default: task execution (`hz "task"` or `hz -p "task"`)
     var parse_err_msg: ?[]const u8 = null;
     const flags = parseRunFlagsDetailed(arena, args, &parse_err_msg) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -478,7 +476,6 @@ test "cli flag parsing handles persist, ws, no-ws, parallel-tools bounds, engine
     try std.testing.expectEqual(@as(u8, 1), f_low.overrides.parallel_tools.?);
     try std.testing.expectEqualStrings("auto", f_low.overrides.ws_mode.?);
 
-    // Out-of-range parallel-tools fails closed
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "hi", "--parallel-tools", "0" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "hi", "--parallel-tools", "9" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "hi", "--parallel-tools", "42" }));
@@ -515,7 +512,6 @@ test "cli flag parsing handles budget, compaction, bash-timeout bounds, context-
     try std.testing.expectEqual(@as(?u64, 64_000), f.overrides.compaction_threshold);
     try std.testing.expect(f.overrides.raw_output);
 
-    // Invalid / out-of-range numeric and compaction values fail closed
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "edge", "--max-turns", "0" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "edge", "--max-turns", "abc" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "edge", "--max-cost", "0" }));
@@ -530,7 +526,6 @@ test "cli flag parsing handles budget, compaction, bash-timeout bounds, context-
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "edge", "--compaction-threshold", "0" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "edge", "--max-tokens", "0" }));
 
-    // Huge u64 values above maxInt(i64) clamp safely so downstream @intCast(i64) never panics
     const huge_argv = [_][]const u8{
         "huge",
         "--max-tokens",
@@ -555,7 +550,6 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
     defer arena.deinit();
     const a = arena.allocator();
 
-    // 1. Unknown flags (typos like --modle) fail closed with descriptive error
     {
         var err_msg: ?[]const u8 = null;
         try std.testing.expectError(error.UnknownFlag, parseRunFlagsDetailed(a, &.{ "task", "--modle", "gpt-6.2-sol" }, &err_msg));
@@ -564,7 +558,6 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
     }
     try std.testing.expectError(error.UnknownFlag, parseRunFlags(a, &.{"-z"}));
 
-    // 2. Missing required value at end of args for every value-taking flag
     const value_flags = [_][]const u8{
         "-p",
         "--print",
@@ -600,7 +593,6 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
         try std.testing.expect(std.mem.indexOf(u8, err_msg.?, vf) != null);
     }
 
-    // 3. Invalid enum values fail closed
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--shell-mode", "bogus" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--persist", "bogus" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--ws", "bogus" }));
@@ -609,7 +601,6 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--header", "NoColonHere" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--header", ": empty-key" }));
 
-    // 4. Valid enum aliases normalize cleanly (`--auth api-key` -> `"api_key"`, `--effort xhigh`)
     {
         const f = try parseRunFlags(a, &.{ "t", "--auth", "api-key", "--effort", "xhigh", "--compaction", "summarize" });
         try std.testing.expectEqualStrings("api_key", f.overrides.auth_mode.?);
@@ -617,7 +608,6 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
         try std.testing.expectEqual(@as(?core.compaction.CompactionMode, .summarize), f.overrides.compaction_mode);
     }
 
-    // 5. `--` stops option parsing so tasks starting with `-` work cleanly
     {
         const f = try parseRunFlags(a, &.{ "--model", "m1", "--", "-leading-dash-task" });
         try std.testing.expectEqualStrings("m1", f.overrides.model.?);
@@ -628,7 +618,6 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
         try std.testing.expectEqualStrings("--modle", f.task.?);
     }
 
-    // 6. Bare `-` and `-p -` still work for stdin task
     {
         const f1 = try parseRunFlags(a, &.{"-"});
         try std.testing.expectEqualStrings("-", f1.task.?);
@@ -636,7 +625,6 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
         try std.testing.expectEqualStrings("-", f2.task.?);
     }
 
-    // 7. `--resume` handles optional ID cleanly (with ID + positional task, or bare before flags/end)
     {
         const f1 = try parseRunFlags(a, &.{ "--resume", "20261208-xyz", "follow up" });
         try std.testing.expectEqualStrings("20261208-xyz", f1.resume_id.?);
@@ -658,14 +646,12 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
         try std.testing.expectEqualStrings("-dash-task", f4.task.?);
     }
 
-    // 8. Extra unexpected positional arguments and conflicting duplicate tasks fail closed
     try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "first", "second" }));
     try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "-p", "first", "second" }));
     try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "first", "-p", "second" }));
     try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "-p", "first", "-p", "second" }));
     try std.testing.expectError(error.UnexpectedPositional, parseRunFlags(a, &.{ "--", "-a", "-b" }));
 
-    // 9. Unknown --provider fails closed during CLI flag parsing
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--provider", "anthropci" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--provider", "" }));
 }

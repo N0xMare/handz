@@ -20,19 +20,13 @@ const PROMPT_SUFFIX =
     "\n" ++
     "After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.\n";
 
-/// Durable system prompt (references editable `{transcript_path}`).
 pub const PROMPT_MD = PROMPT_PREFIX ++ PROMPT_DURABLE_CONTEXT_NOTE ++ PROMPT_SUFFIX;
 
-/// Ephemeral system prompt (omits `{transcript_path}` editing instructions when no transcript file is persisted).
 pub const PROMPT_MD_EPHEMERAL = PROMPT_PREFIX ++ PROMPT_SUFFIX;
 
-/// Generic system prompt used automatically when custom tools (`tools != null`, `tools.len > 0`)
-/// are configured and the caller did not specify a custom `prompt_template` / `system_prompt`.
 pub const PROMPT_MD_CUSTOM =
     "You are a helpful AI assistant. You run inside a minimal tool loop that sends this conversation to you, executes the tools you call, and appends their results. Use the available tools when needed, and reply without calling a tool when you are ready to answer.\n";
 
-/// Minimal system prompt used automatically when zero tools (`tools = &.{}`) are configured
-/// and the caller did not specify a custom `prompt_template` / `system_prompt`.
 pub const PROMPT_MD_NO_TOOLS = "You are a helpful AI assistant.\n";
 
 pub const MAX_CUSTOM_TOOLS: usize = 256;
@@ -71,7 +65,6 @@ pub fn builtinBashToolSpec(bash_timeout_s: u32) ToolSpec {
     };
 }
 
-/// Allocates a `ToolSpec` describing the built-in `bash` tool with rendered shell metadata.
 pub fn builtinBashToolSpecWithOpts(
     allocator: Allocator,
     user: []const u8,
@@ -132,7 +125,6 @@ fn readBoundedStringEq(scanner: *std.json.Scanner, buf: []u8, target: []const u8
             var len: usize = 0;
             var overflow = false;
             var tok = first;
-            // Bounded by remaining scanner input length.
             const max_parts: usize = scanner.input.len *| 2 +| 4;
             var parts: usize = 0;
             while (parts < max_parts) : (parts += 1) {
@@ -401,7 +393,6 @@ fn formatBashToolDescription(
     );
 }
 
-/// Minimal single-tool `bash` specification (Responses shape, adapted by Anthropic/Chat providers).
 pub fn bashToolSpecs(allocator: Allocator, user: []const u8, shell_mode: ShellMode) !json_util.Value {
     return bashToolSpecsWithTimeout(allocator, user, shell_mode, 120);
 }
@@ -446,7 +437,6 @@ pub fn bashToolSpecsWithTimeout(
     return .{ .array = arr };
 }
 
-/// Builds a canonical `{"type":"object","properties":{}}` JSON Schema value.
 pub fn defaultToolParameters(allocator: Allocator) Allocator.Error!json_util.Value {
     var params: json_util.ObjectMap = .empty;
     try json_util.putString(allocator, &params, "type", "object");
@@ -680,12 +670,9 @@ fn appendInstructionTag(
     try out.print(allocator, "\n</{s}>", .{tag});
 }
 
-/// Tail-biased line-aligned truncation (`\n…[{removed} chars truncated{where}]…\n`), UTF-8 safe.
 pub fn truncateMiddle(allocator: Allocator, text: []const u8, limit: usize, full_path: ?[]const u8) ![]u8 {
     return output_mod.truncateTailBiased(allocator, text, limit, full_path);
 }
-
-// ---- shell_environment_policy ----
 
 pub const CORE_ENV = [_][]const u8{
     "HOME",
@@ -795,7 +782,6 @@ fn isCoreEnv(key: []const u8) bool {
     return false;
 }
 
-/// Simple fnmatch-style `*` and `?` case-insensitive glob matcher.
 pub fn globMatchIgnoreCase(text: []const u8, pattern: []const u8) bool {
     var ti: usize = 0;
     var pi: usize = 0;
@@ -913,7 +899,6 @@ test "prompt rendering, bash schema, frontmatter, truncateMiddle, and filterEnv"
 test "ToolSpec validation, customToolSpecs, builtinBashToolSpec, and ToolsMode prompt auto-selection" {
     const gpa = std.testing.allocator;
 
-    // Strict name validation: ^[A-Za-z0-9_-]{1,64}$
     try std.testing.expect(isValidToolName("get_weather"));
     try std.testing.expect(isValidToolName("mcp__srv__tool-1"));
     try std.testing.expect(isValidToolName("A"));
@@ -926,7 +911,6 @@ test "ToolSpec validation, customToolSpecs, builtinBashToolSpec, and ToolsMode p
     try std.testing.expect(isValidToolName(&name64));
     try std.testing.expect(!isValidToolName(&name65));
 
-    // validateToolSpecs accepts valid specs & empty slice
     try validateToolSpecs(&.{});
     try validateToolSpecs(&.{
         .{ .name = "get_weather", .description = "Weather", .parameters_json = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}" },
@@ -934,7 +918,6 @@ test "ToolSpec validation, customToolSpecs, builtinBashToolSpec, and ToolsMode p
         .{ .name = "empty_obj", .parameters_json = "{}" },
     });
 
-    // Rejects invalid names, duplicates, malformed JSON, non-object schema, non-object type, and >256 tools
     try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "bad.name" }}));
     try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{ .{ .name = "dup" }, .{ .name = "dup" } }));
     try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "t1", .parameters_json = "{broken" }}));
@@ -942,14 +925,12 @@ test "ToolSpec validation, customToolSpecs, builtinBashToolSpec, and ToolsMode p
     try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "t1", .parameters_json = "{\"type\":\"array\"}" }}));
     try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "t1", .parameters_json = "{\"type\":123}" }}));
     try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "t1", .parameters_json = "{} trailing" }}));
-    // Nested `"type":"string"` inside `"properties"` must pass (only root `"type"` is constrained to `"object"`)
     try validateToolSpecs(&.{.{ .name = "nested_type", .parameters_json = "{\"properties\":{\"type\":{\"type\":\"string\"}}}" }});
 
     var too_many: [MAX_CUSTOM_TOOLS + 1]ToolSpec = undefined;
     for (&too_many) |*slot| slot.* = .{ .name = "x" };
     try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&too_many));
 
-    // customToolSpecs materialization + empty/missing-type fallback + builtinBashToolSpec expansion
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -970,7 +951,6 @@ test "ToolSpec validation, customToolSpecs, builtinBashToolSpec, and ToolsMode p
     const mat_json = try json_util.stringify(aa, materialized);
     try std.testing.expect(std.mem.indexOf(u8, mat_json, "(default 90s)") != null);
     try std.testing.expect(std.mem.indexOf(u8, mat_json, "\"name\":\"get_weather\"") != null);
-    // Empty parameters_json & "{}" both materialize {"type":"object","properties":{}}
     const w_params = materialized.array.items[1].object.get("parameters").?;
     try std.testing.expectEqualStrings("object", json_util.getString(w_params, "type").?);
     try std.testing.expect(w_params.object.get("properties").? == .object);
@@ -978,7 +958,6 @@ test "ToolSpec validation, customToolSpecs, builtinBashToolSpec, and ToolsMode p
     try std.testing.expectEqualStrings("object", json_util.getString(r_params, "type").?);
     try std.testing.expect(r_params.object.get("properties").? == .object);
 
-    // Prompt auto-selection for ToolsMode
     const p_custom = try renderPromptOpts(gpa, .{ .tools_mode = .custom });
     defer gpa.free(p_custom);
     try std.testing.expectEqualStrings(PROMPT_MD_CUSTOM, p_custom);

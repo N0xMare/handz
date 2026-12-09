@@ -71,7 +71,6 @@ pub fn containsWordIgnoreCase(haystack: []const u8, word: []const u8) bool {
     return false;
 }
 
-/// Checks if `a` appears before `b` (case-insensitive) in `haystack`.
 fn containsOrderIgnoreCase(haystack: []const u8, a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0 or a.len + b.len > haystack.len) return false;
     const first_a = json_util.indexOfIgnoreCase(haystack, a) orelse return false;
@@ -117,7 +116,6 @@ pub fn isOverflowError(status: u16, code: ?[]const u8, body: []const u8) bool {
         containsIgnoreCase(body, "exceeds the available context size"));
 }
 
-/// Fallback context-full detector used when automatic compaction is disabled or exhausted.
 pub fn isContextFullError(code: ?[]const u8, body: []const u8) bool {
     if (code) |c| {
         if (std.mem.eql(u8, c, "context_length_exceeded")) return true;
@@ -129,7 +127,6 @@ pub fn isContextFullError(code: ?[]const u8, body: []const u8) bool {
         containsOrderIgnoreCase(body, "input token count", "exceeds");
 }
 
-/// Detects unpaired tool-call / tool-result validation errors across Messages, Responses, and Chat Completions.
 pub fn isUnpairedToolError(body: []const u8) bool {
     return containsIgnoreCase(body, "`tool_use` ids were found without `tool_result` blocks") or
         containsIgnoreCase(body, "No tool output found for function call") or
@@ -138,7 +135,6 @@ pub fn isUnpairedToolError(body: []const u8) bool {
         containsIgnoreCase(body, "not the same number of function calls and responses");
 }
 
-/// Detects image input validation rejections returned inside streamed HTTP 200 error payloads.
 pub fn isImageInputError(body: []const u8) bool {
     if (containsIgnoreCase(body, "input_image image_url normalization error")) return true;
     if (containsWordIgnoreCase(body, "invalid image")) return true;
@@ -254,7 +250,6 @@ pub fn rejectsTranscriptEdit(allocator: Allocator, status: u16, code: ?[]const u
     return containsIgnoreCase(msg, "no tool call found for function call output") or isUnpairedToolError(msg);
 }
 
-/// Extracts `error.code` / `error.type` / top-level `code` / string `error` from an error JSON body.
 pub fn extractErrorCode(allocator: Allocator, body: []const u8) !?[]u8 {
     var parsed = json_util.parse(allocator, body) catch return null;
     defer parsed.deinit();
@@ -275,7 +270,6 @@ pub fn extractErrorCode(allocator: Allocator, body: []const u8) !?[]u8 {
     return null;
 }
 
-/// Extracts the innermost human-readable error message from nested JSON or plain-text provider error bodies.
 pub fn errorDetail(allocator: Allocator, body: []const u8) ![]u8 {
     return errorDetailDepth(allocator, body, 0);
 }
@@ -314,20 +308,17 @@ fn errorDetailDepth(allocator: Allocator, body: []const u8, depth: u8) Allocator
         } else |_| {}
     }
 
-    // Check HTML <title>...</title>
     if (extractHtmlTitle(trimmed)) |title| {
         const clean = std.mem.trim(u8, title, " \t\r\n");
         return allocator.dupe(u8, clean[0..output.utf8FloorBoundary(clean, @min(clean.len, 200))]);
     }
 
-    // Strip HTML tags and collapse whitespace.
     return stripHtmlAndCollapse(allocator, trimmed, 400);
 }
 
 fn innermost(allocator: Allocator, message: []const u8, depth: u8) Allocator.Error![]u8 {
     if (depth < MAX_ERROR_DETAIL_DEPTH) {
         if (std.mem.indexOfScalar(u8, message, '{')) |start| {
-            // Find matching balanced JSON object slice
             if (findBalancedJson(message[start..])) |slice| {
                 const deeper = try errorDetailDepth(allocator, slice, depth + 1);
                 if (!std.mem.eql(u8, deeper, "no details") and (deeper.len == 0 or deeper[0] != '{')) {
@@ -478,7 +469,6 @@ pub fn parseRetryAfter(raw: []const u8, now_epoch_s: f64) ?f64 {
 }
 
 fn parseHttpDateEpoch(s: []const u8) ?i64 {
-    // Expect: "Day, DD Mon YYYY HH:MM:SS GMT"
     const comma = std.mem.indexOfScalar(u8, s, ',') orelse return null;
     const rest = std.mem.trim(u8, s[comma + 1 ..], " ");
     var it = std.mem.tokenizeScalar(u8, rest, ' ');
@@ -521,7 +511,6 @@ fn civilToDays(y_in: i64, m: u32, d: u32) i64 {
     return era * 146097 + doe - 719468;
 }
 
-/// Extract host from an HTTP/HTTPS/WS/Unix URL.
 pub fn urlHost(url: []const u8) []const u8 {
     if (std.mem.startsWith(u8, url, "unix://") or std.mem.startsWith(u8, url, "http+unix://")) {
         return "localhost";
@@ -696,15 +685,13 @@ test "errors scanners classify provider failures" {
         retried_txt,
     );
 
-    // Retry-After HTTP-date rejects huge year > 9999 without i64 overflow panic
     try std.testing.expectEqual(@as(?f64, null), parseRetryAfter("Sun, 06 Nov 999999999999999999 08:49:37 GMT", 1000.0));
     try std.testing.expectEqual(@as(?f64, null), parseRetryAfter("Sun, 06 Nov 10000 08:49:37 GMT", 1000.0));
     try std.testing.expect(parseRetryAfter("Sun, 06 Nov 9999 08:49:37 GMT", 1000.0) != null);
 
-    // UTF-8 safe truncation on HTML title, HTML body, and JSON message straddling 200/400 bytes
     var emojis: std.ArrayList(u8) = .empty;
     defer emojis.deinit(gpa);
-    try emojis.append(gpa, 'x'); // shift by 1 so 200 and 400 land inside 4-byte emoji
+    try emojis.append(gpa, 'x');
     for (0..120) |_| try emojis.appendSlice(gpa, "\xF0\x9F\x98\x80");
 
     const html_title = try std.fmt.allocPrint(gpa, "<html><title>{s}</title></html>", .{emojis.items});

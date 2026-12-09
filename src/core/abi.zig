@@ -479,8 +479,6 @@ pub export fn hz_step(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: usize) i3
     }
 
     const act = h.session.step(h.now_ms) catch return -2;
-    // The C/WASM ABI does not expose a calltrace drain; discard pending blobs/requests
-    // after each step so long-running sessions never accumulate unbounded trace RAM.
     h.session.trace.clearPending();
 
     const encoded = encodeActionJson(h.allocator, act) catch {
@@ -1018,13 +1016,11 @@ fn writeOut(src: []const u8, out_ptr: ?[*]u8, out_cap: usize) i32 {
     if (src.len > @as(usize, std.math.maxInt(i32))) return -3;
     std.debug.assert(src.len <= @as(usize, std.math.maxInt(i32)));
     if (out_ptr == null or out_cap < src.len) {
-        return -@as(i32, @intCast(src.len)); // negative required length when buffer too small
+        return -@as(i32, @intCast(src.len));
     }
     @memcpy(out_ptr.?[0..src.len], src);
     return @intCast(src.len);
 }
-
-// ---- Unit Tests (run under std.testing.allocator -> zero leaks enforced) ----
 
 test "C ABI end-to-end session lifecycle" {
     if (comptime !build_options.enable_responses) return;
@@ -1036,13 +1032,11 @@ test "C ABI end-to-end session lifecycle" {
     try std.testing.expectEqual(@as(i32, 0), hz_submit(s, task.ptr, task.len));
 
     var buf: [16384]u8 = undefined;
-    // check_transcript_edit (between turns)
     var n = hz_step(s, &buf, buf.len);
     try std.testing.expect(n > 0);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "check_transcript_edit") != null);
     try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_disk(s, null, 0));
 
-    // persist -> check_transcript_edit (before call) -> http_request -> done
     var finished = false;
     for (0..12) |_| {
         n = hz_step(s, &buf, buf.len);
@@ -1063,9 +1057,9 @@ test "C ABI end-to-end session lifecycle" {
 }
 
 test "C ABI null safety, bounds checking, and invalid input rejection" {
-    // Version & allocator edge cases
     try std.testing.expect(hz_version_len() > 0);
-    try std.testing.expectEqualStrings("0.0.1", core.version);
+    _ = try std.SemanticVersion.parse(core.version);
+    try std.testing.expectEqualStrings(build_options.version, core.version);
     try std.testing.expectEqualStrings(core.version, hz_version_ptr()[0..hz_version_len()]);
     try std.testing.expect(hz_alloc(0) == null);
     const p = hz_alloc(32).?;
@@ -1073,7 +1067,6 @@ test "C ABI null safety, bounds checking, and invalid input rejection" {
     hz_free(null, 32);
     hz_free(null, 0);
 
-    // hz_create null/invalid config handling
     if (comptime pmod.enabled_provider_count == 0) {
         try std.testing.expect(hz_create(null, 0) == null);
         return;
@@ -1084,7 +1077,6 @@ test "C ABI null safety, bounds checking, and invalid input rejection" {
     try std.testing.expect(hz_create("{bad".ptr, 4) == null);
     try std.testing.expect(hz_create("[]".ptr, 2) == null);
 
-    // Null session handle across every exported function
     hz_destroy(null);
     hz_set_now_ms(null, 123);
     hz_cancel(null);
@@ -1112,7 +1104,6 @@ test "C ABI null safety, bounds checking, and invalid input rejection" {
     try std.testing.expectEqual(@as(i32, -1), hz_get_transcript(null, null, 0));
     try std.testing.expectEqual(@as(i32, -1), hz_get_meta(null, null, 0));
 
-    // Bounds & validation checks on a live session
     const s = hz_create(null, 0).?;
     defer hz_destroy(s);
 
@@ -1136,7 +1127,6 @@ test "C ABI null safety, bounds checking, and invalid input rejection" {
     try std.testing.expectEqual(@as(i32, -1), hz_feed_tool_result(s, null, 2, null, 0, 0, 0));
     try std.testing.expectEqual(@as(i32, -1), hz_feed_tool_result(s, null, 0, null, 2, 0, 0));
 
-    // hz_apply_turn_overrides validation
     try std.testing.expectEqual(@as(i32, -1), hz_apply_turn_overrides(s, null, 0));
     try std.testing.expectEqual(@as(i32, -1), hz_apply_turn_overrides(s, null, 5));
     try std.testing.expectEqual(@as(i32, -1), hz_apply_turn_overrides(s, "{bad".ptr, 4));
@@ -1147,13 +1137,11 @@ test "C ABI null safety, bounds checking, and invalid input rejection" {
     try std.testing.expectEqual(@as(i32, -1), hz_apply_turn_overrides(s, "{\"service_tier\":{}}".ptr, 19));
     try std.testing.expectEqual(@as(i32, 0), hz_apply_turn_overrides(s, "{}".ptr, 2));
 
-    // hz_stop_with validation (rejects non-terminal & unknown statuses)
     try std.testing.expectEqual(@as(i32, -1), hz_stop_with(s, null, 0, null, 0));
     try std.testing.expectEqual(@as(i32, -1), hz_stop_with(s, "idle".ptr, 4, "x".ptr, 1));
     try std.testing.expectEqual(@as(i32, -1), hz_stop_with(s, "running".ptr, 7, "x".ptr, 1));
     try std.testing.expectEqual(@as(i32, -1), hz_stop_with(s, "unknown".ptr, 7, "x".ptr, 1));
     try std.testing.expectEqual(@as(i32, -1), hz_stop_with(s, "done".ptr, 4, null, 5));
-    // Non-done status with empty summary safely defaults summary without hitting assertion
     try std.testing.expectEqual(@as(i32, 0), hz_stop_with(s, "interrupted".ptr, 11, null, 0));
 }
 
@@ -1161,7 +1149,6 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
     if (comptime !build_options.enable_responses) return;
     const gpa = std.testing.allocator;
 
-    // 1. Multi-turn flow with dynamic buffer probing, overrides, note injection, tool_exec, and transcript/meta getters
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","stream":false,"ws_mode":"off","speed":"standard","service_tier":"default","shell_mode":"persistent","now_ms":1000}
@@ -1180,11 +1167,9 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
 
         for (0..30) |i| {
             hz_set_now_ms(s, 1000 + @as(i64, @intCast(i)) * 100);
-            // Probe exact size with NULL buffer first to verify pending_step_json caching never drops persist/check_transcript_edit!
             const probe = hz_step(s, null, 0);
             try std.testing.expect(probe < 0);
             const need: usize = @intCast(-probe);
-            // Second small-buffer probe must return the exact same required length
             var tiny: [4]u8 = undefined;
             try std.testing.expectEqual(probe, hz_step(s, &tiny, tiny.len));
 
@@ -1201,7 +1186,6 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
                 const when = json_util.getString(parsed.value, "when").?;
                 try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
                 if (std.mem.eql(u8, when, "before the call") and http_count == 0) {
-                    // Apply per-turn overrides (overwriting & clearing to verify leak-freedom) and inject a harness note
                     const ov1 = "{\"model\":\"gpt-6.1-sol\",\"effort\":\"low\",\"speed\":\"fast\",\"service_tier\":\"priority\"}";
                     try std.testing.expectEqual(@as(i32, 0), hz_apply_turn_overrides(s, ov1.ptr, ov1.len));
                     const ov2 = "{\"reasoning_effort\":\"medium\",\"service_tier\":null}";
@@ -1220,7 +1204,6 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
 
                 if (http_count == 1) {
                     saw_http_1 = true;
-                    // Overridden model, reasoning.effort, service_tier (from speed=fast after clearing service_tier), and injected note on wire!
                     try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"gpt-6.1-sol\"") != null);
                     try std.testing.expect(std.mem.indexOf(u8, body, "\"effort\":\"medium\"") != null);
                     try std.testing.expect(std.mem.indexOf(u8, body, "\"service_tier\":\"priority\"") != null);
@@ -1259,7 +1242,6 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
         try std.testing.expect(saw_tool);
         try std.testing.expect(finished);
 
-        // Verify hz_get_transcript and hz_get_meta size-probe + full read
         const tr_need = -hz_get_transcript(s, null, 0);
         try std.testing.expect(tr_need > 10);
         const tr_buf = try gpa.alloc(u8, @intCast(tr_need));
@@ -1276,7 +1258,6 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
         try std.testing.expect(std.mem.indexOf(u8, meta_buf, "\"bash_calls\": 1") != null);
     }
 
-    // 2. hz_trigger_compaction (force=0 respects enabled=false; force=1 compacts and sets is_compaction=true)
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","stream":false,"compaction":{"enabled":false,"threshold_tokens":1000000,"keep_recent_tokens":5}}
@@ -1284,7 +1265,6 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
         const s = hz_create(cfg.ptr, cfg.len).?;
         defer hz_destroy(s);
 
-        // Seed a transcript large enough to compact via feedTranscriptDisk during submit
         const seed_tr =
             \\{"items":[
             \\  {"type":"message","role":"user","content":[{"type":"input_text","text":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
@@ -1295,12 +1275,10 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
         try std.testing.expectEqual(@as(i32, 0), hz_submit(s, task.ptr, task.len));
 
         var buf: [32768]u8 = undefined;
-        // First step: check_transcript_edit (between turns) -> load seed_tr
         var n = hz_step(s, &buf, buf.len);
         try std.testing.expect(n > 0);
         try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_disk(s, seed_tr.ptr, seed_tr.len));
 
-        // force=0 returns 0 because compaction.enabled == false
         try std.testing.expectEqual(@as(i32, 0), hz_trigger_compaction(s, 0));
 
         var triggered = false;
@@ -1316,7 +1294,6 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
                 if (!triggered) {
                     triggered = true;
                     try std.testing.expectEqual(@as(i32, 1), hz_trigger_compaction(s, 1));
-                    // Second call while active returns 0
                     try std.testing.expectEqual(@as(i32, 0), hz_trigger_compaction(s, 1));
                 } else if (std.mem.indexOf(u8, slice, "\"is_compaction\":true") != null) {
                     saw_compaction_http = true;
@@ -1336,7 +1313,6 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
         try std.testing.expect(finished);
     }
 
-    // 3. hz_stop_with transitions cleanly to terminal status + meta + done action
     {
         const s = hz_create(null, 0).?;
         defer hz_destroy(s);
@@ -1347,11 +1323,9 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
         try std.testing.expectEqual(@as(i32, 0), hz_stop_with(s, st.ptr, st.len, sum.ptr, sum.len));
 
         var buf: [4096]u8 = undefined;
-        // First step: persist
         var n = hz_step(s, &buf, buf.len);
         try std.testing.expect(n > 0);
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "\"action\":\"persist\"") != null);
-        // Second step: done
         n = hz_step(s, &buf, buf.len);
         try std.testing.expect(n > 0);
         const done_slice = buf[0..@intCast(n)];
@@ -1368,7 +1342,6 @@ test "C ABI Seam 1 & 4 parity: overrides, notes, unchanged fast-path, dynamic st
 
 test "C ABI WebSocket events, retry sleep fields, and need_auth_refresh encoding" {
     if (comptime !build_options.enable_responses) return;
-    // 1. WebSocket mode + ws_create_frame + early steer + hz_feed_ws_event
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","api_base":"http://127.0.0.1:9999/v1","stream":true,"ws_mode":"on"}
@@ -1391,7 +1364,6 @@ test "C ABI WebSocket events, retry sleep fields, and need_auth_refresh encoding
                 try std.testing.expect(std.mem.indexOf(u8, slice, "\"use_ws\":true") != null);
                 try std.testing.expect(std.mem.indexOf(u8, slice, "\"ws_create_frame\":") != null);
 
-                // Early steer before response.created exercises out_frames freeing inside hz_feed_ws_event
                 try std.testing.expectEqual(@as(i32, 0), hz_steer(s, "focus".ptr, 5));
                 const ws_events = [_][]const u8{
                     "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_ws_1\",\"status\":\"in_progress\"}}",
@@ -1415,7 +1387,6 @@ test "C ABI WebSocket events, retry sleep fields, and need_auth_refresh encoding
         try std.testing.expect(finished);
     }
 
-    // 1b. Malformed WS server JSON routes cleanly through stream retry (returns 0 -> sleep action)
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","api_base":"http://127.0.0.1:9999/v1","stream":true,"ws_mode":"on","retry_delay_base_ms":1}
@@ -1443,7 +1414,6 @@ test "C ABI WebSocket events, retry sleep fields, and need_auth_refresh encoding
         try std.testing.expect(saw_retry_sleep);
     }
 
-    // 2. HTTP 500 -> sleep action includes attempt & max_retries; HTTP 401 chatgpt -> need_auth_refresh
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","stream":false,"auth_kind":"chatgpt","retry_delay_base_ms":1}
@@ -1490,7 +1460,6 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
     if (comptime !build_options.enable_responses) return;
     const gpa = std.testing.allocator;
 
-    // 1. hz_take_ws_frame pops queued outbound steer frames from both hz_feed_ws_event (early steer) and hz_steer (live steer)
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","api_base":"http://127.0.0.1:9999/v1","stream":true,"ws_mode":"on"}
@@ -1509,18 +1478,14 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
             if (std.mem.indexOf(u8, slice, "\"action\":\"check_transcript_edit\"") != null) {
                 try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
             } else if (std.mem.indexOf(u8, slice, "\"action\":\"http_request\"") != null) {
-                // Early steer before response.created -> buffered internally until response.created
                 try std.testing.expectEqual(@as(i32, 0), hz_steer(s, "early-steer".ptr, 11));
                 try std.testing.expectEqual(@as(i32, 0), hz_take_ws_frame(s, null, 0));
 
-                // response.created flushes early steer into pending_ws_frames
                 const ev_created = "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_ws_a\",\"status\":\"in_progress\"}}";
                 try std.testing.expectEqual(@as(i32, 0), hz_feed_ws_event(s, ev_created.ptr, ev_created.len));
 
-                // Live steer after response.created queues a second outbound frame via hz_steer
                 try std.testing.expectEqual(@as(i32, 0), hz_steer(s, "live-steer".ptr, 10));
 
-                // Probe size without popping (NULL buf + undersized buf both return exact -required_len)
                 const probe1 = hz_take_ws_frame(s, null, 0);
                 try std.testing.expect(probe1 < 0);
                 var tiny: [4]u8 = undefined;
@@ -1533,7 +1498,6 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
                 try std.testing.expect(std.mem.indexOf(u8, f1, "early-steer") != null);
                 try std.testing.expect(std.mem.indexOf(u8, f1, "resp_ws_a") != null);
 
-                // Pop second frame (FIFO order)
                 const probe2 = hz_take_ws_frame(s, null, 0);
                 try std.testing.expect(probe2 < 0);
                 const f2 = try gpa.alloc(u8, @intCast(-probe2));
@@ -1542,10 +1506,8 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
                 try std.testing.expect(std.mem.indexOf(u8, f2, "\"response.steer\"") != null);
                 try std.testing.expect(std.mem.indexOf(u8, f2, "live-steer") != null);
 
-                // Queue is now empty
                 try std.testing.expectEqual(@as(i32, 0), hz_take_ws_frame(s, &buf, buf.len));
 
-                // Server accepts both steers, finishes resp_ws_a, and continues in resp_ws_b
                 const evs = [_][]const u8{
                     "{\"type\":\"response.steer.accepted\"}",
                     "{\"type\":\"response.steer.accepted\"}",
@@ -1565,7 +1527,6 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
         try std.testing.expect(finished);
     }
 
-    // 1b. Unpopped frames in pending_ws_frames are freed cleanly on hz_destroy (zero leaks)
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","api_base":"http://127.0.0.1:9999/v1","stream":true,"ws_mode":"on"}
@@ -1594,7 +1555,6 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
         try std.testing.expect(queued_unpopped);
     }
 
-    // 2. hz_feed_auth_refreshed copies token/auth_kind safely, retries HTTP request with new bearer token, and succeeds
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","stream":false,"auth_kind":"chatgpt","token":"stale-tok"}
@@ -1626,7 +1586,6 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
                 }
             } else if (std.mem.indexOf(u8, slice, "\"action\":\"need_auth_refresh\"") != null) {
                 refreshed = true;
-                // Overwrite temporary stack buffers immediately after call to prove ownership duplication
                 var tmp_tok: [9]u8 = "fresh-tok".*;
                 var tmp_kind: [7]u8 = "chatgpt".*;
                 try std.testing.expectEqual(@as(i32, 0), hz_feed_auth_refreshed(s, &tmp_tok, tmp_tok.len, &tmp_kind, tmp_kind.len));
@@ -1641,12 +1600,10 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
         try std.testing.expect(refreshed);
         try std.testing.expectEqual(@as(usize, 2), calls);
         try std.testing.expect(finished);
-        // Exercise overwrite & clear paths of owned_auth_token / owned_auth_kind for leak freedom
         try std.testing.expectEqual(@as(i32, 0), hz_feed_auth_refreshed(s, "tok2".ptr, 4, "api_key".ptr, 7));
         try std.testing.expectEqual(@as(i32, 0), hz_feed_auth_refreshed(s, null, 0, null, 0));
     }
 
-    // 3. hz_feed_auth_error cleanly exits need_auth_refresh into terminal error status
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","stream":false,"auth_kind":"chatgpt","token":"stale-tok"}
@@ -1682,7 +1639,6 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
         try std.testing.expect(saw_error_done);
     }
 
-    // 4. Huge retry_delay_base_ms and connection_retry_base_ms are clamped to [1, 3_600_000] without overflow
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","stream":false,"retry_delay_base_ms":9223372036854775807,"connection_retry_base_ms":9223372036854775807,"request_max_retries":2}
@@ -1716,10 +1672,8 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
                 if (std.mem.eql(u8, layer, "request")) {
                     sleep_count += 1;
                     if (sleep_count == 1) {
-                        // Clamped base = 3_600_000 * 2^0 * [0.9..1.1]
                         try std.testing.expect(wait_ms >= 3_240_000 and wait_ms <= 3_960_000);
                     } else {
-                        // Clamped base = 3_600_000 * 2^1 * [0.9..1.1]
                         try std.testing.expect(wait_ms >= 6_480_000 and wait_ms <= 7_920_000);
                     }
                     try std.testing.expectEqual(@as(i32, 0), hz_feed_sleep_done(s));
@@ -1734,7 +1688,6 @@ test "C ABI hz_take_ws_frame, hz_feed_auth_refreshed, hz_feed_auth_error, and re
         try std.testing.expect(saw_conn_sleep);
     }
 
-    // 5. retry_delay_base_ms = 0 clamps to >= 1
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","stream":false,"retry_delay_base_ms":0}
@@ -1772,7 +1725,6 @@ test "C ABI config JSON parses raw_output, ephemeral, log_dir, max_turns_explici
     if (comptime !build_options.enable_responses) return;
     const gpa = std.testing.allocator;
 
-    // 1. ephemeral + raw_output + max_turns_explicit + compaction mode mask_only
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","stream":false,"ephemeral":true,"raw_output":true,"log_dir":"/tmp/abi_log","max_turns":1000,"max_turns_explicit":true,"compaction":{"mode":"mask_only","mask_min_chars":512}}
@@ -1803,7 +1755,6 @@ test "C ABI config JSON parses raw_output, ephemeral, log_dir, max_turns_explici
                 req_n += 1;
                 const body = json_util.getString(parsed.value, "body").?;
                 if (req_n == 1) {
-                    // Ephemeral prompt omits transcript.json editing instructions
                     try std.testing.expect(std.mem.indexOf(u8, body, "transcript.json") == null);
                     try std.testing.expect(std.mem.indexOf(u8, body, "hz attach <path>") != null);
                     saw_ephemeral_prompt = true;
@@ -1842,7 +1793,6 @@ test "C ABI config JSON parses raw_output, ephemeral, log_dir, max_turns_explici
         try std.testing.expect(finished);
     }
 
-    // 2. compaction mode "off" disables force=0 trigger
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6-astra","stream":false,"compaction":{"mode":"off"}}
@@ -1852,7 +1802,6 @@ test "C ABI config JSON parses raw_output, ephemeral, log_dir, max_turns_explici
         try std.testing.expectEqual(@as(i32, 0), hz_trigger_compaction(s, 0));
     }
 
-    // 3. Non-positive max_cost_usd (0 and negative) are rejected so session proceeds to http_request
     for ([_][]const u8{
         "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"stream\":false,\"max_cost_usd\":0}",
         "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"stream\":false,\"max_cost_usd\":-2.5}",
@@ -1876,7 +1825,6 @@ test "C ABI config JSON parses raw_output, ephemeral, log_dir, max_turns_explici
         try std.testing.expect(saw_http);
     }
 
-    // 4. Unified config JSON pricing (USD per 1M tokens) flows into cost_usd accounting
     {
         const cfg =
             \\{"provider":"openai-responses","model":"custom-local-model","stream":false,"pricing":{"input":10.0,"cached_input":2.0,"output":20.0}}
@@ -1906,7 +1854,6 @@ test "C ABI config JSON parses raw_output, ephemeral, log_dir, max_turns_explici
         try std.testing.expect(mn > 0);
         var mp = try json_util.parse(gpa, buf[0..@intCast(mn)]);
         defer mp.deinit();
-        // 1M * $10/M + 0.5M * $20/M = $20.0
         try std.testing.expectApproxEqAbs(@as(f64, 20.0), json_util.getFloat(mp.value, "cost_usd").?, 1e-6);
     }
 }
@@ -1915,8 +1862,6 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
     if (comptime !build_options.enable_responses) return;
     const gpa = std.testing.allocator;
 
-    // 1. Streaming SSE chunk produces immediate stream_text_delta via hz_drain_events,
-    //    journal entries drain as NDJSON via hz_drain_journal, and trace blobs never accumulate across hz_step.
     {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6.2-sol","stream":true,"ws_mode":"off","now_ms":1000}
@@ -1938,7 +1883,6 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
         for (0..25) |_| {
             const n = hz_step(s, &buf, buf.len);
             try std.testing.expect(n > 0);
-            // Verify hz_step cleared pending calltrace blobs & requests
             const h: *Handle = @ptrCast(@alignCast(s));
             try std.testing.expectEqual(@as(usize, 0), h.session.trace.pending_blobs.items.len);
             try std.testing.expectEqual(@as(usize, 0), h.session.trace.pending_requests.items.len);
@@ -1947,19 +1891,16 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
             if (std.mem.indexOf(u8, slice, "\"action\":\"check_transcript_edit\"") != null) {
                 try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
             } else if (std.mem.indexOf(u8, slice, "\"action\":\"http_request\"") != null) {
-                // Drain model_call event first so only SSE delta events remain
                 const pre_ev = hz_drain_events(s, &buf, buf.len);
                 try std.testing.expect(pre_ev > 0);
                 try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(pre_ev)], "\"kind\":\"model_call\"") != null);
                 try std.testing.expectEqual(@as(i32, 0), hz_drain_events(s, &buf, buf.len));
 
-                // Feed incremental SSE text delta chunk -> immediately visible in hz_drain_events
                 const sse_chunk =
                     "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n" ++
                     "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo!\"}\n\n";
                 try std.testing.expectEqual(@as(i32, 0), hz_feed_sse_chunk(s, sse_chunk.ptr, sse_chunk.len));
 
-                // Probe with (NULL, 0) and undersized buffer -> exact same -required_len without losing events
                 const ev_probe = hz_drain_events(s, null, 0);
                 try std.testing.expect(ev_probe < 0);
                 var tiny: [4]u8 = undefined;
@@ -1969,7 +1910,6 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
                 const ev_buf = try gpa.alloc(u8, ev_need);
                 defer gpa.free(ev_buf);
                 try std.testing.expectEqual(@as(i32, @intCast(ev_need)), hz_drain_events(s, ev_buf.ptr, ev_buf.len));
-                // Subsequent call returns 0
                 try std.testing.expectEqual(@as(i32, 0), hz_drain_events(s, &buf, buf.len));
 
                 var ev_parsed = try json_util.parse(gpa, ev_buf);
@@ -1981,14 +1921,12 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
                 try std.testing.expectEqualStrings("stream_text_delta", json_util.getString(ev0, "kind").?);
                 try std.testing.expectEqualStrings("Hel", json_util.getString(ev0, "text").?);
                 try std.testing.expectEqual(@as(i64, 1), json_util.getInt(ev0, "turn").?);
-                // Compactness: unused optional fields omitted
                 try std.testing.expect(!ev0.object.contains("call_id"));
                 try std.testing.expect(!ev0.object.contains("tool_name"));
                 try std.testing.expectEqualStrings("stream_text_delta", json_util.getString(ev1, "kind").?);
                 try std.testing.expectEqualStrings("lo!", json_util.getString(ev1, "text").?);
                 saw_delta = true;
 
-                // Complete SSE stream
                 const sse_done =
                     "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello!\"}]}}\n\n" ++
                     "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":30,\"output_tokens\":4}}}\n\n";
@@ -2002,7 +1940,6 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
         try std.testing.expect(saw_delta);
         try std.testing.expect(finished);
 
-        // Drain accumulated NDJSON journal entries with size probe -> undersized probe -> exact read -> 0
         const j_probe = hz_drain_journal(s, null, 0);
         try std.testing.expect(j_probe < 0);
         var j_tiny: [4]u8 = undefined;
@@ -2014,7 +1951,6 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
         try std.testing.expectEqual(@as(i32, @intCast(j_need)), hz_drain_journal(s, j_buf.ptr, j_buf.len));
         try std.testing.expectEqual(@as(i32, 0), hz_drain_journal(s, &buf, buf.len));
 
-        // Verify valid NDJSON with trailing newline and expected entry kinds
         try std.testing.expect(j_buf[j_buf.len - 1] == '\n');
         var line_count: usize = 0;
         var saw_user = false;
@@ -2037,7 +1973,6 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
         try std.testing.expect(saw_journal);
     }
 
-    // 2. Unread cached pending_events_json & pending_journal_json are freed cleanly on hz_destroy (zero leaks)
     {
         const cfg = "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.2-sol\",\"stream\":false}";
         const s = hz_create(cfg.ptr, cfg.len).?;
@@ -2055,7 +1990,6 @@ test "C ABI hz_drain_events, hz_drain_journal probe-and-cache semantics, and tra
                 break;
             }
         }
-        // Populate both pending caches via size probes, then destroy without reading
         try std.testing.expect(hz_drain_events(s, null, 0) < 0);
         try std.testing.expect(hz_drain_journal(s, null, 0) < 0);
     }
@@ -2065,7 +1999,6 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
     if (comptime !build_options.enable_responses) return;
     const gpa = std.testing.allocator;
 
-    // 1. Config validation rejects unknown provider and invalid compaction
     {
         const bad_prov = "{\"provider\":\"not_a_provider\"}";
         try std.testing.expect(hz_create(bad_prov.ptr, bad_prov.len) == null);
@@ -2073,7 +2006,6 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
         try std.testing.expect(hz_create(bad_comp.ptr, bad_comp.len) == null);
     }
 
-    // 2. hz_mark_saved prevents 2^N duplication on persist + feed_transcript_disk and enables 400 rollback
     {
         try std.testing.expectEqual(@as(i32, -1), hz_mark_saved(null, null, 0, true));
         const cfg = "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"stream\":false,\"ws_mode\":\"off\"}";
@@ -2104,7 +2036,6 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
                 disk = tr_buf;
             } else if (std.mem.indexOf(u8, slice, "\"action\":\"check_transcript_edit\"") != null) {
                 if (disk != null and !injected_bad and std.mem.indexOf(u8, slice, "\"when\":\"before the call\"") != null) {
-                    // First verify feeding identical saved disk bytes does NOT duplicate items!
                     try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_disk(s, disk.?.ptr, disk.?.len));
                     const tr_len_after = hz_get_transcript(s, null, 0);
                     try std.testing.expectEqual(-@as(i32, @intCast(disk.?.len)), tr_len_after);
@@ -2126,12 +2057,10 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
             }
         }
         try std.testing.expect(finished);
-        // Verify last_good_json was populated by hz_mark_saved
         const h: *Handle = @ptrCast(@alignCast(s));
         try std.testing.expect(h.session.transcript.last_good_json != null);
     }
 
-    // 3. hz_feed_ws_handshake_error falls back to HTTP and clears stale pending_ws_frames
     {
         try std.testing.expectEqual(@as(i32, -1), hz_feed_ws_handshake_error(null, 403, null, 0, 1000));
         const cfg = "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.2-sol\",\"stream\":true,\"ws_mode\":\"on\"}";
@@ -2152,7 +2081,6 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
                 if (!saw_ws) {
                     try std.testing.expect(std.mem.indexOf(u8, slice, "\"use_ws\":true") != null);
                     saw_ws = true;
-                    // Queue a live WS frame then fail handshake/network -> stale frame MUST be cleared!
                     const ev = "{\"type\":\"response.created\",\"response\":{\"id\":\"r_old\",\"status\":\"in_progress\"}}";
                     try std.testing.expectEqual(@as(i32, 0), hz_feed_ws_event(s, ev.ptr, ev.len));
                     try std.testing.expectEqual(@as(i32, 0), hz_steer(s, "stale-frame".ptr, 11));
@@ -2171,7 +2099,6 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
         try std.testing.expect(saw_ws and saw_http_fallback);
     }
 
-    // 4. hz_feed_auth_error_ex(..., need_login=false, ...) sleeps and re-enters need_auth_refresh
     {
         try std.testing.expectEqual(@as(i32, -1), hz_feed_auth_error_ex(null, null, 0, false, 1000));
         const cfg = "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"stream\":false,\"auth_kind\":\"chatgpt\",\"token\":\"old\",\"retry_delay_base_ms\":1}";
@@ -2208,7 +2135,6 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
         try std.testing.expectEqual(@as(usize, 2), auth_prompts);
     }
 
-    // 5. FailingAllocator OOM atomicity for hz_drain_events, hz_drain_journal, and hz_step
     {
         var fa = std.testing.FailingAllocator.init(gpa, .{});
         test_allocator_override = fa.allocator();
@@ -2224,13 +2150,11 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
 
         try std.testing.expectEqual(@as(i32, 0), hz_submit(s, "oom abi".ptr, 7));
 
-        // Step past submit_check_edit so a `.persist` action AND a journal entry are pending
         var buf: [16384]u8 = undefined;
         const n1 = hz_step(s, &buf, buf.len);
         try std.testing.expect(n1 > 0);
         try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
 
-        // Force OOM during hz_step on `.persist` (encode/dupe fails -> -3), then verify retry STILL yields `.persist`!
         fa.fail_index = fa.alloc_index;
         try std.testing.expectEqual(@as(i32, -3), hz_step(s, null, 0));
         fa.fail_index = std.math.maxInt(usize);
@@ -2239,7 +2163,6 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
         try std.testing.expect(n_persist > 0);
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n_persist)], "\"action\":\"persist\"") != null);
 
-        // Force OOM during hz_drain_journal (probe alloc fails -> -3), then verify journal is NOT lost!
         fa.fail_index = fa.alloc_index;
         try std.testing.expectEqual(@as(i32, -3), hz_drain_journal(s, null, 0));
         fa.fail_index = std.math.maxInt(usize);
@@ -2248,7 +2171,6 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
         try std.testing.expect(j_len > 0);
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(j_len)], "\"kind\":\"user\"") != null);
 
-        // Advance to model_call so an event is queued, then force OOM during hz_drain_events -> events NOT lost!
         const n_chk = hz_step(s, &buf, buf.len);
         try std.testing.expect(n_chk > 0);
         try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
@@ -2268,16 +2190,12 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
 test "C ABI Phase 4 custom tools: hz_begin_tool_batch, hz_feed_tool_output, zero-tool mode, and invalid tools rejection" {
     const gpa = std.testing.allocator;
 
-    // 1. Null / invalid argument checks for new exports
     try std.testing.expectEqual(@as(i32, -1), hz_feed_tool_output(null, null, 0, null, 0, false, 0));
     try std.testing.expectEqual(@as(i32, -1), hz_begin_tool_batch(null, 4, null, 0));
 
-    // Invalid tool config fails closed in hz_create
     const bad_tools_cfg = "{\"tools\":[{\"name\":\"bad.dot\"}]}";
     try std.testing.expect(hz_create(bad_tools_cfg.ptr, bad_tools_cfg.len) == null);
 
-    // 2. Custom non-bash tools on Anthropic: system_prompt, hz_begin_tool_batch (probe + clearPendingStep + read),
-    //    hz_feed_tool_output (is_error=false/true + mismatch -> -2), coalesced tool_result, bash_calls==0
     if (comptime build_options.enable_anthropic) {
         const cfg =
             \\{"provider":"anthropic","model":"claude-opus-5-5","stream":false,"now_ms":1000,
@@ -2290,7 +2208,6 @@ test "C ABI Phase 4 custom tools: hz_begin_tool_batch, hz_feed_tool_output, zero
         const s = hz_create(cfg.ptr, cfg.len).?;
         defer hz_destroy(s);
 
-        // Bounds checks on live handle
         try std.testing.expectEqual(@as(i32, -1), hz_feed_tool_output(s, null, 3, null, 0, false, 1000));
         try std.testing.expectEqual(@as(i32, -1), hz_feed_tool_output(s, null, 0, null, 3, false, 1000));
         try std.testing.expectEqual(@as(i32, 0), hz_begin_tool_batch(s, 4, null, 0));
@@ -2328,7 +2245,6 @@ test "C ABI Phase 4 custom tools: hz_begin_tool_batch, hz_feed_tool_output, zero
                     ;
                     try std.testing.expectEqual(@as(i32, 0), hz_feed_http_response(s, 200, null, 0, resp1.ptr, resp1.len));
                 } else {
-                    // Verify coalesced user tool_result + is_error:true on second call
                     try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_use_id\":\"tu_a1\"") != null);
                     try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_use_id\":\"tu_a2\"") != null);
                     try std.testing.expect(std.mem.indexOf(u8, body, "\"is_error\":true") != null);
@@ -2340,13 +2256,11 @@ test "C ABI Phase 4 custom tools: hz_begin_tool_batch, hz_feed_tool_output, zero
                     try std.testing.expectEqual(@as(i32, 0), hz_feed_http_response(s, 200, null, 0, resp2.ptr, resp2.len));
                 }
             } else if (std.mem.eql(u8, act, "tool_exec")) {
-                // Custom tool_exec must set is_builtin_bash=false, tool_count=2, omit command/timeout_s
                 try std.testing.expectEqual(@as(?bool, false), json_util.getBool(parsed.value, "is_builtin_bash"));
                 try std.testing.expectEqual(@as(?i64, 2), json_util.getInt(parsed.value, "tool_count"));
                 try std.testing.expect(parsed.value.object.get("command") == null);
                 try std.testing.expect(parsed.value.object.get("timeout_s") == null);
 
-                // Size probe + undersized retry + exact read of hz_begin_tool_batch
                 const probe = hz_begin_tool_batch(s, 8, null, 0);
                 try std.testing.expect(probe < 0);
                 var tiny: [4]u8 = undefined;
@@ -2363,7 +2277,6 @@ test "C ABI Phase 4 custom tools: hz_begin_tool_batch, hz_feed_tool_output, zero
                 try std.testing.expectEqualStrings("lookup_db", json_util.getString(batch_parsed.value.array.items[1], "name").?);
                 saw_batch = true;
 
-                // Out-of-order call_id returns -2
                 try std.testing.expectEqual(@as(i32, -2), hz_feed_tool_output(s, "tu_a2".ptr, 5, "err".ptr, 3, true, 1200));
                 try std.testing.expectEqual(@as(i32, 0), hz_feed_tool_output(s, "tu_a1".ptr, 5, "5C cloudy".ptr, 9, false, 1210));
                 try std.testing.expectEqual(@as(i32, 0), hz_feed_tool_output(s, "tu_a2".ptr, 5, "db timeout".ptr, 10, true, 1220));
@@ -2383,7 +2296,6 @@ test "C ABI Phase 4 custom tools: hz_begin_tool_batch, hz_feed_tool_output, zero
         try std.testing.expect(std.mem.indexOf(u8, meta_slice, "\"tool_calls\": 2") != null);
     }
 
-    // 3. Pending batch cache cleared cleanly on hz_cancel / hz_stop_with / hz_destroy & clearPendingStep in hz_begin_tool_batch
     if (comptime build_options.enable_responses) {
         const cfg =
             \\{"provider":"openai-responses","model":"gpt-6.2-sol","stream":false,"ws_mode":"off",
@@ -2411,14 +2323,11 @@ test "C ABI Phase 4 custom tools: hz_begin_tool_batch, hz_feed_tool_output, zero
                 break;
             }
         }
-        // Probe hz_step(NULL, 0) so pending_step_json is populated, then call hz_begin_tool_batch -> MUST clear pending_step_json!
         try std.testing.expect(hz_step(s, null, 0) < 0);
         try std.testing.expect(hz_begin_tool_batch(s, 4, null, 0) < 0);
-        // Cancel clears pending_batch_json cleanly (zero leaks on hz_destroy)
         hz_cancel(s);
     }
 
-    // 4. Zero-tool mode via C ABI (`"tools":[]`, `"parallel_tool_calls":false`) on Anthropic omits tools & tool_choice
     if (comptime build_options.enable_anthropic) {
         const cfg =
             \\{"provider":"anthropic","model":"claude-opus-5-5","stream":false,"parallel_tool_calls":false,"tools":[]}

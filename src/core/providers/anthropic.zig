@@ -87,7 +87,6 @@ pub fn takesSystem(model: []const u8) bool {
     return false;
 }
 
-/// Whether the model is an older Claude model that does not support adaptive thinking / `output_config`.
 pub fn isOldNoAdaptiveThinking(model: []const u8) bool {
     var norm_buf: [128]u8 = undefined;
     const name = normalizeClaudeSlug(claudeName(model), &norm_buf);
@@ -97,7 +96,6 @@ pub fn isOldNoAdaptiveThinking(model: []const u8) bool {
     return false;
 }
 
-/// Converts normalized user input parts (`input_text`, `input_image`) to an Anthropic user message.
 pub fn user(allocator: Allocator, parts: []const Value) !Value {
     var content = json_util.Array.init(allocator);
     try content.ensureTotalCapacity(parts.len);
@@ -139,7 +137,6 @@ pub fn user(allocator: Allocator, parts: []const Value) !Value {
     return .{ .object = msg };
 }
 
-/// Builds a user-role harness note message (`{"role":"user","content":[{"type":"text","text":text}]}`).
 pub fn note(allocator: Allocator, text: []const u8) !Value {
     var blk: json_util.ObjectMap = .empty;
     try json_util.putString(allocator, &blk, "type", "text");
@@ -184,7 +181,6 @@ pub fn addNote(allocator: Allocator, items: *std.ArrayList(Value), model: []cons
     try items.append(allocator, try note(allocator, text));
 }
 
-/// Builds a single Anthropic `tool_result` content block (emitting `"is_error":true` only when `is_error` is true).
 pub fn toolResultBlock(allocator: Allocator, call_id: []const u8, output: []const u8, is_error: bool) !Value {
     var blk: json_util.ObjectMap = .empty;
     try json_util.putString(allocator, &blk, "type", "tool_result");
@@ -196,7 +192,6 @@ pub fn toolResultBlock(allocator: Allocator, call_id: []const u8, output: []cons
     return .{ .object = blk };
 }
 
-/// Builds a `tool_result` user message with optional `"is_error":true`.
 pub fn toolResultWithError(allocator: Allocator, call_id: []const u8, output: []const u8, is_error: bool) !Value {
     var content = json_util.Array.init(allocator);
     try content.append(try toolResultBlock(allocator, call_id, output, is_error));
@@ -207,13 +202,10 @@ pub fn toolResultWithError(allocator: Allocator, call_id: []const u8, output: []
     return .{ .object = msg };
 }
 
-/// Builds a `tool_result` user message (`{"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":output}]}`).
 pub fn toolResult(allocator: Allocator, call_id: []const u8, output: []const u8) !Value {
     return toolResultWithError(allocator, call_id, output, false);
 }
 
-/// Returns true if `item` is a `role: "user"` message whose `content` is a non-empty array
-/// containing exclusively `tool_result` blocks.
 pub fn isToolResultOnlyUserMessage(item: Value) bool {
     if (item != .object) return false;
     const role = json_util.getString(item, "role") orelse return false;
@@ -245,7 +237,6 @@ pub fn appendToolResult(
     try items.append(allocator, try toolResultWithError(allocator, call_id, output, is_error));
 }
 
-/// Returns all `tool_use` IDs in `items` that do not have a matching `tool_result`.
 pub fn openCalls(allocator: Allocator, items: []const Value) ![][]u8 {
     var answered = std.StringHashMap(void).init(allocator);
     defer answered.deinit();
@@ -454,7 +445,6 @@ fn isThinkingBlock(b: Value) bool {
     return std.mem.eql(u8, t, "thinking") or std.mem.eql(u8, t, "redacted_thinking");
 }
 
-/// Removes `thinking` and `redacted_thinking` blocks from assistant messages in-place.
 pub fn stripReasoning(items: *std.ArrayList(Value)) usize {
     var removed: usize = 0;
     for (items.items) |*it| {
@@ -528,7 +518,6 @@ pub fn sendable(allocator: Allocator, items: []const Value) !json_util.Array {
     return out;
 }
 
-/// Checks whether an Anthropic `image.source` object matches the API's schema (`url` or `base64` with allowed media type).
 pub const validImageSource = common.validImageSource;
 
 fn materializeImageBlockTracked(
@@ -738,7 +727,6 @@ pub fn cachePoints(allocator: Allocator, ends: []const usize, messages: []const 
     return selectCachePoints(allocator, ends, messages.len, used, Ctx{ .messages = messages }, Ctx.check);
 }
 
-/// Converts Responses-shaped tool specs into Anthropic Messages `tools` with `eager_input_streaming: true`.
 pub fn convertTools(allocator: Allocator, specs: Value) !Value {
     var out = json_util.Array.init(allocator);
     if (specs != .array) return .{ .array = out };
@@ -826,8 +814,6 @@ fn cachePointsFromMeta(
     );
 }
 
-/// Serializes an Anthropic message object directly to minified JSON while skipping non-sendable
-/// content blocks and optionally rewriting `"role"` to `"user"` (avoiding intermediate DOM clones).
 fn stringifySendableMessage(allocator: Allocator, m: Value, force_user_role: bool) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -903,10 +889,9 @@ const DynamicWireResult = struct {
     all_blobs_immutable: bool = true,
 };
 
-/// Materializes and optionally role-rewrites / cache_control-marks a single Anthropic message into `aa`,
-/// using a `gpa`-backed scratch arena so temporary DOM trees and loaded images are freed immediately.
-/// When both `want_unmarked` and `want_marked` are true, materializes the DOM value ONCE, serializes
-/// unmarked wire JSON, applies `addCacheControl` on that exact same DOM value, and serializes marked JSON.
+/// Materializes a single message once in a scratch arena so temporary DOM/image buffers are
+/// freed immediately and dynamic images are loaded at most once even when both unmarked and
+/// cache-marked JSON are needed.
 fn serializeDynamicWireMessage(
     gpa: Allocator,
     unmarked_alloc: Allocator,
@@ -1202,9 +1187,9 @@ fn buildRequestBodyParams(
     return params;
 }
 
-/// Builds a complete raw HTTP request for the Anthropic Messages API (`POST .../v1/messages`).
-/// Applies mid-conversation `system` placement on the wire only, records unmarked `trace_body` +
-/// separate `cache_points` for calltrace, and marks wire `messages` with `calltrace.markCachePoints`.
+/// Builds an Anthropic Messages HTTP request (`POST .../v1/messages`).
+/// Applies mid-conversation `system` placement on the wire only, sets explicit cache breakpoints,
+/// and uses `ctx.wire_cache` when available (emitting `trace_frame`/`wire_items_json` instead of `trace_body`).
 pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -1311,7 +1296,6 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     };
 }
 
-/// Removes top-level null fields from an Anthropic content block (preserving all non-null fields).
 pub fn cleanBlock(allocator: Allocator, block: Value) !Value {
     if (block != .object) return json_util.clone(allocator, block);
     var out: json_util.ObjectMap = .empty;
@@ -1395,7 +1379,6 @@ pub fn digest(gpa: Allocator, resp: *const mod.ModelResponse, keep_reasoning: bo
     };
 }
 
-/// Raw Sans-IO SSE stream assembler for the Anthropic Messages API.
 const FastDeltaKind = enum { none, text_delta, thinking_delta, signature_delta, input_json_delta };
 const FastContentBlockDelta = struct {
     index: usize,
@@ -1525,6 +1508,7 @@ fn tryScanFastContentBlockDelta(raw: []const u8, sse_event: ?[]const u8, text_bu
     };
 }
 
+/// Raw Sans-IO SSE stream assembler for the Anthropic Messages API.
 pub const StreamAssembler = struct {
     const BlockState = struct {
         present: bool = false,
@@ -1800,7 +1784,6 @@ pub const StreamAssembler = struct {
         const raw = std.mem.trim(u8, ev.data, " \t\r\n");
         if (raw.len == 0 or std.mem.eql(u8, raw, "[DONE]")) return;
 
-        // Zero-alloc `std.json.Scanner` fast path for `content_block_delta` chunks.
         var text_buf: [2048]u8 = undefined;
         if (tryScanFastContentBlockDelta(raw, ev.event, &text_buf)) |fast| {
             try self.applyBlockDelta(ctx.cb, fast.index, fast.kind, fast.text, raw);
@@ -1920,7 +1903,6 @@ pub const StreamAssembler = struct {
     }
 };
 
-/// Parses a non-streaming (`stream: false`) Anthropic Messages JSON response into `mod.ModelResponse`.
 pub fn parseNonStreamJson(
     gpa: Allocator,
     raw_json: []const u8,
@@ -2086,16 +2068,11 @@ fn cloneObjectReplacingField(
     return out;
 }
 
-// =================================================================================================
-// Unit Tests
-// =================================================================================================
-
 test "claudeName, takesSystem, and isOldNoAdaptiveThinking parity" {
     try std.testing.expectEqualStrings("claude-opus-5-5", claudeName("my-gateway-claude-opus-5-5"));
     try std.testing.expectEqualStrings("claude-opus-5-5", claudeName("claude-opus-5-5"));
     try std.testing.expectEqualStrings("other-model", claudeName("other-model"));
 
-    // Explicit SYSTEM_MESSAGES prefixes
     try std.testing.expect(takesSystem("claude-opus-5-5"));
     try std.testing.expect(takesSystem("my-gateway-claude-opus-5-5"));
     try std.testing.expect(takesSystem("claude-opus-5"));
@@ -2107,14 +2084,12 @@ test "claudeName, takesSystem, and isOldNoAdaptiveThinking parity" {
     try std.testing.expect(takesSystem("claude-fable-5"));
     try std.testing.expect(takesSystem("claude-mythos"));
 
-    // Future generations (6..9, 10+) without regex
     try std.testing.expect(takesSystem("claude-opus-6"));
     try std.testing.expect(takesSystem("my-gw-claude-sonnet-6-5"));
     try std.testing.expect(takesSystem("claude-haiku-9"));
     try std.testing.expect(takesSystem("claude-fable-10"));
     try std.testing.expect(takesSystem("claude-opus-12-1"));
 
-    // Models that do NOT take mid-conversation system messages
     try std.testing.expect(!takesSystem("claude-sonnet-5"));
     try std.testing.expect(!takesSystem("claude-opus-4-7"));
     try std.testing.expect(!takesSystem("claude-opus-4-6"));
@@ -2122,7 +2097,6 @@ test "claudeName, takesSystem, and isOldNoAdaptiveThinking parity" {
     try std.testing.expect(!takesSystem("claude-3-5-sonnet"));
     try std.testing.expect(!takesSystem("gpt-6-astra"));
 
-    // Old models without adaptive thinking
     try std.testing.expect(isOldNoAdaptiveThinking("claude-haiku-4-5"));
     try std.testing.expect(isOldNoAdaptiveThinking("gw-claude-sonnet-4-5"));
     try std.testing.expect(isOldNoAdaptiveThinking("claude-opus-4-5"));
@@ -2141,7 +2115,6 @@ test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stri
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // user() converts input_image data URLs and preserves text
     const parts = try json_util.parseLeaky(
         aa,
         "[{\"type\":\"input_text\",\"text\":\"look\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,QUJD\"}]",
@@ -2153,7 +2126,6 @@ test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stri
         umsg_json,
     );
 
-    // openCalls, stripImages (top-level + nested inside tool_result), stripReasoning
     var items: std.ArrayList(Value) = .empty;
     try items.append(aa, umsg);
     try items.append(aa, try json_util.parseLeaky(
@@ -2191,7 +2163,6 @@ test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stri
     const after_r = try json_util.stringify(aa, items.items[1]);
     try std.testing.expect(std.mem.indexOf(u8, after_r, "thinking") == null);
 
-    // pairCalls inserts error tool_result immediately after assistant message
     var p_items: std.ArrayList(Value) = .empty;
     try p_items.append(aa, try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"go\"}"));
     try p_items.append(aa, try json_util.parseLeaky(
@@ -2208,7 +2179,6 @@ test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stri
         inserted,
     );
 
-    // addNote: system message after user on Opus 5.5, merged with \n; user text on Sonnet 5
     var o_notes: std.ArrayList(Value) = .empty;
     try o_notes.append(aa, try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"hi\"}"));
     try addNote(aa, &o_notes, "claude-opus-5-5", "one");
@@ -2224,7 +2194,6 @@ test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stri
     const s5_last = try json_util.stringify(aa, s5_notes.items[1]);
     try std.testing.expectEqualStrings("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"three\"}]}", s5_last);
 
-    // sendable drops unsigned thinking, empty redacted_thinking, empty text, and emptied messages
     const raw_send = try json_util.parseLeaky(
         aa,
         "[" ++
@@ -2300,7 +2269,6 @@ test "materializeImages and validImageSource resolve local images, preserve cach
     };
 
     const mat = try materializeImages(aa, input_items.array.items, ctx);
-    // Input never mutated; native URL image did not invoke loader (only ok.png and missing.png did).
     try std.testing.expectEqualStrings(before_json, try json_util.stringify(aa, input_items));
     try std.testing.expectEqual(@as(usize, 2), loader.calls);
 
@@ -2327,7 +2295,6 @@ test "cachePoints rolling 4-breakpoint logic respects existing cache_control and
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // Canonical rolling cache-point case: [user, assistant(thinking), user, user] with ends=[2,3,4] -> [0, 2]
     const msgs = try json_util.parseLeaky(
         aa,
         "[" ++
@@ -2341,7 +2308,6 @@ test "cachePoints rolling 4-breakpoint logic respects existing cache_control and
     defer gpa.free(pts);
     try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, pts);
 
-    // Existing cache_control blocks count against CACHE_BREAKPOINTS - 1 (= 3) budget
     const msgs_cc = try json_util.parseLeaky(
         aa,
         "[" ++
@@ -2354,10 +2320,8 @@ test "cachePoints rolling 4-breakpoint logic respects existing cache_control and
     );
     const pts_cc = try cachePoints(gpa, &.{ 3, 4, 5 }, msgs_cc.array.items);
     defer gpa.free(pts_cc);
-    // 2 already used -> only 1 slot left -> picks newest end (index 3)
     try std.testing.expectEqualSlices(usize, &.{3}, pts_cc);
 
-    // Edge cases: empty ends, zero end, single message -> no underflow
     const empty_pts = try cachePoints(gpa, &.{0}, msgs.array.items[0..1]);
     defer gpa.free(empty_pts);
     try std.testing.expectEqual(@as(usize, 0), empty_pts.len);
@@ -2404,10 +2368,8 @@ test "buildRequest: mid-conv system placement, headers without anthropic-beta, o
     });
     defer req.deinit();
 
-    // URL normalization
     try std.testing.expectEqualStrings("http://127.0.0.1:4000/v1/messages", req.url);
 
-    // Headers: x-api-key, anthropic-version, X-Custom, NO anthropic-beta
     var saw_key = false;
     var saw_ver = false;
     var saw_custom = false;
@@ -2426,7 +2388,6 @@ test "buildRequest: mid-conv system placement, headers without anthropic-beta, o
     }
     try std.testing.expect(saw_key and saw_ver and saw_custom);
 
-    // Wire body checks
     const wire = try json_util.parseLeaky(aa, req.body_json);
     try std.testing.expectEqualStrings("gw/claude-opus-5-5@team-a", json_util.getString(wire, "model").?);
     try std.testing.expectEqual(@as(?i64, MAX_TOKENS), json_util.getInt(wire, "max_tokens"));
@@ -2437,23 +2398,19 @@ test "buildRequest: mid-conv system placement, headers without anthropic-beta, o
     try std.testing.expectEqual(@as(?bool, true), json_util.getBool(wire.object.get("tool_choice").?, "disable_parallel_tool_use"));
     try std.testing.expectEqual(@as(?bool, true), json_util.getBool(json_util.getArray(wire, "tools").?[0], "eager_input_streaming"));
 
-    // Mid-conversation system placement on wire ONLY
     const wire_msgs = json_util.getArray(wire, "messages").?;
     try std.testing.expectEqualStrings("user", json_util.getString(wire_msgs[0], "role").?);
     try std.testing.expectEqualStrings("user", json_util.getString(wire_msgs[1], "role").?);
     try std.testing.expectEqualStrings("user", json_util.getString(wire_msgs[2], "role").?);
     try std.testing.expectEqualStrings("system", json_util.getString(wire_msgs[3], "role").?);
-    // Original transcript kept role: "system" untouched
     try std.testing.expectEqualStrings("system", json_util.getString(items.array.items[1], "role").?);
 
-    // Cache breakpoint applied to wire message 0 ONLY, trace_body stays unmarked
     try std.testing.expectEqualSlices(usize, &.{0}, req.cache_points);
     const wire_m0_last = json_util.getArray(wire_msgs[0], "content").?[0];
     try std.testing.expect(wire_m0_last.object.contains("cache_control"));
     const trace_m0_last = json_util.getArray(json_util.getArray(req.trace_body, "messages").?[0], "content").?[0];
     try std.testing.expect(!trace_m0_last.object.contains("cache_control"));
 
-    // End-to-end calltrace SHA verification!
     var enc = calltrace.TraceEncoder.init(gpa);
     defer enc.deinit();
     const n = try enc.recordRequest(req.trace_body, req.trace_key, 1, 100.0, req.cache_points, req.body_json);
@@ -2467,7 +2424,6 @@ test "buildRequest: mid-conv system placement, headers without anthropic-beta, o
     defer reader.deinit();
     try std.testing.expect(try reader.verify(gpa, n));
 
-    // Old model (claude-haiku-4-5): max_tokens 64000, no thinking/output_config, base URL without /v1 gets /v1/messages
     var haiku_req = try buildRequest(gpa, .{
         .provider = .anthropic,
         .model = "claude-haiku-4-5",
@@ -2483,7 +2439,6 @@ test "buildRequest: mid-conv system placement, headers without anthropic-beta, o
     try std.testing.expectEqual(@as(?i64, OLD_MAX_TOKENS), json_util.getInt(haiku_wire, "max_tokens"));
     try std.testing.expect(haiku_wire.object.get("thinking") == null);
     try std.testing.expect(haiku_wire.object.get("output_config") == null);
-    // On Haiku 4.5 (takesSystem == false), even trailing system becomes user on wire
     const haiku_msgs = json_util.getArray(haiku_wire, "messages").?;
     try std.testing.expectEqualStrings("user", json_util.getString(haiku_msgs[3], "role").?);
 }
@@ -2560,7 +2515,6 @@ test "StreamAssembler FakeAnthropic parity: thinking, signature, redacted_thinki
         "event: message_stop\n" ++
         "data: {\"type\":\"message_stop\"}\n\n";
 
-    // Feed in tiny 7-byte chunks to stress SSE chunk boundary splitting
     var pos: usize = 0;
     while (pos < sse_stream.len) {
         const end = @min(pos + 7, sse_stream.len);
@@ -2572,7 +2526,6 @@ test "StreamAssembler FakeAnthropic parity: thinking, signature, redacted_thinki
     var resp = try assembler.finish(cb);
     defer resp.deinit();
 
-    // Verify normalized stream event sequence
     const expected_kinds = [_][]const u8{
         "response.reasoning_summary_part.added",
         "response.reasoning_summary_text.delta",
@@ -2591,7 +2544,6 @@ test "StreamAssembler FakeAnthropic parity: thinking, signature, redacted_thinki
     try std.testing.expectEqualStrings("Check the file first.", rec.thinking_deltas.items);
     try std.testing.expectEqualStrings("Running...", rec.text_deltas.items);
 
-    // Verify normalized usage & metadata
     try std.testing.expectEqualStrings("claude-opus-5-5", resp.model.?);
     try std.testing.expectEqual(mod.ResponseStatus.completed, resp.status);
     try std.testing.expectEqualStrings("tool_use", resp.stop_reason.?);
@@ -2603,7 +2555,6 @@ test "StreamAssembler FakeAnthropic parity: thinking, signature, redacted_thinki
     try std.testing.expectEqual(@as(u64, 50), resp.usage.cache_write_tokens);
     try std.testing.expectEqual(@as(u64, 40), resp.usage.output_tokens);
 
-    // Verify digest with keep_reasoning = true
     var dig = try digest(gpa, &resp, true);
     defer dig.deinit();
     try std.testing.expectEqual(@as(usize, 1), dig.new_items.len);
@@ -2620,7 +2571,6 @@ test "StreamAssembler FakeAnthropic parity: thinking, signature, redacted_thinki
     try std.testing.expectEqualStrings("sig-abc", json_util.getString(blocks[0], "signature").?);
     try std.testing.expectEqualStrings("ErUBCk", json_util.getString(blocks[1], "data").?);
 
-    // Verify digest with keep_reasoning = false strips thinking & redacted_thinking
     var dig_no_r = try digest(gpa, &resp, false);
     defer dig_no_r.deinit();
     try std.testing.expectEqual(@as(usize, 2), json_util.getArray(dig_no_r.new_items[0], "content").?.len);
@@ -2629,7 +2579,6 @@ test "StreamAssembler FakeAnthropic parity: thinking, signature, redacted_thinki
 test "StreamAssembler refusal, max_tokens cut-off, cut stream without stop_reason, SSE error, and non-stream JSON" {
     const gpa = std.testing.allocator;
 
-    // 1. Refusal with stop_details marks tool_use invalid and sets refusal
     {
         var a = StreamAssembler.init(gpa);
         defer a.deinit();
@@ -2659,7 +2608,6 @@ test "StreamAssembler refusal, max_tokens cut-off, cut stream without stop_reaso
         try std.testing.expectEqualStrings(CUT_OFF_TOOL_CALL_REASON, dig.calls[0].invalid.?);
     }
 
-    // 2. max_tokens with truncated partial JSON on tool_use succeeds as .incomplete and marks call invalid
     {
         var a = StreamAssembler.init(gpa);
         defer a.deinit();
@@ -2679,7 +2627,6 @@ test "StreamAssembler refusal, max_tokens cut-off, cut stream without stop_reaso
         try std.testing.expectEqualStrings(CUT_OFF_TOOL_CALL_REASON, dig.calls[0].invalid.?);
     }
 
-    // 3. Cut stream without message_delta / stop_reason (and truncated mid-JSON line at EOF) -> error.StreamInterrupted
     {
         var a = StreamAssembler.init(gpa);
         defer a.deinit();
@@ -2695,7 +2642,6 @@ test "StreamAssembler refusal, max_tokens cut-off, cut stream without stop_reaso
         try std.testing.expectError(error.StreamInterrupted, a.finish(null));
     }
 
-    // 4. Mid-stream SSE error -> error.StreamFailure with failure_info populated
     {
         var a = StreamAssembler.init(gpa);
         defer a.deinit();
@@ -2709,7 +2655,6 @@ test "StreamAssembler refusal, max_tokens cut-off, cut stream without stop_reaso
         try std.testing.expectApproxEqAbs(@as(f64, 2.5), a.failure_info.?.retry_after_s.?, 1e-6);
     }
 
-    // 5. parseNonStreamJson handles normal JSON, refusal fallback, missing stop_reason, and error JSON with failure_out
     {
         var fail_info: ?mod.StreamFailureInfo = null;
         defer if (fail_info) |*fi| fi.deinit(gpa);
@@ -2731,7 +2676,6 @@ test "StreamAssembler refusal, max_tokens cut-off, cut stream without stop_reaso
         var dig = try digest(gpa, &ok_resp, true);
         defer dig.deinit();
         try std.testing.expectEqualStrings("hello", dig.reply_text);
-        // cleanBlock stripped `"citations": null`
         const blk0 = json_util.getArray(dig.new_items[0], "content").?[0];
         try std.testing.expect(!blk0.object.contains("citations"));
 
@@ -2756,7 +2700,6 @@ test "StreamAssembler refusal, max_tokens cut-off, cut stream without stop_reaso
         try std.testing.expectApproxEqAbs(@as(f64, 1.5), fail_info.?.retry_after_s.?, 1e-6);
     }
 
-    // Deeply nested tool_result blocks (> MAX_JSON_DEPTH) terminate safely in stripImages & materializeImages
     {
         var deep_arena = std.heap.ArenaAllocator.init(gpa);
         defer deep_arena.deinit();
@@ -2858,7 +2801,6 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     loader.calls = 0;
     var cached = try buildRequest(gpa, cached_ctx);
     defer cached.deinit();
-    // Dynamic-image message at index 3 is selected as a cache breakpoint AND must only call image_loader_fn ONCE!
     try std.testing.expect(std.mem.indexOfScalar(usize, cached.cache_points, 3) != null);
     try std.testing.expectEqual(@as(usize, 1), loader.calls);
     try std.testing.expect(std.mem.indexOf(u8, cached.wire_items_json[3], "cache_control") == null);
@@ -2867,16 +2809,12 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     try std.testing.expectEqualSlices(usize, uncached.cache_points, cached.cache_points);
     try std.testing.expectEqual(uncached.wire_message_count, cached.wire_message_count);
 
-    // Item 0 (plain user), Item 1 (filtered assistant), and Item 2 (non-final system) are cached;
-    // Item 3 (mutable local path image) and Item 4 (trailing system) stay dynamic!
     try std.testing.expect(tr.wire_cache.entries.items[0] != null);
     try std.testing.expect(tr.wire_cache.entries.items[1] != null);
     try std.testing.expect(tr.wire_cache.entries.items[2] != null);
     try std.testing.expect(tr.wire_cache.entries.items[3] == null);
     try std.testing.expect(tr.wire_cache.entries.items[4] == null);
 
-    // Next turn: append a user message -> old tail system (index 4) flips from "system" to "user" on wire
-    // and is now cached, while index 0 & 2 reuse exact cached pointers!
     const ptr0 = tr.wire_cache.entries.items[0].?.bytes.ptr;
     const ptr2 = tr.wire_cache.entries.items[2].?.bytes.ptr;
     const next_u = try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"turn 2\"}]}");
@@ -2902,8 +2840,6 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     try std.testing.expectEqual(ptr2, tr.wire_cache.entries.items[2].?.bytes.ptr);
     try std.testing.expect(tr.wire_cache.entries.items[4] != null);
 
-    // Truncate back to index 5 (making index 4 trailing again) then append an assistant message:
-    // index 4 flips from cached "user" (variant 1) to "system" (variant 0) with exact uncached byte parity!
     tr.truncate(5);
     const next_asst = try json_util.parseLeaky(aa, "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}");
     try tr.appendClone(next_asst);
@@ -2918,8 +2854,6 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     try std.testing.expectEqualStrings(uncached3.body_json, cached3.body_json);
     try std.testing.expectEqual(@as(u8, 0), tr.wire_cache.entries.items[4].?.variant);
 
-    // Switching from takesSystem model (claude-opus-5-5) to non-takesSystem model (claude-haiku-4-5)
-    // switches WireCacheTag and matches uncached build byte-for-byte!
     var ctx_old = ctx3;
     ctx_old.model = "claude-haiku-4-5";
     ctx_old.wire_cache = null;
@@ -2931,8 +2865,6 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     try std.testing.expectEqualStrings(uncached_old.body_json, cached_old.body_json);
     try std.testing.expectEqual(transcript.WireCacheTag.anthropic_plain, tr.wire_cache.tag);
 
-    // Dynamic-image block as the LAST content block of a cache-breakpoint message:
-    // image_loader_fn called ONCE, wire carries cache_control on the materialized image, unmarked trace has none.
     {
         var tr_img_tail = transcript.Transcript.init(gpa);
         defer tr_img_tail.deinit();
@@ -2973,7 +2905,6 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
         try std.testing.expect(std.mem.indexOf(u8, tail_cached.body_json, "\"cache_control\":{\"type\":\"ephemeral\"}") != null);
     }
 
-    // Zero-alloc Anthropic delta scanner direct tests (all 4 delta kinds, out-of-order keys, escapes, fallbacks)
     var tbuf: [2048]u8 = undefined;
     const fd1 = tryScanFastContentBlockDelta(
         "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"text\":\"hi\\n\\\"you\\\"\",\"type\":\"text_delta\"}}",
@@ -3008,7 +2939,6 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     try std.testing.expectEqual(FastDeltaKind.input_json_delta, fd4.kind);
     try std.testing.expectEqualStrings("{\"a\":1}", fd4.text);
 
-    // Errors, lifecycle events, and malformed JSON return null (fall through to full parser)
     try std.testing.expect(tryScanFastContentBlockDelta("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}", "error", &tbuf) == null);
     try std.testing.expect(tryScanFastContentBlockDelta("{\"type\":\"content_block_delta\",\"error\":{\"type\":\"overloaded\"},\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}", null, &tbuf) == null);
     try std.testing.expect(tryScanFastContentBlockDelta("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}", null, &tbuf) == null);
@@ -3021,7 +2951,6 @@ test "anthropic optional cached_tokens, immutable image WireCache caching, and m
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. cached_tokens: null when omitted, 0 when explicitly 0 (non-stream & stream)
     {
         var fail: ?mod.StreamFailureInfo = null;
         var r_omitted = try parseNonStreamJson(
@@ -3056,7 +2985,6 @@ test "anthropic optional cached_tokens, immutable image WireCache caching, and m
         try std.testing.expectEqual(@as(u64, 40), s_resp.usage.input_tokens);
     }
 
-    // 2. Immutable image cached in WireCache: loader called ONCE across 2 buildRequest calls (even as a cache breakpoint!)
     {
         const Loader = struct {
             calls: usize = 0,
@@ -3119,7 +3047,6 @@ test "anthropic optional cached_tokens, immutable image WireCache caching, and m
         try std.testing.expect(std.mem.indexOf(u8, req1.body_json, "\"data\":\"QUJD\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, req1.body_json, "\"cache_control\":{\"type\":\"ephemeral\"}") != null);
 
-        // Fake `"immutable": true` in JSON with loader returning `is_immutable_blob = false` MUST NOT be cached
         const fake_imm = try json_util.parseLeaky(
             aa,
             "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"path\":\"/tmp/mutable.png\",\"immutable\":true}]}",
@@ -3134,7 +3061,6 @@ test "anthropic optional cached_tokens, immutable image WireCache caching, and m
         try std.testing.expectEqual(@as(usize, 2), loader.calls);
         try std.testing.expect(tr.wire_cache.entries.items[2] == null);
 
-        // Huge max_output_tokens (> maxInt(i64)) clamps cleanly without @intCast overflow
         var clamp_ctx = base_ctx;
         clamp_ctx.items = &.{};
         clamp_ctx.request_ends = &.{};
@@ -3144,7 +3070,6 @@ test "anthropic optional cached_tokens, immutable image WireCache caching, and m
         try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), json_util.getInt(clamped.trace_body, "max_tokens"));
     }
 
-    // 3. maskToolOutputItem masks string tool_result blocks, skips short/already-evicted/non-string blocks
     {
         const LookupImpl = struct {
             fn get(_: *const anyopaque, cid: []const u8) ?[]const u8 {
@@ -3166,7 +3091,6 @@ test "anthropic optional cached_tokens, immutable image WireCache caching, and m
                 "{\"type\":\"tool_result\",\"tool_use_id\":\"tu_3\",\"content\":[{\"type\":\"text\",\"text\":\"arr\"}]}" ++
                 "]}",
         );
-        // Set tu_1 content to big string
         msg.object.getPtr("content").?.array.items[0].object.getPtr("content").?.* = .{ .string = big };
 
         const saved = try maskToolOutputItem(aa, &msg, 1000, lookup);
@@ -3179,10 +3103,8 @@ test "anthropic optional cached_tokens, immutable image WireCache caching, and m
         try std.testing.expectEqualStrings("small", json_util.getString(blocks[1], "content").?);
         try std.testing.expect(blocks[2].object.get("content").? == .array);
 
-        // Already evicted -> 0 saved
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &msg, 10, lookup));
 
-        // When evicted stub would not shrink output (evicted.len >= orig.len), skip WITHOUT mutating block!
         var no_shrink = try toolResult(aa, "tu_1", "twenty chars payload");
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &no_shrink, 10, lookup));
         try std.testing.expectEqualStrings(
@@ -3246,7 +3168,6 @@ test "anthropic request_extra, header dedup, tools_json, and MAX_CONTENT_BLOCKS 
     try std.testing.expectEqualStrings("u1", json_util.getString(parsed.object.get("metadata").?, "user_id").?);
     try std.testing.expectEqual(@as(?bool, false), json_util.getBool(parsed, "stream"));
 
-    // Case-insensitive header dedup: anthropic-version and User-Agent overridden in place
     var av_count: usize = 0;
     var ua_count: usize = 0;
     for (req.headers) |h| {
@@ -3262,7 +3183,6 @@ test "anthropic request_extra, header dedup, tools_json, and MAX_CONTENT_BLOCKS 
     try std.testing.expectEqual(@as(usize, 1), av_count);
     try std.testing.expectEqual(@as(usize, 1), ua_count);
 
-    // content_block_start index >= MAX_CONTENT_BLOCKS is safely ignored without allocating
     var sa = StreamAssembler.init(gpa);
     defer sa.deinit();
     const evil_stream =
@@ -3284,7 +3204,6 @@ test "anthropic request_extra, header dedup, tools_json, and MAX_CONTENT_BLOCKS 
 test "anthropic P1 fixes: dotted Claude slug normalization, >u32 SSE index safety, and saturating usage" {
     const gpa = std.testing.allocator;
 
-    // 1. Dotted Claude slugs normalize `.` -> `-` matching meter.zig
     try std.testing.expect(isOldNoAdaptiveThinking("claude-haiku-4.5"));
     try std.testing.expect(isOldNoAdaptiveThinking("claude-sonnet-4.5"));
     try std.testing.expect(isOldNoAdaptiveThinking("my-gw-claude-opus-4.5"));
@@ -3293,7 +3212,6 @@ test "anthropic P1 fixes: dotted Claude slug normalization, >u32 SSE index safet
     try std.testing.expect(takesSystem("claude-opus-5.5"));
     try std.testing.expect(takesSystem("claude-haiku-5.5"));
 
-    // 2. >u32 index in SSE events does not panic on wasm32, and huge usage sums saturate cleanly
     var sa = StreamAssembler.init(gpa);
     defer sa.deinit();
     const s =

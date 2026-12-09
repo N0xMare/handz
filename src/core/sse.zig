@@ -305,7 +305,6 @@ test "sse parser handles split chunks, crlf, comments, multiline data, and eof f
         "data: line2\n\n" ++
         "data: [DONE]";
 
-    // Feed 1 byte at a time to stress chunk boundaries and CRLF splitting.
     for (stream) |byte| {
         try p.feed(&.{byte}, &col, Collector.onEvent);
     }
@@ -318,7 +317,6 @@ test "sse parser handles split chunks, crlf, comments, multiline data, and eof f
     try std.testing.expectEqualStrings("line1\nline2", col.items.items[1].data);
     try std.testing.expectEqualStrings("[DONE]", col.items.items[2].data);
 
-    // Whole-chunk feed produces identical output via indexOfAnyPos fast path.
     var col2 = Collector{ .alloc = gpa };
     defer {
         for (col2.items.items) |it| {
@@ -346,7 +344,6 @@ test "sse parser enforces max_line_bytes and max_data_bytes bounds cleanly" {
     };
     var sink = Sink{};
 
-    // Line length cap (both complete-line fast path and buffered partial-line path)
     var p = Parser.init(gpa);
     defer p.deinit();
     p.max_line_bytes = 16;
@@ -356,7 +353,6 @@ test "sse parser enforces max_line_bytes and max_data_bytes bounds cleanly" {
     try p.feed("data: 12345", &sink, Sink.onEvent);
     try std.testing.expectError(error.LineTooLong, p.feed("67890abcdef", &sink, Sink.onEvent));
 
-    // Data length cap across multiple `data:` lines
     try p.feed("data: 0123456789\n", &sink, Sink.onEvent);
     try p.feed("data: 0123456789\n", &sink, Sink.onEvent);
     try std.testing.expectError(error.DataTooLong, p.feed("data: 0123456789\n", &sink, Sink.onEvent));
@@ -391,7 +387,6 @@ test "sse parser preserves CRLF across 0-byte chunk, strips split leading UTF-8 
         }
     };
 
-    // 1. 0-byte chunk between \r and \n does not flush prematurely
     {
         var col = Col{ .alloc = gpa };
         defer col.deinit();
@@ -407,7 +402,6 @@ test "sse parser preserves CRLF across 0-byte chunk, strips split leading UTF-8 
         try std.testing.expectEqualStrings("hello", col.items.items[0].data);
     }
 
-    // 2. Leading UTF-8 BOM split 1 byte at a time is stripped so first `data:` line parses
     {
         var col = Col{ .alloc = gpa };
         defer col.deinit();
@@ -422,7 +416,6 @@ test "sse parser preserves CRLF across 0-byte chunk, strips split leading UTF-8 
         try std.testing.expectEqualStrings("bom_ok", col.items.items[0].data);
     }
 
-    // 3. Callback error in flushEvent still clears event/data buffers via defer
     {
         var col = Col{ .alloc = gpa, .fail_first = true };
         defer col.deinit();
@@ -434,4 +427,89 @@ test "sse parser preserves CRLF across 0-byte chunk, strips split leading UTF-8 
         try std.testing.expect(col.items.items[0].event == null);
         try std.testing.expectEqualStrings("second", col.items.items[0].data);
     }
+}
+
+test "fuzz sse parser handles arbitrary byte chunks within bounds" {
+    const Context = struct {
+        fn seed(comptime data: []const u8) []const u8 {
+            const encoded = comptime blk: {
+                var out: [4 + data.len]u8 = undefined;
+                std.mem.writeInt(u32, out[0..4], @intCast(data.len), .little);
+                @memcpy(out[4..], data);
+                break :blk out;
+            };
+            return &encoded;
+        }
+
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            const gpa = std.testing.allocator;
+            var buf: [512]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+
+            const Sink = struct {
+                max_data: usize,
+                fn onEvent(self: *@This(), ev: Event) !void {
+                    try std.testing.expect(ev.data.len <= self.max_data);
+                }
+            };
+
+            {
+                var p = Parser.init(gpa);
+                defer p.deinit();
+                var sink = Sink{ .max_data = p.max_data_bytes };
+                p.feed(input, &sink, Sink.onEvent) catch |err| switch (err) {
+                    error.LineTooLong, error.DataTooLong => {},
+                    else => return err,
+                };
+                p.finish(&sink, Sink.onEvent) catch |err| switch (err) {
+                    error.LineTooLong, error.DataTooLong => {},
+                    else => return err,
+                };
+                try std.testing.expect(p.line_buf.items.len <= p.max_line_bytes);
+                try std.testing.expect(p.data_buf.items.len <= p.max_data_bytes);
+            }
+
+            {
+                var p = Parser.init(gpa);
+                defer p.deinit();
+                p.max_line_bytes = 32;
+                p.max_data_bytes = 64;
+                var sink = Sink{ .max_data = p.max_data_bytes };
+                const stride: usize = if (input.len > 0) 1 + (input[0] & 7) else 1;
+                var pos: usize = 0;
+                while (pos < input.len) {
+                    const end = @min(pos + stride, input.len);
+                    p.feed(input[pos..end], &sink, Sink.onEvent) catch |err| switch (err) {
+                        error.LineTooLong, error.DataTooLong => {},
+                        else => return err,
+                    };
+                    p.feed("", &sink, Sink.onEvent) catch |err| switch (err) {
+                        error.LineTooLong, error.DataTooLong => {},
+                        else => return err,
+                    };
+                    try std.testing.expect(p.line_buf.items.len <= p.max_line_bytes);
+                    try std.testing.expect(p.data_buf.items.len <= p.max_data_bytes);
+                    pos = end;
+                }
+                p.finish(&sink, Sink.onEvent) catch |err| switch (err) {
+                    error.LineTooLong, error.DataTooLong => {},
+                    else => return err,
+                };
+                try std.testing.expect(p.line_buf.items.len <= p.max_line_bytes);
+                try std.testing.expect(p.data_buf.items.len <= p.max_data_bytes);
+            }
+        }
+    };
+
+    try std.testing.fuzz(Context{}, Context.testOne, .{
+        .corpus = &.{
+            Context.seed(""),
+            Context.seed(": comment\r\nevent: msg\r\ndata: hello\r\ndata: world\r\n\r\n"),
+            Context.seed("\xEF\xBB\xBFdata: bom\n\n"),
+            Context.seed("\xEF\xBBnotbom\n"),
+            Context.seed("data: 0123456789abcdefghijklmnopqrstuvwxyz0123456789\n\n"),
+            Context.seed("data: 0123456789abcdef\ndata: 0123456789abcdef\ndata: 0123456789abcdef\ndata: 0123456789abcdef\n\n"),
+            Context.seed("\r\r\n:\n:x\r\nevent\ndata\ndata:\r"),
+        },
+    });
 }

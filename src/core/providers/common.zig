@@ -47,7 +47,6 @@ pub fn nonEmpty(opt: ?[]const u8) ?[]const u8 {
     return if (s.len > 0) s else null;
 }
 
-/// Returns true when a pre-serialized JSON array string is empty (`""` or `"[]"`).
 pub fn isEmptyJsonArray(raw: []const u8) bool {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     return trimmed.len == 0 or std.mem.eql(u8, trimmed, "[]");
@@ -74,7 +73,7 @@ pub fn normalizeToolParameters(allocator: Allocator, params_opt: ?Value) Allocat
     return .{ .object = fallback };
 }
 
-/// Python-compatible JSON truthiness check (treating null, false, 0, 0.0, "", "0" number_string, [], {} as falsy).
+/// JSON truthiness check (null, false, 0, 0.0, "", "0" number_string, [], and {} are falsy).
 pub fn isTruthy(opt: ?Value) bool {
     const v = opt orelse return false;
     return switch (v) {
@@ -174,7 +173,6 @@ pub fn extractInlineImageUrl(part: Value) ?[]const u8 {
     return if (url.len > 0) url else null;
 }
 
-/// Returns true when a content part represents a local path-backed image requiring wire materialization.
 pub fn isPathImagePart(part: Value, comptime policy: PathImagePolicy) bool {
     if (part != .object) return false;
     const t = json_util.getString(part, "type") orelse return false;
@@ -202,7 +200,6 @@ pub fn extraOverridesKey(extra_opt: ?Value, key: []const u8) bool {
     return extra.object.contains(key);
 }
 
-/// Merges top-level key/value pairs from `ctx.request_extra` onto `body` (cloning into `allocator`).
 pub fn applyRequestExtra(
     allocator: Allocator,
     body: *json_util.ObjectMap,
@@ -220,7 +217,6 @@ pub fn applyRequestExtra(
     }
 }
 
-/// Checks whether an Anthropic `image.source` object matches the API's schema (`url` or `base64` with allowed media type).
 pub fn validImageSource(source: ?Value) bool {
     const src = source orelse return false;
     if (src != .object) return false;
@@ -301,8 +297,6 @@ pub fn formatDataUrl(allocator: Allocator, media_type: []const u8, base64_data: 
     return std.fmt.allocPrint(allocator, "data:{s};base64,{s}", .{ media_type, base64_data });
 }
 
-/// Formats a provider-native `[harness] image not sent: {reason}` fallback text block,
-/// preserving optional `cache_control`.
 pub fn unavailableImagePart(
     allocator: Allocator,
     text_type: []const u8,
@@ -322,7 +316,6 @@ pub fn unavailableImagePart(
 test "providers/common: upsertHeader, isTruthy, getU64/getOptU64, validImageSource, loadLocalImageFromPart" {
     const gpa = std.testing.allocator;
 
-    // upsertHeader replaces case-insensitively without leaking or duplicating
     var hdrs: std.ArrayList(mod.Header) = .empty;
     defer {
         for (hdrs.items) |h| h.deinit(gpa);
@@ -336,7 +329,6 @@ test "providers/common: upsertHeader, isTruthy, getU64/getOptU64, validImageSour
     try std.testing.expectEqualStrings("custom/2.0", hdrs.items[1].value);
     try std.testing.expectEqualStrings("1", hdrs.items[2].value);
 
-    // isTruthy, getU64, getOptU64, validImageSource
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -360,7 +352,6 @@ test "providers/common: upsertHeader, isTruthy, getU64/getOptU64, validImageSour
     try std.testing.expect(validImageSource(try json_util.parseLeaky(aa, "{\"type\":\"base64\",\"media_type\":\"image/webp\",\"data\":\"AA\"}")));
     try std.testing.expect(!validImageSource(try json_util.parseLeaky(aa, "{\"type\":\"base64\",\"media_type\":\"image/svg+xml\",\"data\":\"AA\"}")));
 
-    // loadLocalImageFromPart immutability gating & NUL check
     const Loader = struct {
         fn load(_: *anyopaque, _: Allocator, path: []const u8) mod.ImageLoadResult {
             if (std.mem.eql(u8, path, "/imm.png")) {

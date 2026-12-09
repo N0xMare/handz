@@ -1,4 +1,5 @@
 const std = @import("std");
+const manifest = @import("build.zig.zon");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -12,6 +13,7 @@ pub fn build(b: *std.Build) void {
     const no_tls = b.option(bool, "no-tls", "Disable TLS/X.509 (https:// and wss://); keep http:// and unix://") orelse false;
     const no_net = b.option(bool, "no-net", "Disable all networking (TCP/HTTP/TLS/WS/DNS/OAuth/network servers); local EnginePlugin + bash + optional stdio acp/rpc") orelse false;
     const link_libc = b.option(bool, "link-libc", "Dynamically link libc (required on Linux for --engine-plugin dlopen)") orelse false;
+    const test_filters = b.option([]const []const u8, "test-filter", "Filter unit tests by name substring (repeatable)") orelse &.{};
 
     const providers = parseProvidersOption(b, providers_opt);
     const enable_net = !no_net;
@@ -37,6 +39,7 @@ pub fn build(b: *std.Build) void {
     const effective_cli_only = !(surfaces.serve or surfaces.acp or surfaces.mcp_serve or surfaces.mcp_client or surfaces.rpc);
 
     const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", manifest.version);
     build_options.addOption(bool, "cli_only", effective_cli_only);
     build_options.addOption(bool, "enable_serve", surfaces.serve);
     build_options.addOption(bool, "enable_acp", surfaces.acp);
@@ -129,26 +132,12 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     // C ABI libraries (shared + static)
     // -------------------------------------------------------------------------
-    const abi_core_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/root.zig"),
+    const abi_mod = addAbiModules(b, .{
         .target = target,
         .optimize = optimize,
         .strip = strip,
         .pic = true,
-        .imports = &.{
-            .{ .name = "build_options", .module = build_options_mod },
-        },
-    });
-    const abi_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/abi.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .pic = true,
-        .imports = &.{
-            .{ .name = "core", .module = abi_core_mod },
-            .{ .name = "build_options", .module = build_options_mod },
-        },
+        .build_options_mod = build_options_mod,
     });
 
     const dylib = b.addLibrary(.{
@@ -182,26 +171,12 @@ pub fn build(b: *std.Build) void {
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
     });
-    const wasm_core_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/root.zig"),
+    const wasm_abi_mod = addAbiModules(b, .{
         .target = wasm_target,
         .optimize = wasm_optimize,
         .strip = wasm_strip,
         .single_threaded = true,
-        .imports = &.{
-            .{ .name = "build_options", .module = build_options_mod },
-        },
-    });
-    const wasm_abi_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/abi.zig"),
-        .target = wasm_target,
-        .optimize = wasm_optimize,
-        .strip = wasm_strip,
-        .single_threaded = true,
-        .imports = &.{
-            .{ .name = "core", .module = wasm_core_mod },
-            .{ .name = "build_options", .module = build_options_mod },
-        },
+        .build_options_mod = build_options_mod,
     });
     const wasm_exe = b.addExecutable(.{
         .name = "handz",
@@ -222,26 +197,12 @@ pub fn build(b: *std.Build) void {
         .cpu_arch = .wasm32,
         .os_tag = .wasi,
     });
-    const wasi_core_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/root.zig"),
+    const wasi_abi_mod = addAbiModules(b, .{
         .target = wasi_target,
         .optimize = wasm_optimize,
         .strip = wasm_strip,
         .single_threaded = true,
-        .imports = &.{
-            .{ .name = "build_options", .module = build_options_mod },
-        },
-    });
-    const wasi_abi_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/abi.zig"),
-        .target = wasi_target,
-        .optimize = wasm_optimize,
-        .strip = wasm_strip,
-        .single_threaded = true,
-        .imports = &.{
-            .{ .name = "core", .module = wasi_core_mod },
-            .{ .name = "build_options", .module = build_options_mod },
-        },
+        .build_options_mod = build_options_mod,
     });
     const wasi_exe = b.addExecutable(.{
         .name = "handz-wasi",
@@ -325,26 +286,12 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     // Cross-compiled Linux ARM64 C ABI libraries (`aarch64-linux-gnu`)
     // -------------------------------------------------------------------------
-    const linux_arm64_core_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/root.zig"),
+    const linux_arm64_abi_mod = addAbiModules(b, .{
         .target = linux_arm64_gnu_target,
         .optimize = optimize,
         .strip = strip,
         .pic = true,
-        .imports = &.{
-            .{ .name = "build_options", .module = build_options_mod },
-        },
-    });
-    const linux_arm64_abi_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/abi.zig"),
-        .target = linux_arm64_gnu_target,
-        .optimize = optimize,
-        .strip = strip,
-        .pic = true,
-        .imports = &.{
-            .{ .name = "core", .module = linux_arm64_core_mod },
-            .{ .name = "build_options", .module = build_options_mod },
-        },
+        .build_options_mod = build_options_mod,
     });
     const linux_arm64_dylib = b.addLibrary(.{
         .linkage = .dynamic,
@@ -372,21 +319,36 @@ pub fn build(b: *std.Build) void {
     lib_linux_arm64_step.dependOn(&install_linux_arm64_static.step);
     lib_linux_arm64_step.dependOn(&install_linux_arm64_header.step);
 
-    // Build-all convenience step
-    const all_step = b.step("all", "Build native hz, C ABI libs, wasm32-freestanding, wasm32-wasi, and x86_64-linux-none");
+    // Build-all convenience step (native targets + WASM/WASI; cross-compile Linux via `zig build linux`)
+    const all_step = b.step("all", "Build native hz, C ABI libs, wasm32-freestanding, and wasm32-wasi");
     all_step.dependOn(b.getInstallStep());
     all_step.dependOn(clib_step);
     all_step.dependOn(wasm_step);
     all_step.dependOn(wasi_step);
-    all_step.dependOn(linux_step);
 
     // -------------------------------------------------------------------------
-    // Unit tests across all 3 layers
+    // Format checks (`zig build fmt` / `zig build fmt-check`)
     // -------------------------------------------------------------------------
-    const core_tests = b.addTest(.{ .root_module = core_mod });
-    const abi_tests = b.addTest(.{ .root_module = abi_mod });
-    const native_tests = b.addTest(.{ .root_module = native_mod });
-    const host_tests = b.addTest(.{ .root_module = host_mod });
+    const fmt_paths: []const std.Build.LazyPath = &.{
+        b.path("src"),
+        b.path("tools"),
+        b.path("tests"),
+        b.path("build.zig"),
+        b.path("build.zig.zon"),
+    };
+    const fmt_step = b.step("fmt", "Format Zig source files in place");
+    fmt_step.dependOn(&b.addFmt(.{ .paths = fmt_paths }).step);
+
+    const fmt_check_step = b.step("fmt-check", "Check Zig source formatting");
+    fmt_check_step.dependOn(&b.addFmt(.{ .paths = fmt_paths, .check = true }).step);
+
+    // -------------------------------------------------------------------------
+    // Unit tests across all 3 layers (supports repeatable -Dtest-filter=...)
+    // -------------------------------------------------------------------------
+    const core_tests = b.addTest(.{ .root_module = core_mod, .filters = test_filters });
+    const abi_tests = b.addTest(.{ .root_module = abi_mod, .filters = test_filters });
+    const native_tests = b.addTest(.{ .root_module = native_mod, .filters = test_filters });
+    const host_tests = b.addTest(.{ .root_module = host_mod, .filters = test_filters });
 
     const test_step = b.step("test", "Run unit tests for core, abi, native, and host");
     test_step.dependOn(&b.addRunArtifact(core_tests).step);
@@ -395,7 +357,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(host_tests).step);
 
     // -------------------------------------------------------------------------
-    // Deterministic VOPR-lite Fault-Injection Simulator (`zig build sim`)
+    // Deterministic VOPR-lite Fault-Injection Simulator (`zig build sim` / `sim-smoke`)
     // -------------------------------------------------------------------------
     const sim_mod = b.createModule(.{
         .root_source_file = b.path("tools/sim.zig"),
@@ -415,6 +377,64 @@ pub fn build(b: *std.Build) void {
     run_sim.addPassthruArgs();
     const sim_step = b.step("sim", "Run deterministic VOPR-lite fault-injection simulator");
     sim_step.dependOn(&run_sim.step);
+
+    // Fast 500-seed smoke target pinned to ReleaseSafe when default Debug is requested (~64x faster)
+    const sim_smoke_optimize: std.lang.Optimize = if (optimize == .debug) .safe else optimize;
+    const sim_smoke_strip = strip_opt orelse (sim_smoke_optimize != .debug);
+    const sim_smoke_core_mod = if (optimize == .debug) b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = target,
+        .optimize = sim_smoke_optimize,
+        .strip = sim_smoke_strip,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    }) else core_mod;
+    const sim_smoke_mod = b.createModule(.{
+        .root_source_file = b.path("tools/sim.zig"),
+        .target = target,
+        .optimize = sim_smoke_optimize,
+        .strip = sim_smoke_strip,
+        .imports = &.{
+            .{ .name = "core", .module = sim_smoke_core_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const sim_smoke_exe = b.addExecutable(.{
+        .name = "hz-sim",
+        .root_module = sim_smoke_mod,
+    });
+    const run_sim_smoke = b.addRunArtifact(sim_smoke_exe);
+    run_sim_smoke.addArgs(&.{ "--seeds", "500" });
+    const sim_smoke_step = b.step("sim-smoke", "Run fast 500-seed ReleaseSafe VOPR smoke check");
+    sim_smoke_step.dependOn(&run_sim_smoke.step);
+
+    // -------------------------------------------------------------------------
+    // Static repository invariant linter (`zig build lint`)
+    // -------------------------------------------------------------------------
+    const lint_mod = b.createModule(.{
+        .root_source_file = b.path("tools/lint.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    });
+    const lint_exe = b.addExecutable(.{
+        .name = "hz-lint",
+        .root_module = lint_mod,
+    });
+    const run_lint = b.addRunArtifact(lint_exe);
+    run_lint.setCwd(b.path("."));
+    run_lint.addPassthruArgs();
+    const lint_step = b.step("lint", "Run static repo invariant checks (sans-IO, forbidden patterns, version, markdown links)");
+    lint_step.dependOn(&run_lint.step);
+
+    // -------------------------------------------------------------------------
+    // Single-command contributor verification gate (`zig build check`)
+    // -------------------------------------------------------------------------
+    const check_step = b.step("check", "Run fmt-check, lint, unit tests, and 500-seed VOPR smoke");
+    check_step.dependOn(fmt_check_step);
+    check_step.dependOn(lint_step);
+    check_step.dependOn(test_step);
+    check_step.dependOn(sim_smoke_step);
 
     // -------------------------------------------------------------------------
     // Test-only Mock C-ABI Engine Plugin (`zig build mock-plugin`)
@@ -514,6 +534,41 @@ fn parseProvidersOption(b: *std.Build, raw: []const u8) ProviderFlags {
         }
     }
     return flags;
+}
+
+const AbiModuleOptions = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    strip: bool,
+    pic: ?bool = null,
+    single_threaded: ?bool = null,
+    build_options_mod: *std.Build.Module,
+};
+
+fn addAbiModules(b: *std.Build, opts: AbiModuleOptions) *std.Build.Module {
+    const abi_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .strip = opts.strip,
+        .pic = opts.pic,
+        .single_threaded = opts.single_threaded,
+        .imports = &.{
+            .{ .name = "build_options", .module = opts.build_options_mod },
+        },
+    });
+    return b.createModule(.{
+        .root_source_file = b.path("src/core/abi.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .strip = opts.strip,
+        .pic = opts.pic,
+        .single_threaded = opts.single_threaded,
+        .imports = &.{
+            .{ .name = "core", .module = abi_core_mod },
+            .{ .name = "build_options", .module = opts.build_options_mod },
+        },
+    });
 }
 
 fn addHzExecutable(

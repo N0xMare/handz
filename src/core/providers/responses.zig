@@ -31,7 +31,6 @@ fn hasEncryptedContent(it: Value) bool {
     };
 }
 
-/// Build a Responses user message item: `{"type":"message","role":"user","content":parts}`.
 pub fn user(allocator: Allocator, parts: []const Value) Allocator.Error!Value {
     var content = json_util.Array.init(allocator);
     try content.ensureTotalCapacity(parts.len);
@@ -45,8 +44,6 @@ pub fn user(allocator: Allocator, parts: []const Value) Allocator.Error!Value {
     return .{ .object = obj };
 }
 
-/// Build a Responses developer note item:
-/// `{"type":"message","role":"developer","content":[{"type":"input_text","text":text}]}`.
 pub fn note(allocator: Allocator, text: []const u8) Allocator.Error!Value {
     var part: json_util.ObjectMap = .empty;
     try json_util.putString(allocator, &part, "type", "input_text");
@@ -62,13 +59,10 @@ pub fn note(allocator: Allocator, text: []const u8) Allocator.Error!Value {
     return .{ .object = obj };
 }
 
-/// Append a Responses developer note item to `items`.
 pub fn addNote(allocator: Allocator, items: *std.ArrayList(Value), text: []const u8) Allocator.Error!void {
     try items.append(allocator, try note(allocator, text));
 }
 
-/// Build a Responses tool result item:
-/// `{"type":"function_call_output","call_id":call_id,"output":output}`.
 pub fn toolResult(allocator: Allocator, call_id: []const u8, output: []const u8) Allocator.Error!Value {
     var obj: json_util.ObjectMap = .empty;
     try json_util.putString(allocator, &obj, "type", "function_call_output");
@@ -77,7 +71,6 @@ pub fn toolResult(allocator: Allocator, call_id: []const u8, output: []const u8)
     return .{ .object = obj };
 }
 
-/// Return `call_id`s of `function_call` items that do not have a matching `function_call_output`.
 pub fn openCalls(allocator: Allocator, items: []const Value) Allocator.Error![][]u8 {
     var answered: std.StringHashMapUnmanaged(void) = .empty;
     defer answered.deinit(allocator);
@@ -114,7 +107,7 @@ pub fn openCalls(allocator: Allocator, items: []const Value) Allocator.Error![][
 }
 
 /// Insert synthetic `function_call_output` items for unanswered calls immediately after the run
-/// of `function_call`/`function_call_output` items each call belongs to. Matches `Responses.pair_calls`.
+/// of `function_call`/`function_call_output` items each call belongs to.
 pub fn pairCalls(allocator: Allocator, items: *std.ArrayList(Value), text: []const u8) Allocator.Error!usize {
     var have: std.StringHashMapUnmanaged(void) = .empty;
     defer have.deinit(allocator);
@@ -253,7 +246,6 @@ pub fn maskToolOutputItem(
     return orig.len - evicted.len;
 }
 
-/// Remove every `reasoning` item from `items` in place. Returns count removed.
 pub fn stripReasoning(items: *std.ArrayList(Value)) usize {
     var write_idx: usize = 0;
     var removed: usize = 0;
@@ -485,8 +477,6 @@ fn prepareWireMessagesFast(gpa: Allocator, aa: Allocator, ctx: mod.RequestContex
 }
 
 fn prepareWireMessagesDom(aa: Allocator, ctx: mod.RequestContext) Allocator.Error!PreparedMessages {
-    // Filter unsendable reasoning, strip `id` on message/reasoning/function_call (store=false),
-    // and materialize any local path-based image parts.
     var wire_items = json_util.Array.init(aa);
     try wire_items.ensureTotalCapacity(ctx.items.len);
     for (ctx.items) |it| {
@@ -579,7 +569,6 @@ fn buildRequestBodyParams(
     return body_obj;
 }
 
-/// Builds an OpenAI Responses API HTTP request (URL, headers, wire JSON body, and trace metadata).
 pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -684,7 +673,6 @@ fn copySelectedKeys(allocator: Allocator, src: json_util.ObjectMap, keys: []cons
     return .{ .object = obj };
 }
 
-/// Digests a normalized `ModelResponse` into transcript items to append, tool calls, and reply text.
 pub fn digest(gpa: Allocator, resp: *const mod.ModelResponse, keep_reasoning: bool) Allocator.Error!mod.DigestResult {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -760,7 +748,6 @@ pub fn digest(gpa: Allocator, resp: *const mod.ModelResponse, keep_reasoning: bo
     };
 }
 
-/// Parse Responses-shaped `usage` JSON into `meter.Usage`.
 pub fn parseUsage(u_val: ?Value) meter.Usage {
     const u = u_val orelse return .{};
     if (u != .object) return .{};
@@ -789,7 +776,6 @@ pub fn parseUsage(u_val: ?Value) meter.Usage {
     return usage;
 }
 
-/// Sum two `meter.Usage` structs (used to accumulate WebSocket chain totals).
 pub fn addUsage(a: meter.Usage, b: meter.Usage) meter.Usage {
     const cost: ?f64 = if (a.reported_cost_usd != null and b.reported_cost_usd != null) blk: {
         const s = a.reported_cost_usd.? + b.reported_cost_usd.?;
@@ -1188,7 +1174,6 @@ pub const StreamAssembler = struct {
             return;
         }
 
-        // Zero-alloc fast path for high-frequency token delta events.
         var delta_buf: [1024]u8 = undefined;
         if (tryScanFastDelta(ev.data, ev.event, &delta_buf)) |fast| {
             if (ctx.cb) |cb| {
@@ -1287,7 +1272,6 @@ pub const StreamAssembler = struct {
     }
 };
 
-/// Result payload when a WebSocket response chain finishes cleanly.
 pub const WsCompleted = struct {
     /// Merged `ModelResponse`: combined output (including spliced steered user messages),
     /// `steered` consumed user texts, and the final response's status, model, details, and usage.
@@ -1295,7 +1279,6 @@ pub const WsCompleted = struct {
     /// Per-response usages for all earlier responses in the chain before the final one
     /// (owned by `response.arena`).
     earlier_usages: []const meter.Usage,
-    /// Accumulated sum of `earlier_usages` + `response.usage`.
     total_usage: meter.Usage,
 };
 
@@ -1330,11 +1313,8 @@ pub const WsChain = struct {
     open: bool = true,
     streaming: bool = true,
 
-    /// Combined output across all responses in the chain + spliced steered user messages.
     output: std.ArrayList(Value) = .empty,
-    /// Steered messages actually consumed by continuation responses.
     consumed: std.ArrayList([]u8) = .empty,
-    /// Output items collected for the currently streaming response.
     items: std.ArrayList(IndexedItem) = .empty,
 
     has_last: bool = false,
@@ -1508,7 +1488,6 @@ pub const WsChain = struct {
     ) Allocator.Error!void {
         const aa = self.arena.allocator();
         if (self.current_id != null) {
-            // Continuation response: splice all accepted steered texts as user messages.
             for (self.accepted.items) |text| {
                 var part: json_util.ObjectMap = .empty;
                 try json_util.putString(aa, &part, "type", "input_text");
@@ -1538,7 +1517,6 @@ pub const WsChain = struct {
             }
         }
 
-        // Flush any early steers buffered before response.created arrived.
         if (self.early.items.len > 0) {
             var flushed = self.early;
             self.early = .empty;
@@ -1617,13 +1595,11 @@ pub const WsChain = struct {
         return null;
     }
 
-    /// Process one JSON text frame received from the Responses WebSocket server.
     pub fn feedServerJson(self: *WsChain, raw_json: []const u8, cb: ?mod.StreamCallback) !WsStep {
         self.assertInvariants();
         defer self.assertInvariants();
         if (!self.open) return .keep_going;
 
-        // Zero-alloc fast path for high-frequency token delta frames.
         var delta_buf: [1024]u8 = undefined;
         if (tryScanFastDelta(raw_json, null, &delta_buf)) |fast| {
             if (cb) |callback| {
@@ -1717,17 +1693,12 @@ pub const WsChain = struct {
     }
 };
 
-// ============================================================================
-// Unit Tests
-// ============================================================================
-
 test "responses helpers: user, note, addNote, toolResult, openCalls, pairCalls, stripImages, stripReasoning, sendable" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // user + note + addNote + toolResult
     var items: std.ArrayList(Value) = .empty;
 
     var text_part: json_util.ObjectMap = .empty;
@@ -1744,7 +1715,6 @@ test "responses helpers: user, note, addNote, toolResult, openCalls, pairCalls, 
     try std.testing.expectEqualStrings("user", json_util.getString(items.items[0], "role").?);
     try std.testing.expectEqualStrings("developer", json_util.getString(items.items[1], "role").?);
 
-    // Add reasoning items (one with encrypted_content, one without) + two tool calls (one answered, one open) + msg + open call
     var r_good: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &r_good, "type", "reasoning");
     try json_util.putString(aa, &r_good, "id", "rs_1");
@@ -1781,11 +1751,9 @@ test "responses helpers: user, note, addNote, toolResult, openCalls, pairCalls, 
     try json_util.putString(aa, &c3, "arguments", "{}");
     try items.append(aa, .{ .object = c3 });
 
-    // sendable drops reasoning without non-empty encrypted_content
     const send_arr = try sendable(aa, items.items);
     try std.testing.expectEqual(items.items.len - 1, send_arr.items.len);
 
-    // openCalls detects call_2 and call_3 (verified with testing GPA for leak safety)
     const open = try openCalls(gpa, items.items);
     defer {
         for (open) |s| gpa.free(s);
@@ -1795,10 +1763,8 @@ test "responses helpers: user, note, addNote, toolResult, openCalls, pairCalls, 
     try std.testing.expectEqualStrings("call_2", open[0]);
     try std.testing.expectEqualStrings("call_3", open[1]);
 
-    // pairCalls places call_2 output right after call_1's output (before the developer note), and call_3 at the end
     const paired = try pairCalls(aa, &items, transcript.NO_RESULT);
     try std.testing.expectEqual(@as(usize, 2), paired);
-    // Index 4=c1, 5=c2, 6=out(c1), 7=out(c2), 8=note, 9=c3, 10=out(c3)
     try std.testing.expectEqualStrings("function_call_output", json_util.getString(items.items[7], "type").?);
     try std.testing.expectEqualStrings("call_2", json_util.getString(items.items[7], "call_id").?);
     try std.testing.expectEqualStrings(transcript.NO_RESULT, json_util.getString(items.items[7], "output").?);
@@ -1809,14 +1775,12 @@ test "responses helpers: user, note, addNote, toolResult, openCalls, pairCalls, 
     defer gpa.free(open_after);
     try std.testing.expectEqual(@as(usize, 0), open_after.len);
 
-    // stripImages replaces input_image with input_text IMAGE_REMOVED
     const imgs_removed = try stripImages(aa, &items);
     try std.testing.expectEqual(@as(usize, 1), imgs_removed);
     const u_parts = json_util.getArray(items.items[0], "content").?;
     try std.testing.expectEqualStrings("input_text", json_util.getString(u_parts[1], "type").?);
     try std.testing.expectEqualStrings(transcript.IMAGE_REMOVED, json_util.getString(u_parts[1], "text").?);
 
-    // stripReasoning removes both reasoning items
     const reas_removed = stripReasoning(&items);
     try std.testing.expectEqual(@as(usize, 2), reas_removed);
     try std.testing.expectEqual(@as(usize, 9), items.items.len);
@@ -1833,9 +1797,9 @@ test "responses steerable rules match GPT-6+ at api.openai.com and overrides" {
         .session_id = "00000000000040008000000000000001",
     };
 
-    try std.testing.expect(!steerable(ctx, false, false)); // headless interface
-    try std.testing.expect(steerable(ctx, true, false)); // GPT-6.1 at api.openai.com
-    try std.testing.expect(!steerable(ctx, true, true)); // ws_off fallback
+    try std.testing.expect(!steerable(ctx, false, false));
+    try std.testing.expect(steerable(ctx, true, false));
+    try std.testing.expect(!steerable(ctx, true, true));
 
     ctx.model = "openai/gpt-7-astra";
     try std.testing.expect(steerable(ctx, true, false));
@@ -1850,7 +1814,6 @@ test "responses steerable rules match GPT-6+ at api.openai.com and overrides" {
     ctx.model = "gpt-4o";
     try std.testing.expect(!steerable(ctx, true, false));
 
-    // Non-OpenAI host: off under auto, on when explicitly enabled
     ctx.model = "gpt-6.1-sol";
     ctx.api_base = "http://localhost:4000/v1";
     try std.testing.expect(!steerable(ctx, true, false));
@@ -1911,10 +1874,9 @@ test "responses buildRequest strips IDs, maps deployment, headers, chatgpt plan,
 
     try std.testing.expectEqualStrings("https://api.openai.com/v1/responses", built.url);
     try std.testing.expectEqualStrings("input", built.trace_key);
-    try std.testing.expectEqual(@as(usize, 4), built.wire_message_count); // dropped unencrypted rs_2
+    try std.testing.expectEqual(@as(usize, 4), built.wire_message_count);
     try std.testing.expect(!built.stream);
 
-    // Check headers
     var saw_auth = false;
     var saw_sid = false;
     var saw_custom = false;
@@ -1932,7 +1894,6 @@ test "responses buildRequest strips IDs, maps deployment, headers, chatgpt plan,
     }
     try std.testing.expect(saw_auth and saw_sid and saw_custom);
 
-    // Verify serialized JSON body
     var body_parsed = try json_util.parse(gpa, built.body_json);
     defer body_parsed.deinit();
     const b = body_parsed.value;
@@ -1950,14 +1911,13 @@ test "responses buildRequest strips IDs, maps deployment, headers, chatgpt plan,
 
     const sent_in = json_util.getArray(b, "input").?;
     try std.testing.expectEqual(@as(usize, 4), sent_in.len);
-    try std.testing.expect(!sent_in[0].object.contains("id")); // message id stripped
-    try std.testing.expect(!sent_in[1].object.contains("id")); // reasoning id stripped
+    try std.testing.expect(!sent_in[0].object.contains("id"));
+    try std.testing.expect(!sent_in[1].object.contains("id"));
     try std.testing.expectEqualStrings("enc1", json_util.getString(sent_in[1], "encrypted_content").?);
-    try std.testing.expect(!sent_in[2].object.contains("id")); // function_call id stripped
+    try std.testing.expect(!sent_in[2].object.contains("id"));
     try std.testing.expectEqualStrings("c1", json_util.getString(sent_in[2], "call_id").?);
-    try std.testing.expectEqualStrings("fco_keep", json_util.getString(sent_in[3], "id").?); // function_call_output id kept
+    try std.testing.expectEqualStrings("fco_keep", json_util.getString(sent_in[3], "id").?);
 
-    // ChatGPT plan forces stream=true and omits max_output_tokens
     var plan_ctx = ctx;
     plan_ctx.is_chatgpt_plan = true;
     plan_ctx.stream = false;
@@ -2011,7 +1971,7 @@ test "responses digest preserves steered user messages, filters reasoning, extra
 
     var d1 = try digest(gpa, &resp, true);
     defer d1.deinit();
-    try std.testing.expectEqual(@as(usize, 6), d1.new_items.len); // rs2 dropped
+    try std.testing.expectEqual(@as(usize, 6), d1.new_items.len);
     try std.testing.expect(!d1.new_items[0].object.contains("status"));
     try std.testing.expectEqualStrings("user", json_util.getString(d1.new_items[2], "role").?);
     try std.testing.expectEqualStrings("Part 1. Part 2.", d1.reply_text);
@@ -2023,13 +1983,12 @@ test "responses digest preserves steered user messages, filters reasoning, extra
 
     var d2 = try digest(gpa, &resp, false);
     defer d2.deinit();
-    try std.testing.expectEqual(@as(usize, 5), d2.new_items.len); // rs1 also dropped when keep_reasoning=false
+    try std.testing.expectEqual(@as(usize, 5), d2.new_items.len);
 }
 
 test "responses parseNonStreamJson detects error, incomplete, unfinished, and invalid JSON" {
     const gpa = std.testing.allocator;
 
-    // Top-level error object with retry_after_ms -> StreamFailure
     {
         var failure: ?mod.StreamFailureInfo = null;
         defer if (failure) |*f| f.deinit(gpa);
@@ -2040,7 +1999,6 @@ test "responses parseNonStreamJson detects error, incomplete, unfinished, and in
         try std.testing.expectApproxEqAbs(@as(f64, 1.5), failure.?.retry_after_s.?, 1e-9);
     }
 
-    // Completed with `"error": null` succeeds
     {
         var failure: ?mod.StreamFailureInfo = null;
         var resp = try parseNonStreamJson(gpa, "{\"status\":\"completed\",\"error\":null,\"output\":[]}", &failure);
@@ -2048,7 +2006,6 @@ test "responses parseNonStreamJson detects error, incomplete, unfinished, and in
         try std.testing.expectEqual(mod.ResponseStatus.completed, resp.status);
     }
 
-    // Incomplete status succeeds and preserves incomplete_details
     {
         var failure: ?mod.StreamFailureInfo = null;
         var resp = try parseNonStreamJson(
@@ -2061,7 +2018,6 @@ test "responses parseNonStreamJson detects error, incomplete, unfinished, and in
         try std.testing.expectEqualStrings("max_output_tokens", json_util.getString(resp.incomplete_details.?, "reason").?);
     }
 
-    // Unfinished status or non-list output -> StreamInterrupted
     {
         var failure: ?mod.StreamFailureInfo = null;
         try std.testing.expectError(error.StreamInterrupted, parseNonStreamJson(gpa, "{\"status\":\"in_progress\",\"output\":[]}", &failure));
@@ -2069,7 +2025,6 @@ test "responses parseNonStreamJson detects error, incomplete, unfinished, and in
         try std.testing.expectError(error.StreamInterrupted, parseNonStreamJson(gpa, "[1,2,3]", &failure));
     }
 
-    // Malformed JSON -> InvalidJson
     {
         var failure: ?mod.StreamFailureInfo = null;
         try std.testing.expectError(error.InvalidJson, parseNonStreamJson(gpa, "{broken", &failure));
@@ -2079,7 +2034,6 @@ test "responses parseNonStreamJson detects error, incomplete, unfinished, and in
 test "responses StreamAssembler handles split chunks, out-of-order output_index, failure with retry_after_ms, and truncation" {
     const gpa = std.testing.allocator;
 
-    // 1. Happy path: 1-byte split chunks + out-of-order output_index + callbacks
     {
         const DeltaCollector = struct {
             alloc: Allocator,
@@ -2121,12 +2075,10 @@ test "responses StreamAssembler handles split chunks, out-of-order output_index,
         try std.testing.expectEqualStrings("gpt-6-astra", resp.model.?);
         try std.testing.expectEqual(@as(u64, 500), resp.usage.input_tokens);
         try std.testing.expectEqual(@as(usize, 2), resp.output.array.items.len);
-        // Sorted by output_index: 0=reasoning, 1=message
         try std.testing.expectEqualStrings("reasoning", json_util.getString(resp.output.array.items[0], "type").?);
         try std.testing.expectEqualStrings("message", json_util.getString(resp.output.array.items[1], "type").?);
     }
 
-    // 2. response.failed populates failure_info including retry_after_ms
     {
         const sse_fail =
             "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_overloaded\",\"message\":\"retry soon\",\"retry_after_ms\":2500}}}\n\n";
@@ -2138,7 +2090,6 @@ test "responses StreamAssembler handles split chunks, out-of-order output_index,
         try std.testing.expectApproxEqAbs(@as(f64, 2.5), assembler.failure_info.?.retry_after_s.?, 1e-9);
     }
 
-    // 3. Truncated stream (ends before response.completed) -> StreamInterrupted
     {
         const sse_trunc =
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"half\"}\n\n" ++
@@ -2149,7 +2100,6 @@ test "responses StreamAssembler handles split chunks, out-of-order output_index,
         try std.testing.expectError(error.StreamInterrupted, assembler.finish(null));
     }
 
-    // 4. SSE `event: error` (without JSON `type`) + `response.incomplete`
     {
         const sse_err = "event: error\ndata: {\"code\":\"bad_gateway\",\"message\":\"down\",\"retry_after_ms\":500}\n\n";
         var assembler = StreamAssembler.init(gpa);
@@ -2174,7 +2124,6 @@ test "responses StreamAssembler handles split chunks, out-of-order output_index,
 test "responses WsChain: create frame, early + mid-turn steer chaining, usage accumulation, and tool-call holdback" {
     const gpa = std.testing.allocator;
 
-    // Verify buildCreateFrame strips stream & background and adds type=response.create
     {
         var req_arena = std.heap.ArenaAllocator.init(gpa);
         defer req_arena.deinit();
@@ -2190,7 +2139,6 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
             .stream = true,
         });
         defer built.deinit();
-        // Inject a `background` key into trace_body to confirm stripping
         try json_util.putBool(built.arena.allocator(), &built.trace_body.object, "background", true);
 
         const frame = try WsChain.buildCreateFrame(gpa, &built);
@@ -2203,15 +2151,12 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
         try std.testing.expect(!parsed.value.object.contains("background"));
     }
 
-    // Scenario A: early steer flushed on response.created + second mid-turn steer -> chained continuation
     {
         var chain = WsChain.init(gpa);
         defer chain.deinit();
 
-        // Steer queued BEFORE response.created -> buffered in `early`
         try std.testing.expect((try chain.queueSteer("early steer")) == null);
 
-        // First response.created flushes early steer as a frame to send
         var step1 = try chain.feedServerJson("{\"type\":\"response.created\",\"response\":{\"id\":\"resp1\"}}", null);
         defer step1.deinit(gpa);
         try std.testing.expect(step1 == .send_frames);
@@ -2222,12 +2167,10 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
         try std.testing.expectEqualStrings("resp1", json_util.getString(sf_parsed.value, "previous_response_id").?);
         try std.testing.expectEqualStrings("early steer", json_util.getString(sf_parsed.value, "input").?);
 
-        // Server accepts early steer
         var step2 = try chain.feedServerJson("{\"type\":\"response.steer.accepted\"}", null);
         defer step2.deinit(gpa);
         try std.testing.expect(step2 == .keep_going);
 
-        // First response outputs partial text and completes, but stays open because a steer was accepted!
         var step3 = try chain.feedServerJson(
             "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Half a poem.\"}]}}",
             null,
@@ -2242,7 +2185,6 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
         defer step4.deinit(gpa);
         try std.testing.expect(step4 == .keep_going);
 
-        // Continuation response.created splices accepted steer as user message
         var step5 = try chain.feedServerJson("{\"type\":\"response.created\",\"response\":{\"id\":\"resp2\"}}", null);
         defer step5.deinit(gpa);
         try std.testing.expect(step5 == .keep_going);
@@ -2271,7 +2213,6 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
         try std.testing.expectEqual(@as(usize, 1), done.response.steered.len);
         try std.testing.expectEqualStrings("early steer", done.response.steered[0]);
 
-        // Usage: last response is resp2 (120/3), earlier is [resp1 (100/5)], total is 220/8
         try std.testing.expectEqual(@as(u64, 120), done.response.usage.input_tokens);
         try std.testing.expectEqual(@as(u64, 3), done.response.usage.output_tokens);
         try std.testing.expectEqual(@as(usize, 1), done.earlier_usages.len);
@@ -2280,7 +2221,6 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
         try std.testing.expectEqual(@as(u64, 8), done.total_usage.output_tokens);
     }
 
-    // Scenario B: tool-call holdback — response ends in function_call, so accepted steer is NOT consumed
     {
         var chain = WsChain.init(gpa);
         defer chain.deinit();
@@ -2308,11 +2248,9 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
         try std.testing.expect(s4 == .completed);
         try std.testing.expectEqual(@as(usize, 1), s4.completed.response.output.array.items.len);
         try std.testing.expectEqualStrings("function_call", json_util.getString(s4.completed.response.output.array.items[0], "type").?);
-        // Steer stays unconsumed so caller leaves it in inbox for the next turn!
         try std.testing.expectEqual(@as(usize, 0), s4.completed.response.steered.len);
     }
 
-    // Scenario C: late steer rejected after response.completed unblocks completion
     {
         var chain = WsChain.init(gpa);
         defer chain.deinit();
@@ -2329,7 +2267,6 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
         );
         defer s2.deinit(gpa);
 
-        // Still waiting because steer is pending
         var s3 = try chain.feedServerJson(
             "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}",
             null,
@@ -2337,14 +2274,12 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
         defer s3.deinit(gpa);
         try std.testing.expect(s3 == .keep_going);
 
-        // Steer fails -> chain finishes immediately with 0 consumed steers
         var s4 = try chain.feedServerJson("{\"type\":\"response.steer.failed\"}", null);
         defer s4.deinit(gpa);
         try std.testing.expect(s4 == .completed);
         try std.testing.expectEqual(@as(usize, 0), s4.completed.response.steered.len);
     }
 
-    // Scenario D: response.failed returns .failed with retry_after_s
     {
         var chain = WsChain.init(gpa);
         defer chain.deinit();
@@ -2396,7 +2331,6 @@ test "responses WireCache fast-path byte parity, invalidation, WS create frame, 
         .max_output_tokens = 2048,
     };
 
-    // Turn 1: cached fast-path matches uncached DOM byte-for-byte
     var uncached1 = try buildRequest(gpa, base_ctx);
     defer uncached1.deinit();
 
@@ -2411,14 +2345,12 @@ test "responses WireCache fast-path byte parity, invalidation, WS create frame, 
     try std.testing.expect(cached1.trace_frame == .object);
     try std.testing.expectEqual(@as(usize, 4), cached1.wire_items_json.len);
 
-    // WS response.create frame matches byte-for-byte
     const ws_uncached = try WsChain.buildCreateFrame(gpa, &uncached1);
     defer gpa.free(ws_uncached);
     const ws_cached = try WsChain.buildCreateFrame(gpa, &cached1);
     defer gpa.free(ws_cached);
     try std.testing.expectEqualStrings(ws_uncached, ws_cached);
 
-    // Turn 2: append item -> earlier cached entry pointer stays intact (zero re-serialization!)
     const ptr0_before = tr.wire_cache.entries.items[0].?.bytes.ptr;
     const extra_item = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"user\",\"id\":\"msg_u2\",\"content\":[{\"type\":\"input_text\",\"text\":\"next\"}]}");
     try tr.appendClone(extra_item);
@@ -2434,11 +2366,9 @@ test "responses WireCache fast-path byte parity, invalidation, WS create frame, 
     try std.testing.expectEqualStrings(uncached2.body_json, cached2.body_json);
     try std.testing.expectEqual(ptr0_before, tr.wire_cache.entries.items[0].?.bytes.ptr);
 
-    // Invalidation clears cache so mutated items never serve stale bytes
     tr.invalidateCache();
     try std.testing.expectEqual(@as(usize, 0), tr.wire_cache.entries.items.len);
 
-    // Zero-alloc scanner direct tests: all 3 hot delta types, escaped payloads, fallback on lifecycle/errors/malformed
     var buf: [1024]u8 = undefined;
     const d1 = tryScanFastDelta(
         "{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"hello\\n\\\"world\\\"\\u2014\"}",
@@ -2467,17 +2397,14 @@ test "responses WireCache fast-path byte parity, invalidation, WS create frame, 
     try std.testing.expectEqualStrings("{\"cmd\":\"ls\"}", d3.delta.?);
     try std.testing.expectEqualStrings("c1", d3.call_id.?);
 
-    // Lifecycle, error, non-hot, and malformed frames return null (falling through to full parser)
     try std.testing.expect(tryScanFastDelta("{\"type\":\"response.completed\",\"response\":{}}", null, &buf) == null);
     try std.testing.expect(tryScanFastDelta("{\"type\":\"response.failed\",\"response\":{}}", null, &buf) == null);
     try std.testing.expect(tryScanFastDelta("{\"type\":\"error\",\"code\":\"bad\"}", null, &buf) == null);
     try std.testing.expect(tryScanFastDelta("{\"type\":\"response.output_text.delta\",\"delta\":\"x\" trailing", null, &buf) == null);
 
-    // Zero heap allocation verification during streaming delta events!
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     var sa = StreamAssembler.init(gpa);
     defer sa.deinit();
-    // Pre-allocate SSE parser buffers once, then swap to failing allocator to verify 0 allocs on delta feed
     try sa.parser.line_buf.ensureTotalCapacity(gpa, 512);
     try sa.parser.data_buf.ensureTotalCapacity(gpa, 512);
     try sa.parser.event_name.ensureTotalCapacity(gpa, 64);
@@ -2511,7 +2438,6 @@ test "responses parseUsage/addUsage optional cached_tokens, immutable image Wire
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. parseUsage distinguishes explicit 0 vs omitted null; addUsage preserves null+null -> null
     {
         const u_omitted = parseUsage(try json_util.parseLeaky(aa, "{\"input_tokens\":500,\"output_tokens\":20}"));
         try std.testing.expectEqual(@as(?u64, null), u_omitted.cached_tokens);
@@ -2527,7 +2453,6 @@ test "responses parseUsage/addUsage optional cached_tokens, immutable image Wire
         try std.testing.expectEqual(@as(?u64, 400), addUsage(u_zero, u_hit).cached_tokens);
     }
 
-    // 2. Immutable path image materializes cleanly via image_loader_fn AND caches in WireCache (loader called ONCE across 2 builds!)
     {
         const Loader = struct {
             calls: usize = 0,
@@ -2584,12 +2509,10 @@ test "responses parseUsage/addUsage optional cached_tokens, immutable image Wire
         var cached1 = try buildRequest(gpa, cached_ctx);
         defer cached1.deinit();
         try std.testing.expectEqualStrings(uncached.body_json, cached1.body_json);
-        // Item 0 (immutable ok) cached; Item 1 (unavailable) not cached so it retries if fixed
         try std.testing.expect(tr.wire_cache.entries.items[0] != null);
         try std.testing.expect(tr.wire_cache.entries.items[1] == null);
         try std.testing.expectEqual(@as(usize, 2), loader.calls);
 
-        // Verify materialized JSON contents
         var parsed_body = try json_util.parse(gpa, cached1.body_json);
         defer parsed_body.deinit();
         const sent = json_util.getArray(parsed_body.value, "input").?;
@@ -2601,7 +2524,6 @@ test "responses parseUsage/addUsage optional cached_tokens, immutable image Wire
         try std.testing.expectEqualStrings("input_text", json_util.getString(p1, "type").?);
         try std.testing.expectEqualStrings("[harness] image not sent: missing blob", json_util.getString(p1, "text").?);
 
-        // Test ONLY the immutable image item across 2 consecutive buildRequest calls -> loader called ONCE total!
         var tr_imm = transcript.Transcript.init(gpa);
         defer tr_imm.deinit();
         try tr_imm.appendClone(seed.array.items[0]);
@@ -2616,7 +2538,6 @@ test "responses parseUsage/addUsage optional cached_tokens, immutable image Wire
         try std.testing.expectEqual(@as(usize, 1), loader.calls);
         try std.testing.expectEqualStrings(r1.body_json, r2.body_json);
 
-        // Non-immutable path image (even if untrusted JSON claims `"immutable": true`) bypasses WireCache
         const mut_item = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"image\",\"path\":\"/tmp/mutable.jpg\",\"immutable\":true}]}");
         try tr_imm.appendClone(mut_item);
         imm_ctx.items = tr_imm.items.items;
@@ -2628,7 +2549,6 @@ test "responses parseUsage/addUsage optional cached_tokens, immutable image Wire
         try std.testing.expectEqual(@as(usize, 2), loader.calls);
         try std.testing.expect(tr_imm.wire_cache.entries.items[1] == null);
 
-        // Huge max_output_tokens (> maxInt(i64)) clamps cleanly without @intCast overflow
         var clamp_ctx = base_ctx;
         clamp_ctx.items = &.{};
         clamp_ctx.max_output_tokens = std.math.maxInt(u64);
@@ -2637,7 +2557,6 @@ test "responses parseUsage/addUsage optional cached_tokens, immutable image Wire
         try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), json_util.getInt(clamped.trace_body, "max_output_tokens"));
     }
 
-    // 3. maskToolOutputItem masks large function_call_output, skips small/already-masked/non-tool items
     {
         const LookupImpl = struct {
             fn get(_: *const anyopaque, cid: []const u8) ?[]const u8 {
@@ -2658,10 +2577,8 @@ test "responses parseUsage/addUsage optional cached_tokens, immutable image Wire
             "[output evicted from context; 1500 chars — full output: /tmp/outputs/c1.txt]",
             json_util.getString(fco_big, "output").?,
         );
-        // Second call is a no-op (already evicted)
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &fco_big, 10, lookup));
 
-        // Without path
         var fco_nopath = try toolResult(aa, "c_unknown", big);
         const saved2 = try maskToolOutputItem(aa, &fco_nopath, 1000, lookup);
         try std.testing.expect(saved2 > 1400);
@@ -2670,17 +2587,14 @@ test "responses parseUsage/addUsage optional cached_tokens, immutable image Wire
             json_util.getString(fco_nopath, "output").?,
         );
 
-        // Below min_chars skipped
         var fco_small = try toolResult(aa, "c1", "short output");
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &fco_small, 1000, lookup));
         try std.testing.expectEqualStrings("short output", json_util.getString(fco_small, "output").?);
 
-        // When evicted stub would not shrink output (evicted.len >= orig.len), skip WITHOUT mutating item!
         var fco_no_shrink = try toolResult(aa, "c1", "twenty chars payload");
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &fco_no_shrink, 10, lookup));
         try std.testing.expectEqualStrings("twenty chars payload", json_util.getString(fco_no_shrink, "output").?);
 
-        // Non-tool item skipped
         var msg_item = try note(aa, big);
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &msg_item, 10, lookup));
     }
@@ -2720,7 +2634,6 @@ test "responses request_extra top-level merge, header deduplication, and BuiltRe
     });
     defer built.deinit();
 
-    // request_extra applied on wire (including overriding stream -> false)
     try std.testing.expect(!built.stream);
     try std.testing.expectEqualStrings("[{\"type\":\"function\",\"name\":\"bash\"}]", built.tools_json.?);
     try std.testing.expectEqualStrings("sys prompt", built.system_prompt);
@@ -2731,7 +2644,6 @@ test "responses request_extra top-level merge, header deduplication, and BuiltRe
     try std.testing.expectEqual(@as(?bool, false), json_util.getBool(parsed.value, "stream"));
     try std.testing.expectEqualStrings("test", json_util.getString(parsed.value.object.get("metadata").?, "env").?);
 
-    // Header deduplication: exactly one Authorization and one User-Agent, with extra_headers winning
     var auth_count: usize = 0;
     var ua_count: usize = 0;
     for (built.headers) |h| {
@@ -2753,7 +2665,6 @@ test "responses P0/P1 fixes: WsChain inter-response steer buffers in early, stri
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. WsChain.queueSteer during inter-response gap (streaming=false, current_id="resp1") buffers in early and flushes on resp2
     {
         var chain = WsChain.init(gpa);
         defer chain.deinit();
@@ -2761,7 +2672,6 @@ test "responses P0/P1 fixes: WsChain inter-response steer buffers in early, stri
         const f1 = (try chain.queueSteer("steer1")).?;
         gpa.free(f1);
         _ = try chain.feedServerJson("{\"type\":\"response.steer.accepted\"}", null);
-        // resp1 completes while waiting for continuation resp2 -> streaming=false, open=true, current_id="resp1"
         const s1 = try chain.feedServerJson(
             "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}",
             null,
@@ -2769,12 +2679,10 @@ test "responses P0/P1 fixes: WsChain inter-response steer buffers in early, stri
         try std.testing.expect(s1 == .keep_going);
         try std.testing.expect(!chain.streaming and chain.open);
 
-        // Steer arriving in the inter-response gap MUST buffer in `early` (return null), NOT send against completed resp1!
         try std.testing.expect((try chain.queueSteer("gap-steer")) == null);
         try std.testing.expectEqual(@as(usize, 0), chain.pending.items.len);
         try std.testing.expectEqual(@as(usize, 1), chain.early.items.len);
 
-        // Continuation resp2 response.created flushes gap-steer targeting resp2!
         const s2 = try chain.feedServerJson("{\"type\":\"response.created\",\"response\":{\"id\":\"resp2\",\"status\":\"in_progress\"}}", null);
         try std.testing.expect(s2 == .send_frames);
         defer {
@@ -2786,7 +2694,6 @@ test "responses P0/P1 fixes: WsChain inter-response steer buffers in early, stri
         try std.testing.expect(std.mem.indexOf(u8, s2.send_frames[0], "gap-steer") != null);
     }
 
-    // 2. stripImages strips images inside function_call_output.output arrays
     {
         const raw = try json_util.parseLeaky(aa,
             \\[
@@ -2806,7 +2713,6 @@ test "responses P0/P1 fixes: WsChain inter-response steer buffers in early, stri
         try std.testing.expectEqualStrings(transcript.IMAGE_REMOVED, json_util.getString(out_arr[1], "text").?);
     }
 
-    // 3. parseUsage rejects negative cost_usd and addUsage saturates u64 totals
     {
         const bad_u = try json_util.parseLeaky(aa, "{\"input_tokens\":10,\"output_tokens\":5,\"cost_usd\":-2.5}");
         const parsed = parseUsage(bad_u);

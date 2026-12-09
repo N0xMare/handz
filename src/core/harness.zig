@@ -278,7 +278,6 @@ pub const Session = struct {
     status: SessionStatus = .idle,
     finish_summary: []u8 = &.{},
 
-    // Turn & loop state
     phase: Phase = .idle,
     start_turn: u64 = 0,
     cancelled: bool = false,
@@ -294,19 +293,16 @@ pub const Session = struct {
     request_ends: [3]usize = .{ 0, 0, 0 },
     request_ends_len: usize = 0,
 
-    // Compaction baseline checkpoint
     compaction_checkpoint: ?compaction_mod.UsageCheckpoint = null,
     pending_checkpoint: ?compaction_mod.UsageCheckpoint = null,
     compaction: CompactionState = .{},
     tool_output_paths: std.StringHashMapUnmanaged([]u8) = .empty,
 
-    // Notes & inbox
     notes: std.ArrayList([]u8) = .empty,
     inbox: std.ArrayList(QueuedMessage) = .empty,
     pending_submit_text: ?[]u8 = null,
     pending_submit_images: ?[]u8 = null,
 
-    // Active HTTP/WS call state
     built_req: ?pmod.BuiltRequest = null,
     ws_create_frame: ?[]u8 = null,
     active_stream: StreamUnion = .none,
@@ -317,7 +313,6 @@ pub const Session = struct {
     active_summary_buf: std.ArrayList(u8) = .empty,
     pending_summaries: std.ArrayList([]u8) = .empty,
 
-    // 2-tier retry counters for current model call
     req_retries: u32 = 0,
     stream_retries: u32 = 0,
     conn_retries: u32 = 0,
@@ -331,27 +326,23 @@ pub const Session = struct {
     pending_sleep_max: ?u32 = null,
     pending_sleep_next_phase: Phase = .prepare_call,
 
-    // Tool execution queue for current turn
     pending_calls: std.ArrayList(PendingToolCall) = .empty,
     next_call_idx: usize = 0,
     started_call_idx: usize = 0,
     current_turn_reply: []u8 = &.{},
     current_turn_incomplete: bool = false,
 
-    // Owned per-turn override strings (freed on overwrite and in deinit)
     override_model: ?[]u8 = null,
     override_effort: ?[]u8 = null,
     override_speed: ?[]u8 = null,
     override_service_tier: ?[]u8 = null,
 
-    // Persistence & outbound queues (drained by host/runner)
     persist_save_transcript: bool = false,
     persist_save_last_good: bool = false,
     persist_save_meta: bool = false,
     pending_events: std.ArrayList(HarnessEvent) = .empty,
     pending_journal: std.ArrayList([]u8) = .empty,
 
-    // Deterministic PRNG state for retry jitter (0.9..1.1) — sans-IO!
     prng: std.Random.DefaultPrng,
 
     fn renderConfiguredPrompt(gpa: Allocator, cfg: *const SessionConfig) ![]u8 {
@@ -663,7 +654,7 @@ pub const Session = struct {
         try self.finishWith(status, summary, now_ms);
     }
 
-    /// Close any tool calls left without a result after user interruption (`Agent.interrupted`).
+    /// Close any tool calls left without a result after user interruption.
     pub fn markInterrupted(self: *Session, now_ms: i64) !void {
         self.clearActiveRequest();
         self.clearPendingCalls();
@@ -694,7 +685,7 @@ pub const Session = struct {
         std.debug.assert(self.persist_save_transcript and self.persist_save_meta);
     }
 
-    /// Switch provider/model between turns (`Agent.switch_api`).
+    /// Switch provider/model between turns.
     pub fn switchApi(self: *Session, new_model: []const u8, new_provider: pmod.ProviderKind, now_ms: i64) !void {
         const old_provider = self.cfg.provider;
         if (!old_provider.isEnabled() or !new_provider.isEnabled()) return error.ProviderDisabled;
@@ -884,12 +875,10 @@ pub const Session = struct {
     }
 
     fn stepBeforeCall(self: *Session, now_ms: i64) !void {
-        // Already checked by feedTranscriptDisk; flush notes & pending inbox
         try self.flushNotes();
         try self.drainInbox(now_ms);
         self.meta.turn +|= 1;
 
-        // Proactive compaction already triggered externally (e.g. via hook)
         if (self.compaction.active) {
             self.compaction.original_items_count = self.transcript.items.items.len;
             self.compaction.need_before_call_finish = true;
@@ -898,7 +887,6 @@ pub const Session = struct {
             return;
         }
 
-        // Proactive threshold compaction / Stage-1 observation masking (if enabled and not already compacted)
         var masked_this_turn = false;
         if (self.cfg.compaction.isEnabled() and !self.overflow_compacted) {
             switch (try self.maybeCompactOrMask(false, false, "threshold", now_ms)) {
@@ -1085,7 +1073,6 @@ pub const Session = struct {
     }
 
     fn stepMidTurnAfterEdit(self: *Session, now_ms: i64) !void {
-        // Already adopted by feedTranscriptDisk; flush notes + status line + persist
         try self.flushNotes();
         if (self.cfg.status_line) {
             const sline = try self.meta.formatStatusLineWithOpts(self.gpa, .{
@@ -1121,8 +1108,6 @@ pub const Session = struct {
         }
         self.phase = .turn_start;
     }
-
-    // ---- Host feed methods --------------------------------------------------
 
     /// Host feeds the current on-disk `transcript.json` bytes (or `null` if file missing/unreadable)
     /// in response to `.check_transcript_edit`.
@@ -1486,7 +1471,6 @@ pub const Session = struct {
             return;
         }
 
-        // HTTP 200 non-stream JSON response
         var fail_info: ?pmod.StreamFailureInfo = null;
         defer if (fail_info) |*fi| fi.deinit(self.gpa);
 
@@ -1501,7 +1485,6 @@ pub const Session = struct {
         }
     }
 
-    /// Feed incremental SSE bytes when HTTP 200 `text/event-stream` is streaming.
     pub fn feedSseChunk(self: *Session, chunk: []const u8, now_ms: i64) !void {
         if (self.phase != .awaiting_http) return;
         self.active_response_started = true;
@@ -1806,8 +1789,6 @@ pub const Session = struct {
         self.next_call_idx += 1;
     }
 
-    // ---- Internal machinery -------------------------------------------------
-
     fn onStreamEventTrampoline(ctx_ptr: *anyopaque, ev: pmod.StreamEvent) anyerror!void {
         const self: *Session = @ptrCast(@alignCast(ctx_ptr));
         if (self.compaction.active) return;
@@ -1884,7 +1865,6 @@ pub const Session = struct {
         }
         req_ctx.max_output_tokens = cap;
 
-        // Strip forbidden keys from request_extra
         if (req_ctx.request_extra) |re| {
             if (re == .object) {
                 var clean: json_util.ObjectMap = .empty;
@@ -2011,7 +1991,6 @@ pub const Session = struct {
             } else |_| {}
         }
 
-        // Compaction summary request override (isolated prompt, no tools, no steering, capped max_output_tokens)
         var comp_items_arr: [1]Value = undefined;
         if (self.compaction.active) {
             if (!try self.applyCompactionRequestOverrides(aa, &req_ctx, &comp_items_arr, now_ms)) {
@@ -2105,7 +2084,6 @@ pub const Session = struct {
         fallthrough,
     };
 
-    /// Tier-1 request retries: HTTP 5xx and pre-header network/connection errors.
     fn tryTier1RequestRetry(self: *Session, fail: *const ModelCallFailure, req_limit: u32) !Tier1Outcome {
         if (fail.status >= 500 and !errors.isNonRetryableCode(fail.code) and self.req_retries < req_limit) {
             const wait_ms = if (fail.retry_after_s) |ra| retryAfterToMs(ra) else self.backoffDelayMs(self.req_retries);
@@ -2146,7 +2124,6 @@ pub const Session = struct {
         return .fallthrough;
     }
 
-    /// Tier-2 stream/outer retries (unreadable JSON, stream failures, rate limits, WS -> HTTP fallback).
     fn tryTier2StreamRetry(self: *Session, fail: *const ModelCallFailure, stream_limit: u32) !bool {
         var should_retry = false;
         var reason_buf: [128]u8 = undefined;
@@ -2214,9 +2191,7 @@ pub const Session = struct {
         return true;
     }
 
-    /// Two-tier retry engine (request-level + stream/connection backoff) and failure recovery dispatch.
     fn handleCallFailure(self: *Session, fail: *const ModelCallFailure, now_ms: i64) !void {
-        // Special Chat `stream_options` fallback on HTTP 400
         if (self.cfg.provider == .openai_chat and
             fail.status == 400 and
             !self.no_stream_options and
@@ -2229,7 +2204,6 @@ pub const Session = struct {
             return;
         }
 
-        // ChatGPT OAuth 401 -> single forced refresh
         if (fail.status == 401 and std.mem.eql(u8, self.cfg.auth_kind, "chatgpt") and !self.auth_refreshed) {
             self.auth_refreshed = true;
             self.clearActiveRequest();
@@ -2285,10 +2259,7 @@ pub const Session = struct {
         return true;
     }
 
-    /// Ordered transcript recovery ladder (steps 3-6b): edit rollback, tool-pair repair,
-    /// image stripping, reasoning stripping, and compaction rollback.
     fn tryTranscriptRecovery(self: *Session, fail: *const ModelCallFailure, now_ms: i64) !bool {
-        // 3. Edited transcript rollback to last_good
         if (self.transcript.edited_pending and
             errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body) and
             self.transcript.last_good_json != null)
@@ -2302,7 +2273,6 @@ pub const Session = struct {
             )) return true;
         }
 
-        // 4. Unpaired tool call repair
         if (fail.status == 400 and errors.isUnpairedToolError(fail.body)) {
             if ((try self.repairToolPairs(now_ms)) > 0) {
                 self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
@@ -2311,7 +2281,6 @@ pub const Session = struct {
             }
         }
 
-        // 5. Image rejection recovery
         if (errors.isImageRejection(fail.status, fail.body)) {
             if ((try self.providerStripImages()) > 0) {
                 const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1000)];
@@ -2338,7 +2307,6 @@ pub const Session = struct {
             }
         }
 
-        // 6. Reasoning / thinking signature rejection recovery
         if (errors.isReasoningRejection(fail.status, fail.body)) {
             if ((try self.providerStripReasoning()) > 0) {
                 const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1000)];
@@ -2356,8 +2324,8 @@ pub const Session = struct {
             }
         }
 
-        // 6b. Compaction rollback to last_good (runs after Steps 4-6 so repairable items in the
-        // kept tail are fixed without reverting compaction; marks overflow_compacted to avoid re-compacting).
+        // Compaction rollback runs after tool/image/reasoning repair so repairable items in the
+        // kept tail are fixed without reverting compaction; marks overflow_compacted to avoid re-compacting.
         if (self.transcript.compacted_pending and
             errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body) and
             self.transcript.last_good_json != null)
@@ -2377,8 +2345,6 @@ pub const Session = struct {
         return false;
     }
 
-    /// Invoked once a model call has permanently failed; applies compaction abort or the ordered
-    /// recovery ladder (overflow compaction, edit rollback, tool-pair repair, image/reasoning stripping).
     fn onModelCallExhausted(self: *Session, fail: *const ModelCallFailure, local_refused: bool, now_ms: i64) !void {
         self.clearActiveRequest();
 
@@ -2402,19 +2368,16 @@ pub const Session = struct {
             });
         defer self.gpa.free(failure_msg);
 
-        // If this failed inside a compaction summary call, keep original history and resume normal flow!
         if (self.compaction.active) {
             try self.abortCompactionAndResume(failure_msg, now_ms);
             return;
         }
 
-        // 1. Effort validation error -> fast fail (never strip thinking or revert)
         if (errors.isEffortError(fail.status, fail.body)) {
             try self.finishWith(.@"error", failure_msg, now_ms);
             return;
         }
 
-        // 2. Overflow recovery (Stage-1 observation masking -> Stage-2 pointer-backed compaction)
         if (self.cfg.compaction.isEnabled() and errors.isOverflowError(fail.status, fail.code, fail.body)) {
             if (!self.overflow_compacted) {
                 switch (try self.maybeCompactOrMask(true, true, "overflow", now_ms)) {
@@ -2443,17 +2406,14 @@ pub const Session = struct {
             return;
         }
 
-        // 3-6b. Transcript rollback & structural repair ladder
         if (try self.tryTranscriptRecovery(fail, now_ms)) return;
 
-        // 7. ChatGPT usage limit
         if (fail.code != null and std.mem.eql(u8, fail.code.?, errors.USAGE_LIMIT_CODE)) {
             const msg = "Usage limit reached on your ChatGPT plan (or on handz's share of it). Manage usage: " ++ errors.USAGE_URL;
             try self.finishWith(.stopped_usage_limit, msg, now_ms);
             return;
         }
 
-        // 8. Context full
         if (errors.isContextFullError(fail.code, fail.body)) {
             const msg = try self.formatContextFull();
             defer self.gpa.free(msg);
@@ -2461,7 +2421,6 @@ pub const Session = struct {
             return;
         }
 
-        // 9. Terminal error
         try self.finishWith(.@"error", failure_msg, now_ms);
     }
 
@@ -2489,7 +2448,6 @@ pub const Session = struct {
             return;
         }
 
-        // Main turn accepted!
         self.transcript.edited_pending = false;
         self.transcript.compacted_pending = false;
         self.overflow_compacted = false;
@@ -2610,7 +2568,6 @@ pub const Session = struct {
             self.phase = .prepare_call;
             return;
         }
-        // Check for concurrent transcript edit before replacing items
         self.phase = .compaction_check_concurrent_edit;
     }
 
@@ -2930,9 +2887,6 @@ pub const Session = struct {
         };
     }
 
-    /// 2-stage virtual memory pager:
-    /// - Stage 1 (`.auto` / `.mask_only`): zero-LLM in-place observation masking of old tool outputs.
-    /// - Stage 2 (`.auto` / `.summarize`): pointer-backed LLM summary compaction.
     fn maybeCompactOrMask(
         self: *Session,
         is_overflow: bool,
@@ -2965,7 +2919,6 @@ pub const Session = struct {
         var masked_any = false;
         var tokens_for_stage2 = before;
 
-        // Stage 1: zero-LLM observation masking
         if (opts.mode == .auto or opts.mode == .mask_only) {
             if (!(is_overflow and self.overflow_masked)) {
                 const mask_res = try compaction_mod.maskOldToolOutputs(
@@ -3018,7 +2971,6 @@ pub const Session = struct {
             }
         }
 
-        // Stage 2: LLM summary compaction (`.auto` fallback or `.summarize`)
         if (opts.mode != .auto and opts.mode != .summarize) {
             return if (masked_any and !is_overflow) .masked_ready else .none;
         }
@@ -3498,8 +3450,6 @@ pub const Session = struct {
         const line = try events.formatJournalErrorLine(self.gpa, now_ms, self.meta.turn, kind, err_text);
         try self.pending_journal.append(self.gpa, line);
     }
-
-    // ---- Provider dispatch helpers -----------------------------------------
 
     fn providerUser(self: *const Session, allocator: Allocator, parts: []const Value) !Value {
         return provider_dispatch.user(self.cfg.provider, allocator, parts);

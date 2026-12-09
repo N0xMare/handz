@@ -4,7 +4,7 @@
  * Build & run (from the repository root):
  *   zig build clib -Doptimize=ReleaseSmall
  *   # macOS / Linux (static link, zero runtime library path needed):
- *   cc -std=c11 -Wall -Wextra -Iinclude examples/c_embed.c zig-out/lib/libhandz.a -lpthread -o /tmp/c_embed
+ *   cc -std=c11 -Wall -Wextra -Iinclude examples/c_embed.c zig-out/lib/libhandz.a -lpthread -lm -o /tmp/c_embed
  *   /tmp/c_embed
  *   # Or dynamic link:
  *   cc -std=c11 -Wall -Wextra -Iinclude examples/c_embed.c -Lzig-out/lib -lhandz -Wl,-rpath,zig-out/lib -o /tmp/c_embed

@@ -13,6 +13,7 @@ Build prerequisites:
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,17 @@ LIB_EXT = ".dylib" if sys.platform == "darwin" else ".so"
 SHARED_LIB = LIB_DIR / f"libhandz{LIB_EXT}"
 WASM_PATH = ROOT / "zig-out" / "wasm" / "handz.wasm"
 WASI_PATH = ROOT / "zig-out" / "wasi" / "handz-wasi.wasm"
+
+
+def read_zon_version() -> str:
+    zon_text = (ROOT / "build.zig.zon").read_text(encoding="utf-8")
+    m = re.search(r'\.version\s*=\s*"([^"]+)"', zon_text)
+    if not m:
+        raise RuntimeError(f"Could not parse .version from {ROOT / 'build.zig.zon'}")
+    return m.group(1)
+
+
+EXPECTED_VERSION = read_zon_version()
 
 
 C_TEST_SOURCE = r"""
@@ -89,11 +101,16 @@ static char* get_meta_alloc(hz_session_t* sess) {
     return buf;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+    CHECK(argc >= 2 && argv[1] != NULL && argv[1][0] != '\0', "expected version argument");
+    const char* expected_ver = argv[1];
+    size_t expected_vlen = strlen(expected_ver);
+
     /* Version & allocator sanity */
     size_t vlen = hz_version_len();
     const char* vptr = hz_version_ptr();
-    CHECK(vlen == 5 && vptr != NULL && memcmp(vptr, "0.0.1", 5) == 0, "version must be 0.0.1");
+    CHECK(vlen == expected_vlen && vptr != NULL && memcmp(vptr, expected_ver, expected_vlen) == 0,
+          "version must match build.zig.zon");
     void* mem = hz_alloc(64);
     CHECK(mem != NULL, "hz_alloc(64) must succeed");
     memset(mem, 0x42, 64);
@@ -838,6 +855,7 @@ const fs = require('fs');
 const assert = require('assert');
 
 const wasmPath = process.argv[2];
+const expectedVersion = process.argv[3];
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -881,7 +899,7 @@ async function main() {
 
     // Version check
     const version = readStr(ex.hz_version_ptr(), ex.hz_version_len());
-    assert.strictEqual(version, '0.0.1', `unexpected version: ${version}`);
+    assert.strictEqual(version, expectedVersion, `unexpected version: ${version}`);
 
     // Null handle checks
     assert.strictEqual(ex.hz_step(0, 0, 0), -1);
@@ -1699,14 +1717,16 @@ def test_c_consumer() -> None:
                 f"STDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}"
             )
 
-        res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        res = subprocess.run([str(exe), EXPECTED_VERSION], capture_output=True, text=True, timeout=30)
         if res.returncode != 0:
             raise RuntimeError(
                 f"C smoke executable failed ({res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
             )
 
         payload = json.loads(res.stdout.strip())
-        assert payload["version"] == "0.0.1", f"unexpected C ABI version: {payload['version']!r}"
+        assert payload["version"] == EXPECTED_VERSION, (
+            f"unexpected C ABI version: {payload['version']!r} (expected {EXPECTED_VERSION!r})"
+        )
         assert isinstance(payload["transcript"].get("items"), list), "invalid transcript JSON"
         assert payload["meta1"]["status"] == "done", f"unexpected meta1: {payload['meta1']}"
         assert payload["meta1"]["model_calls"] == 2
@@ -1740,7 +1760,7 @@ def test_wasm_node_consumer() -> None:
         script = pathlib.Path(td) / "smoke.js"
         script.write_text(NODE_WASM_SCRIPT, encoding="utf-8")
         res = subprocess.run(
-            [node, str(script), str(WASM_PATH)],
+            [node, str(script), str(WASM_PATH), EXPECTED_VERSION],
             capture_output=True,
             text=True,
             timeout=30,
@@ -1750,7 +1770,9 @@ def test_wasm_node_consumer() -> None:
                 f"Node WASM smoke failed ({res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
             )
         summary = json.loads(res.stdout.strip())
-        assert summary["version"] == "0.0.1", f"unexpected WASM version: {summary['version']!r}"
+        assert summary["version"] == EXPECTED_VERSION, (
+            f"unexpected WASM version: {summary['version']!r} (expected {EXPECTED_VERSION!r})"
+        )
         assert summary["meta1_status"] == "done"
         assert summary["meta2_status"] == "stopped_max_cost"
         assert summary["stream_deltas"] == ["Hel", "lo!"]
@@ -1774,6 +1796,7 @@ const assert = require('assert');
 const { WASI } = require('node:wasi');
 
 const wasiPath = process.argv[2];
+const expectedVersion = process.argv[3];
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -1816,7 +1839,7 @@ async function main() {
     }
 
     const version = readStr(ex.hz_version_ptr(), ex.hz_version_len());
-    assert.strictEqual(version, '0.0.1');
+    assert.strictEqual(version, expectedVersion, `unexpected WASI version: ${version}`);
 
     const cfg = JSON.stringify({
         provider: 'openai-responses',
@@ -1890,12 +1913,14 @@ def test_wasi_wasmtime() -> None:
 
     # 1. Full create -> submit -> step -> persist/mark_saved -> http_response -> done -> destroy via node:wasi
     node = shutil.which("node")
+    if not node and os.environ.get("CI") == "true":
+        raise RuntimeError("node not found on PATH under CI=true; cannot verify WASI lifecycle")
     if node:
         with tempfile.TemporaryDirectory(prefix="handz_wasi_smoke_") as td:
             script = pathlib.Path(td) / "wasi_smoke.js"
             script.write_text(NODE_WASI_SCRIPT, encoding="utf-8")
             nres = subprocess.run(
-                [node, str(script), str(WASI_PATH)],
+                [node, str(script), str(WASI_PATH), EXPECTED_VERSION],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -1906,7 +1931,9 @@ def test_wasi_wasmtime() -> None:
                     f"STDOUT:\n{nres.stdout}\nSTDERR:\n{nres.stderr}"
                 )
             nsum = json.loads(nres.stdout.strip())
-            assert nsum["version"] == "0.0.1"
+            assert nsum["version"] == EXPECTED_VERSION, (
+                f"unexpected WASI version: {nsum['version']!r} (expected {EXPECTED_VERSION!r})"
+            )
             assert nsum["meta_status"] == "done"
             assert nsum["steps"] >= 4
             print(
@@ -1914,9 +1941,13 @@ def test_wasi_wasmtime() -> None:
                 f"{WASI_PATH.stat().st_size} bytes / {kib:.1f} KiB, steps={nsum['steps']})"
             )
 
-    # 2. Direct wasmtime CLI invocation checks (when wasmtime is installed)
+    # 2. Direct wasmtime CLI invocation checks (mandatory under CI=true)
     wasmtime = shutil.which("wasmtime")
     if not wasmtime:
+        if os.environ.get("CI") == "true":
+            raise RuntimeError(
+                f"wasmtime not installed on PATH under CI=true; cannot verify {WASI_PATH.name}"
+            )
         print(f"[SKIP] wasmtime not installed; skipped {WASI_PATH.name} wasmtime CLI check")
         return
 
@@ -1932,7 +1963,9 @@ def test_wasi_wasmtime() -> None:
             f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         )
     vlen = int(res.stdout.strip())
-    assert vlen == len("0.0.1"), f"unexpected hz_version_len from wasmtime: {vlen}"
+    assert vlen == len(EXPECTED_VERSION), (
+        f"unexpected hz_version_len from wasmtime: {vlen} (expected {len(EXPECTED_VERSION)})"
+    )
 
     res2 = subprocess.run(
         [wasmtime, "run", "--invoke", "hz_create", str(WASI_PATH), "0", "0"],

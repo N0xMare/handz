@@ -21,10 +21,6 @@ const McpClient = transport.McpClient;
 const DaemonMux = mux_mod.DaemonMux;
 const PersistentClient = daemon.PersistentClient;
 
-// =============================================================================
-// Public CLI Entry Point (`hz mcp ...`)
-// =============================================================================
-
 pub fn cmdMcp(
     allocator: Allocator,
     io: Io,
@@ -96,10 +92,6 @@ fn printMcpUsage(io: Io) void {
         \\
     );
 }
-
-// =============================================================================
-// Subcommand Implementations
-// =============================================================================
 
 /// Loads the existing `config.json` root object for read-modify-write under `config.lock`.
 /// Returns `null` (after emitting a stderr error) if an existing non-empty `config.json`
@@ -980,10 +972,6 @@ fn execForSpec(
     };
 }
 
-// =============================================================================
-// Unit Tests
-// =============================================================================
-
 test "cmdMcp add/remove persists unexpanded ${VAR} atomically in config.json" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1002,15 +990,12 @@ test "cmdMcp add/remove persists unexpanded ${VAR} atomically in config.json" {
     try env_map.put("HANDZ_HOME", tmp_home);
     try env_map.put("MY_SECRET", "super-secret-value");
 
-    // Pre-populate another setting to ensure add/remove preserves unrelated keys
     try store.saveSetting(gpa, io, tmp_home, "model", .{ .string = "gpt-test" });
 
-    // Invalid names rejected
     try std.testing.expectEqual(@as(u8, 2), try cmdMcp(gpa, io, &env_map, &.{ "add", "-bad", "--url", "https://example.com/mcp" }));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcp(gpa, io, &env_map, &.{ "add", ".bad", "--url", "https://example.com/mcp" }));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcp(gpa, io, &env_map, &.{ "add", "bad/name", "--url", "https://example.com/mcp" }));
 
-    // Add stdio server with --env and --persistent
     const rc1 = try cmdMcp(gpa, io, &env_map, &.{
         "add",
         "local_files",
@@ -1024,7 +1009,6 @@ test "cmdMcp add/remove persists unexpanded ${VAR} atomically in config.json" {
     });
     try std.testing.expectEqual(@as(u8, 0), rc1);
 
-    // Add HTTP server with --header
     const rc2 = try cmdMcp(gpa, io, &env_map, &.{
         "add",
         "remote.docs",
@@ -1035,14 +1019,12 @@ test "cmdMcp add/remove persists unexpanded ${VAR} atomically in config.json" {
     });
     try std.testing.expectEqual(@as(u8, 0), rc2);
 
-    // Verify raw config.json never expanded ${MY_SECRET} and preserved unrelated settings
     const raw = (try store.loadSettingsRaw(gpa, io, tmp_home)).?;
     defer gpa.free(raw);
     try std.testing.expect(std.mem.indexOf(u8, raw, "${MY_SECRET}") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "super-secret-value") == null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"model\": \"gpt-test\"") != null);
 
-    // Verify loaded servers
     const servers = try config.loadConfiguredServers(gpa, io, tmp_home);
     defer config.freeNamedServers(gpa, servers);
     try std.testing.expectEqual(@as(usize, 2), servers.len);
@@ -1050,7 +1032,6 @@ test "cmdMcp add/remove persists unexpanded ${VAR} atomically in config.json" {
     try std.testing.expect(local_spec.persistent);
     try std.testing.expectEqualStrings("/bin/sh", local_spec.command.?);
 
-    // Remove one server and check missing remove returns 1
     try std.testing.expectEqual(@as(u8, 0), try cmdMcp(gpa, io, &env_map, &.{ "remove", "local_files" }));
     try std.testing.expectEqual(@as(u8, 1), try cmdMcp(gpa, io, &env_map, &.{ "remove", "local_files" }));
 }
@@ -1138,7 +1119,6 @@ test "hz mcp socket warms 0600 AF_UNIX daemon, prints socket path, and serves di
     defer env_map.deinit();
     try env_map.put("HANDZ_HOME", tmp_home);
 
-    // Non-persistent stdio server — `hz mcp socket` must still warm an AF_UNIX daemon for it.
     try std.testing.expectEqual(@as(u8, 0), try cmdMcp(gpa, io, &env_map, &.{
         "add", "sock_srv", "--", "/bin/sh", "-c", greet_script,
     }));
@@ -1202,12 +1182,10 @@ test "hz mcp socket warms 0600 AF_UNIX daemon, prints socket path, and serves di
         if (spawner.thread) |th| th.join();
     }
 
-    // CLI argument validation checks
     try std.testing.expectEqual(@as(u8, 2), try cmdMcp(gpa, io, &env_map, &.{"socket"}));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcp(gpa, io, &env_map, &.{ "socket", "unknown_srv" }));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcp(gpa, io, &env_map, &.{ "socket", "sock_srv", "--timeout", "bad" }));
 
-    // Cold `hz mcp socket` warms the daemon and prints its 0600 AF_UNIX path
     stdout_buf.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try cmdMcp(gpa, io, &env_map, &.{ "socket", "sock_srv", "--timeout", "10" }));
     try std.testing.expectEqual(@as(usize, 1), spawner.spawn_count);
@@ -1216,11 +1194,9 @@ test "hz mcp socket warms 0600 AF_UNIX daemon, prints socket path, and serves di
     try std.testing.expect(printed_path.len > 0);
     sock_path_owned = try gpa.dupe(u8, printed_path);
 
-    // Verify 0600 permissions on printed AF_UNIX socket
     const st = try Io.Dir.cwd().statFile(io, printed_path, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 
-    // Direct CodeMode `sockCall` against the printed socket succeeds (accepting `"args"` alias)
     {
         var call_resp = try daemon.sockCall(
             gpa,
@@ -1237,7 +1213,6 @@ test "hz mcp socket warms 0600 AF_UNIX daemon, prints socket path, and serves di
         try std.testing.expectEqualStrings("hello:codemode", txt);
     }
 
-    // Second `hz mcp socket` reuses the warm daemon without spawning a second one
     stdout_buf.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try cmdMcp(gpa, io, &env_map, &.{ "socket", "sock_srv" }));
     try std.testing.expectEqual(@as(usize, 1), spawner.spawn_count);

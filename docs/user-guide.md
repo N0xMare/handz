@@ -226,7 +226,7 @@ hz serve --host 127.0.0.1 --port 8765 --token "$HZ_TOKEN"
 hz serve --host 0.0.0.0 --port 8765 --token "$HZ_TOKEN"
 ```
 
-Endpoints: `GET /health` (unauthenticated liveness probe), `POST /sessions`, `GET /sessions`, `GET /sessions/<id>`, `POST /sessions/<id>/turns` (`{"text": "..."}`), `PATCH /sessions/<id>/config`, `GET /sessions/<id>/events` (SSE), `POST /sessions/<id>/steer`, `POST /sessions/<id>/cancel`, `GET /sessions/<id>/transcript`.
+Endpoints: `GET /health` (unauthenticated liveness probe), `POST /sessions`, `GET /sessions`, `GET /sessions/<id>`, `POST /sessions/<id>/turns` (`{"text": "..."}`), `PATCH/PUT /sessions/<id>/config`, `GET /sessions/<id>/events` (SSE), `POST /sessions/<id>/steer`, `POST /sessions/<id>/cancel`, `GET /sessions/<id>/transcript`.
 
 - **Bounded SSE event window:** Each managed session retains up to **`4,096`** recent events in memory (`MAX_SESSION_EVENTS`). Subscribers can resume via `?since=<seq>` (or the `Last-Event-ID` header); if the requested sequence predates the oldest retained event, `hz serve` first emits an `event: history_truncated` SSE frame (`data: {"dropped_through":<N>,"next_seq":<N+1>}`) before streaming from the oldest retained sequence.
 

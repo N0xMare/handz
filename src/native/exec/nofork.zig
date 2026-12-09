@@ -78,7 +78,6 @@ pub const ParsedCommand = struct {
 pub fn classify(command: []const u8, out: *ParsedCommand) bool {
     if (command.len == 0 or command.len > MAX_CMD_BYTES) return false;
 
-    // 1. Ironclad single-pass metacharacter rejection.
     for (command) |c| {
         switch (c) {
             '>', '<', ';', '&', '$', '`', '*', '?', '[', ']', '(', ')', '{', '}', '~', '\\', '\n', '\r', '=', '#', 0 => return false,
@@ -86,7 +85,6 @@ pub fn classify(command: []const u8, out: *ParsedCommand) bool {
         }
     }
 
-    // 2. Single-pass quote-aware tokenizer with at most one unquoted '|'.
     var buf_pos: usize = 0;
     var s0_len: usize = 0;
     var s1_len: usize = 0;
@@ -266,7 +264,6 @@ fn classifySingle(argv: []const []const u8) ?CommandKind {
 }
 
 fn classifyPipeline(s0: []const []const u8, s1: []const []const u8) ?CommandKind {
-    // 1. `nl -ba <file> | sed -n '<A>,<B>p'` or `nl -ba <file> | sed -n '<A>p'`
     if (s0.len == 3 and std.mem.eql(u8, s0[0], "nl") and std.mem.eql(u8, s0[1], "-ba") and isSafePathArg(s0[2])) {
         if (s1.len == 3 and std.mem.eql(u8, s1[0], "sed") and std.mem.eql(u8, s1[1], "-n")) {
             const range = parseSedRangeExpr(s1[2]) orelse return null;
@@ -280,7 +277,6 @@ fn classifyPipeline(s0: []const []const u8, s1: []const []const u8) ?CommandKind
         return null;
     }
 
-    // 2. `cat -n <file> | sed -n '<A>,<B>p'` or `cat -n <file> | sed -n '<A>p'`
     if (s0.len == 3 and std.mem.eql(u8, s0[0], "cat") and std.mem.eql(u8, s0[1], "-n") and isSafePathArg(s0[2])) {
         if (s1.len == 3 and std.mem.eql(u8, s1[0], "sed") and std.mem.eql(u8, s1[1], "-n")) {
             const range = parseSedRangeExpr(s1[2]) orelse return null;
@@ -294,7 +290,6 @@ fn classifyPipeline(s0: []const []const u8, s1: []const []const u8) ?CommandKind
         return null;
     }
 
-    // 3. `cat <file> | head ...`, `cat <file> | tail ...`, `cat <file> | wc -l`
     if (s0.len == 2 and std.mem.eql(u8, s0[0], "cat") and isSafePathArg(s0[1])) {
         const file = s0[1];
         if (std.mem.eql(u8, s1[0], "head")) {
@@ -319,11 +314,6 @@ const HeadTailParsed = struct {
 };
 
 fn parseHeadOrTail(argv: []const []const u8, require_file: bool) ?HeadTailParsed {
-    // Forms:
-    //   cmd [<file>]
-    //   cmd -n <K> [<file>]
-    //   cmd -n<K> [<file>]
-    //   cmd -<K> [<file>]
     var lines: usize = 10;
     var idx: usize = 1;
 
@@ -441,10 +431,6 @@ pub fn tryRunNoFork(allocator: Allocator, io: Io, opts: NoForkOptions) !?NoForkR
         .duration_s = duration_s,
     };
 }
-
-// ---------------------------------------------------------------------------
-// Builtin Implementations
-// ---------------------------------------------------------------------------
 
 fn execPwd(allocator: Allocator, io: Io, cwd: []const u8, cwd_is_logical: bool, physical: bool) !?[]u8 {
     if (!physical and cwd_is_logical and cwd.len > 0 and std.fs.path.isAbsolute(cwd)) {
@@ -964,10 +950,6 @@ fn execLs(
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// Output Log Writer
-// ---------------------------------------------------------------------------
-
 fn writeOutputLogFile(allocator: Allocator, io: Io, path: []const u8, command: []const u8, raw: []const u8) !void {
     const prefix = try std.fmt.allocPrint(allocator, "$ {s}\n", .{command});
     defer allocator.free(prefix);
@@ -988,14 +970,9 @@ fn writeOutputLogFile(allocator: Allocator, io: Io, path: []const u8, command: [
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
-
 test "nofork classifier rejects all metacharacters, unclosed quotes, bad flags, and non-whitelisted pipes" {
     var p: ParsedCommand = .{};
 
-    // Whitelisted single commands
     try std.testing.expect(classify("pwd", &p));
     try std.testing.expect(classify("pwd -P", &p));
     try std.testing.expect(classify("pwd -L", &p));
@@ -1018,7 +995,6 @@ test "nofork classifier rejects all metacharacters, unclosed quotes, bad flags, 
     try std.testing.expect(classify("ls -1a src", &p));
     try std.testing.expect(classify("ls -a1 src", &p));
 
-    // Whitelisted 2-stage pipelines
     try std.testing.expect(classify("nl -ba src/main.zig | sed -n '10,30p'", &p));
     try std.testing.expect(classify("nl -ba src/main.zig | sed -n '10p'", &p));
     try std.testing.expect(classify("cat -n src/main.zig | sed -n '1,20p'", &p));
@@ -1026,7 +1002,6 @@ test "nofork classifier rejects all metacharacters, unclosed quotes, bad flags, 
     try std.testing.expect(classify("cat src/main.zig | tail -5", &p));
     try std.testing.expect(classify("cat src/main.zig | wc -l", &p));
 
-    // Ironclad fail-open rejections
     const rejected = [_][]const u8{
         "",
         "   ",
@@ -1098,7 +1073,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
     }
     try process.ensureDir(io, tmp);
 
-    // Create sample files
     const a_path = try std.fmt.allocPrint(gpa, "{s}/alpha.txt", .{tmp});
     defer gpa.free(a_path);
     {
@@ -1121,7 +1095,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try f.writeStreamingAll(io, "shh\n");
     }
 
-    // 1. pwd (logical vs physical)
     {
         var r = (try tryRunNoFork(gpa, io, .{ .command = "pwd", .cwd = tmp, .cwd_is_logical = true })) orelse return error.TestExpectedEqual;
         defer r.deinit(gpa);
@@ -1130,7 +1103,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try std.testing.expectEqualStrings(exp, r.output);
     }
 
-    // 2. cat + cat -n + output_file_path write
     const out_log = try std.fmt.allocPrint(gpa, "{s}/out.log", .{tmp});
     defer gpa.free(out_log);
     {
@@ -1142,7 +1114,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         );
     }
 
-    // 3. head / tail
     {
         var r = (try tryRunNoFork(gpa, io, .{ .command = "head -n 2 alpha.txt", .cwd = tmp })) orelse return error.TestExpectedEqual;
         defer r.deinit(gpa);
@@ -1159,7 +1130,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try std.testing.expectEqualStrings("two", r.output);
     }
 
-    // 4. wc -l (single, multi, piped)
     {
         var r = (try tryRunNoFork(gpa, io, .{ .command = "wc -l alpha.txt", .cwd = tmp })) orelse return error.TestExpectedEqual;
         defer r.deinit(gpa);
@@ -1176,7 +1146,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try std.testing.expectEqualStrings("5\n", r.output);
     }
 
-    // 5. sed -n + 2-stage nl -ba | sed -n + cat -n | sed -n
     {
         var r = (try tryRunNoFork(gpa, io, .{ .command = "sed -n '2,4p' alpha.txt", .cwd = tmp })) orelse return error.TestExpectedEqual;
         defer r.deinit(gpa);
@@ -1203,7 +1172,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try std.testing.expectEqualStrings("line4\nline5\n", r.output);
     }
 
-    // 6. ls & ls -a
     {
         var r = (try tryRunNoFork(gpa, io, .{ .command = "ls", .cwd = tmp })) orelse return error.TestExpectedEqual;
         defer r.deinit(gpa);
@@ -1215,11 +1183,9 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try std.testing.expectEqualStrings(".\n..\n.secret\nalpha.txt\nbeta.txt\nout.log\n", r.output);
     }
 
-    // 7. Missing file fails open (returns null so Bash emits authentic stderr)
     const missing = try tryRunNoFork(gpa, io, .{ .command = "cat does_not_exist.txt", .cwd = tmp });
     try std.testing.expect(missing == null);
 
-    // 8. Raw bytes (including ANSI escape sequences) pass through unmodified
     const ansi_path = try std.fmt.allocPrint(gpa, "{s}/ansi.txt", .{tmp});
     defer gpa.free(ansi_path);
     {
@@ -1233,7 +1199,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try std.testing.expectEqualStrings("\x1b[32mgreen\x1b[0m\n", r.output);
     }
 
-    // 9. Head+tail truncation cap + full raw output logged to output_file_path
     const cap_in = try std.fmt.allocPrint(gpa, "{s}/cap_in.txt", .{tmp});
     defer gpa.free(cap_in);
     {
@@ -1262,7 +1227,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try std.testing.expect(std.mem.indexOf(u8, r.output, "MMMM") == null);
     }
 
-    // 10. Multi-file cat, shorthand head/tail flags, and pwd -P
     {
         var r = (try tryRunNoFork(gpa, io, .{ .command = "cat alpha.txt beta.txt", .cwd = tmp })) orelse return error.TestExpectedEqual;
         defer r.deinit(gpa);
@@ -1285,8 +1249,6 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try std.testing.expect(std.mem.indexOf(u8, r.output, "hz-nofork-") != null);
     }
 
-    // 11. Ephemeral output_file_path skips disk write and prints "(ephemeral)" in omission marker;
-    //     sed/nl range touching an EOF line without trailing '\n' fails open cleanly for OS parity.
     const ephem_out = try std.fmt.allocPrint(gpa, "/tmp/hz-ephem-nofork-{s}/out.txt", .{&hex});
     defer gpa.free(ephem_out);
     {
@@ -1303,11 +1265,9 @@ test "nofork executes pwd, cat, head, tail, wc -l, sed -n, 2-stage pipelines, ls
         try std.testing.expectError(error.FileNotFound, process.openFileAuto(io, ephem_out, .{ .mode = .read_only }));
     }
     {
-        // Line 1 of beta.txt ("one\ntwo") has '\n' -> handled in-process.
         var r1 = (try tryRunNoFork(gpa, io, .{ .command = "sed -n '1p' beta.txt", .cwd = tmp })) orelse return error.TestExpectedEqual;
         defer r1.deinit(gpa);
         try std.testing.expectEqualStrings("one\n", r1.output);
-        // Line 2 of beta.txt lacks '\n' -> fails open cleanly to host sed/nl.
         try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "sed -n '2p' beta.txt", .cwd = tmp })) == null);
         try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "nl -ba beta.txt | sed -n '1,2p'", .cwd = tmp })) == null);
     }
@@ -1333,7 +1293,6 @@ test "nofork fails open non-blockingly on FIFOs, devices, and /proc|/sys virtual
     }
     try process.ensureDir(io, tmp);
 
-    // 1. Genuine 0-byte empty regular file is handled in-process.
     const empty_path = try std.fmt.allocPrint(gpa, "{s}/empty.txt", .{tmp});
     defer gpa.free(empty_path);
     {
@@ -1351,17 +1310,14 @@ test "nofork fails open non-blockingly on FIFOs, devices, and /proc|/sys virtual
         try std.testing.expectEqualStrings("0 empty.txt\n", r.output);
     }
 
-    // 2. Non-regular files (/dev/null, directory) fail open cleanly.
     try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "cat /dev/null", .cwd = tmp })) == null);
     try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "cat .", .cwd = tmp })) == null);
 
-    // 3. /proc/* and /sys/* virtual files fail open cleanly (absolute and relative from /proc).
     try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "cat /proc/cpuinfo", .cwd = tmp })) == null);
     try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "cat /sys/kernel/ostype", .cwd = tmp })) == null);
     try std.testing.expect((try tryRunNoFork(gpa, io, .{ .command = "cat cpuinfo", .cwd = "/proc" })) == null);
 
     if (comptime process.isPosixPlatform()) {
-        // 4. Unopened FIFO MUST NOT block and MUST fail open cleanly (returns null immediately).
         const fifo_path = try std.fmt.allocPrint(gpa, "{s}/pipe.fifo", .{tmp});
         defer gpa.free(fifo_path);
 
@@ -1380,8 +1336,6 @@ test "nofork fails open non-blockingly on FIFOs, devices, and /proc|/sys virtual
         try std.testing.expect(fifo_res == null);
         try std.testing.expect(fifo_ms < 500);
 
-        // 5. On Linux, a symlink to /proc/cpuinfo bypasses the `/proc/` prefix check and exercises
-        //    the `st.size == 0` 1-byte `read()` probe, failing open cleanly to Bash.
         if (comptime builtin.os.tag == .linux) {
             const link_path = try std.fmt.allocPrint(gpa, "{s}/cpu_link", .{tmp});
             defer gpa.free(link_path);

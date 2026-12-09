@@ -16,10 +16,6 @@ const store = native.store;
 const ServerSpec = config.ServerSpec;
 const DaemonMux = mux_mod.DaemonMux;
 
-// =============================================================================
-// Persistent Warm AF_UNIX Proxy Daemon & Client
-// =============================================================================
-
 /// Computes a stable short Unix socket path under `<home>/mcp/<name>-<sig12>.sock`,
 /// falling back to `/tmp/hz-mcp-<sig12>.sock` (with uid isolation if room) when > 96 bytes
 /// or if `<home>/mcp` cannot be created.
@@ -348,7 +344,6 @@ pub fn serveDaemon(
             break :blk null;
         };
         if (res == null) {
-            // Another daemon already owns this socket path.
             return 0;
         }
         break :blk res.?;
@@ -487,7 +482,6 @@ pub fn serveDaemon(
             server.accept(io) catch continue;
         last_active = Io.Clock.awake.now(io);
 
-        // Find a free worker slot (guaranteed to exist since active_workers < MAX_CONCURRENT_CLIENTS).
         var free_slot: ?usize = null;
         for (&state.workers, 0..) |*slot, idx| {
             if (slot.thread == null) {
@@ -858,10 +852,6 @@ pub const PersistentClient = struct {
     }
 };
 
-// =============================================================================
-// Unit Tests
-// =============================================================================
-
 test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 socket" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -909,7 +899,6 @@ test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 s
     };
     defer spec.deinit(gpa);
 
-    // Check long home triggers /tmp/hz-mcp-... fallback
     var long_seg: [95]u8 = @splat('a');
     const long_home = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ tmp_home, &long_seg });
     defer gpa.free(long_home);
@@ -942,7 +931,6 @@ test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 s
     };
     var future = try io.concurrent(DaemonRunner.run, .{&dr});
 
-    // Wait for daemon socket to come online
     var ready = false;
     var tries: usize = 0;
     while (tries < 60) : (tries += 1) {
@@ -957,11 +945,9 @@ test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 s
     }
     try std.testing.expect(ready);
 
-    // Verify 0600 permissions on socket
     const st = try Io.Dir.cwd().statFile(io, spath, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 
-    // Use PersistentClient to call tools/list and two tools/call invocations verifying warm state (count=1 then count=2)
     var pc = try PersistentClient.init(gpa, io, tmp_home, "warm", &spec, &env_map, 10_000);
     defer pc.deinit();
 
@@ -985,7 +971,6 @@ test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 s
     defer gpa.free(t2);
     try std.testing.expectEqualStrings("count=2", t2);
 
-    // Stop daemon cleanly
     var stop_resp = try sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2_000, null);
     stop_resp.deinit();
 

@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Optional C-ABI `dlopen` seam for future zero-HTTP, token-native local GPU inference engines
+/// Optional C-ABI `dlopen` seam for zero-HTTP, token-native local GPU inference engines
 /// (e.g. a co-located Blackwell `sm_120` `qwengine` shared library).
 /// Zero compile-time CUDA/C++ dependencies in `handz`.
 pub const HzEngineHandle = *anyopaque;

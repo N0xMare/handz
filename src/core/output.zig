@@ -1,19 +1,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Returns `true` if `input` contains an ASCII ESC (`0x1b`) byte.
 pub fn hasAnsi(input: []const u8) bool {
     return std.mem.indexOfScalar(u8, input, 0x1b) != null;
 }
 
-/// Fast single-pass ANSI escape sequence stripper supporting:
-/// - CSI sequences (`ESC [ <params> <intermediates> <final>`)
-/// - OSC sequences (`ESC ] ... BEL` or `ESC ] ... ESC \`)
-/// - DCS / SOS / PM / APC string sequences (`ESC P/X/^/_ ... ESC \`)
-/// - 3-byte charset / G0-G3 designation sequences (`ESC ( X`, `ESC ) X`, etc.)
-/// - 2-byte ESC sequences (`ESC <0x20..0x7E>`)
-///
-/// Fast-paths plain text with zero extra scanning via SIMD `indexOfScalar`.
+/// Strips CSI, OSC, DCS/SOS/PM/APC, 3-byte charset, and 2-byte ESC sequences.
 pub fn stripAnsi(allocator: Allocator, input: []const u8) ![]u8 {
     const first_esc = std.mem.indexOfScalar(u8, input, 0x1b) orelse {
         return allocator.dupe(u8, input);
@@ -46,7 +38,6 @@ fn skipEscapeSequence(input: []const u8, esc_pos: usize) usize {
 
     const lead = input[i];
     switch (lead) {
-        // CSI: ESC [ <parameter bytes 0x30..0x3F>* <intermediate bytes 0x20..0x2F>* <final byte 0x40..0x7E>
         '[' => {
             i += 1;
             while (i < input.len and input[i] >= 0x30 and input[i] <= 0x3f) : (i += 1) {}
@@ -56,9 +47,8 @@ fn skipEscapeSequence(input: []const u8, esc_pos: usize) usize {
             }
             return i;
         },
-        // OSC (ESC ] ...) and DCS / SOS / PM / APC (ESC P/X/^/_ ...):
-        // bounded to 4096 bytes and a single line; unterminated sequences skip only
-        // the 2-byte introducer so trailing stdout/errors are never swallowed.
+        // Bound OSC/DCS/SOS/PM/APC to 4096 bytes and one line; unterminated sequences
+        // skip only the 2-byte introducer so trailing stdout/errors are never swallowed.
         ']', 'P', 'X', '^', '_' => {
             const payload_start = esc_pos + 2;
             const scan_end = @min(input.len, payload_start +| 4096);
@@ -71,19 +61,15 @@ fn skipEscapeSequence(input: []const u8, esc_pos: usize) usize {
             }
             return payload_start;
         },
-        // 3-byte charset / DEC private sequences (e.g. ESC ( B, ESC # 8)
         '(', ')', '*', '+', '-', '.', '/', '#' => {
             i += 1;
             if (i < input.len) i += 1;
             return i;
         },
-        // Standard 2-byte ESC sequence (e.g. ESC 7, ESC 8, ESC M, ESC c) or unknown control byte
         else => return if (lead >= 0x20 and lead <= 0x7e) i + 1 else i,
     }
 }
 
-/// Returns the byte length (2..4) of a valid RFC 3629 multi-byte UTF-8 sequence starting at
-/// `bytes[i]` (where `bytes[i] >= 0x80`), or `null` if invalid or truncated.
 fn validUtf8MultiByteLen(bytes: []const u8, i: usize) ?usize {
     const b0 = bytes[i];
     if (b0 >= 0xC2 and b0 <= 0xDF) {
@@ -112,11 +98,7 @@ fn validUtf8MultiByteLen(bytes: []const u8, i: usize) ?usize {
     return null;
 }
 
-/// Detects binary output by inspecting up to the first 8192 bytes:
-/// - Empty input returns `false`.
-/// - Any NUL (`0x00`) byte in the sampled prefix returns `true`.
-/// - If non-printable ASCII control bytes (excluding `\t`, `\n`, `\r`, ESC, BEL, BS, FF) plus
-///   invalid UTF-8 bytes exceed 30% of sampled bytes, returns `true`.
+/// Samples up to 8 KiB: true on any NUL byte or >30% non-printable control / invalid UTF-8 bytes.
 pub fn isBinaryOutput(bytes: []const u8) bool {
     if (bytes.len == 0) return false;
     const sample_len: usize = @min(bytes.len, 8192);
@@ -190,7 +172,6 @@ pub fn collapseCarriageReturns(allocator: Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Rounds `idx` down to the nearest UTF-8 codepoint boundary `<= idx`.
 pub fn utf8FloorBoundary(s: []const u8, idx: usize) usize {
     if (idx >= s.len) return s.len;
     var p = idx;
@@ -200,7 +181,6 @@ pub fn utf8FloorBoundary(s: []const u8, idx: usize) usize {
     return p;
 }
 
-/// Rounds `idx` up to the nearest UTF-8 codepoint boundary `>= idx`.
 pub fn utf8CeilBoundary(s: []const u8, idx: usize) usize {
     if (idx >= s.len) return s.len;
     var p = idx;
@@ -211,9 +191,6 @@ pub fn utf8CeilBoundary(s: []const u8, idx: usize) usize {
 }
 
 /// Tail-biased (25% head / 75% tail), line-aligned, UTF-8 safe truncation.
-/// Keeps the trailing error/summary section prioritized while snapping head/tail cut points to
-/// newline boundaries whenever one lies in the outer half of each window (falling back to UTF-8
-/// character boundaries on single huge minified lines).
 pub fn truncateTailBiased(
     allocator: Allocator,
     text: []const u8,
@@ -268,10 +245,7 @@ pub fn truncateTailBiased(
     });
 }
 
-/// Full tool-output hygiene pipeline:
-/// 1. Binary guard (NUL or >30% control/invalid-UTF-8 in first 8 KiB) -> compact placeholder.
-/// 2. Unless `raw_mode`, strip ANSI escape sequences BEFORE collapsing `\r` spinner overwrites.
-/// 3. Tail-biased 25%/75% line-aligned truncation to `limit`.
+/// Binary guard -> ANSI strip before `\r` collapse (unless `raw_mode`) -> 25/75 tail-biased truncation.
 pub fn sanitizeAndTruncate(
     allocator: Allocator,
     raw: []const u8,
@@ -347,7 +321,6 @@ test "stripAnsi OSC BEL, OSC ST hyperlinks, 2-byte ESC, charset, UTF-8, and trun
     defer gpa.free(c4);
     try std.testing.expectEqualStrings("prepost", c4);
 
-    // Truncated sequences at EOF never panic or read out of bounds.
     const trunc1 = try stripAnsi(gpa, "abc\x1b");
     defer gpa.free(trunc1);
     try std.testing.expectEqualStrings("abc", trunc1);
@@ -360,8 +333,6 @@ test "stripAnsi OSC BEL, OSC ST hyperlinks, 2-byte ESC, charset, UTF-8, and trun
     defer gpa.free(trunc3);
     try std.testing.expectEqualStrings("abc0;unterminated", trunc3);
 
-    // Unterminated OSC/DCS before newline or >4096-byte cap skips only the 2-byte introducer
-    // so subsequent stdout/errors are never swallowed.
     const unterminated_osc = try stripAnsi(gpa, "abc\x1b]0;unterminated\nREAL ERROR\n");
     defer gpa.free(unterminated_osc);
     try std.testing.expectEqualStrings("abc0;unterminated\nREAL ERROR\n", unterminated_osc);
@@ -387,22 +358,19 @@ test "isBinaryOutput detects NUL, PNG, WASM, and high control/invalid-UTF-8 rati
     try std.testing.expect(!isBinaryOutput("hello world\n\t\r\x1b[32mgreen\x1b[0m\x07\x08\x0c"));
     try std.testing.expect(!isBinaryOutput("日本語テスト café 🚀🔥✅\n"));
 
-    // PNG header (includes IHDR length NUL bytes) and WASM magic
     const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
     const wasm = "\x00asm\x01\x00\x00\x00";
     try std.testing.expect(isBinaryOutput(png));
     try std.testing.expect(isBinaryOutput(wasm));
 
-    // >30% invalid UTF-8 / control bytes without any NUL byte
-    const bad_ratio = [_]u8{ 0x01, 0x02, 0xfe, 0xff, 'a', 'b', 'c', 'd', 'e', 'f' }; // 4/10 = 40%
+    const bad_ratio = [_]u8{ 0x01, 0x02, 0xfe, 0xff, 'a', 'b', 'c', 'd', 'e', 'f' };
     try std.testing.expect(isBinaryOutput(&bad_ratio));
 
-    const ok_ratio = [_]u8{ 0x01, 0x02, 0xff, 'a', 'b', 'c', 'd', 'e', 'f', 'g' }; // 3/10 = 30%
+    const ok_ratio = [_]u8{ 0x01, 0x02, 0xff, 'a', 'b', 'c', 'd', 'e', 'f', 'g' };
     try std.testing.expect(!isBinaryOutput(&ok_ratio));
 
-    // Valid multi-byte UTF-8 straddling the 8192-byte sampling boundary is NOT misclassified
     const gpa = std.testing.allocator;
-    const unit = "あ"; // 3 bytes; 2731 * 3 = 8193 bytes (boundary 8192 cuts mid-character)
+    const unit = "あ";
     const big_utf8 = try gpa.alloc(u8, unit.len * 3000);
     defer gpa.free(big_utf8);
     for (0..3000) |k| {
@@ -442,7 +410,6 @@ test "collapseCarriageReturns preserves CRLF and collapses bare CR spinners" {
 test "sanitizeAndTruncate combines binary guard, ANSI-before-CR hygiene, raw mode, and 25/75 truncation" {
     const gpa = std.testing.allocator;
 
-    // Binary placeholder with and without full_path
     const wasm = "\x00asm\x01\x00\x00\x00";
     const bin_with = try sanitizeAndTruncate(gpa, wasm, 100, "/tmp/out.bin", false);
     defer gpa.free(bin_with);
@@ -452,13 +419,11 @@ test "sanitizeAndTruncate combines binary guard, ANSI-before-CR hygiene, raw mod
     defer gpa.free(bin_no);
     try std.testing.expectEqualStrings("[binary output: 8 bytes]", bin_no);
 
-    // ANSI cursor clear codes stripped BEFORE collapsing \r leaves clean final progress line
     const ansi_cr = "\x1b[2K\r\x1b[33m10%\x1b[0m\x1b[2K\r\x1b[32m100% done\x1b[0m\x1b[2K\r\nnext\r\n";
     const cleaned = try sanitizeAndTruncate(gpa, ansi_cr, 1000, null, false);
     defer gpa.free(cleaned);
     try std.testing.expectEqualStrings("100% done\nnext\n", cleaned);
 
-    // raw_mode preserves ANSI and CR
     const raw_keep = try sanitizeAndTruncate(gpa, "\x1b[31mhi\x1b[0m\r\n", 1000, null, true);
     defer gpa.free(raw_keep);
     try std.testing.expectEqualStrings("\x1b[31mhi\x1b[0m\r\n", raw_keep);
@@ -467,7 +432,6 @@ test "sanitizeAndTruncate combines binary guard, ANSI-before-CR hygiene, raw mod
 test "truncateTailBiased 25/75 line alignment, huge minified line fallback, and UTF-8 boundary safety" {
     const gpa = std.testing.allocator;
 
-    // Multi-line output: snaps cleanly on line boundaries with ~25% head and ~75% tail
     var lines: std.ArrayList(u8) = .empty;
     defer lines.deinit(gpa);
     for (0..40) |i| {
@@ -482,17 +446,13 @@ test "truncateTailBiased 25/75 line alignment, huge minified line fallback, and 
     const after_marker_end = std.mem.indexOf(u8, truncated, "]…\n").? + "]…\n".len;
     const tail_part = truncated[after_marker_end..];
 
-    // Head starts at line-00 and ends cleanly on a full line (no partial line split)
     try std.testing.expect(std.mem.startsWith(u8, head_part, "line-00: payload-text"));
     try std.testing.expect(std.mem.endsWith(u8, head_part, "payload-text"));
-    // Tail starts cleanly at a `line-` boundary and keeps the final line
     try std.testing.expect(std.mem.startsWith(u8, tail_part, "line-"));
     try std.testing.expect(std.mem.endsWith(u8, tail_part, "line-39: payload-text\n"));
-    // Tail receives significantly more budget than head (~3x)
     try std.testing.expect(tail_part.len > head_part.len * 2);
     try std.testing.expect(std.mem.indexOf(u8, truncated, "full output: /tmp/full.log") != null);
 
-    // Single 50k minified line with zero newlines falls back cleanly to UTF-8 char boundaries
     const huge = try gpa.alloc(u8, 50_000);
     defer gpa.free(huge);
     @memset(huge, 'x');
@@ -503,12 +463,101 @@ test "truncateTailBiased 25/75 line alignment, huge minified line fallback, and 
         huge_trunc[101 .. 101 + "…[49600 chars truncated]…".len],
     );
 
-    // Multi-byte UTF-8 characters (4-byte emoji) never split mid-codepoint
-    const emoji = "🔥"; // 4 bytes
+    const emoji = "🔥";
     const emojis = try gpa.alloc(u8, emoji.len * 30);
     defer gpa.free(emojis);
     for (0..30) |k| @memcpy(emojis[k * 4 .. k * 4 + 4], emoji);
     const e_trunc = try truncateTailBiased(gpa, emojis, 22, null);
     defer gpa.free(e_trunc);
     try std.testing.expect(std.unicode.utf8ValidateSlice(e_trunc));
+}
+
+test "fuzz output sanitizeAndTruncate pipeline on arbitrary bytes" {
+    const Context = struct {
+        fn seed(comptime data: []const u8) []const u8 {
+            const encoded = comptime blk: {
+                var out: [4 + data.len]u8 = undefined;
+                std.mem.writeInt(u32, out[0..4], @intCast(data.len), .little);
+                @memcpy(out[4..], data);
+                break :blk out;
+            };
+            return &encoded;
+        }
+
+        fn seedRepeat(comptime data: []const u8, comptime n: usize) []const u8 {
+            const raw = comptime blk: {
+                var out: [data.len * n]u8 = undefined;
+                for (0..n) |i| @memcpy(out[i * data.len ..][0..data.len], data);
+                break :blk out;
+            };
+            return seed(&raw);
+        }
+
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            const gpa = std.testing.allocator;
+            var buf: [512]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+
+            const is_bin = isBinaryOutput(input);
+
+            const stripped = try stripAnsi(gpa, input);
+            defer gpa.free(stripped);
+
+            const collapsed = try collapseCarriageReturns(gpa, stripped);
+            defer gpa.free(collapsed);
+            if (std.unicode.utf8ValidateSlice(stripped)) {
+                try std.testing.expect(std.unicode.utf8ValidateSlice(collapsed));
+            }
+
+            for ([_]usize{ 0, 1, 16, 64 }) |limit| {
+                const clean = try sanitizeAndTruncate(gpa, input, limit, "/tmp/out.log", false);
+                defer gpa.free(clean);
+                const raw = try sanitizeAndTruncate(gpa, input, limit, null, true);
+                defer gpa.free(raw);
+
+                if (is_bin) {
+                    try std.testing.expect(std.mem.startsWith(u8, clean, "[binary output: "));
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(clean));
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(raw));
+                } else {
+                    if (std.unicode.utf8ValidateSlice(input)) {
+                        try std.testing.expect(std.unicode.utf8ValidateSlice(raw));
+                    }
+                    if (std.unicode.utf8ValidateSlice(stripped)) {
+                        try std.testing.expect(std.unicode.utf8ValidateSlice(clean));
+                    }
+                }
+            }
+
+            if (std.unicode.utf8ValidateSlice(input)) {
+                const direct_cr = try collapseCarriageReturns(gpa, input);
+                defer gpa.free(direct_cr);
+                try std.testing.expect(std.unicode.utf8ValidateSlice(direct_cr));
+
+                const direct_trunc = try truncateTailBiased(gpa, input, 24, "/tmp/out.log");
+                defer gpa.free(direct_trunc);
+                try std.testing.expect(std.unicode.utf8ValidateSlice(direct_trunc));
+            }
+
+            for ([_]usize{ 0, input.len / 4, input.len / 2, input.len }) |idx| {
+                const fl = utf8FloorBoundary(input, idx);
+                const cl = utf8CeilBoundary(input, idx);
+                try std.testing.expect(fl <= idx and idx <= cl and cl <= input.len);
+            }
+        }
+    };
+
+    try std.testing.fuzz(Context{}, Context.testOne, .{
+        .corpus = &.{
+            Context.seed(""),
+            Context.seed("\x00asm\x01\x00\x00\x00"),
+            Context.seed("\x01\x02\xfe\xffabcdef"),
+            Context.seed("\x1b[2K\r\x1b[33m10%\x1b[0m\r\x1b[32m100% done\x1b[0m\r\nnext\r\n"),
+            Context.seed("pre\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \x1bP1$r0m\x1b\\ \x1b(B\x1b7ok\x1b"),
+            Context.seed("abc\x1b]0;unterminated\nREAL ERROR\n"),
+            Context.seedRepeat("🔥日本語テスト🚀café\n", 8),
+            Context.seed("\x80\x80\x80\x80\x80\x80\x80\x80"),
+            Context.seed("a\x1b(\xff\xfe\r\n\x1b[999999;1;2;3"),
+        },
+    });
 }

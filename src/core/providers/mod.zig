@@ -298,7 +298,6 @@ pub const OutputPathLookup = struct {
     }
 };
 
-/// Formats the Stage-1 evicted-output stub referencing the full persisted output file when available.
 pub fn formatEvictedOutput(allocator: Allocator, orig_chars: usize, output_path: ?[]const u8) Allocator.Error![]u8 {
     if (output_path) |p| {
         if (p.len > 0) {
@@ -308,7 +307,6 @@ pub fn formatEvictedOutput(allocator: Allocator, orig_chars: usize, output_path:
     return std.fmt.allocPrint(allocator, "[output evicted from context; {d} chars]", .{orig_chars});
 }
 
-/// Extract `retry_after_ms` from a JSON error body if present.
 pub fn extractRetryAfterMs(allocator: Allocator, body: []const u8) ?f64 {
     var parsed = json_util.parse(allocator, body) catch return null;
     defer parsed.deinit();

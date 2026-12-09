@@ -936,7 +936,6 @@ fn commitProviderSwitchFiles(
     if (persist_mode == .ephemeral) return;
     const do_fsync = (persist_mode == .durable);
 
-    // 1. Preserve pre-switch backups of existing config.json and transcript.json.
     const cfg_src = try std.fmt.allocPrint(allocator, "{s}/config.json", .{session_dir});
     defer allocator.free(cfg_src);
     if (store.readFileAllocAuto(allocator, io, cfg_src, 4 * 1024 * 1024)) |cfg_raw| {
@@ -962,8 +961,6 @@ fn commitProviderSwitchFiles(
             else => return err,
         }
 
-        // 2. Persist converted transcript.json (with proper fsync in `.durable` mode, WITHOUT
-        //    clobbering `.state/transcript.last_good.json`) and prompt.md BEFORE flipping config.json.
         try config.persistSessionFiles(
             allocator,
             io,
@@ -987,7 +984,6 @@ fn commitProviderSwitchFiles(
         );
     }
 
-    // 3. Flip config.json LAST.
     try config.persistSwitchedSessionConfig(allocator, io, session_dir, &sess.cfg, persist_mode);
 }
 
@@ -1252,14 +1248,12 @@ const SessionRuntime = struct {
     /// Loads config, acquires session lock & dirs, initializes optional engine plugin,
     /// creates `harness.Session`, and restores prior transcript/meta/calltrace.
     fn initAndRestore(self: *SessionRuntime) !void {
-        // 1. Arena holding config strings, prompt template, extra headers for the session's lifetime.
-        //    Load config first so `.ephemeral` mode skips advisory locking and directory creation entirely.
+        // Load config first so `.ephemeral` mode skips advisory locking and directory creation entirely.
         self.cfg_arena = std.heap.ArenaAllocator.init(self.allocator);
         self.cfg_arena_init = true;
         const ca = self.cfg_arena.allocator();
         self.loaded = try config.loadSessionConfig(ca, self.io, self.opts.toConfigLoadOptions());
 
-        // 2. Advisory lock on `<session>/.state/session.lock` + standard session directories (skipped when ephemeral)
         if (self.persistMode() != .ephemeral) {
             self.lock = try store.SessionLock.acquire(self.allocator, self.io, self.opts.session_dir);
             self.dirs = try config.ensureSessionDirs(self.allocator, self.io, self.opts.session_dir);
@@ -1273,7 +1267,6 @@ const SessionRuntime = struct {
             self.scfg(),
         );
 
-        // 3. Optional zero-HTTP EnginePlugin (shared caller engine or session-owned dlopen engine)
         if (self.opts.shared_engine == null) {
             if (self.loaded.extra.engine_plugin_path) |ep_path| {
                 if (ep_path.len > 0) {
@@ -1289,13 +1282,12 @@ const SessionRuntime = struct {
             self.scfg().ws_mode = .off;
         }
 
-        // Local image path materializer hook (unconditional across Responses, Anthropic, and Chat providers)
         self.img_ctx = .{ .io = self.io, .workdir = self.scfg().workdir, .session_dir = self.opts.session_dir };
         self.scfg().image_loader_ctx = @ptrCast(&self.img_ctx);
         self.scfg().image_loader_fn = store.loadImageBlob;
 
-        // 4. Initialize Sans-IO Session with original provider config so any prior `transcript.json`
-        //    is restored in its original provider format before an optional cross-provider switch.
+        // Initialize with original provider config so any prior `transcript.json` is restored
+        // in its original provider format before an optional cross-provider switch.
         self.sess = try harness.Session.init(self.allocator, self.scfg().*, store.nowMs(self.io));
         self.sess_init = true;
 
@@ -1473,7 +1465,6 @@ const SessionRuntime = struct {
         self.control_wired = true;
         try self.checkCancelAndDrainSteers();
 
-        // Kick off session turn
         if (self.opts.message) |msg| {
             if (self.resumed) {
                 _ = try self.sess.repairToolPairs(store.nowMs(self.io));
@@ -1778,7 +1769,6 @@ const SessionRuntime = struct {
         const sid_name = self.sidName();
         const hook_ctx = self.hookCtx();
 
-        // Pre-bash structured hook (allow / block / rewrite / note)
         var pre_dec = try runPreBashHook(self.allocator, self.io, &self.hook_cfg, sid_name, self.scfg().workdir, t.command, self.sessionTransport(), hook_ctx);
         defer pre_dec.deinit(self.allocator);
         if (self.isCancelled()) {
@@ -1837,7 +1827,6 @@ const SessionRuntime = struct {
             self.last_tool_exit = bres.exit_code;
             const reported_out_file: ?[]const u8 = out_info.path;
 
-            // Post-bash structured hook (replace output / inject note)
             var post_dec = runPostBashHook(
                 self.allocator,
                 self.io,
@@ -1886,7 +1875,6 @@ const SessionRuntime = struct {
         std.debug.assert(batch.len <= MAX_PARALLEL_TOOLS);
         if (batch.len == 0) return;
 
-        // Emit all tool_start events before workers spawn.
         try self.flushLogs();
 
         var slots: [MAX_PARALLEL_TOOLS]ParallelSlot = @splat(.{});
@@ -1909,7 +1897,6 @@ const SessionRuntime = struct {
             }
         }
 
-        // Check cancellation across all workers.
         var any_cancelled = self.isCancelled();
         if (!any_cancelled) {
             for (slots[0..batch.len]) |*slot| {
@@ -2031,15 +2018,12 @@ const SessionRuntime = struct {
             }
         }
 
-        // Execute the first runnable slot directly on the caller thread while workers run in parallel.
         ParallelWorkerCtx.run(&ctxs[inline_idx]);
-        // Fallback inline execution for any slot whose thread spawn failed.
         for (0..slots.len) |i| {
             if (slots[i].blocked_msg != null or i == inline_idx or ran_in_thread[i]) continue;
             ParallelWorkerCtx.run(&ctxs[i]);
         }
 
-        // Join all worker threads explicitly before inspecting results or clearing `active_parallel_procs`.
         for (0..slots.len) |i| {
             if (threads[i]) |th| {
                 th.join();
@@ -2163,10 +2147,6 @@ pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
     return rt.finishOutcome();
 }
 
-// =============================================================================
-// Unit Tests
-// =============================================================================
-
 test {
     _ = config;
     _ = transports;
@@ -2279,7 +2259,6 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // Create isolated temp session directory for log/trace writes.
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
     const hex = std.fmt.bytesToHex(rand_bytes, .lower);
@@ -2305,7 +2284,6 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"reconnected ws ok\"}]}]," ++
         "\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}";
 
-    // --- Subtest 1: Reuse 1 WebSocket connection across Turn 1 and Turn 2 (accept_count == 1) ---
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var server = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2332,14 +2310,12 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
 
                 try testWsHandshake(ctx.alloc, &sr.interface, &sw.interface);
 
-                // Turn 1 frame on conn #1
                 const f1 = try testWsReadTextFrame(ctx.alloc, &sr.interface);
                 defer ctx.alloc.free(f1);
                 try std.testing.expect(std.mem.indexOf(u8, f1, "\"response.create\"") != null);
                 try testWsWriteTextFrame(&sw.interface, turn1_created);
                 try testWsWriteTextFrame(&sw.interface, turn1_completed);
 
-                // Turn 2 frame on the SAME conn #1
                 const f2 = try testWsReadTextFrame(ctx.alloc, &sr.interface);
                 defer ctx.alloc.free(f2);
                 try std.testing.expect(std.mem.indexOf(u8, f2, "\"response.create\"") != null);
@@ -2380,7 +2356,6 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
 
         try sess.submit("hello ws", null, 1000);
 
-        // Turn 1
         const act1 = try stepUntilHttpOrDone(&sess, 1001);
         try std.testing.expect(act1 == .http_request);
         try std.testing.expect(act1.http_request.use_ws);
@@ -2404,7 +2379,6 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         try std.testing.expect(!ctrl.ws_in_recv);
         try std.testing.expectEqual(@as(usize, 1), accept_count.load(.acquire));
 
-        // Header change must invalidate `PersistentWs.matches`.
         const alt_name = try alloc.dupe(u8, "Authorization");
         defer alloc.free(alt_name);
         const alt_val = try alloc.dupe(u8, "Bearer tok_refreshed");
@@ -2412,7 +2386,6 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         const alt_hdr = [_]pmod.Header{.{ .name = alt_name, .value = alt_val }};
         try std.testing.expect(!pws.matches(pws.url, transports.hashHeaders(&alt_hdr)));
 
-        // Turn 2 (same URL + headers -> reuses conn #1)
         const act2 = try stepUntilHttpOrDone(&sess, 1002);
         try std.testing.expect(act2 == .http_request);
         try std.testing.expect(act2.http_request.use_ws);
@@ -2443,7 +2416,6 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         try std.testing.expectEqual(@as(usize, 1), accept_count.load(.acquire));
     }
 
-    // --- Subtest 2: Server closes idle WS between Turn 1 and Turn 2 -> transparent single reconnect (accept_count == 2) ---
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var server = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2463,7 +2435,6 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
             conn1_closed: *std.atomic.Value(bool),
 
             fn run(ctx: *@This()) !void {
-                // Connection #1: serve Turn 1, then close while idle between turns.
                 {
                     const conn1 = try ctx.srv.accept(ctx.io);
                     _ = ctx.accept_count.fetchAdd(1, .acq_rel);
@@ -2487,7 +2458,6 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
                     ctx.conn1_closed.store(true, .release);
                 }
 
-                // Connection #2: accept the client's transparent single reconnect for Turn 2.
                 {
                     const conn2 = try ctx.srv.accept(ctx.io);
                     defer conn2.close(ctx.io);
@@ -2547,7 +2517,6 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
 
         try sess.submit("hello reconnect", null, 2000);
 
-        // Turn 1
         const act1 = try stepUntilHttpOrDone(&sess, 2001);
         try std.testing.expect(act1 == .http_request);
         try transports.executeWsRequest(
@@ -2567,14 +2536,12 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         );
         try std.testing.expect(pws.client != null);
 
-        // Let the server close the idle socket before Turn 2 starts.
         turn1_done.store(true, .release);
         while (!conn1_closed.load(.acquire)) {
             io.sleep(.fromMilliseconds(1), .awake) catch {};
         }
         io.sleep(.fromMilliseconds(5), .awake) catch {};
 
-        // Turn 2: transparently detects dead idle WS and reconnects ONCE.
         const act2 = try stepUntilHttpOrDone(&sess, 2002);
         try std.testing.expect(act2 == .http_request);
         try transports.executeWsRequest(
@@ -2636,19 +2603,16 @@ test "persistSessionFiles skips redundant transcript.last_good.json writes when 
     const lg_path = try std.fmt.allocPrint(alloc, "{s}/.state/transcript.last_good.json", .{tmp_dir});
     defer alloc.free(lg_path);
 
-    // First clean persist writes transcript.last_good.json and records its SHA-256.
     try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, null);
     try std.testing.expect(persist_state.has_last_good_sha);
     const first_bytes = try store.readFileAllocAuto(alloc, io, lg_path, 1024 * 1024);
     defer alloc.free(first_bytes);
     try std.testing.expect(first_bytes.len > 0);
 
-    // Remove the file and call persistSessionFiles again with unchanged transcript: must skip write.
     try Io.Dir.deleteFileAbsolute(io, lg_path);
     try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, null);
     try std.testing.expectError(error.FileNotFound, store.readFileAllocAuto(alloc, io, lg_path, 1024 * 1024));
 
-    // Modify transcript and persist again: SHA changed, so transcript.last_good.json IS rewritten.
     var p2 = try json_util.parse(alloc, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}");
     defer p2.deinit();
     try sess.transcript.appendClone(p2.value);
@@ -2714,19 +2678,15 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
     var stat_cache: TranscriptStatCache = .{};
     try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, &stat_cache);
     try std.testing.expect(stat_cache.last_stat != null);
-    // Immediately after write (<10 ms racy-clean window), stat cache conservatively falls back to SHA-256.
     try std.testing.expect(!stat_cache.isUnchanged(io, tr_path));
-    // Once past the 10 ms racy-clean window, unchanged file hits stat cache in O(1).
     io.sleep(.fromMilliseconds(15), .awake) catch {};
     try std.testing.expect(stat_cache.isUnchanged(io, tr_path));
 
-    // Unchanged file hits stat cache and skips reading/hashing disk.
     sess.phase = .before_call_check_edit;
     const hit1 = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
     try std.testing.expect(hit1);
     try std.testing.expectEqual(@as(u64, 0), sess.meta.transcript_edits);
 
-    // External atomic modification invalidates stat cache and is adopted cleanly.
     const edited_json =
         "{\"items\":[" ++
         "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"initial\"}]}," ++
@@ -2741,14 +2701,12 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
     try std.testing.expectEqual(@as(u64, 1), sess.meta.transcript_edits);
     try std.testing.expectEqual(@as(usize, 2), sess.transcript.items.items.len);
 
-    // Subsequent check past the racy-clean window hits the refreshed stat cache again.
     io.sleep(.fromMilliseconds(15), .awake) catch {};
     sess.phase = .before_call_check_edit;
     const hit3 = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .durable, &stat_cache);
     try std.testing.expect(hit3);
     try std.testing.expectEqual(@as(u64, 1), sess.meta.transcript_edits);
 
-    // Ephemeral mode skips disk completely even if disk changes.
     try store.writeFileAtomicOpts(alloc, io, tr_path, "{\"items\":[]}\n", false, false);
     sess.phase = .before_call_check_edit;
     const hit_ephem = try config.checkTranscriptEdit(alloc, io, tr_path, &sess, .ephemeral, &stat_cache);
@@ -2800,7 +2758,6 @@ test "PersistMode.ephemeral runs multi-turn tool session creating zero files in 
         saw_tool_output: std.atomic.Value(bool) = .init(false),
 
         fn run(ctx: *@This()) !void {
-            // Turn 1 -> bash tool call
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -2817,7 +2774,6 @@ test "PersistMode.ephemeral runs multi-turn tool session creating zero files in 
                     "\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}";
                 try testWriteHttpJson(&sw.interface, "200 OK", resp1);
             }
-            // Turn 2 -> verify bash output arrived and reply done
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -2872,7 +2828,6 @@ test "PersistMode.ephemeral runs multi-turn tool session creating zero files in 
     try std.testing.expect(sctx.saw_tool_output.load(.acquire));
     try std.testing.expect(ev_count.load(.acquire) >= 3);
 
-    // Verify ZERO new files or directories were created inside session_dir (only pre-existing config.json).
     var sdir = try Io.Dir.openDirAbsolute(io, session_dir, .{ .iterate = true });
     defer sdir.close(io);
     var entry_count: usize = 0;
@@ -2883,7 +2838,6 @@ test "PersistMode.ephemeral runs multi-turn tool session creating zero files in 
     }
     try std.testing.expectEqual(@as(usize, 1), entry_count);
 
-    // Verify sibling trace directory was NOT created either.
     const tdir = try store.traceDir(alloc, session_dir);
     defer alloc.free(tdir);
     try std.testing.expectError(error.FileNotFound, Io.Dir.openDirAbsolute(io, tdir, .{}));
@@ -2933,7 +2887,6 @@ test "PersistentShell inside runSession preserves shell variable across 2 sequen
         saw_persisted_var: std.atomic.Value(bool) = .init(false),
 
         fn run(ctx: *@This()) !void {
-            // Turn 1: set shell variable (non-exported local shell var proves same bash process!)
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -2950,7 +2903,6 @@ test "PersistentShell inside runSession preserves shell variable across 2 sequen
                     "\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}";
                 try testWriteHttpJson(&sw.interface, "200 OK", resp1);
             }
-            // Turn 2: read shell variable back
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -2967,7 +2919,6 @@ test "PersistentShell inside runSession preserves shell variable across 2 sequen
                     "\"usage\":{\"input_tokens\":15,\"output_tokens\":5}}";
                 try testWriteHttpJson(&sw.interface, "200 OK", resp2);
             }
-            // Turn 3: verify Turn 2 returned warm_shell_9001
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -3057,7 +3008,6 @@ test "parallel_tools=4 executes 4 x 300ms bash calls concurrently in <1000ms wit
 
         fn run(ctx: *@This()) !void {
             var after_turn1_ts: Io.Timestamp = undefined;
-            // Turn 1: emit 4 bash calls of 300ms each (serial would be >= 1200ms).
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -3078,7 +3028,6 @@ test "parallel_tools=4 executes 4 x 300ms bash calls concurrently in <1000ms wit
                 try testWriteHttpJson(&sw.interface, "200 OK", resp1);
                 after_turn1_ts = Io.Clock.awake.now(ctx.io);
             }
-            // Turn 2: verify elapsed < 1000ms and strict deterministic call_id order p0, p1, p2, p3
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -3165,7 +3114,6 @@ test "parallel_tools=4 executes 4 x 300ms bash calls concurrently in <1000ms wit
     try std.testing.expectEqual(@as(usize, 4), tracker.ends);
     try std.testing.expect(sctx.order_ok.load(.acquire));
     const elapsed_ms = sctx.tool_elapsed_ms.load(.acquire);
-    // 4 x 300ms = 1200ms serial; <1000ms proves true parallel execution even while CI compiles concurrently.
     try std.testing.expect(elapsed_ms < 1000);
 }
 
@@ -3203,7 +3151,6 @@ test "AF_UNIX System-1 hooks in runSession override model/effort, rewrite pre_ba
     var hook_srv = try ua.listen(io, .{});
     defer hook_srv.deinit(io);
 
-    // Write user hooks into <home_dir>/config.json pointing to the AF_UNIX server.
     const home_cfg = try std.fmt.allocPrint(
         alloc,
         "{{\"hooks\":{{" ++
@@ -3219,7 +3166,6 @@ test "AF_UNIX System-1 hooks in runSession override model/effort, rewrite pre_ba
     defer alloc.free(home_cfg_path);
     try store.writeFileAtomicOpts(alloc, io, home_cfg_path, home_cfg, false, false);
 
-    // Start mock LLM HTTP server.
     const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var llm_srv = try listen_addr.listen(io, .{ .reuse_address = true });
     defer llm_srv.deinit(io);
@@ -3235,7 +3181,6 @@ test "AF_UNIX System-1 hooks in runSession override model/effort, rewrite pre_ba
     defer alloc.free(sess_cfg_path);
     try store.writeFileAtomicOpts(alloc, io, sess_cfg_path, sess_cfg, false, false);
 
-    // AF_UNIX Hook server: serves pre_turn(1), pre_bash(1), post_bash(1), pre_turn(2), post_turn(1->continue), pre_turn(3), post_turn(2->allow) = 7 calls.
     const HookSrvCtx = struct {
         srv: *Io.net.Server,
         io: Io,
@@ -3326,7 +3271,6 @@ test "AF_UNIX System-1 hooks in runSession override model/effort, rewrite pre_ba
         turn3_wire_ok: std.atomic.Value(bool) = .init(false),
 
         fn run(ctx: *@This()) !void {
-            // Turn 1: verify pre_turn model/effort/speed/note took effect ON THIS WIRE PAYLOAD!
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -3358,7 +3302,6 @@ test "AF_UNIX System-1 hooks in runSession override model/effort, rewrite pre_ba
                     "\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}";
                 try testWriteHttpJson(&sw.interface, "200 OK", resp1);
             }
-            // Turn 2: verify post_bash replaced output & injected note (and raw secret was hidden!)
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -3383,7 +3326,6 @@ test "AF_UNIX System-1 hooks in runSession override model/effort, rewrite pre_ba
                     "\"usage\":{\"input_tokens\":20,\"output_tokens\":5}}";
                 try testWriteHttpJson(&sw.interface, "200 OK", resp2);
             }
-            // Turn 3: triggered by post_turn continuation!
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -3642,7 +3584,6 @@ test "cross-provider resume converts transcript.json and updates config.json acr
     const journal_path = try std.fmt.allocPrint(alloc, "{s}/log/journal.jsonl", .{session_dir});
     defer alloc.free(journal_path);
 
-    // --- Turn 1: Initial session on openai-responses ---
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var srv = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -3705,7 +3646,6 @@ test "cross-provider resume converts transcript.json and updates config.json acr
         try std.testing.expect(sctx.saw_responses_path.load(.acquire));
     }
 
-    // --- Turn 2: Cross-provider resume openai-responses -> anthropic ---
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var srv = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -3791,7 +3731,6 @@ test "cross-provider resume converts transcript.json and updates config.json acr
         try std.testing.expectEqualStrings("claude-opus-5-5", out2.model);
         try std.testing.expect(sctx.wire_ok.load(.acquire));
 
-        // Verify persisted config.json updated provider/model/api_base/api_key_env/auth AND preserved unrelated keys!
         const cfg_raw = try store.readFileAllocAuto(alloc, io, cfg_path, 1024 * 1024);
         defer alloc.free(cfg_raw);
         var cfg_p = try json_util.parse(alloc, cfg_raw);
@@ -3803,7 +3742,6 @@ test "cross-provider resume converts transcript.json and updates config.json acr
         try std.testing.expectEqualStrings("none", json_util.getString(cfg_p.value, "auth").?);
         try std.testing.expectEqualStrings("keep_me_42", json_util.getString(cfg_p.value, "custom_preserved_flag").?);
 
-        // Verify compaction & context_window resolve cleanly for the persisted Anthropic config.
         var check_arena = std.heap.ArenaAllocator.init(alloc);
         defer check_arena.deinit();
         const reloaded = try config.loadSessionConfig(check_arena.allocator(), io, .{
@@ -3814,7 +3752,6 @@ test "cross-provider resume converts transcript.json and updates config.json acr
         try std.testing.expectEqual(@as(?u64, 77_777), reloaded.scfg.compaction.threshold_tokens);
         try std.testing.expectEqual(@as(?u64, 1_000_000), reloaded.scfg.context_window);
 
-        // Verify transcript.json is valid JSON converted to Anthropic format and prompt.md + journal api_switch exist.
         const tr_raw = try store.readFileAllocAuto(alloc, io, tr_path, 1024 * 1024);
         defer alloc.free(tr_raw);
         var tr_p = try json_util.parse(alloc, tr_raw);
@@ -3848,7 +3785,6 @@ test "cross-provider resume converts transcript.json and updates config.json acr
         try std.testing.expect(std.mem.indexOf(u8, j_raw, "\"after\":\"anthropic\"") != null);
     }
 
-    // --- Turn 3: Cross-provider resume anthropic -> openai-chat ---
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var srv = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -3929,7 +3865,6 @@ test "cross-provider resume converts transcript.json and updates config.json acr
         try std.testing.expectEqualStrings("openai-chat", json_util.getString(cfg_p.value, "provider").?);
         try std.testing.expectEqualStrings("qwen-3.8-27b", json_util.getString(cfg_p.value, "model").?);
         try std.testing.expectEqualStrings(chat_base, json_util.getString(cfg_p.value, "api_base").?);
-        // `api_key_env_override` was omitted -> defaulted to openai-chat's default `OPENAI_API_KEY`.
         try std.testing.expectEqualStrings("OPENAI_API_KEY", json_util.getString(cfg_p.value, "api_key_env").?);
         try std.testing.expectEqualStrings("none", json_util.getString(cfg_p.value, "auth").?);
         try std.testing.expectEqualStrings("keep_me_42", json_util.getString(cfg_p.value, "custom_preserved_flag").?);
@@ -4042,7 +3977,6 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
     defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try store.ensureDir(io, tmp_dir);
 
-    // 1. Happy path: 2-turn bash session over SharedEngine with zero HTTP and zero credentials.
     var st = MockState{ .io = io };
     var shared = engine_plugin.SharedEngine{
         .plugin = .{
@@ -4088,7 +4022,6 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
     try std.testing.expectEqual(@as(usize, 1), dtrack.text_deltas);
     try std.testing.expectEqual(@as(usize, 1), dtrack.reasoning_deltas);
 
-    // 2. Lock-free cancel while generate_fn is blocked.
     st.block_for_cancel = true;
     st.cancel_called.store(false, .release);
     var ctrl = RunControl.init(alloc, io);
@@ -4123,8 +4056,6 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
     try std.testing.expectEqual(harness.SessionStatus.interrupted, cancel_outcome.status);
     try std.testing.expect(ctrl.active_engine == null);
 
-    // 3. Audit fixes: null text_ptr in onToken, status == -2 engine cancel without RunControl,
-    //    ephemeral /tmp 0700/0600 permissions, and persist_mode_override = .durable overriding config.json.
     {
         const Neg2Engine = struct {
             calls: std.atomic.Value(usize) = .init(0),
@@ -4165,21 +4096,17 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
         });
         defer n2_out.deinit(alloc);
         try std.testing.expectEqual(harness.SessionStatus.interrupted, n2_out.status);
-        // Must cancel immediately without looping into retries!
         try std.testing.expectEqual(@as(usize, 1), n2.calls.load(.acquire));
 
-        // Ephemeral tool output must bypass /tmp completely (path == null -> pure in-memory capture).
         const ephem_info = try allocToolOutputPath(alloc, null, .ephemeral, 1, 1);
         defer ephem_info.cleanup(alloc);
         try std.testing.expect(ephem_info.path == null);
 
-        // Durable mode still allocates a concrete per-turn output path under log/outputs.
         const durable_info = try allocToolOutputPath(alloc, tmp_dir, .durable, 1, 1);
         defer durable_info.cleanup(alloc);
         try std.testing.expect(durable_info.path != null);
         try std.testing.expect(std.mem.endsWith(u8, durable_info.path.?, "/t001_c1.txt"));
 
-        // persist_mode_override = .durable overrides "fast" in config.json.
         const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{tmp_dir});
         defer alloc.free(cfg_path);
         try store.writeFileAtomicOpts(alloc, io, cfg_path, "{\"persist_mode\":\"fast\"}\n", false, false);
@@ -4202,8 +4129,6 @@ test "EnginePlugin zero-reparse reads BuiltRequest directly and surfaces Generat
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Direct zero-reparse test: `body_json` is intentionally invalid JSON, proving `extractEngineParams`
-    //    reads `system_prompt`, `wire_items_json`, `tools_json`, and `trace_frame` directly from `BuiltRequest`.
     {
         var sess = try harness.Session.init(alloc, .{
             .provider = pmod.defaultEnabledProvider(),
@@ -4250,7 +4175,6 @@ test "EnginePlugin zero-reparse reads BuiltRequest directly and surfaces Generat
         try std.testing.expectEqual(@as(u32, 1024), extracted.max_tokens);
         try std.testing.expectApproxEqAbs(@as(f32, 0.35), extracted.temperature, 1e-5);
 
-        // Fallback path when `wire_items_json` is empty parses `body_json`.
         const fallback_body = "{\"instructions\":\"fb-sys\",\"input\":[{\"role\":\"user\",\"content\":\"fb\"}],\"tools\":[{\"name\":\"bash\"}],\"max_output_tokens\":512,\"temperature\":0.2}";
         var br_fb = pmod.BuiltRequest{
             .arena = std.heap.ArenaAllocator.init(alloc),
@@ -4275,7 +4199,6 @@ test "EnginePlugin zero-reparse reads BuiltRequest directly and surfaces Generat
         try std.testing.expectApproxEqAbs(@as(f32, 0.2), fb.temperature, 1e-5);
     }
 
-    // 2. Patching Anthropic usage accounts for uncached input_tokens + cache_read_input_tokens accurately.
     {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -4304,7 +4227,6 @@ test "EnginePlugin zero-reparse reads BuiltRequest directly and surfaces Generat
     defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try store.ensureDir(io, tmp_dir);
 
-    // 3. End-to-end SharedEngine (Responses) omitting `"usage"` -> surfaces GenerateResult token counts.
     if (comptime build_options.enable_responses) {
         const NoUsageRespEngine = struct {
             params_ok: std.atomic.Value(bool) = .init(false),
@@ -4378,7 +4300,6 @@ test "EnginePlugin zero-reparse reads BuiltRequest directly and surfaces Generat
         try std.testing.expectEqual(@as(u64, 1234), outcome.meta.last_context_tokens);
     }
 
-    // 4. End-to-end SharedEngine (Chat) returning zero `"usage"` -> patches Chat usage shape from GenerateResult.
     if (comptime build_options.enable_chat) {
         const ZeroUsageChatEngine = struct {
             fn versionFn() callconv(.c) [*:0]const u8 {
@@ -4468,7 +4389,6 @@ test "applyConfigFile delegates core SessionConfig fields and safely bounds inte
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. Huge i64 values clamp or reject out-of-range fields cleanly without @intCast panic.
     {
         var parsed = try json_util.parse(
             alloc,
@@ -4493,7 +4413,6 @@ test "applyConfigFile delegates core SessionConfig fields and safely bounds inte
         try std.testing.expectEqual(std.math.maxInt(u32), cfg.stream_max_retries);
     }
 
-    // 2. Negative values are ignored or safely clamped to min bounds.
     {
         var parsed = try json_util.parse(
             alloc,
@@ -4517,7 +4436,6 @@ test "applyConfigFile delegates core SessionConfig fields and safely bounds inte
         try std.testing.expectEqual(orig_stream_retries, cfg.stream_max_retries);
     }
 
-    // 3. max_cost_usd ignores zero/negative/non-finite values and accepts finite positive values.
     {
         var parsed_zero = try json_util.parse(alloc, "{\"max_cost_usd\":0.0}");
         defer parsed_zero.deinit();
@@ -4548,7 +4466,6 @@ test "applyConfigFile delegates core SessionConfig fields and safely bounds inte
         try std.testing.expectApproxEqAbs(@as(f64, 4.25), cfg.max_cost_usd.?, 1e-9);
     }
 
-    // 4. Delegated core fields: `"pricing"` (USD per 1M tokens) and boolean modes.
     {
         var parsed = try json_util.parse(
             alloc,
@@ -4596,7 +4513,6 @@ test "loadSessionConfig resolves compaction.model_overrides after model_override
         false,
     );
 
-    // 1. model_override changes effective model BEFORE compaction.model_overrides is resolved!
     {
         var ca = std.heap.ArenaAllocator.init(alloc);
         defer ca.deinit();
@@ -4621,7 +4537,6 @@ test "loadSessionConfig resolves compaction.model_overrides after model_override
         try std.testing.expect(std.mem.endsWith(u8, loaded.scfg.log_dir.?, "/log"));
     }
 
-    // 2. CLI compaction/context/ephemeral/raw overrides take precedence over config.json & model_overrides.
     {
         var ca = std.heap.ArenaAllocator.init(alloc);
         defer ca.deinit();
@@ -4644,7 +4559,6 @@ test "loadSessionConfig resolves compaction.model_overrides after model_override
         try std.testing.expect(!loaded.scfg.max_turns_explicit);
     }
 
-    // 3. resolveCurrentDepth parses HANDZ_DEPTH cleanly and fails closed on malformed/overflow values.
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
     try std.testing.expectEqual(@as(u32, 0), config.resolveCurrentDepth(&env));
@@ -4657,8 +4571,6 @@ test "loadSessionConfig resolves compaction.model_overrides after model_override
     try env.put("HANDZ_DEPTH", "-1");
     try std.testing.expectEqual(std.math.maxInt(u32), config.resolveCurrentDepth(&env));
 
-    // 4. rehydrateToolOutputPaths streams log/journal.jsonl across chunk boundaries, skips >1MiB lines,
-    //    handles trailing lines without '\n', and ignores malformed lines safely.
     const jpath = try std.fmt.allocPrint(alloc, "{s}/log/journal.jsonl", .{tmp_dir});
     defer alloc.free(jpath);
     var journal_buf: std.ArrayList(u8) = .empty;
@@ -4667,16 +4579,13 @@ test "loadSessionConfig resolves compaction.model_overrides after model_override
     try journal_buf.appendSlice(alloc, "{\"ts\":1.0,\"turn\":1,\"kind\":\"user\",\"text\":\"hi\"}\n");
     try journal_buf.appendSlice(alloc, "{\"ts\":2.0,\"turn\":1,\"kind\":\"tool_result\",\"call_id\":\"c_rehyd_1\",\"output\":\"/tmp/out1.txt\"}\n");
     try journal_buf.appendSlice(alloc, "{\"ts\":3.0,\"turn\":1,\"kind\":\"tool_result\",\"output\":\"/tmp/no_cid.txt\"}\n");
-    // Padding > 16 KiB so the following valid entry spans chunk boundaries
     try journal_buf.appendSlice(alloc, "{\"ts\":4.0,\"kind\":\"user\",\"text\":\"");
     try journal_buf.appendNTimes(alloc, 'A', 20 * 1024);
     try journal_buf.appendSlice(alloc, "\"}\n");
     try journal_buf.appendSlice(alloc, "{\"ts\":5.0,\"turn\":2,\"kind\":\"tool_result\",\"call_id\":\"c_rehyd_2\",\"output\":\"/tmp/out2.txt\"}\n");
-    // Oversized > 1 MiB line must be skipped cleanly without aborting subsequent lines
     try journal_buf.appendSlice(alloc, "{\"ts\":6.0,\"kind\":\"tool_result\",\"call_id\":\"c_too_big\",\"output\":\"/tmp/skip.txt\",\"blob\":\"");
     try journal_buf.appendNTimes(alloc, 'B', config.REHYDRATE_MAX_LINE_BYTES + 128);
     try journal_buf.appendSlice(alloc, "\"}\n");
-    // Final valid entry WITHOUT trailing newline
     try journal_buf.appendSlice(alloc, "{\"ts\":7.0,\"turn\":3,\"kind\":\"tool_result\",\"call_id\":\"c_rehyd_3\",\"output\":\"/tmp/out3.txt\"}");
     try store.writeFileAtomicOpts(alloc, io, jpath, journal_buf.items, false, false);
 
@@ -4691,7 +4600,6 @@ test "loadSessionConfig resolves compaction.model_overrides after model_override
     try std.testing.expect(sess.tool_output_paths.get("c_too_big") == null);
     try std.testing.expectEqualStrings("/tmp/out3.txt", sess.tool_output_paths.get("c_rehyd_3").?);
 
-    // 5. loadPriorState guards t0 against non-finite and out-of-i64-range float values.
     {
         var meta_arena = std.heap.ArenaAllocator.init(alloc);
         defer meta_arena.deinit();
@@ -4748,17 +4656,14 @@ test "checkTranscriptEditWithTrust skips immediate post-persist read-back and st
     var persist_state = PersistState.initFromTranscript(&sess.transcript);
     var stat_cache: TranscriptStatCache = .{};
 
-    // 1. Initial persist writes transcript.json + initial transcript.last_good.json.
     try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, &stat_cache);
     try std.testing.expect(store.fileExists(io, lg_path));
 
-    // 2. Immediately (<10ms) with trust_recent_write=true -> hits exact stat cache (0 read-back / 0 SHA-256).
     sess.phase = .before_call_check_edit;
     const hit_fast = try config.checkTranscriptEditWithTrust(alloc, io, tr_path, &sess, .durable, &stat_cache, true);
     try std.testing.expect(hit_fast);
     try std.testing.expectEqual(@as(u64, 0), sess.meta.transcript_edits);
 
-    // 3. Clean mid-turn append persist (`is_final = false`) skips redundant 2nd atomic write to last_good.json.
     try Io.Dir.deleteFileAbsolute(io, lg_path);
     var p2 = try json_util.parse(alloc, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"mid\"}]}");
     defer p2.deinit();
@@ -4766,7 +4671,6 @@ test "checkTranscriptEditWithTrust skips immediate post-persist read-back and st
     try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, false, &stat_cache);
     try std.testing.expect(!store.fileExists(io, lg_path));
 
-    // 4. External atomic edit right after our write MUST still be detected even when trust_recent_write=true!
     const edited = "{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"externally edited\"}]}]}\n";
     try store.writeFileAtomicOpts(alloc, io, tr_path, edited, false, false);
     sess.phase = .before_call_check_edit;
@@ -4775,7 +4679,6 @@ test "checkTranscriptEditWithTrust skips immediate post-persist read-back and st
     try std.testing.expectEqual(@as(u64, 1), sess.meta.transcript_edits);
     try std.testing.expectEqual(@as(usize, 1), sess.transcript.items.items.len);
 
-    // 5. Final persist flushes updated transcript.last_good.json once edit is cleared.
     sess.transcript.edited_pending = false;
     try config.persistSessionFiles(alloc, io, tmp_dir, &sess, &persist_state, true, true, false, .durable, true, &stat_cache);
     try std.testing.expect(store.fileExists(io, lg_path));
@@ -4818,7 +4721,6 @@ test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log 
     defer alloc.free(cfg_path);
     try store.writeFileAtomicOpts(alloc, io, cfg_path, cfg_json, false, false);
 
-    // Keep-alive HTTP server serving 4 requests across 2 separate `runSession` turns on 1 TCP connection.
     const SrvCtx = struct {
         srv: *Io.net.Server,
         io: Io,
@@ -4844,7 +4746,6 @@ test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log 
             var sr = conn.reader(ctx.io, &rbuf);
             var sw = conn.writer(ctx.io, &wbuf);
 
-            // User Turn 1, Call 1 -> set non-exported shell variable in PersistentShell
             {
                 const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
                 defer ctx.alloc.free(req.head);
@@ -4855,7 +4756,6 @@ test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log 
                     "\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}";
                 try writeKeepAliveJson(&sw.interface, resp);
             }
-            // User Turn 1, Call 2 -> reply
             {
                 const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
                 defer ctx.alloc.free(req.head);
@@ -4866,7 +4766,6 @@ test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log 
                     "\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}";
                 try writeKeepAliveJson(&sw.interface, resp);
             }
-            // User Turn 2, Call 1 -> read shell variable back (proves same live bash process!)
             {
                 const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
                 defer ctx.alloc.free(req.head);
@@ -4877,7 +4776,6 @@ test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log 
                     "\"usage\":{\"input_tokens\":14,\"output_tokens\":4}}";
                 try writeKeepAliveJson(&sw.interface, resp);
             }
-            // User Turn 2, Call 2 -> verify GOT=alive_across_turns arrived and reply
             {
                 const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
                 defer ctx.alloc.free(req.head);
@@ -4900,7 +4798,6 @@ test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log 
     var warm = try WarmSession.init(alloc, io, null, session_dir);
     defer warm.deinit();
 
-    // User Turn 1
     {
         var out1 = try runSession(alloc, io, .{
             .session_dir = session_dir,
@@ -4918,7 +4815,6 @@ test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log 
     }
     const shell_pid_turn1 = warm.persistent_shell.?.pid.?;
 
-    // User Turn 2 using the SAME WarmSession: reuses HTTP keep-alive TCP socket, live Bash PID, and log handles!
     {
         var out2 = try runSession(alloc, io, .{
             .session_dir = session_dir,
@@ -4937,7 +4833,6 @@ test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log 
     try std.testing.expectEqual(@as(usize, 1), sctx.accept_count.load(.acquire));
     try std.testing.expect(sctx.saw_warm_var.load(.acquire));
 
-    // Verify touch / isIdleExpired / resetForConfigChange lifecycle.
     warm.touch(io);
     try std.testing.expect(!warm.isIdleExpired(io, 60_000));
     try std.testing.expect(warm.isIdleExpired(io, 0));
@@ -4973,9 +4868,6 @@ test "runner guards against custom tools (even named 'bash') and skips Persisten
     defer server.deinit(io);
     const port = server.socket.address.getPort();
 
-    // Configure session config.json with custom tools (including a custom tool named "bash"!),
-    // persistent shell mode, and parallel_tools=4 to prove PersistentShell is skipped and
-    // neither bash -c "" nor parallel bash batching ever runs!
     const cfg_json = try std.fmt.allocPrint(
         alloc,
         "{{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:{d}/v1\"," ++
@@ -5006,7 +4898,6 @@ test "runner guards against custom tools (even named 'bash') and skips Persisten
         }
 
         fn run(ctx: *@This()) !void {
-            // Request 1 -> return custom "bash" (without command!) + "get_weather"
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);
@@ -5025,7 +4916,6 @@ test "runner guards against custom tools (even named 'bash') and skips Persisten
                     "],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}";
                 try writeJson(&sw.interface, resp);
             }
-            // Request 2 -> verify both calls were cleanly rejected by runner guard (no [exit 0])
             {
                 const conn = try ctx.srv.accept(ctx.io);
                 defer conn.close(ctx.io);

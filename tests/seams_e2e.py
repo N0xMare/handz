@@ -84,7 +84,8 @@ def resolve_plugin_hz() -> pathlib.Path:
     if env_bin:
         return pathlib.Path(env_bin)
     if sys.platform.startswith("linux"):
-        gnu_bin = ROOT / "zig-out" / "linux-x86_64-gnu" / "hz"
+        arch_dir = "linux-aarch64-gnu" if os.uname().machine in ("aarch64", "arm64") else "linux-x86_64-gnu"
+        gnu_bin = ROOT / "zig-out" / arch_dir / "hz"
         if gnu_bin.exists():
             return gnu_bin
     return HZ
@@ -761,11 +762,13 @@ def test_seam5_engine_plugin():
             metrics["static_hz_plugin_rc"] = res_static.returncode
             print(f"    static hz --engine-plugin    | clean exit rc={res_static.returncode} (no SIGSEGV)", flush=True)
             if is_static_elf(plugin_hz):
-                print(
-                    "    [SKIP] dynamic glibc hz binary not built (`zig build linux-gnu` or `-Dlink-libc=true`); "
-                    "skipping dynamic dlopen plugin subtests",
-                    flush=True,
+                msg = (
+                    "dynamic glibc hz binary not built (`zig build linux-gnu` or `-Dlink-libc=true`); "
+                    "cannot run dynamic dlopen plugin subtests"
                 )
+                if os.environ.get("CI") == "true":
+                    raise AssertionError(f"CI requires Linux EnginePlugin verification: {msg}")
+                print(f"    [SKIP] {msg}", flush=True)
                 return metrics
 
         # 1. CLI ephemeral multi-turn run with real dlopen plugin

@@ -15,10 +15,6 @@ const ServerSpec = config.ServerSpec;
 const StdioTransport = transport.StdioTransport;
 const HttpTransport = transport.HttpTransport;
 
-// =============================================================================
-// Multiplexed Upstream Dispatcher (`DaemonMux`)
-// =============================================================================
-
 const PendingSlot = struct {
     in_use: bool = false,
     id: i64 = 0,
@@ -881,7 +877,6 @@ pub const DaemonMux = struct {
             return;
         }
 
-        // Server-initiated request or notification
         if (parsed.value.object.get("method")) |mval| {
             if (parsed.value.object.get("id")) |srv_id| {
                 if (srv_id != .null) {

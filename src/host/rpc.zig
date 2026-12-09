@@ -723,7 +723,6 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
         gpa.free(home);
     }
 
-    // Local mock OpenAI Responses HTTP server capturing the wire request body.
     const mock_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var mock_listener = try mock_addr.listen(io, .{ .reuse_address = true });
     defer mock_listener.deinit(io);
@@ -781,7 +780,6 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
     var eng = try RpcEngine.init(gpa, io, home, null, &writer);
     defer eng.deinit();
 
-    // 1. Create session pointed at mock server
     const create_cmd = try std.fmt.allocPrint(
         gpa,
         "{{\"id\":1,\"op\":\"create\",\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6-init\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\"}}",
@@ -790,7 +788,6 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
     defer gpa.free(create_cmd);
     try eng.handleLine(create_cmd);
 
-    // Extract session_id from line 1
     const first_nl = std.mem.indexOfScalar(u8, out_buf.items, '\n').?;
     var c_parsed = try json_util.parse(gpa, out_buf.items[0..first_nl]);
     defer c_parsed.deinit();
@@ -799,7 +796,6 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
     const sdir = try gpa.dupe(u8, json_util.getString(c_parsed.value, "path").?);
     defer gpa.free(sdir);
 
-    // 2. Configure while idle -> {"id":2,"ok":true,"data":{"configured":true}}
     out_buf.clearRetainingCapacity();
     const cfg_cmd = try std.fmt.allocPrint(
         gpa,
@@ -816,7 +812,6 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
     const data_obj = cfg_resp.value.object.get("data").?;
     try std.testing.expectEqual(true, json_util.getBool(data_obj, "configured").?);
 
-    // Verify persisted config.json on disk
     const cfg_path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{sdir});
     defer gpa.free(cfg_path);
     const cfg_raw = try store.readFileAllocAuto(gpa, io, cfg_path, 1024 * 1024);
@@ -833,7 +828,6 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
     try std.testing.expectEqual(@as(i64, 5), json_util.getInt(disk_cfg.value, "parallel_tools").?);
     try std.testing.expectEqualStrings(home, json_util.getString(disk_cfg.value, "workdir").?);
 
-    // 3. Configure while running -> rejected with ok:false error
     {
         const sess = eng.sessions.get(sid).?;
         sess.running.store(true, .seq_cst);
@@ -854,7 +848,6 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
         try std.testing.expect(json_util.getString(err_resp.value, "error") != null);
     }
 
-    // 4. Submit with per-turn overrides -> verify wire request reflects overrides
     out_buf.clearRetainingCapacity();
     const submit_cmd = try std.fmt.allocPrint(
         gpa,
@@ -864,7 +857,6 @@ test "rpc configure op (idle success + running rejection) and per-turn submit ov
     defer gpa.free(submit_cmd);
     try eng.handleLine(submit_cmd);
 
-    // Join worker thread via session before reading output buffer
     const sess = eng.sessions.get(sid).?;
     if (sess.worker) |w| {
         w.join();
@@ -903,7 +895,6 @@ test "rpc: opStatus reports running while active, idle steer fails closed, and w
     defer c_resp.deinit();
     const sid = json_util.getString(c_resp.value, "session_id").?;
 
-    // 1. Steer while idle -> ok:false
     out_buf.clearRetainingCapacity();
     const steer_cmd = try std.fmt.allocPrint(gpa, "{{\"id\":2,\"op\":\"steer\",\"session_id\":\"{s}\",\"text\":\"nope\"}}", .{sid});
     defer gpa.free(steer_cmd);
@@ -911,7 +902,6 @@ test "rpc: opStatus reports running while active, idle steer fails closed, and w
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"ok\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "not running") != null);
 
-    // 2. Status while running reports status:"running" even if last_status was idle
     const sess = eng.sessions.get(sid).?;
     sess.running.store(true, .seq_cst);
     defer sess.running.store(false, .seq_cst);
@@ -922,7 +912,6 @@ test "rpc: opStatus reports running while active, idle steer fails closed, and w
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"running\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"status\":\"running\"") != null);
 
-    // 3. Worker completion OOM fails cleanly to stack fallback preserving raw id
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, RpcEngine.buildWorkerCompletionJson(failing.allocator(), "77", sid, null, error.Unexpected));
     out_buf.clearRetainingCapacity();

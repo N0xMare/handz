@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -31,6 +32,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 HZ = REPO_ROOT / "zig-out" / "bin" / "hz"
 INDEX_MEMORY = REPO_ROOT / "examples" / "sqlite-memory-hook" / "index_memory.py"
 PROMPT_REF = mp.PROMPT_REF
+
+
+def read_zon_version() -> str:
+    zon_text = (REPO_ROOT / "build.zig.zon").read_text(encoding="utf-8")
+    m = re.search(r'\.version\s*=\s*"([^"]+)"', zon_text)
+    if not m:
+        raise RuntimeError(f"Could not parse .version from {REPO_ROOT / 'build.zig.zon'}")
+    return m.group(1)
+
+
+EXPECTED_VERSION = read_zon_version()
 
 
 def _make_1x1_png(rgba: tuple[int, int, int, int] = (255, 0, 0, 255)) -> bytes:
@@ -120,7 +132,7 @@ def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
 
         # Exact User-Agent & custom header
         hdr0 = {k.lower(): v for k, v in srv.headers[0].items()}
-        assert hdr0["user-agent"] == "handz/0.0.1"
+        assert hdr0["user-agent"] == f"handz/{EXPECTED_VERSION}"
         assert hdr0["x-custom"] == "ok"
 
         # Exact native handz prompt contract & single bash tool schema

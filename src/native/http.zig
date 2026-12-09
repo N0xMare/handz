@@ -247,7 +247,6 @@ pub fn parseUnixUrl(allocator: Allocator, io_opt: ?Io, raw_url: []const u8) !Uni
         const before_query = rest[0..q_pos];
         const query_part = rest[q_pos..];
 
-        // Explicit colon delimiter: `unix:///path/to/sock:/v1/chat/completions`
         if (std.mem.indexOfScalar(u8, before_query, ':')) |colon_idx| {
             const sock_raw = before_query[0..colon_idx];
             const req_raw = rest[colon_idx + 1 ..];
@@ -269,8 +268,6 @@ pub fn parseUnixUrl(allocator: Allocator, io_opt: ?Io, raw_url: []const u8) !Uni
             };
         }
 
-        // Embedded path form: `unix:///path/to/sock/v1/chat/completions`
-        // 1. If Io is available, check longest existing unix_domain_socket prefix on disk.
         if (io_opt) |io| {
             var end: usize = before_query.len;
             while (end > 1) {
@@ -295,7 +292,6 @@ pub fn parseUnixUrl(allocator: Allocator, io_opt: ?Io, raw_url: []const u8) !Uni
             }
         }
 
-        // 2. Fallback heuristic: `.sock/` or `.socket/` boundary.
         const sock_exts = [_][]const u8{ ".sock/", ".socket/" };
         for (sock_exts) |ext| {
             if (std.mem.indexOf(u8, before_query, ext)) |idx| {
@@ -310,7 +306,6 @@ pub fn parseUnixUrl(allocator: Allocator, io_opt: ?Io, raw_url: []const u8) !Uni
             }
         }
 
-        // 3. Fallback heuristic: known API route prefix.
         const api_prefixes = [_][]const u8{ "/v1/", "/api/", "/responses", "/messages", "/chat/", "/health", "/mcp" };
         for (api_prefixes) |prefix| {
             if (std.mem.indexOf(u8, before_query, prefix)) |idx| {
@@ -326,7 +321,6 @@ pub fn parseUnixUrl(allocator: Allocator, io_opt: ?Io, raw_url: []const u8) !Uni
             }
         }
 
-        // 4. Whole path is the socket path with root request path.
         const socket_path = try allocator.dupe(u8, before_query);
         errdefer allocator.free(socket_path);
         const request_path = try std.fmt.allocPrint(allocator, "/{s}", .{query_part});
@@ -1866,7 +1860,6 @@ fn requestPlainHttp(
     else
         try std.fmt.bufPrint(&host_hdr_buf, "{s}:{d}", .{ raw_host, target_port });
 
-    // Optional plain HTTP proxy resolution (bypassed for loopback and NO_PROXY)
     var proxy_host_buf: [Io.net.HostName.max_len + 2]u8 = undefined;
     var connect_host: []const u8 = raw_host;
     var connect_port: u16 = target_port;
@@ -2601,7 +2594,6 @@ fn readChunkedBody(
             if (deadline_io_opt) |dl| dl.reset(idle_timeout_ms);
         }
 
-        // Strip optional chunk extensions (`;ext=val`) and whitespace.
         const raw_size = if (std.mem.indexOfScalar(u8, line_buf.items, ';')) |semi|
             line_buf.items[0..semi]
         else
@@ -2647,7 +2639,6 @@ fn readChunkedBody(
             if (stopped) return true;
         }
 
-        // Consume CRLF (or LF) after chunk data.
         const crlf_line = try readLineStream(allocator, r, sr, guard, &line_buf);
         if (!crlf_line or line_buf.items.len != 0) return error.HttpChunkInvalid;
         if (idle_timeout_ms > 0) {
@@ -2655,10 +2646,6 @@ fn readChunkedBody(
         }
     }
 }
-
-// =============================================================================
-// Unit Tests
-// =============================================================================
 
 const TestChunkCollector = struct {
     allocator: Allocator,
@@ -2705,7 +2692,6 @@ fn readHttpRequestFromStream(allocator: Allocator, io: Io, stream: Io.net.Stream
         r.toss(consumed);
     }
 
-    // Extract Content-Length if present and read exact body.
     var content_len: usize = 0;
     var lines = std.mem.splitScalar(u8, req_buf.items, '\n');
     _ = lines.first();
@@ -2741,28 +2727,24 @@ fn writeAllStream(io: Io, stream: Io.net.Stream, data: []const u8) !void {
 test "parseUnixUrl, isLoopbackHost, shouldStream, classifyNetworkError" {
     const alloc = std.testing.allocator;
 
-    // 1. Colon-separated unix URL
     {
         var t = try parseUnixUrl(alloc, null, "unix:///path/to/sock:/v1/chat/completions?foo=1");
         defer t.deinit(alloc);
         try std.testing.expectEqualStrings("/path/to/sock", t.socket_path);
         try std.testing.expectEqualStrings("/v1/chat/completions?foo=1", t.request_path);
     }
-    // 2. Embedded path unix URL (heuristic fallback when socket doesn't exist)
     {
         var t = try parseUnixUrl(alloc, null, "unix:///path/to/sock/v1/chat/completions");
         defer t.deinit(alloc);
         try std.testing.expectEqualStrings("/path/to/sock", t.socket_path);
         try std.testing.expectEqualStrings("/v1/chat/completions", t.request_path);
     }
-    // 3. Embedded .sock path unix URL
     {
         var t = try parseUnixUrl(alloc, null, "unix:///tmp/my.sock/custom/route?a=2");
         defer t.deinit(alloc);
         try std.testing.expectEqualStrings("/tmp/my.sock", t.socket_path);
         try std.testing.expectEqualStrings("/custom/route?a=2", t.request_path);
     }
-    // 4. http+unix percent-encoded URL
     {
         var t = try parseUnixUrl(alloc, null, "http+unix://%2Fpath%2Fto%2Fsock/v1/chat/completions");
         defer t.deinit(alloc);
@@ -2770,7 +2752,6 @@ test "parseUnixUrl, isLoopbackHost, shouldStream, classifyNetworkError" {
         try std.testing.expectEqualStrings("/v1/chat/completions", t.request_path);
     }
 
-    // Loopback detection
     try std.testing.expect(isLoopbackHost("127.0.0.1"));
     try std.testing.expect(isLoopbackHost("localhost"));
     try std.testing.expect(isLoopbackHost("LOCALHOST."));
@@ -2779,7 +2760,6 @@ test "parseUnixUrl, isLoopbackHost, shouldStream, classifyNetworkError" {
     try std.testing.expect(!isLoopbackHost("api.openai.com"));
     try std.testing.expect(!isLoopbackHost("10.0.0.1"));
 
-    // Streaming decision parity
     try std.testing.expect(shouldStream(200, "text/event-stream; charset=utf-8", false, true));
     try std.testing.expect(shouldStream(200, "", true, true));
     try std.testing.expect(!shouldStream(200, "application/json", true, true));
@@ -2787,7 +2767,6 @@ test "parseUnixUrl, isLoopbackHost, shouldStream, classifyNetworkError" {
     try std.testing.expect(!shouldStream(500, "", true, true));
     try std.testing.expect(!shouldStream(200, "text/event-stream", true, false));
 
-    // Error classification
     try std.testing.expectEqual(NetworkErrorKind.connection_refused, classifyNetworkError(error.ConnectionRefused));
     try std.testing.expectEqual(NetworkErrorKind.dns_error, classifyNetworkError(error.UnknownHostName));
     try std.testing.expectEqual(NetworkErrorKind.timeout, classifyNetworkError(error.ConnectionTimedOut));
@@ -2807,14 +2786,12 @@ test "HTTP POST JSON response, custom headers, Retry-After, postForm, get, and l
     defer server.deinit(io);
     const port = server.socket.address.getPort();
 
-    // Configure an unreachable HTTP_PROXY to prove loopback bypass skips initDefaultProxies.
     var env_map = std.process.Environ.Map.init(alloc);
     defer env_map.deinit();
     try env_map.put("HTTP_PROXY", "http://127.0.0.1:1");
 
     const transport = Transport.init(alloc, io, &env_map);
 
-    // --- Case 1: POST returning 429 JSON + Retry-After (non-streamed even with expect_stream + on_chunk) ---
     {
         const SrvCtx = struct {
             srv: *Io.net.Server,
@@ -2885,7 +2862,6 @@ test "HTTP POST JSON response, custom headers, Retry-After, postForm, get, and l
         try std.testing.expect(std.mem.indexOf(u8, req_raw, "{\"model\":\"gpt-test\"}") != null);
     }
 
-    // --- Case 2: postForm + get helpers ---
     {
         const SrvCtx = struct {
             srv: *Io.net.Server,
@@ -3031,7 +3007,6 @@ test "HTTP POST SSE streaming chunked delivery" {
     try std.testing.expect(collector.chunks.items.len >= 2);
     try std.testing.expectEqualStrings(chunk1 ++ chunk2 ++ chunk3, collector.all.items);
 
-    // Also verify ChatGPT-style SSE (no Content-Type header at all + expect_stream=true) streams via on_chunk.
     {
         const NoCtSrv = struct {
             srv: *Io.net.Server,
@@ -3087,7 +3062,6 @@ test "AF_UNIX HTTP+SSE POST round-trip (Content-Length and chunked across URL sc
 
     const transport = Transport.init(alloc, io, null);
 
-    // --- 1. Embedded unix:// URL + Content-Length JSON + Retry-After ---
     {
         const SrvCtx = struct {
             srv: *Io.net.Server,
@@ -3138,7 +3112,6 @@ test "AF_UNIX HTTP+SSE POST round-trip (Content-Length and chunked across URL sc
         try std.testing.expect(std.mem.indexOf(u8, sctx.captured.?, "{\"ping\":1}") != null);
     }
 
-    // --- 2. Colon-delimited unix:// URL + Chunked SSE streaming ---
     {
         const part1 = "data: {\"tok\":\"a\"}\n\n";
         const part2 = "data: {\"tok\":\"b\"}\n\n";
@@ -3192,7 +3165,6 @@ test "AF_UNIX HTTP+SSE POST round-trip (Content-Length and chunked across URL sc
         try std.testing.expectEqualStrings(part1 ++ part2, collector.all.items);
     }
 
-    // --- 3. http+unix:// percent-encoded URL + Chunked JSON body (non-streamed) ---
     {
         const SrvCtx = struct {
             srv: *Io.net.Server,
@@ -3255,7 +3227,6 @@ test "SocketGuard abort unblocks stalled HTTP and AF_UNIX reads" {
     const io = std.testing.io;
     const transport = Transport.init(alloc, io, null);
 
-    // --- 1. Pre-aborted guard fails immediately with Cancelled ---
     {
         var guard: SocketGuard = .{};
         guard.abort(io);
@@ -3267,7 +3238,6 @@ test "SocketGuard abort unblocks stalled HTTP and AF_UNIX reads" {
         try std.testing.expect(!guard.isAborted());
     }
 
-    // --- 2. Stalled HTTP TCP read before headers arrive ---
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var server = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -3288,7 +3258,6 @@ test "SocketGuard abort unblocks stalled HTTP and AF_UNIX reads" {
                 const req_raw = try readHttpRequestFromStream(ctx.alloc, ctx.io, conn);
                 ctx.alloc.free(req_raw);
                 ctx.saw_request.store(true, .release);
-                // Stall without sending headers until client shuts down / closes.
                 var drain_buf: [64]u8 = undefined;
                 var slices = [_][]u8{&drain_buf};
                 while (true) {
@@ -3329,7 +3298,6 @@ test "SocketGuard abort unblocks stalled HTTP and AF_UNIX reads" {
         try srv_future.await(io);
     }
 
-    // --- 3. Stalled AF_UNIX SSE read mid-stream ---
     {
         var rand_bytes: [6]u8 = undefined;
         io.random(&rand_bytes);
@@ -3370,7 +3338,6 @@ test "SocketGuard abort unblocks stalled HTTP and AF_UNIX reads" {
                 try w.print("{x}\r\n{s}\r\n", .{ first_sse.len, first_sse });
                 try w.flush();
 
-                // Stall mid-stream until client disconnects via SocketGuard.abort().
                 var drain_buf: [64]u8 = undefined;
                 var slices = [_][]u8{&drain_buf};
                 while (true) {
@@ -3493,7 +3460,6 @@ test "SessionTransport reuses 1 TCP connection across sequential POST/SSE reques
             const r = &sr.interface;
             const w = &sw.interface;
 
-            // Handle 2 sequential keep-alive POST/SSE requests on the single accepted socket.
             for (0..2) |idx| {
                 const req_raw = (try readHttpRequestFromReader(ctx.alloc, r)) orelse return error.UnexpectedEndOfStream;
                 defer ctx.alloc.free(req_raw);
@@ -3523,7 +3489,6 @@ test "SessionTransport reuses 1 TCP connection across sequential POST/SSE reques
     };
     var srv_future = try io.concurrent(SrvCtx.run, .{&sctx});
 
-    // Also configure an unreachable proxy to verify SessionTransport bypasses proxies on loopback.
     var env_map = std.process.Environ.Map.init(alloc);
     defer env_map.deinit();
     try env_map.put("HTTP_PROXY", "http://127.0.0.1:1");
@@ -3556,7 +3521,6 @@ test "SessionTransport reuses 1 TCP connection across sequential POST/SSE reques
     try std.testing.expectEqual(@as(usize, 1), accept_count.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), req_count.load(.acquire));
 
-    // Verify resetConnections() cleanly tears down idle pooled sockets.
     st.resetConnections();
 }
 
@@ -3582,7 +3546,6 @@ test "SessionTransport transparently recovers when server closes idle keep-alive
         conn1_closed: *std.atomic.Value(bool),
 
         fn run(ctx: *@This()) !void {
-            // Connection #1: serve request 1 with keep-alive, then close while idle.
             {
                 const conn1 = try ctx.srv.accept(ctx.io);
                 _ = ctx.accept_count.fetchAdd(1, .acq_rel);
@@ -3601,7 +3564,6 @@ test "SessionTransport transparently recovers when server closes idle keep-alive
                 defer ctx.alloc.free(resp1);
                 try writeAllStream(ctx.io, conn1, resp1);
 
-                // Wait until client returns conn1 to its idle pool, then close conn1.
                 while (!ctx.req1_done.load(.acquire)) {
                     ctx.io.sleep(.fromMilliseconds(1), .awake) catch {};
                 }
@@ -3609,7 +3571,6 @@ test "SessionTransport transparently recovers when server closes idle keep-alive
                 ctx.conn1_closed.store(true, .release);
             }
 
-            // Connection #2: accept the client's transparent fresh-socket retry.
             {
                 const conn2 = try ctx.srv.accept(ctx.io);
                 defer conn2.close(ctx.io);
@@ -3657,7 +3618,6 @@ test "SessionTransport transparently recovers when server closes idle keep-alive
     while (!conn1_closed.load(.acquire)) {
         io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    // Brief yield so the kernel delivers the FIN to the idle client socket.
     io.sleep(.fromMilliseconds(5), .awake) catch {};
 
     var r2 = try st.post(url, &.{}, "{\"req\":2}", false, null, null);
@@ -3689,7 +3649,6 @@ test "SessionTransport SocketGuard.abort cancels pooled streaming request withou
         accept_count: *std.atomic.Value(usize),
 
         fn run(ctx: *@This()) !void {
-            // Connection #1: stream 1 chunk and stall until client aborts.
             {
                 const conn1 = try ctx.srv.accept(ctx.io);
                 defer conn1.close(ctx.io);
@@ -3719,7 +3678,6 @@ test "SessionTransport SocketGuard.abort cancels pooled streaming request withou
                 }
             }
 
-            // Connection #2: verify aborted socket did not poison the pool.
             {
                 const conn2 = try ctx.srv.accept(ctx.io);
                 defer conn2.close(ctx.io);
@@ -3777,7 +3735,6 @@ test "SessionTransport SocketGuard.abort cancels pooled streaming request withou
     try std.testing.expectEqualStrings(first_sse, collector.all.items);
     abort_future.await(io);
 
-    // Next request on the same SessionTransport must succeed on a fresh socket.
     guard.reset(io);
     var r2 = try st.post(url, &.{}, "{\"after_abort\":true}", false, &guard, null);
     defer r2.deinit(alloc);
@@ -3878,7 +3835,6 @@ test "setTcpNoDelay enables TCP_NODELAY on TCP sockets and ignores non-TCP AF_UN
 
     try fut.await(io);
 
-    // Calling setTcpNoDelay on an AF_UNIX socket must ignore errors gracefully without panicking.
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
     const hex = std.fmt.bytesToHex(rand_bytes, .lower);
@@ -3896,7 +3852,6 @@ test "setTcpNoDelay enables TCP_NODELAY on TCP sockets and ignores non-TCP AF_UN
 test "parseHttpHead falls back to x-ratelimit-reset-* headers when Retry-After is absent" {
     const alloc = std.testing.allocator;
 
-    // 1. Falls back to largest numeric x-ratelimit-reset-* header when Retry-After is omitted
     const raw1 =
         "HTTP/1.1 429 Too Many Requests\r\n" ++
         "Content-Type: application/json\r\n" ++
@@ -3910,14 +3865,12 @@ test "parseHttpHead falls back to x-ratelimit-reset-* headers when Retry-After i
     try std.testing.expectEqualStrings("48.2", h1.retry_after.?);
     try std.testing.expectEqual(@as(usize, 5), h1.response_headers.len);
 
-    // 1b. With capture_headers = false, response_headers is empty while Retry-After/Content-Type still parse.
     var h1_no_cap = try parseHttpHead(alloc, raw1, false);
     defer h1_no_cap.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), h1_no_cap.response_headers.len);
     try std.testing.expectEqualStrings("48.2", h1_no_cap.retry_after.?);
     try std.testing.expectEqualStrings("application/json", h1_no_cap.content_type);
 
-    // 2. Explicit Retry-After takes precedence over x-ratelimit-reset-*
     const raw2 =
         "HTTP/1.1 429 Too Many Requests\r\n" ++
         "x-ratelimit-reset-requests-minute: 60\r\n" ++
@@ -3932,7 +3885,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // --- 1. TCP HTTP: POST with MCP headers, response_headers + case-insensitive getHeader, DELETE, and StopStream ---
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var server = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -3947,7 +3899,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
             req2: ?[]u8 = null,
 
             fn run(ctx: *@This()) !void {
-                // Request 1: POST returning JSON + Mcp-Session-Id + duplicate X-Custom
                 {
                     const conn = try ctx.srv.accept(ctx.io);
                     defer conn.close(ctx.io);
@@ -3967,7 +3918,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
                     defer ctx.alloc.free(resp);
                     try writeAllStream(ctx.io, conn, resp);
                 }
-                // Request 2: DELETE returning 204 No Content + Mcp-Session-Id
                 {
                     const conn = try ctx.srv.accept(ctx.io);
                     defer conn.close(ctx.io);
@@ -3978,7 +3928,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
                         "HTTP/1.1 204 No Content\r\nMcp-Session-Id: mcp-sess-42\r\nConnection: close\r\n\r\n",
                     );
                 }
-                // Request 3: POST returning infinite SSE stream; client stops early via error.StopStream
                 {
                     const conn = try ctx.srv.accept(ctx.io);
                     defer conn.close(ctx.io);
@@ -3996,7 +3945,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
                     );
                     try w.print("{x}\r\n{s}\r\n", .{ ev1.len, ev1 });
                     try w.flush();
-                    // Hold stream open until client closes upon StopStream.
                     var tmp: [32]u8 = undefined;
                     var vecs = [_][]u8{&tmp};
                     while (true) {
@@ -4022,7 +3970,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
             .{ .name = "MCP-Protocol-Version", .value = "2025-03-26" },
         };
 
-        // Case 1: POST JSON + response header lookup (explicit capture_headers = true)
         var r1 = try st.request(.POST, url, .{
             .headers = &req_hdrs,
             .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
@@ -4037,7 +3984,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
         try std.testing.expectEqualStrings("second", r1.getHeader("x-custom").?);
         try std.testing.expect(r1.getHeader("x-missing") == null);
 
-        // Case 2: DELETE bodiless request
         const del_hdrs = [_]RawHeader{
             .{ .name = "Mcp-Session-Id", .value = "mcp-sess-42" },
         };
@@ -4050,7 +3996,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
         try std.testing.expectEqual(@as(usize, 0), r2.body.len);
         try std.testing.expectEqualStrings("mcp-sess-42", r2.getHeader("Mcp-Session-Id").?);
 
-        // Case 3: SSE early stop via error.StopStream returns full HttpResponse + headers
         const Stopper = struct {
             allocator: Allocator,
             seen: std.ArrayList(u8) = .empty,
@@ -4090,7 +4035,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
         try std.testing.expect(core.errors.containsIgnoreCase(sctx.req2.?, "mcp-session-id: mcp-sess-42"));
     }
 
-    // --- 2. AF_UNIX: Accept-Encoding: identity on streaming, DELETE, unix:///path & unix:///path:/subpath ---
     {
         var rand_bytes: [6]u8 = undefined;
         io.random(&rand_bytes);
@@ -4112,7 +4056,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
             req2: ?[]u8 = null,
 
             fn run(ctx: *@This()) !void {
-                // 1. Streaming POST to unix:///path (expect Accept-Encoding: identity + Mcp-Session-Id response)
                 {
                     const conn = try ctx.srv.accept(ctx.io);
                     defer conn.close(ctx.io);
@@ -4127,7 +4070,6 @@ test "requestRaw/request: arbitrary methods, response_headers/getHeader, AF_UNIX
                             "data: {\"ok\":1}\n\n",
                     );
                 }
-                // 2. DELETE to unix:///path:/mcp
                 {
                     const conn = try ctx.srv.accept(ctx.io);
                     defer conn.close(ctx.io);
@@ -4219,7 +4161,6 @@ test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale clo
         req1_raw: ?[]u8 = null,
 
         fn run(ctx: *@This()) !void {
-            // Connection #1: serve 2 sequential keep-alive requests (Content-Length + chunked SSE), then close idle.
             {
                 const conn1 = try ctx.srv.accept(ctx.io);
                 _ = ctx.accept_count.fetchAdd(1, .acq_rel);
@@ -4257,7 +4198,6 @@ test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale clo
                 ctx.conn1_closed.store(true, .release);
             }
 
-            // Connection #2: accept transparent fresh retry for Req 3, reuse for Req 4 (EOF-delimited, must not pool).
             {
                 const conn2 = try ctx.srv.accept(ctx.io);
                 defer conn2.close(ctx.io);
@@ -4287,7 +4227,6 @@ test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale clo
                 try w.flush();
             }
 
-            // Connection #3: stall without replying so socket_timeout_ms aborts cleanly.
             {
                 const conn3 = try ctx.srv.accept(ctx.io);
                 defer conn3.close(ctx.io);
@@ -4333,7 +4272,6 @@ test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale clo
     const url5 = try std.fmt.allocPrint(alloc, "unix://{s}:/stall", .{sock_path});
     defer alloc.free(url5);
 
-    // 1. First AF_UNIX request with per-request socket_timeout_ms pools the socket cleanly.
     var r1 = try st.request(.POST, url1, .{
         .body = "{\"r\":1}",
         .socket_timeout_ms = 5000,
@@ -4344,7 +4282,6 @@ test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale clo
     try std.testing.expectEqual(@as(usize, 1), accept_count.load(.acquire));
     try std.testing.expect(st.unix_pool.stream != null);
 
-    // 2. Second sequential AF_UNIX request reuses the exact same accepted socket (accept_count == 1).
     var col = TestChunkCollector{ .allocator = alloc };
     defer col.deinit();
     var r2 = try st.post(url2, &.{}, "{\"r\":2}", true, null, col.callback());
@@ -4356,7 +4293,6 @@ test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale clo
     try std.testing.expectEqual(@as(usize, 2), req_count.load(.acquire));
     try std.testing.expect(st.unix_pool.stream != null);
 
-    // 3. Server closes idle Conn #1 -> Req 3 transparently recovers on a fresh dial (accept_count == 2).
     req2_done.store(true, .release);
     while (!conn1_closed.load(.acquire)) {
         io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -4371,7 +4307,6 @@ test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale clo
     try std.testing.expectEqual(@as(usize, 3), req_count.load(.acquire));
     try std.testing.expect(st.unix_pool.stream != null);
 
-    // 4. Req 4 reuses Conn #2, receives EOF-delimited body -> must NOT return socket to pool.
     var r4 = try st.post(url4, &.{}, "{\"r\":4}", false, null, null);
     defer r4.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), r4.status);
@@ -4380,7 +4315,6 @@ test "SessionTransport reuses AF_UNIX keep-alive socket, recovers from stale clo
     try std.testing.expectEqual(@as(usize, 4), req_count.load(.acquire));
     try std.testing.expect(st.unix_pool.stream == null);
 
-    // 5. Req 5 stalls on Conn #3 -> socket_timeout_ms aborts cleanly with ConnectionTimedOut.
     const stall_start = Io.Clock.awake.now(io);
     try std.testing.expectError(
         error.ConnectionTimedOut,
@@ -4405,8 +4339,6 @@ test "Multi-hop cross-origin HTTP GET redirects strip sensitive headers without 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // Spin up 3 distinct local HTTP servers (different ports = different origins): A -> B -> C
-    // Plus a same-origin hop on A: /same -> /to-b -> B:/hop2 -> C:/final
     const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var srv_a = try listen_addr.listen(io, .{ .reuse_address = true });
     defer srv_a.deinit(io);
@@ -4502,12 +4434,10 @@ test "Multi-hop cross-origin HTTP GET redirects strip sensitive headers without 
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("redirected-ok", resp.body);
 
-    // Same-origin hop on A preserves credentials and X-Trace.
     try std.testing.expect(core.errors.containsIgnoreCase(ctx_a.req2.?, "authorization: bearer secret-tok"));
     try std.testing.expect(core.errors.containsIgnoreCase(ctx_a.req2.?, "x-api-key: sk-ant-secret"));
     try std.testing.expect(core.errors.containsIgnoreCase(ctx_a.req2.?, "x-trace: keep-me-123"));
 
-    // Cross-origin hops (B and C) strip ALL sensitive headers + explicit Host, and preserve X-Trace with no aliasing corruption.
     for ([_][]const u8{ ctx_b.req1.?, ctx_c.req1.? }) |req_raw| {
         try std.testing.expect(!core.errors.containsIgnoreCase(req_raw, "secret-tok"));
         try std.testing.expect(!core.errors.containsIgnoreCase(req_raw, "secret-cookie"));
@@ -4524,17 +4454,14 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Conflicting duplicate Content-Length is rejected.
     {
         const bad_cl = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n";
         try std.testing.expectError(error.InvalidContentLength, parseHttpHead(alloc, bad_cl, false));
-        // Identical duplicate Content-Length is allowed.
         var ok_cl = try parseHttpHead(alloc, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", false);
         defer ok_cl.deinit(alloc);
         try std.testing.expectEqual(@as(?u64, 5), ok_cl.content_length);
     }
 
-    // 2. AF_UNIX server tests: chunked trailer EOF, 102+103 interim responses, bodiless POST Content-Length: 0, and streaming idle-timeout reset.
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
     const hex = std.fmt.bytesToHex(rand_bytes, .lower);
@@ -4554,7 +4481,6 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
         bodiless_post_req: ?[]u8 = null,
 
         fn run(ctx: *@This()) !void {
-            // Conn 1: chunked body terminated by `0\r\n` then immediate EOF (missing final `\r\n`).
             {
                 const c = try ctx.srv.accept(ctx.io);
                 defer c.close(ctx.io);
@@ -4562,7 +4488,6 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
                 ctx.alloc.free(req);
                 try writeAllStream(ctx.io, c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n");
             }
-            // Conn 2: 102 Processing + 103 Early Hints + 200 OK on bodiless POST.
             {
                 const c = try ctx.srv.accept(ctx.io);
                 defer c.close(ctx.io);
@@ -4573,7 +4498,6 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
                     "HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.js>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
                 );
             }
-            // Conn 3: 4 SSE chunks spaced 45ms apart (total ~135ms > 80ms per-chunk timeout).
             {
                 const c = try ctx.srv.accept(ctx.io);
                 defer c.close(ctx.io);
@@ -4598,17 +4522,14 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
     const url = try std.fmt.allocPrint(alloc, "unix://{s}:/test", .{sock_path});
     defer alloc.free(url);
 
-    // 2a. Chunked trailer EOF must return error.HttpChunkTruncated and NOT pool the dead socket.
     try std.testing.expectError(error.HttpChunkTruncated, st.request(.GET, url, .{}));
     try std.testing.expect(st.unix_pool.stream == null);
 
-    // 2b. Bodiless POST gets Content-Length: 0 and skips 102/103 interim responses cleanly.
     var r2 = try st.request(.POST, url, .{ .body = null });
     defer r2.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), r2.status);
     try std.testing.expectEqualStrings("ok", r2.body);
 
-    // 2c. Per-chunk idle timeout resets on every streamed chunk (total 180ms > 90ms idle timeout succeeds).
     var col = TestChunkCollector{ .allocator = alloc };
     defer col.deinit();
     var r3 = try st.request(.POST, url, .{
@@ -4638,7 +4559,7 @@ test "SharedSessionTransport safely pools keep-alive connections across sequenti
 
     var accept_count = std.atomic.Value(usize).init(0);
     var total_reqs = std.atomic.Value(usize).init(0);
-    const expected_reqs: usize = 6; // 2 sequential + 4 concurrent (2 threads x 2 reqs)
+    const expected_reqs: usize = 6;
 
     const SrvCtx = struct {
         srv: *Io.net.Server,
@@ -4741,7 +4662,6 @@ test "SharedSessionTransport safely pools keep-alive connections across sequenti
     const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/mcp", .{port});
     defer alloc.free(url);
 
-    // 1. Sequential requests: verify capture_headers default=false vs true, and 1 TCP connection reused!
     {
         var r1 = try shared.requestRaw(.POST, url, .{ .body = "{}" });
         defer r1.deinit(alloc);
@@ -4756,7 +4676,6 @@ test "SharedSessionTransport safely pools keep-alive connections across sequenti
         try std.testing.expectEqual(@as(usize, 1), accept_count.load(.acquire));
     }
 
-    // 2. Concurrent requests across 2 worker threads using the same SharedSessionTransport.
     const WorkerCtx = struct {
         shared: *SharedSessionTransport,
         alloc: Allocator,
@@ -4798,6 +4717,5 @@ test "SharedSessionTransport safely pools keep-alive connections across sequenti
 
     try std.testing.expect(!wctx.failed.load(.acquire));
     try std.testing.expectEqual(expected_reqs, total_reqs.load(.acquire));
-    // Reused pooled keep-alive sockets (at most 2 connections for 6 requests across 2 concurrent threads).
     try std.testing.expect(accept_count.load(.acquire) <= 2);
 }

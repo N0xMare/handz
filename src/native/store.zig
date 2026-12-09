@@ -498,7 +498,6 @@ pub fn writeFileAtomicOpts(
     _ = try writeFileAtomicWithStat(allocator, io, path, data, private, do_fsync);
 }
 
-/// Atomic file write (`tmp` -> write -> `sync` -> `rename`), optionally enforcing `0600` permissions.
 pub fn writeFileAtomic(allocator: Allocator, io: Io, path: []const u8, data: []const u8, private: bool) !void {
     return writeFileAtomicOpts(allocator, io, path, data, private, true);
 }
@@ -608,8 +607,8 @@ pub fn generateSessionId(allocator: Allocator, io: Io) ![]u8 {
 pub fn generateUuidHex32(io: Io) [32]u8 {
     var bytes: [16]u8 = undefined;
     io.random(&bytes);
-    bytes[6] = (bytes[6] & 0x0F) | 0x40; // v4
-    bytes[8] = (bytes[8] & 0x3F) | 0x80; // variant 1
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
     return std.fmt.bytesToHex(bytes, .lower);
 }
 
@@ -650,8 +649,6 @@ pub fn todayYmd(allocator: Allocator, io: Io) ![]u8 {
     return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}", .{ d.year, d.month, d.day });
 }
 
-// ---- Global settings (`~/.handz/config.json`) ----
-
 pub fn settingsPath(allocator: Allocator, home: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/config.json", .{std.mem.trimEnd(u8, home, "/")});
 }
@@ -688,8 +685,6 @@ pub fn saveSetting(allocator: Allocator, io: Io, home: []const u8, key: []const 
     const with_nl = try std.fmt.allocPrint(aa, "{s}\n", .{encoded});
     try writeFileAtomic(allocator, io, path, with_nl, false);
 }
-
-// ---- Project Context & Skills Discovery (STRICTLY AGENTS.md ONLY — NEVER CLAUDE.md) ----
 
 fn hasGitMarker(io: Io, dir_path: []const u8) bool {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -745,7 +740,7 @@ pub fn gitRoot(allocator: Allocator, io: Io, cwd: []const u8) ?[]u8 {
     return null;
 }
 
-/// Discovers `AGENTS.md` files from git root down to `cwd` (outermost first). Never reads `CLAUDE.md`.
+/// Discovers `AGENTS.md` files from git root down to `cwd` (outermost first).
 pub fn findProjectAgentsFiles(allocator: Allocator, io: Io, cwd: []const u8, git_root_opt: ?[]const u8) ![][]u8 {
     const root = git_root_opt orelse cwd;
     var dirs: std.ArrayList([]const u8) = .empty;
@@ -1071,8 +1066,6 @@ pub fn buildContextBlockForSession(
     );
 }
 
-// ---- Session Directory Lifecycle ----
-
 pub const SessionMetaSummary = struct {
     id: []u8,
     path: []u8,
@@ -1125,7 +1118,6 @@ pub fn createSessionDir(
     defer allocator.free(state_dir);
     try ensureDir(io, state_dir);
 
-    // prompt.md
     const prompt_path = try std.fmt.allocPrint(allocator, "{s}/prompt.md", .{sdir});
     defer allocator.free(prompt_path);
     const prompt_text = if (interactive)
@@ -1135,12 +1127,10 @@ pub fn createSessionDir(
     defer allocator.free(prompt_text);
     try writeFileAtomic(allocator, io, prompt_path, prompt_text, false);
 
-    // config.json
     const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{sdir});
     defer allocator.free(cfg_path);
     try writeFileAtomic(allocator, io, cfg_path, config_json, false);
 
-    // session.json
     const created = try todayYmd(allocator, io);
     defer allocator.free(created);
     var aa = std.heap.ArenaAllocator.init(allocator);
@@ -1204,7 +1194,6 @@ pub fn listSessions(allocator: Allocator, io: Io, home: []const u8, filter_cwd: 
             .provider = try allocator.dupe(u8, ""),
         };
 
-        // Read config.json for model/provider
         const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{sdir});
         defer allocator.free(cfg_path);
         if (readFileAllocAuto(allocator, io, cfg_path, 256 * 1024)) |craw| {
@@ -1223,7 +1212,6 @@ pub fn listSessions(allocator: Allocator, io: Io, home: []const u8, filter_cwd: 
             } else |_| {}
         } else |_| {}
 
-        // Read .state/meta.json for turns/usage/mtime
         const meta_path = try std.fmt.allocPrint(allocator, "{s}/.state/meta.json", .{sdir});
         defer allocator.free(meta_path);
         if (openFileAuto(io, meta_path, .{ .mode = .read_only })) |mf| {
@@ -1248,7 +1236,6 @@ pub fn listSessions(allocator: Allocator, io: Io, home: []const u8, filter_cwd: 
         try out.append(allocator, summary);
     }
 
-    // Sort newest first (updated_s descending, tie-break by id descending)
     std.mem.sort(SessionMetaSummary, out.items, {}, struct {
         fn gt(_: void, a: SessionMetaSummary, b: SessionMetaSummary) bool {
             if (a.updated_s != b.updated_s) return a.updated_s > b.updated_s;
@@ -1280,7 +1267,7 @@ pub fn findSessionByPrefix(allocator: Allocator, io: Io, home: []const u8, prefi
                 match = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ sroot, ent.name });
             } else {
                 if (match) |m| allocator.free(m);
-                return null; // ambiguous
+                return null;
             }
         }
     }
@@ -1653,7 +1640,6 @@ pub const RegularImage = struct {
     }
 };
 
-/// Returns true if `path` equals `root` or lies underneath `root/` (path-component safe).
 fn isPathWithinDir(path: []const u8, root: []const u8) bool {
     if (root.len == 0) return false;
     const clean_root = std.mem.trimEnd(u8, root, "/");
@@ -1666,7 +1652,6 @@ fn isPathWithinDir(path: []const u8, root: []const u8) bool {
         path[clean_root.len] == '/';
 }
 
-/// Returns true if `path` is strictly inside `root/` (not equal to `root` itself).
 fn isPathStrictlyWithinDir(path: []const u8, root: []const u8) bool {
     if (root.len == 0) return false;
     const clean_root = std.mem.trimEnd(u8, root, "/");
@@ -1772,7 +1757,6 @@ fn collectConfinedComponents(allocator: Allocator, rel_path: []const u8) !std.Ar
     return comps;
 }
 
-/// Strips `root` prefix from `abs_path` on a `/` boundary, returning the relative tail or `null`.
 fn stripDirPrefix(abs_path: []const u8, root: []const u8) ?[]const u8 {
     if (root.len == 0) return null;
     const clean_root = std.mem.trimEnd(u8, root, "/");
@@ -1849,7 +1833,7 @@ fn openConfinedImageFd(io: Io, root_fd: std.posix.fd_t, comps: []const []const u
     };
 }
 
-/// Local image path materialization hook (`materialize_images` on wire across all providers).
+/// Local image path materializer context for loading confined images across all providers.
 pub const ImageLoaderCtx = struct {
     io: Io,
     workdir: []const u8,
@@ -2043,8 +2027,6 @@ pub fn loadImageBlob(ctx_ptr: *anyopaque, allocator: Allocator, raw_path: []cons
         .is_immutable_blob = in_blobs,
     } };
 }
-
-// ---- Content-Addressed Immutable Attachment Blob Storage (`hz attach`) ----
 
 pub const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 4_000_000;
 
@@ -2305,7 +2287,6 @@ test "store traceDir, atomic write, AGENTS.md-only discovery (ignoring CLAUDE.md
     defer gpa.free(agents_path);
     try writeFileAtomic(gpa, io, agents_path, "# Project instructions\n", false);
 
-    // CLAUDE.md MUST be ignored!
     const claude_path = try std.fmt.allocPrint(gpa, "{s}/repo/sub/CLAUDE.md", .{tmp_root});
     defer gpa.free(claude_path);
     try writeFileAtomic(gpa, io, claude_path, "# Ignored\n", false);
@@ -2320,7 +2301,6 @@ test "store traceDir, atomic write, AGENTS.md-only discovery (ignoring CLAUDE.md
     try std.testing.expectEqual(@as(usize, 1), found.len);
     try std.testing.expectEqualStrings(agents_path, found[0]);
 
-    // Session advisory lock prevents concurrent lock acquisition
     var lk1 = try SessionLock.acquire(gpa, io, tmp_root);
     defer lk1.release();
     try std.testing.expectError(error.SessionBusy, SessionLock.acquire(gpa, io, tmp_root));
@@ -2346,7 +2326,6 @@ test "store PersistMode, statFileSig, writeFileAtomicOpts(no fsync), and AppendH
     }
     try ensureDir(io, tmp_root);
 
-    // 1. writeFileAtomicOpts(..., do_fsync = false) & statFileSig unchanged vs modified
     const fpath = try std.fmt.allocPrint(gpa, "{s}/state.json", .{tmp_root});
     defer gpa.free(fpath);
     try std.testing.expect(statFileSig(io, fpath) == null);
@@ -2358,7 +2337,6 @@ test "store PersistMode, statFileSig, writeFileAtomicOpts(no fsync), and AppendH
     try std.testing.expect(sig1.ctime_ns > 0);
     try std.testing.expectEqual(@as(u64, 8), sig1.size);
 
-    // Atomic replacement creates a new file/inode and new content size -> sig changes
     try writeFileAtomicOpts(gpa, io, fpath, "{\"v\":2,\"extra\":true}\n", false, false);
     const sig2 = statFileSig(io, fpath).?;
     try std.testing.expect(!sig1.eql(sig2));
@@ -2368,7 +2346,6 @@ test "store PersistMode, statFileSig, writeFileAtomicOpts(no fsync), and AppendH
     defer gpa.free(content);
     try std.testing.expectEqualStrings("{\"v\":2,\"extra\":true}\n", content);
 
-    // 2. AppendHandle multiple appends + reopen preserves existing content
     const log_path = try std.fmt.allocPrint(gpa, "{s}/logs/journal.jsonl", .{tmp_root});
     defer gpa.free(log_path);
 
@@ -2389,12 +2366,10 @@ test "store PersistMode, statFileSig, writeFileAtomicOpts(no fsync), and AppendH
     defer gpa.free(log_raw);
     try std.testing.expectEqualStrings("{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n", log_raw);
 
-    // 3. AppendHandle with O_APPEND never produces NUL-padded sparse holes after external truncation
     {
         var ah3 = try AppendHandle.open(io, log_path);
         defer ah3.close(io);
         try ah3.append(io, "{\"n\":4}\n");
-        // Externally truncate file to 0 while handle remains open
         const tf = try createFileAuto(io, log_path, .{ .truncate = true, .read = false });
         tf.close(io);
         try ah3.append(io, "{\"after_trunc\":true}\n");
@@ -2417,7 +2392,6 @@ test "store pure-Zig gitRoot handles normal repo, worktree .git file, trailing s
         gpa.free(tmp_root);
     }
 
-    // 1. Normal git repo with `.git` directory
     const normal_repo = try std.fmt.allocPrint(gpa, "{s}/normal_repo", .{tmp_root});
     defer gpa.free(normal_repo);
     const normal_git = try std.fmt.allocPrint(gpa, "{s}/.git", .{normal_repo});
@@ -2433,7 +2407,6 @@ test "store pure-Zig gitRoot handles normal repo, worktree .git file, trailing s
     defer gpa.free(found_normal);
     try std.testing.expectEqualStrings(normal_repo_real, found_normal);
 
-    // 1b. Relative path ("." and relative path into normal_sub) & symlinked dir walk physical parents
     const cwd_real = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
     defer gpa.free(cwd_real);
     const gr_dot = gitRoot(gpa, io, ".");
@@ -2465,7 +2438,6 @@ test "store pure-Zig gitRoot handles normal repo, worktree .git file, trailing s
         try std.testing.expectEqualStrings(normal_repo_real, found_link);
     }
 
-    // 2. Git worktree / submodule with `.git` regular file
     const wt_repo = try std.fmt.allocPrint(gpa, "{s}/wt_repo", .{tmp_root});
     defer gpa.free(wt_repo);
     const wt_git = try std.fmt.allocPrint(gpa, "{s}/.git", .{wt_repo});
@@ -2481,14 +2453,12 @@ test "store pure-Zig gitRoot handles normal repo, worktree .git file, trailing s
     defer gpa.free(found_wt);
     try std.testing.expectEqualStrings(wt_repo_real, found_wt);
 
-    // 3. Non-git directory returns null
     const plain_dir = try std.fmt.allocPrint(gpa, "{s}/not_a_repo/sub", .{tmp_root});
     defer gpa.free(plain_dir);
     try ensureDir(io, plain_dir);
     try std.testing.expect(gitRoot(gpa, io, plain_dir) == null);
     try std.testing.expect(gitRoot(gpa, io, "") == null);
 
-    // 4. UTF-8 safe slicing in discoverSkills (multi-byte emoji crossing byte 500 never yields invalid UTF-8)
     const home_dir = try std.fmt.allocPrint(gpa, "{s}/home", .{tmp_root});
     defer gpa.free(home_dir);
     const skill_path = try std.fmt.allocPrint(gpa, "{s}/skills/unicode-skill/SKILL.md", .{home_dir});
@@ -2551,7 +2521,6 @@ test "store content-addressed attachment blobs, dedup, immutability, and pending
     try writeFileAtomicOpts(gpa, io, img2, &png_bytes, false, false);
     try writeFileAtomicOpts(gpa, io, txt_file, "not an image\n", false, false);
 
-    // 1. Store via relative path resolved against cwd
     var blob1 = try storeAttachmentBlob(gpa, io, session_dir, "shot.png", work_dir, 4_000_000);
     defer blob1.deinit(gpa);
     try std.testing.expectEqualStrings("image/png", blob1.media_type);
@@ -2561,25 +2530,21 @@ test "store content-addressed attachment blobs, dedup, immutability, and pending
     try std.testing.expect(std.mem.endsWith(u8, blob1.blob_path, ".png"));
     try std.testing.expect(std.mem.indexOf(u8, blob1.blob_path, &blob1.sha256_hex) != null);
 
-    // 2. Content-addressed dedup: storing identical bytes from another path produces same blob_path & hash
     var blob2 = try storeAttachmentBlob(gpa, io, session_dir, img2, work_dir, 4_000_000);
     defer blob2.deinit(gpa);
     try std.testing.expectEqualStrings(blob1.blob_path, blob2.blob_path);
     try std.testing.expectEqualStrings(&blob1.sha256_hex, &blob2.sha256_hex);
 
-    // 3. Immutability: modifying img1 and deleting img2 leaves stored blob untouched
     try writeFileAtomicOpts(gpa, io, img1, "mutated content", false, false);
     deleteFileAuto(io, img2);
     const persisted = try readFileAllocAuto(gpa, io, blob1.blob_path, 4096);
     defer gpa.free(persisted);
     try std.testing.expectEqualSlices(u8, &png_bytes, persisted);
 
-    // 4. Error handling: size limit, unsupported format, NUL byte
     try std.testing.expectError(error.ImageTooLarge, storeAttachmentBlob(gpa, io, session_dir, blob1.blob_path, work_dir, 10));
     try std.testing.expectError(error.UnsupportedImageFormat, storeAttachmentBlob(gpa, io, session_dir, "note.txt", work_dir, 4_000_000));
     try std.testing.expectError(error.InvalidPath, storeAttachmentBlob(gpa, io, session_dir, "bad\x00.png", work_dir, 4_000_000));
 
-    // 5. Enqueue & drain pending attachments (drains once, second drain returns empty slice)
     const empty_before = try drainPendingAttachments(gpa, io, session_dir);
     defer gpa.free(empty_before);
     try std.testing.expectEqual(@as(usize, 0), empty_before.len);
@@ -2653,7 +2618,6 @@ test "loadImageBlob confines paths, flags immutable blobs, drops forged drain en
         .session_dir = session_dir,
     };
 
-    // 1. Valid image in workdir -> ok with is_immutable_blob == false
     {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -2667,7 +2631,6 @@ test "loadImageBlob confines paths, flags immutable blobs, drops forged drain en
         }
     }
 
-    // 2. Valid blob in {session_dir}/.state/blobs -> ok with is_immutable_blob == true
     {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -2681,7 +2644,6 @@ test "loadImageBlob confines paths, flags immutable blobs, drops forged drain en
         }
     }
 
-    // 3. Outside path and traversal escape -> unavailable
     {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -2697,7 +2659,6 @@ test "loadImageBlob confines paths, flags immutable blobs, drops forged drain en
         try std.testing.expect(res_txt == .unavailable);
     }
 
-    // 4. Symlink inside workdir escaping outside -> unavailable; FIFO inside workdir -> non-blocking rejection
     if (comptime isPosixFs()) {
         const esc_link = try std.fmt.allocPrint(gpa, "{s}/escape.png", .{work_dir});
         defer gpa.free(esc_link);
@@ -2733,7 +2694,6 @@ test "loadImageBlob confines paths, flags immutable blobs, drops forged drain en
         }
     }
 
-    // 5. drainPendingAttachments drops forged entries outside {session_dir}/.state/blobs
     try enqueueAttachment(gpa, io, session_dir, outside_img, "forged.png", "image/png");
     try enqueueAttachment(gpa, io, session_dir, stored.blob_path, "legit.png", "image/png");
     const drained = try drainPendingAttachments(gpa, io, session_dir);
@@ -2787,8 +2747,6 @@ test "forkSession copies .state/blobs with 0700/0600 modes, rewrites transcript.
     var stored = try storeAttachmentBlob(gpa, io, src_session, "chart.png", work_dir, DEFAULT_MAX_ATTACHMENT_BYTES);
     defer stored.deinit(gpa);
 
-    // Resolve physical realpath (e.g. `/private/tmp/...` on macOS) to verify BOTH logical and
-    // realpath blob prefixes inside `transcript.json` are rewritten cleanly.
     const stored_real = try Io.Dir.cwd().realPathFileAlloc(io, stored.blob_path, gpa);
     defer gpa.free(stored_real);
 
@@ -2816,7 +2774,6 @@ test "forkSession copies .state/blobs with 0700/0600 modes, rewrites transcript.
     const forked_blob_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ forked_blobs_dir, blob_name });
     defer gpa.free(forked_blob_path);
 
-    // 1. Blob file copied with identical bytes and 0700 dir / 0600 file modes on POSIX.
     const copied_bytes = try readFileAllocAuto(gpa, io, forked_blob_path, 4096);
     defer gpa.free(copied_bytes);
     try std.testing.expectEqualSlices(u8, &png_bytes, copied_bytes);
@@ -2828,7 +2785,6 @@ test "forkSession copies .state/blobs with 0700/0600 modes, rewrites transcript.
         try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(file_st.permissions.toMode() & 0o777)));
     }
 
-    // 2. Both transcript.json and .state/transcript.last_good.json have paths rewritten to forked_blobs_dir.
     const forked_tx_path = try std.fmt.allocPrint(gpa, "{s}/transcript.json", .{forked_session});
     defer gpa.free(forked_tx_path);
     const forked_tx_raw = try readFileAllocAuto(gpa, io, forked_tx_path, 64 * 1024);
@@ -2849,8 +2805,6 @@ test "forkSession copies .state/blobs with 0700/0600 modes, rewrites transcript.
     try std.testing.expect(std.mem.indexOf(u8, forked_lg_raw, forked_blob_path) != null);
     try std.testing.expect(std.mem.indexOf(u8, forked_lg_raw, stored.blob_path) == null);
 
-    // 3. loadImageBlob in the forked session succeeds on the rewritten path (strictly via blobs confinement)
-    //    and rejects the old source session's blob path.
     var fork_ctx = ImageLoaderCtx{
         .io = io,
         .workdir = empty_work_dir,
@@ -2960,7 +2914,6 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Service presets cover openai, anthropic, openrouter, gemini (+ google alias), cerebras
     try std.testing.expectEqualStrings("gpt-6.2-sol", findServicePreset("openai").?.default_model);
     try std.testing.expectEqualStrings("claude-opus-5-5", findServicePreset("ANTHROPIC").?.default_model);
     try std.testing.expectEqualStrings("anthropic/claude-opus-5.5", findServicePreset("openrouter").?.default_model);
@@ -2970,12 +2923,10 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqualStrings("qwen-3.8-27b", findServicePreset("cerebras").?.default_model);
     try std.testing.expect(findServicePreset("unknown") == null);
 
-    // 2. parseShellModeFromConfigJson defaults to .fast and parses login/persistent/fast
     try std.testing.expectEqual(prompt_mod.ShellMode.fast, parseShellModeFromConfigJson(gpa, "{}"));
     try std.testing.expectEqual(prompt_mod.ShellMode.login, parseShellModeFromConfigJson(gpa, "{\"shell_mode\":\"login\"}"));
     try std.testing.expectEqual(prompt_mod.ShellMode.persistent, parseShellModeFromConfigJson(gpa, "{\"shell_mode\":\"persistent\"}"));
 
-    // 3. buildContextBlockForSession loads mcp_servers + fallback shell_mode from <home>/config.json
     var r: [4]u8 = undefined;
     io.random(&r);
     const rh = std.fmt.bytesToHex(r, .lower);
@@ -3006,7 +2957,6 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     defer gpa.free(proj_agents);
     try writeFileAtomicOpts(gpa, io, proj_agents, "Project rule XYZ\n", false, false);
 
-    // Fallback to global config.json shell_mode (`login`) + MCP servers + project AGENTS.md
     const ctx1 = try buildContextBlockForSession(gpa, io, .{
         .home = home_dir,
         .cwd = proj_dir,
@@ -3018,7 +2968,6 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expect(std.mem.indexOf(u8, ctx1, "ignored") == null);
     try std.testing.expect(std.mem.indexOf(u8, ctx1, "Project rule XYZ") != null);
 
-    // Session config_json shell_mode overrides global config.json; include_project=false omits project AGENTS.md
     const ctx2 = try buildContextBlockForSession(gpa, io, .{
         .home = home_dir,
         .cwd = proj_dir,
@@ -3029,7 +2978,6 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expect(std.mem.indexOf(u8, ctx2, "persistent") != null);
     try std.testing.expect(std.mem.indexOf(u8, ctx2, "Project rule XYZ") == null);
 
-    // Explicit shell_mode overrides both config_json and global config.json
     const ctx3 = try buildContextBlockForSession(gpa, io, .{
         .home = home_dir,
         .cwd = proj_dir,
@@ -3062,7 +3010,6 @@ test "forkSession rejects symlinks and non-image files inside .state/blobs" {
     defer gpa.free(secret_path);
     try ensureDir(io, work);
 
-    // Valid minimal 1x1 PNG bytes written outside workdir (must NEVER be copied via symlink).
     const png_bytes = [_]u8{
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
         0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -3127,7 +3074,6 @@ test "forkSession propagates non-FileNotFound transcript errors, writeFileAtomic
     try ensureDir(io, work);
     try ensureDir(io, outside);
 
-    // 1. writeFileAtomicWithStat and readFileWithStatSig return matching single-open fstat signatures.
     const fpath = try std.fmt.allocPrint(gpa, "{s}/atomic.json", .{work});
     defer gpa.free(fpath);
     const wsig = (try writeFileAtomicWithStat(gpa, io, fpath, "{\"ok\":1}\n", false, true)).?;
@@ -3137,7 +3083,6 @@ test "forkSession propagates non-FileNotFound transcript errors, writeFileAtomic
     try std.testing.expect(rres.stat != null);
     try std.testing.expect(wsig.eql(rres.stat.?));
 
-    // 2. forkSession propagates non-FileNotFound error on transcript.json (e.g. IsDir) and cleans up partial dir.
     const src_sdir = try createSessionDir(gpa, io, home, work, false, "{}");
     defer gpa.free(src_sdir);
     const bad_tr_dir = try std.fmt.allocPrint(gpa, "{s}/transcript.json", .{src_sdir});
@@ -3145,7 +3090,6 @@ test "forkSession propagates non-FileNotFound transcript errors, writeFileAtomic
     try ensureDir(io, bad_tr_dir);
     try std.testing.expectError(error.IsDir, forkSession(gpa, io, home, src_sdir));
 
-    // 3. loadImageBlob rejects intermediate directory symlinks and leaf symlinks via O_NOFOLLOW.
     if (comptime isPosixFs()) {
         const png_bytes = [_]u8{
             0x89, 'P',  'N',  'G',  0x0D, 0x0A, 0x1A, 0x0A,
@@ -3165,12 +3109,10 @@ test "forkSession propagates non-FileNotFound transcript errors, writeFileAtomic
         defer gpa.free(inside_png);
         try writeFileAtomicOpts(gpa, io, inside_png, &png_bytes, false, false);
 
-        // Directory symlink inside workdir pointing outside.
         const dir_link = try std.fmt.allocPrint(gpa, "{s}/linked_dir", .{work});
         defer gpa.free(dir_link);
         try Io.Dir.symLinkAbsolute(io, outside, dir_link, .{});
 
-        // Leaf symlink inside workdir pointing to another file inside workdir (also rejected by O_NOFOLLOW).
         const in_link = try std.fmt.allocPrint(gpa, "{s}/alias.png", .{work});
         defer gpa.free(in_link);
         try Io.Dir.symLinkAbsolute(io, inside_png, in_link, .{});

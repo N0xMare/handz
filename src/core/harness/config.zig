@@ -526,7 +526,6 @@ test "applySessionConfigJson: full schema, bool/string modes, pricing per millio
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. pricing (USD per 1M tokens) + boolean send_reasoning/mid_turn_steering/ws_mode + accounts/headers + auto max_turns_explicit
     {
         var cfg = SessionConfig{};
         try std.testing.expectEqualStrings("gpt-6.2-sol", cfg.model);
@@ -589,7 +588,6 @@ test "applySessionConfigJson: full schema, bool/string modes, pricing per millio
         try std.testing.expectApproxEqAbs(@as(f64, 0.90e-6), lp.cache_write, 1e-12);
     }
 
-    // 2. pricing_per_token (raw USD per token) & explicit max_turns_explicit: false override
     {
         var cfg = SessionConfig{};
         const doc = try json_util.parseLeaky(aa,
@@ -607,7 +605,6 @@ test "applySessionConfigJson: full schema, bool/string modes, pricing per millio
         try std.testing.expectApproxEqAbs(@as(f64, 8e-6), p.standard.output, 1e-12);
     }
 
-    // 3. Default api_base="" & api_key_env=null resolve per provider, and unknown provider/bad compaction fail closed
     {
         var cfg = SessionConfig{};
         try std.testing.expectEqualStrings("", cfg.api_base);
@@ -626,7 +623,6 @@ test "applySessionConfigJson: full schema, bool/string modes, pricing per millio
         try std.testing.expectError(error.InvalidCompactionConfig, applySessionConfigJson(aa, &cfg, bad_comp));
     }
 
-    // 4. Custom tools + zero tools + system_prompt + invalid tools fail closed
     {
         var cfg = SessionConfig{};
         try std.testing.expect(cfg.tools == null);
@@ -651,21 +647,18 @@ test "applySessionConfigJson: full schema, bool/string modes, pricing per millio
         try std.testing.expect(!cfg.tools.?[0].is_builtin_bash);
         try std.testing.expectEqualStrings("lookup_db", cfg.tools.?[1].name);
 
-        // Zero-tool mode (`"tools": []`) & empty system_prompt
         const zero_doc = try json_util.parseLeaky(aa, "{\"tools\":[],\"system_prompt\":\"\"}");
         try applySessionConfigJson(aa, &cfg, zero_doc);
         try std.testing.expectEqual(ToolsMode.none, cfg.toolsMode());
         try std.testing.expectEqual(@as(usize, 0), cfg.tools.?.len);
         try std.testing.expectEqualStrings("", cfg.system_prompt.?);
 
-        // Reset back to default bash via null
         const reset_doc = try json_util.parseLeaky(aa, "{\"tools\":null,\"system_prompt\":null}");
         try applySessionConfigJson(aa, &cfg, reset_doc);
         try std.testing.expect(cfg.tools == null);
         try std.testing.expect(cfg.system_prompt == null);
         try std.testing.expectEqual(ToolsMode.default_bash, cfg.toolsMode());
 
-        // Invalid tool configs return error.InvalidToolsConfig
         const bad_cases = [_][]const u8{
             "{\"tools\":\"bash\"}",
             "{\"tools\":[123]}",

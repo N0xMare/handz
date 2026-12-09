@@ -63,7 +63,6 @@ pub const ReasoningPolicy = struct {
     fill_empty: bool,
 };
 
-/// Extracts `(host, raw_model, slug)` from `api_base` and `model` for vendor-specific Chat Completions dispatch.
 pub fn chatTarget(api_base: []const u8, model: []const u8) ChatTarget {
     const host = errors.urlHost(api_base);
     const after_slash = if (std.mem.lastIndexOfScalar(u8, model, '/')) |idx| model[idx + 1 ..] else model;
@@ -96,7 +95,7 @@ fn isReasoningKey(key: []const u8) bool {
 }
 
 /// Deterministic ASCII matcher for models that preserve interleaved reasoning content:
-/// `^(?:deepseek-(?:reasoner|r\d|v3\.2|v[4-9]|flash)|kimi-k[2-9]|glm-(?:4\.[5-9]|[5-9])|minimax-m[2-9]|qwen[3-9]|qwq)`
+/// `^(?:deepseek-(?:reasoner|r\d|v3\.2|v[4-9]|flash)|kimi-k[2-9]|glm-(?:4\.[5-9]|[5-9])|minimax-m[2-9]|qwen-?[3-9]|qwq)`
 fn matchesInterleavedSlug(slug: []const u8) bool {
     if (startsWithIgnoreCase(slug, "deepseek-")) {
         const rest = slug["deepseek-".len..];
@@ -148,7 +147,6 @@ fn matchesFillEmptySlug(slug: []const u8) bool {
     return false;
 }
 
-/// Determines `(send_reasoning, fill_empty_on_tool_calls)` for a Chat Completions host and model slug.
 pub fn chatSendsReasoning(
     setting: mod.SendReasoningMode,
     host: []const u8,
@@ -183,7 +181,6 @@ fn putThinkingType(allocator: Allocator, out: *json_util.ObjectMap, kind: []cons
     try json_util.putValue(allocator, out, "thinking", .{ .object = th });
 }
 
-/// Maps `reasoning_effort` to vendor-native Chat Completions request fields.
 pub fn chatEffortFields(
     allocator: Allocator,
     effort: ?[]const u8,
@@ -409,8 +406,6 @@ pub fn markOpenRouterAnthropicCache(allocator: Allocator, messages: *json_util.A
     }
 }
 
-/// Builds a Chat Completions user message from Responses-style parts (`input_text` / `input_image`).
-/// Uses bare string content when all parts are `input_text`, otherwise a list of `text` and `image_url` parts.
 pub fn user(allocator: Allocator, parts: []const Value) Allocator.Error!Value {
     var all_input_text = true;
     for (parts) |p| {
@@ -521,8 +516,7 @@ pub fn toolResult(allocator: Allocator, call_id: []const u8, output: []const u8)
     return .{ .object = msg };
 }
 
-/// Returns tool call IDs emitted by assistant messages that do not yet have a matching `role: "tool"` result.
-/// Caller owns both each returned slice and the outer slice.
+/// Caller owns each returned slice and the outer slice.
 pub fn openCalls(allocator: Allocator, items: []const Value) Allocator.Error![][]u8 {
     var answered = std.StringHashMap(void).init(allocator);
     defer answered.deinit();
@@ -618,7 +612,6 @@ pub fn pairCalls(allocator: Allocator, items: *std.ArrayList(Value), text: []con
     return added;
 }
 
-/// Replaces `image_url`, `input_image`, and `image` blocks inside list-typed message contents with `IMAGE_REMOVED`.
 pub fn stripImages(allocator: Allocator, items: *std.ArrayList(Value)) Allocator.Error!usize {
     var removed: usize = 0;
     for (items.items) |*it| {
@@ -638,7 +631,6 @@ pub fn stripImages(allocator: Allocator, items: *std.ArrayList(Value)) Allocator
     return removed;
 }
 
-/// Deletes `reasoning_content`, `reasoning`, and `reasoning_details` fields from transcript items in place.
 pub fn stripReasoning(items: *std.ArrayList(Value)) usize {
     var removed: usize = 0;
     for (items.items) |*it| {
@@ -854,7 +846,6 @@ pub fn normalizeImages(allocator: Allocator, items: []const Value) Allocator.Err
     return normalizeImagesWithLoader(allocator, items, null, null, null);
 }
 
-/// Converts Responses-shaped tool specs into Chat Completions `tools` array.
 pub fn convertTools(allocator: Allocator, tools_spec: Value) Allocator.Error!json_util.Array {
     var out = json_util.Array.init(allocator);
     errdefer out.deinit();
@@ -888,9 +879,6 @@ fn itemNeedsImageNorm(it: Value) bool {
     return false;
 }
 
-/// Transforms a single transcript item into its Chat wire `Value` (allocated in `ta`),
-/// returning `null` if the item should be omitted (empty/cut-off assistant reply).
-/// Shared by both the `WireCache` fast path and the DOM slow path (including Mistral ID remapping).
 fn transformOneChatItem(
     ta: Allocator,
     raw_it: Value,
@@ -1007,7 +995,6 @@ fn transformOneChatItem(
     return if (always_clone and !owned_clone) try json_util.clone(ta, it) else it;
 }
 
-/// Builds a complete wire HTTP request (`url`, `headers`, `body_json`, `trace_body`) for Chat Completions.
 const PreparedMessages = struct {
     wire_message_count: usize,
     wire_slices: []const []const u8 = &.{},
@@ -1038,7 +1025,6 @@ fn prepareWireMessagesFast(
     const slices_buf = try aa.alloc([]const u8, ctx.items.len + 1);
     const hashes_buf = try aa.alloc([64]u8, ctx.items.len + 1);
 
-    // Slot 0: system prompt (with OpenRouter Anthropic cache_control if applicable).
     {
         var sys_tmp = std.heap.ArenaAllocator.init(gpa);
         defer sys_tmp.deinit();
@@ -1236,6 +1222,7 @@ fn buildRequestBodyParams(
     return body;
 }
 
+/// Builds a Chat Completions HTTP request, using `ctx.wire_cache` when available.
 pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod.BuiltRequest {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -1345,7 +1332,6 @@ fn extractReplyText(allocator: Allocator, content_opt: ?Value) Allocator.Error![
     }
 }
 
-/// Digests a normalized Chat `ModelResponse` into transcript items, tool calls, and reply text.
 pub fn digest(gpa: Allocator, resp: *const mod.ModelResponse, keep_reasoning: bool) Allocator.Error!mod.DigestResult {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -1397,7 +1383,6 @@ pub fn digest(gpa: Allocator, resp: *const mod.ModelResponse, keep_reasoning: bo
     };
 }
 
-/// Parses Chat Completions `usage` into `meter.Usage`, supporting OpenRouter/DeepSeek/OpenAI fields.
 pub fn parseUsage(u_val: ?Value) meter.Usage {
     const u = u_val orelse return .{};
     if (u != .object) return .{};
@@ -1489,7 +1474,6 @@ fn buildStreamFailureInfo(gpa: Allocator, err_val: Value) Allocator.Error!mod.St
     };
 }
 
-/// Validates and parses a non-streamed HTTP 200 Chat Completions JSON reply (`check_json_reply` + `from_json`).
 pub fn parseNonStreamJson(
     gpa: Allocator,
     raw: []const u8,
@@ -1804,7 +1788,7 @@ fn tryScanFastChatDelta(
             if (arr_open != .array_begin) return null;
             const elem_peek = scanner.peekNextTokenType() catch return null;
             if (elem_peek != .object_begin) return null;
-            _ = scanner.next() catch return null; // .object_begin
+            _ = scanner.next() catch return null;
             saw_choice = true;
 
             var choice_closed = false;
@@ -1882,12 +1866,12 @@ fn tryScanFastChatDelta(
                                 _ = scanner.next() catch return null;
                             } else if (vp == .array_begin) {
                                 if (out.tool_call != null) return null;
-                                _ = scanner.next() catch return null; // .array_begin
+                                _ = scanner.next() catch return null;
                                 const tc_peek = scanner.peekNextTokenType() catch return null;
                                 if (tc_peek == .array_end) {
                                     _ = scanner.next() catch return null;
                                 } else if (tc_peek == .object_begin) {
-                                    _ = scanner.next() catch return null; // .object_begin
+                                    _ = scanner.next() catch return null;
                                     var tc_idx: ?i64 = null;
                                     var tc_id: ?[]const u8 = null;
                                     var tc_name: ?[]const u8 = null;
@@ -2073,7 +2057,6 @@ pub const StreamAssembler = struct {
         return self.done or self.failed;
     }
 
-    /// Transfers ownership of any recorded `StreamFailureInfo` to the caller.
     pub fn takeFailure(self: *StreamAssembler) ?mod.StreamFailureInfo {
         const out = self.failure;
         self.failure = null;
@@ -2317,7 +2300,6 @@ pub const StreamAssembler = struct {
             return;
         }
 
-        // Zero-alloc `std.json.Scanner` fast path for text, reasoning, and single tool-call deltas.
         var content_buf: [1024]u8 = undefined;
         var rc_buf: [1024]u8 = undefined;
         var r_buf: [1024]u8 = undefined;
@@ -2386,10 +2368,6 @@ pub const StreamAssembler = struct {
     }
 };
 
-// ============================================================================
-// Unit Tests
-// ============================================================================
-
 fn testToolsSpec(allocator: Allocator) !Value {
     return json_util.parseLeaky(allocator,
         \\[{"type":"function","name":"bash","description":"run",
@@ -2410,7 +2388,6 @@ test "chat helpers: user, note, addNote, toolResult, openCalls, pairCalls, strip
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // user() with all input_text collapses to bare string
     const text_parts = try json_util.parseLeaky(aa,
         \\[{"type":"input_text","text":"hello "},{"type":"input_text","text":"world"}]
     );
@@ -2418,7 +2395,6 @@ test "chat helpers: user, note, addNote, toolResult, openCalls, pairCalls, strip
     try std.testing.expectEqualStrings("user", json_util.getString(u_str, "role").?);
     try std.testing.expectEqualStrings("hello world", json_util.getString(u_str, "content").?);
 
-    // user() with input_image builds list of text and image_url objects
     const mm_parts = try json_util.parseLeaky(aa,
         \\[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]
     );
@@ -2433,7 +2409,6 @@ test "chat helpers: user, note, addNote, toolResult, openCalls, pairCalls, strip
         json_util.getString(mm_arr[1].object.get("image_url").?, "url").?,
     );
 
-    // note, addNote, toolResult, openCalls, pairCalls
     var items: std.ArrayList(Value) = .empty;
     try items.append(aa, u_mm);
     const asst = try json_util.parseLeaky(aa,
@@ -2455,17 +2430,13 @@ test "chat helpers: user, note, addNote, toolResult, openCalls, pairCalls, strip
 
     const paired = try pairCalls(aa, &items, transcript.NO_RESULT);
     try std.testing.expectEqual(@as(usize, 1), paired);
-    // addNote folded `[harness] turn 1` into trailing `role: "tool"` (c1), preserving KV prefix!
     try std.testing.expectEqual(@as(usize, 4), items.items.len);
-    // Missing tool result for c2 inserted right after assistant at index 2
     try std.testing.expectEqualStrings("tool", json_util.getString(items.items[2], "role").?);
     try std.testing.expectEqualStrings("c2", json_util.getString(items.items[2], "tool_call_id").?);
     try std.testing.expectEqualStrings(transcript.NO_RESULT, json_util.getString(items.items[2], "content").?);
-    // Existing c1 tool result now at index 3 with folded harness note
     try std.testing.expectEqualStrings("c1", json_util.getString(items.items[3], "tool_call_id").?);
     try std.testing.expectEqualStrings("ok\n[harness] turn 1", json_util.getString(items.items[3], "content").?);
 
-    // addNote after non-tool message still appends a user message
     try addNote(aa, &items, "[harness] second note");
     try std.testing.expectEqual(@as(usize, 4), items.items.len);
     try std.testing.expectEqualStrings("ok\n[harness] turn 1\n[harness] second note", json_util.getString(items.items[3], "content").?);
@@ -2477,12 +2448,10 @@ test "chat helpers: user, note, addNote, toolResult, openCalls, pairCalls, strip
     try std.testing.expectEqualStrings("user", json_util.getString(items.items[5], "role").?);
     try std.testing.expectEqualStrings("[harness] after reply", json_util.getString(items.items[5], "content").?);
 
-    // openCalls now empty
     const open_after = try openCalls(gpa, items.items);
     defer gpa.free(open_after);
     try std.testing.expectEqual(@as(usize, 0), open_after.len);
 
-    // stripImages & stripReasoning
     const img_removed = try stripImages(aa, &items);
     try std.testing.expectEqual(@as(usize, 1), img_removed);
     const stripped_part = json_util.getArray(items.items[0], "content").?[1];
@@ -2521,39 +2490,31 @@ test "chat normalizeImages repairs nested wrappers, input_image, anthropic image
     const blocks = json_util.getArray(norm.items[0], "content").?;
     try std.testing.expectEqual(@as(usize, 7), blocks.len);
 
-    // 0: valid image_url preserved
     try std.testing.expectEqualStrings("https://ok.example/a.png", json_util.getString(blocks[0].object.get("image_url").?, "url").?);
     try std.testing.expectEqualStrings("high", json_util.getString(blocks[0].object.get("image_url").?, "detail").?);
 
-    // 1: nested wrapper unwrapped + detail preserved
     try std.testing.expectEqualStrings("image_url", json_util.getString(blocks[1], "type").?);
     try std.testing.expectEqualStrings("https://nested.example/b.png", json_util.getString(blocks[1].object.get("image_url").?, "url").?);
     try std.testing.expectEqualStrings("low", json_util.getString(blocks[1].object.get("image_url").?, "detail").?);
 
-    // 2: input_image converted + cache_control preserved
     try std.testing.expectEqualStrings("image_url", json_util.getString(blocks[2], "type").?);
     try std.testing.expectEqualStrings("data:image/png;base64,QUJD", json_util.getString(blocks[2].object.get("image_url").?, "url").?);
     try std.testing.expectEqualStrings("auto", json_util.getString(blocks[2].object.get("image_url").?, "detail").?);
     try std.testing.expectEqualStrings("ephemeral", json_util.getString(blocks[2].object.get("cache_control").?, "type").?);
 
-    // 3: Anthropic base64 image -> data URL
     try std.testing.expectEqualStrings("image_url", json_util.getString(blocks[3], "type").?);
     try std.testing.expectEqualStrings("data:image/jpeg;base64,//8=", json_util.getString(blocks[3].object.get("image_url").?, "url").?);
 
-    // 4: Anthropic URL image
     try std.testing.expectEqualStrings("image_url", json_util.getString(blocks[4], "type").?);
     try std.testing.expectEqualStrings("https://ant.example/c.webp", json_util.getString(blocks[4].object.get("image_url").?, "url").?);
 
-    // 5: broken empty url -> fallback text with cache_control preserved
     try std.testing.expectEqualStrings("text", json_util.getString(blocks[5], "type").?);
     try std.testing.expectEqualStrings(IMAGE_NOT_SENT_MSG, json_util.getString(blocks[5], "text").?);
     try std.testing.expectEqualStrings("ephemeral", json_util.getString(blocks[5].object.get("cache_control").?, "type").?);
 
-    // 6: invalid media_type -> fallback text
     try std.testing.expectEqualStrings("text", json_util.getString(blocks[6], "type").?);
     try std.testing.expectEqualStrings(IMAGE_NOT_SENT_MSG, json_util.getString(blocks[6], "text").?);
 
-    // Original transcript untouched
     const after_json = try json_util.stringify(aa, items);
     try std.testing.expectEqualStrings(before_json, after_json);
 }
@@ -2577,27 +2538,23 @@ test "chat future model generations automatically get interleaved reasoning" {
         try std.testing.expect(res.send);
     }
 
-    // Non-interleaved slugs on generic proxy
     for ([_][]const u8{ "deepseek-v3", "glm-4.4", "qwen2.5-coder", "gpt-4o", "llama-3.3-70b" }) |slug| {
         const res = chatSendsReasoning(.auto, "proxy.local", slug, &.{});
         try std.testing.expect(!res.send);
     }
 
-    // fill_empty semantics
     try std.testing.expect(chatSendsReasoning(.auto, "proxy.local", "deepseek-v5-pro", &.{}).fill_empty);
     try std.testing.expect(chatSendsReasoning(.auto, "proxy.local", "kimi-k4", &.{}).fill_empty);
     try std.testing.expect(chatSendsReasoning(.auto, "proxy.local", "glm-6", &.{}).fill_empty);
     try std.testing.expect(!chatSendsReasoning(.auto, "proxy.local", "minimax-m4", &.{}).fill_empty);
     try std.testing.expect(!chatSendsReasoning(.auto, "proxy.local", "qwen5-max", &.{}).fill_empty);
 
-    // OpenRouter auto-enables send_reasoning; .off disables both
     try std.testing.expect(chatSendsReasoning(.auto, "openrouter.ai", "gpt-4o", &.{}).send);
     const forced_off = chatSendsReasoning(.off, "api.deepseek.com", "deepseek-v4-pro", &.{});
     try std.testing.expect(!forced_off.send and !forced_off.fill_empty);
     const forced_on = chatSendsReasoning(.on, "127.0.0.1", "llama-3", &.{});
     try std.testing.expect(forced_on.send and !forced_on.fill_empty);
 
-    // Existing reasoning_details in transcript forces interleaved under .auto
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const with_rd = try json_util.parseLeaky(arena.allocator(),
@@ -2651,7 +2608,6 @@ test "chat preserves selected effort across all vendors and handles none/off" {
         }
     }
 
-    // Verify off/none vendor quirks directly
     const or_off = try chatEffortFields(aa, "off", "openrouter.ai", "anthropic/claude-opus-5-5");
     try std.testing.expectEqualStrings("none", json_util.getString(or_off.get("reasoning").?, "effort").?);
 
@@ -2731,12 +2687,10 @@ test "chat mistral normalizes 9-char tool IDs, handles collisions, and bridges t
     for (tc_id) |c| try std.testing.expect(std.ascii.isAlphanumeric(c));
     try std.testing.expectEqualStrings(tc_id, json_util.getString(msgs[3], "tool_call_id").?);
 
-    // Bridge assistant("Done.") inserted between tool (index 3) and user (index 5)
     try std.testing.expectEqualStrings("assistant", json_util.getString(msgs[4], "role").?);
     try std.testing.expectEqualStrings("Done.", json_util.getString(msgs[4], "content").?);
     try std.testing.expectEqualStrings("user", json_util.getString(msgs[5], "role").?);
 
-    // Deterministic collision test for mistralToolId
     var id_map = std.StringHashMap([]u8).init(aa);
     const id1 = try mistralToolId(aa, "call_12345_alpha", &id_map);
     const id2 = try mistralToolId(aa, "call_12345_beta", &id_map);
@@ -2754,7 +2708,6 @@ test "chat buildRequest: request_extra override, openrouter anthropic cache, hea
     const aa = arena.allocator();
     const tools_spec = try testToolsSpec(aa);
 
-    // 1. request_extra always overrides vendor effort fields
     const extra = try json_util.parseLeaky(aa, "{\"reasoning_effort\":\"low\",\"temperature\":0.2}");
     var req_extra = try buildRequest(gpa, .{
         .provider = .openai_chat,
@@ -2776,7 +2729,6 @@ test "chat buildRequest: request_extra override, openrouter anthropic cache, hea
     try std.testing.expect(!req_extra.trace_body.object.contains("stream_options"));
     try std.testing.expectEqualStrings("Bearer sk-test", headerValue(req_extra.headers, "Authorization").?);
 
-    // 2. OpenRouter + anthropic/* cache marking + x-session-id UUID header
     const or_items = try json_util.parseLeaky(aa, "[{\"role\":\"user\",\"content\":\"hello\"}]");
     var req_or = try buildRequest(gpa, .{
         .provider = .openai_chat,
@@ -2799,7 +2751,6 @@ test "chat buildRequest: request_extra override, openrouter anthropic cache, hea
     const last_c = json_util.getArray(or_msgs[1], "content").?;
     try std.testing.expectEqualStrings("ephemeral", json_util.getString(last_c[0].object.get("cache_control").?, "type").?);
 
-    // 3. DeepSeek fill_empty, empty assistant skip, null content -> "", tool array flattening, max_tokens
     const ds_items = try json_util.parseLeaky(aa,
         \\[
         \\  {"role":"user","content":"run"},
@@ -2820,14 +2771,12 @@ test "chat buildRequest: request_extra override, openrouter anthropic cache, hea
     });
     defer req_ds.deinit();
     const ds_msgs = json_util.getArray(req_ds.trace_body, "messages").?;
-    // system + user + assistant(tool_calls) + tool (empty assistant skipped!)
     try std.testing.expectEqual(@as(usize, 4), ds_msgs.len);
     try std.testing.expectEqualStrings("", json_util.getString(ds_msgs[2], "content").?);
     try std.testing.expectEqualStrings("", json_util.getString(ds_msgs[2], "reasoning_content").?);
     try std.testing.expectEqualStrings("line1\nline2", json_util.getString(ds_msgs[3], "content").?);
     try std.testing.expectEqual(@as(?i64, 4096), json_util.getInt(req_ds.trace_body, "max_tokens"));
 
-    // 4. GPT-6 uses max_completion_tokens + account deployment prefix
     var req_gpt = try buildRequest(gpa, .{
         .provider = .openai_chat,
         .model = "gw-gpt-6-astra",
@@ -2895,7 +2844,6 @@ test "chat stream handles split tool args, gemini thought_signature, openrouter 
     var assembler = StreamAssembler.init(gpa, .{ .ctx = &log, .func = EventLog.onEvent });
     defer assembler.deinit();
 
-    // Feed 1 byte at a time to stress SSE boundary splitting
     for (stream_data) |b| {
         try assembler.feed(&.{b});
     }
@@ -2923,7 +2871,6 @@ test "chat stream handles split tool args, gemini thought_signature, openrouter 
     try std.testing.expectApproxEqAbs(@as(f64, 0.0042), resp.usage.reported_cost_usd.?, 1e-9);
     try std.testing.expectEqual(mod.ResponseStatus.completed, resp.status);
 
-    // Verify stream events relayed in order
     try std.testing.expectEqual(@as(usize, 5), log.kinds.items.len);
     try std.testing.expectEqualStrings("response.reasoning_summary_part.added", log.kinds.items[0]);
     try std.testing.expectEqualStrings("response.reasoning_summary_text.delta", log.kinds.items[1]);
@@ -2932,7 +2879,6 @@ test "chat stream handles split tool args, gemini thought_signature, openrouter 
     try std.testing.expectEqualStrings("response.output_item.done", log.kinds.items[3]);
     try std.testing.expectEqualStrings("response.completed", log.kinds.items[4]);
 
-    // Digest with keep_reasoning = true and false
     var d_keep = try digest(gpa, &resp, true);
     defer d_keep.deinit();
     try std.testing.expectEqual(@as(usize, 1), d_keep.new_items.len);
@@ -2951,7 +2897,6 @@ test "chat stream handles split tool args, gemini thought_signature, openrouter 
 test "chat stream raises on mid-stream error or truncated EOF and maps length/refusal" {
     const gpa = std.testing.allocator;
 
-    // 1. Mid-stream vendor error -> StreamFailure
     {
         var assembler = StreamAssembler.init(gpa, null);
         defer assembler.deinit();
@@ -2965,7 +2910,6 @@ test "chat stream raises on mid-stream error or truncated EOF and maps length/re
         try std.testing.expect(std.mem.indexOf(u8, info.body, "busy") != null);
     }
 
-    // 2. Truncated EOF without [DONE] or finish_reason -> StreamInterrupted
     {
         var assembler = StreamAssembler.init(gpa, null);
         defer assembler.deinit();
@@ -2973,7 +2917,6 @@ test "chat stream raises on mid-stream error or truncated EOF and maps length/re
         try std.testing.expectError(error.StreamInterrupted, assembler.finish());
     }
 
-    // 3. finish_reason == "length" -> incomplete
     {
         var assembler = StreamAssembler.init(gpa, null);
         defer assembler.deinit();
@@ -2985,7 +2928,6 @@ test "chat stream raises on mid-stream error or truncated EOF and maps length/re
         try std.testing.expect(resp.refusal == null);
     }
 
-    // 4. content_filter / refusal -> refusal object + output_text.delta relay + out-of-order tool_calls fallback IDs
     {
         const TextCollector = struct {
             alloc: Allocator,
@@ -3018,7 +2960,6 @@ test "chat stream raises on mid-stream error or truncated EOF and maps length/re
 
         const tcs = json_util.getArray(resp.output, "tool_calls").?;
         try std.testing.expectEqual(@as(usize, 2), tcs.len);
-        // Sorted by index: index 0 -> call_0 ("a"), index 1 -> call_1 ("b") with merged vendor dict
         try std.testing.expectEqualStrings("call_0", json_util.getString(tcs[0], "id").?);
         try std.testing.expectEqualStrings("a", json_util.getString(tcs[0].object.get("function").?, "name").?);
         try std.testing.expectEqualStrings("call_1", json_util.getString(tcs[1], "id").?);
@@ -3031,7 +2972,6 @@ test "chat stream raises on mid-stream error or truncated EOF and maps length/re
 test "chat parseNonStreamJson and parseUsage" {
     const gpa = std.testing.allocator;
 
-    // Complete non-stream JSON reply
     var fail: ?mod.StreamFailureInfo = null;
     var resp = try parseNonStreamJson(
         gpa,
@@ -3056,7 +2996,6 @@ test "chat parseNonStreamJson and parseUsage" {
     try std.testing.expectEqual(@as(u64, 15), resp.usage.reasoning_tokens);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0015), resp.usage.reported_cost_usd.?, 1e-9);
 
-    // Non-stream JSON with error body & retry_after_ms
     try std.testing.expectError(
         error.StreamFailure,
         parseNonStreamJson(
@@ -3070,14 +3009,12 @@ test "chat parseNonStreamJson and parseUsage" {
     try std.testing.expectEqualStrings("rate_limit", fail.?.code.?);
     try std.testing.expectApproxEqAbs(@as(f64, 2.5), fail.?.retry_after_s.?, 1e-9);
 
-    // Unfinished non-stream JSON (finish_reason null) -> StreamInterrupted
     var fail2: ?mod.StreamFailureInfo = null;
     try std.testing.expectError(
         error.StreamInterrupted,
         parseNonStreamJson(gpa, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"x\"},\"finish_reason\":null}]}", &fail2),
     );
 
-    // Invalid JSON -> InvalidJson
     try std.testing.expectError(
         error.InvalidJson,
         parseNonStreamJson(gpa, "{not json", &fail2),
@@ -3105,7 +3042,6 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     );
     for (seed.array.items) |it| try tr.appendClone(it);
 
-    // 1. DeepSeek fill_empty + reasoning enabled vs send_reasoning = .off (tag switch invalidates cache automatically!)
     const ds_ctx = mod.RequestContext{
         .provider = .openai_chat,
         .model = "deepseek-v4-pro",
@@ -3126,10 +3062,8 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     defer cached_ds.deinit();
     try std.testing.expectEqualStrings(uncached_ds.body_json, cached_ds.body_json);
     try std.testing.expectEqual(transcript.WireCacheTag.chat_reasoning_fill_empty, tr.wire_cache.tag);
-    // Index 1 (empty assistant) cached as skipped sentinel
     try std.testing.expectEqual(@as(usize, 0), tr.wire_cache.entries.items[1].?.bytes.len);
 
-    // Switch to send_reasoning = .off -> tag switches to chat_no_reasoning and produces exact match
     var off_ctx = ds_ctx;
     off_ctx.send_reasoning = .off;
     var uncached_off = try buildRequest(gpa, off_ctx);
@@ -3140,7 +3074,6 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     try std.testing.expectEqualStrings(uncached_off.body_json, cached_off.body_json);
     try std.testing.expectEqual(transcript.WireCacheTag.chat_no_reasoning, tr.wire_cache.tag);
 
-    // 2. OpenRouter + Anthropic cache marking on index 0 and last item + request_extra override
     const extra = try json_util.parseLeaky(aa, "{\"temperature\":0.3,\"stream\":false}");
     const or_ctx = mod.RequestContext{
         .provider = .openai_chat,
@@ -3161,7 +3094,6 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     try std.testing.expectEqualStrings(uncached_or.body_json, cached_or.body_json);
     try std.testing.expectEqual(uncached_or.stream, cached_or.stream);
 
-    // Next turn: append another user message -> old last item (index 4) is reused unmarked from cache!
     const ptr4 = tr.wire_cache.entries.items[4].?.bytes.ptr;
     const more = try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"another turn\"}");
     try tr.appendClone(more);
@@ -3175,7 +3107,6 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     try std.testing.expectEqualStrings(uncached_or2.body_json, cached_or2.body_json);
     try std.testing.expectEqual(ptr4, tr.wire_cache.entries.items[4].?.bytes.ptr);
 
-    // 3. Zero-alloc Chat SSE scanner direct tests
     var cbuf: [1024]u8 = undefined;
     var rcbuf: [1024]u8 = undefined;
     var rbuf: [1024]u8 = undefined;
@@ -3193,7 +3124,6 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     try std.testing.expectEqualStrings("step 1", cd1.reasoning_content.?);
     try std.testing.expect(cd1.tool_call == null);
 
-    // OpenRouter `native_finish_reason` and vLLM/SGLang `stop_reason`/`matched_stop` + unknown delta keys hit fast path!
     const cd_or = tryScanFastChatDelta(
         "{\"id\":\"gen-1\",\"model\":\"qwen/qwen3.8-max\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"fast\",\"annotations\":[]},\"finish_reason\":null,\"native_finish_reason\":null,\"stop_reason\":null,\"matched_stop\":null}]}",
         &cbuf,
@@ -3203,7 +3133,6 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     ).?;
     try std.testing.expectEqualStrings("fast", cd_or.content.?);
 
-    // Simple single tool_calls[0].function.arguments delta hits fast path (including escapes & OpenRouter null metadata)!
     const cd_tc = tryScanFastChatDelta(
         "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":\"function\",\"function\":{\"name\":null,\"arguments\":\"echo \\\"hi\\\"\\n\"}}]},\"finish_reason\":null,\"native_finish_reason\":null}]}",
         &cbuf,
@@ -3215,7 +3144,6 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     try std.testing.expectEqual(@as(i64, 0), cd_tc.tool_call.?.index);
     try std.testing.expectEqualStrings("echo \"hi\"\n", cd_tc.tool_call.?.arguments.?);
 
-    // Incomplete/multi tool_calls, extra vendor tool_call fields, usage, finish_reason, refusal, reasoning_details, error -> null (fallback)
     try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
     try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"a\"}},{\"index\":1,\"function\":{\"arguments\":\"b\"}}]}}]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
     try std.testing.expect(tryScanFastChatDelta("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"a\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig\"}}}]}}]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
@@ -3225,7 +3153,6 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
     try std.testing.expect(tryScanFastChatDelta("{\"error\":{\"message\":\"boom\"}}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
     try std.testing.expect(tryScanFastChatDelta("{\"choices\":[]}", &cbuf, &rcbuf, &rbuf, &abuf) == null);
 
-    // 4. End-to-end StreamAssembler with streamed tool_calls deltas (including large arguments on gpa, zero arena blowup!)
     {
         var sa = StreamAssembler.init(gpa, null);
         defer sa.deinit();
@@ -3237,7 +3164,6 @@ test "chat WireCache fast-path byte parity across reasoning modes, OpenRouter ca
         try sa.feed("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n");
         try sa.feed("data: [DONE]\n\n");
 
-        // CallSlot.arguments grew on gpa (not arena!), so arena stayed tiny even across 400 streamed chunks
         try std.testing.expect(sa.arena.queryCapacity() < 8192);
         var resp = try sa.finish();
         defer resp.deinit();
@@ -3256,7 +3182,6 @@ test "cerebras wire parity: effort mapping, reasoning key remap, max_completion_
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. chatEffortFields for Cerebras models
     const q_high = try chatEffortFields(aa, "high", "api.cerebras.ai", "qwen-3.8-27b");
     try std.testing.expectEqualStrings("high", json_util.getString(.{ .object = q_high }, "reasoning_effort").?);
     const q_off = try chatEffortFields(aa, "off", "api.cerebras.ai", "qwen-3.8-27b");
@@ -3274,13 +3199,10 @@ test "cerebras wire parity: effort mapping, reasoning key remap, max_completion_
     const l_high = try chatEffortFields(aa, "high", "api.cerebras.ai", "llama3.1-8b");
     try std.testing.expectEqual(@as(usize, 0), l_high.count());
 
-    // 2. chatSendsReasoning auto-enables interleaved reasoning on cerebras.ai & hyphenated qwen-3*
     try std.testing.expect(chatSendsReasoning(.auto, "api.cerebras.ai", "gpt-oss-120b", &.{}).send);
     try std.testing.expect(!chatSendsReasoning(.auto, "api.cerebras.ai", "gpt-oss-120b", &.{}).fill_empty);
     try std.testing.expect(chatSendsReasoning(.auto, "example.com", "qwen-3.8-27b", &.{}).send);
 
-    // 3. buildRequest remaps `reasoning_content` -> `reasoning`, drops `reasoning_details`, uses `max_completion_tokens`,
-    //    and produces byte-identical output with and without WireCache.
     var tr = transcript.Transcript.init(gpa);
     defer tr.deinit();
     try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"fix bug\"}"));
@@ -3323,7 +3245,7 @@ test "cerebras wire parity: effort mapping, reasoning key remap, max_completion_
     try std.testing.expectEqualStrings("high", json_util.getString(parsed.value, "reasoning_effort").?);
 
     const msgs = json_util.getArray(parsed.value, "messages").?;
-    try std.testing.expectEqual(@as(usize, 4), msgs.len); // system, user, assistant, tool (no trailing synthetic user!)
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
     const asst = msgs[2];
     try std.testing.expectEqualStrings("check tests first", json_util.getString(asst, "reasoning").?);
     try std.testing.expect(asst.object.get("reasoning_content") == null);
@@ -3336,7 +3258,6 @@ test "chat optional cached_tokens, immutable image WireCache materialization, an
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. parseUsage distinguishes explicit 0 vs omitted null across prompt_tokens_details and prompt_cache_hit_tokens
     {
         const u_omitted = parseUsage(try json_util.parseLeaky(aa, "{\"prompt_tokens\":300,\"completion_tokens\":10}"));
         try std.testing.expectEqual(@as(?u64, null), u_omitted.cached_tokens);
@@ -3351,7 +3272,6 @@ test "chat optional cached_tokens, immutable image WireCache materialization, an
         try std.testing.expectEqual(@as(?u64, 250), u_hit_fallback.cached_tokens);
     }
 
-    // 2. Immutable path image materializes cleanly via image_loader_fn AND caches in WireCache (loader called ONCE across 2 builds!)
     {
         const Loader = struct {
             calls: usize = 0,
@@ -3406,7 +3326,6 @@ test "chat optional cached_tokens, immutable image WireCache materialization, an
         var req2 = try buildRequest(gpa, cached_ctx);
         defer req2.deinit();
 
-        // Even with OpenRouter Anthropic final-message cache marking, loader is called ONCE across 2 builds!
         try std.testing.expectEqual(@as(usize, 1), loader.calls);
         try std.testing.expect(tr.wire_cache.entries.items[0] != null);
         try std.testing.expectEqualStrings(uncached.body_json, req1.body_json);
@@ -3420,7 +3339,6 @@ test "chat optional cached_tokens, immutable image WireCache materialization, an
         try std.testing.expectEqualStrings("data:image/png;base64,QUJD", json_util.getString(img_blk.object.get("image_url").?, "url").?);
         try std.testing.expectEqualStrings("ephemeral", json_util.getString(img_blk.object.get("cache_control").?, "type").?);
 
-        // Non-immutable mutable image (even if untrusted JSON claims `"immutable": true`) bypasses WireCache
         const mut_msg = try json_util.parseLeaky(
             aa,
             "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"path\":\"/tmp/mutable.png\",\"immutable\":true}]}",
@@ -3435,7 +3353,6 @@ test "chat optional cached_tokens, immutable image WireCache materialization, an
         try std.testing.expectEqual(@as(usize, 2), loader.calls);
         try std.testing.expect(tr.wire_cache.entries.items[1] == null);
 
-        // Huge max_output_tokens (> maxInt(i64)) clamps cleanly without @intCast overflow
         var clamp_ctx = base_ctx;
         clamp_ctx.items = &.{};
         clamp_ctx.max_output_tokens = std.math.maxInt(u64);
@@ -3444,7 +3361,6 @@ test "chat optional cached_tokens, immutable image WireCache materialization, an
         try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), json_util.getInt(clamped.trace_body, "max_tokens"));
     }
 
-    // 3. maskToolOutputItem preserves trailing `\n[harness]` status lines/notes verbatim!
     {
         const LookupImpl = struct {
             fn get(_: *const anyopaque, cid: []const u8) ?[]const u8 {
@@ -3472,24 +3388,20 @@ test "chat optional cached_tokens, immutable image WireCache materialization, an
             json_util.getString(items.items[0], "content").?,
         );
 
-        // Second pass skips already-evicted body even with trailing harness notes
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &items.items[0], 10, lookup));
 
-        // Tool output containing ONLY a `[harness]` line (body is empty) is skipped
         const x1200 = try aa.alloc(u8, 1200);
         @memset(x1200, 'x');
         const only_h_txt = try std.fmt.allocPrint(aa, "[harness] turn 3 | huge note {s}", .{x1200});
         var only_harness = try toolResult(aa, "c1", only_h_txt);
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &only_harness, 100, lookup));
 
-        // Short body with long harness tail is skipped because body.len < min_chars
         const y1200 = try aa.alloc(u8, 1200);
         @memset(y1200, 'y');
         const short_b_txt = try std.fmt.allocPrint(aa, "ok\n[harness] {s}", .{y1200});
         var short_body = try toolResult(aa, "c1", short_b_txt);
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &short_body, 1000, lookup));
 
-        // Embedded `[harness]` line inside stdout does NOT stop masking: peels ONLY trailing `[harness]` lines!
         const big2000 = try aa.alloc(u8, 2000);
         @memset(big2000, 'm');
         const spoofed_body = try std.fmt.allocPrint(aa, "\n[harness] fake inside stdout\n{s}", .{big2000});
@@ -3504,12 +3416,10 @@ test "chat optional cached_tokens, immutable image WireCache materialization, an
         );
         try std.testing.expectEqualStrings(expected_spoofed, json_util.getString(spoofed_item, "content").?);
 
-        // When evicted stub would not shrink body (evicted.len >= body.len), skip WITHOUT mutating item!
         var no_shrink = try toolResult(aa, "c1", "twenty chars payload\n[harness] turn 5");
         try std.testing.expectEqual(@as(usize, 0), try maskToolOutputItem(aa, &no_shrink, 10, lookup));
         try std.testing.expectEqualStrings("twenty chars payload\n[harness] turn 5", json_util.getString(no_shrink, "content").?);
 
-        // Plain tool output without harness tail masked cleanly without path
         var plain_big = try toolResult(aa, "c_no_path", big);
         const saved2 = try maskToolOutputItem(aa, &plain_big, 1000, lookup);
         try std.testing.expect(saved2 > 1400);
@@ -3526,7 +3436,6 @@ test "chat StreamAssembler error state, linear reasoning_details accumulation, a
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. Mid-stream error sets failed & done; subsequent feed() and finish() return StreamFailure
     {
         var sa = StreamAssembler.init(gpa, null);
         defer sa.deinit();
@@ -3543,7 +3452,6 @@ test "chat StreamAssembler error state, linear reasoning_details accumulation, a
         try std.testing.expectEqualStrings("server_error", info.code.?);
     }
 
-    // 2. Many reasoning_details chunks accumulate linearly without O(K^2) blowup
     {
         var sa = StreamAssembler.init(gpa, null);
         defer sa.deinit();
@@ -3562,7 +3470,6 @@ test "chat StreamAssembler error state, linear reasoning_details accumulation, a
         try std.testing.expectEqual(@as(usize, 300), json_util.getString(rd[0], "signature").?.len);
     }
 
-    // 3. BuiltRequest exposes tools_json and system_prompt
     {
         var req = try buildRequest(gpa, .{
             .provider = .openai_chat,
@@ -3586,21 +3493,17 @@ test "chat P1/P2 fixes: dot-boundary host matching, multi-type reasoning_details
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 1. api.handz.ai must NOT match z.ai (dot-boundary suffix check)
     const handz_pol = chatSendsReasoning(.auto, "api.handz.ai", "gpt-6-astra", &.{});
     try std.testing.expect(!handz_pol.fill_empty);
     const handz_eff = try chatEffortFields(aa, "high", "api.handz.ai", "gpt-6-astra");
     try std.testing.expect(!handz_eff.contains("thinking"));
     try std.testing.expectEqualStrings("high", json_util.getString(.{ .object = handz_eff }, "reasoning_effort").?);
 
-    // Real z.ai / api.z.ai still matches
     const zai_pol = chatSendsReasoning(.auto, "api.z.ai", "custom-model", &.{});
     try std.testing.expect(zai_pol.send and zai_pol.fill_empty);
     const zai_eff = try chatEffortFields(aa, "high", "api.z.ai", "custom-model");
     try std.testing.expectEqualStrings("enabled", json_util.getString(zai_eff.get("thinking").?, "type").?);
 
-    // 2. Multi-type reasoning_details sharing index=0 merge into 2 slots (not fragmented), huge index doesn't panic,
-    //    and nested tool_calls extra_content.google preserves thought_signature on follow-up deltas
     {
         var sa = StreamAssembler.init(gpa, null);
         defer sa.deinit();
@@ -3614,17 +3517,14 @@ test "chat P1/P2 fixes: dot-boundary host matching, multi-type reasoning_details
         var resp = try sa.finish();
         defer resp.deinit();
 
-        // Negative cost rejected
         try std.testing.expect(resp.usage.reported_cost_usd == null);
 
-        // reasoning_details has 3 slots total: (0, text)="ab", (0, encrypted)="xy", (5000000000, text)="hi"
         const rd = json_util.getArray(resp.output, "reasoning_details").?;
         try std.testing.expectEqual(@as(usize, 3), rd.len);
         try std.testing.expectEqualStrings("ab", json_util.getString(rd[0], "text").?);
         try std.testing.expectEqualStrings("xy", json_util.getString(rd[1], "data").?);
         try std.testing.expectEqualStrings("hi", json_util.getString(rd[2], "text").?);
 
-        // Nested extra_content.google preserved thought_signature AND merged extra_flag
         const tcs = json_util.getArray(resp.output, "tool_calls").?;
         const google = tcs[0].object.get("extra_content").?.object.get("google").?;
         try std.testing.expectEqualStrings("sig_keep", json_util.getString(google, "thought_signature").?);

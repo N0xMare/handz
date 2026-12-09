@@ -75,7 +75,6 @@ pub const ImageDims = struct {
     h: ?u32 = null,
 };
 
-/// Parses image size (KB) and width/height directly from raw PNG, GIF, JPEG, or WebP bytes.
 pub fn imageDimsFromBytes(data: []const u8) ImageDims {
     var dims = ImageDims{
         .kb = data.len / 1024,
@@ -120,7 +119,6 @@ pub fn imageDimsFromBytes(data: []const u8) ImageDims {
     return dims;
 }
 
-/// Parses image size (KB) and width/height from PNG, GIF, JPEG, or WebP headers inside base64 or `data:` URL.
 pub fn imageSize(allocator: Allocator, payload: []const u8) !ImageDims {
     const b64 = if (std.mem.startsWith(u8, payload, "data:")) blk: {
         if (std.mem.indexOf(u8, payload, "base64,")) |idx| {
@@ -150,7 +148,6 @@ pub const TextSize = struct {
     images: usize,
 };
 
-/// Returns `(json_chars_without_image_data, image_count)` for transcript token estimation.
 pub fn textSize(allocator: Allocator, items: []const Value) !TextSize {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -221,7 +218,6 @@ pub fn estimateTokens(allocator: Allocator, t0: u64, before: []const Value, afte
     };
 }
 
-/// Validates tool call arguments and returns a human-readable rejection message if invalid.
 pub fn invalidArguments(allocator: Allocator, name: []const u8, args: Value) !?[]u8 {
     if (args != .object) {
         return try std.fmt.allocPrint(allocator, "{s}: arguments must be a JSON object; nothing was run", .{name});
@@ -408,7 +404,6 @@ pub const WireCache = struct {
         }
     }
 
-    /// Synchronizes cache tag and slot count with `item_count`, invalidating all slots if `tag` changed.
     pub fn prepare(self: *WireCache, tag: WireCacheTag, item_count: usize) Allocator.Error!void {
         if (self.tag != tag) {
             self.clear();
@@ -423,12 +418,10 @@ pub const WireCache = struct {
         }
     }
 
-    /// Takes ownership of `owned_bytes` (allocated with `self.gpa`), caches its SHA-256, and returns the entry.
     pub fn put(self: *WireCache, idx: usize, owned_bytes: []u8) WireEntry {
         return self.putVariant(idx, owned_bytes, 0);
     }
 
-    /// Takes ownership of `owned_bytes` with a provider-specific `variant` tag, caches its SHA-256, and returns the entry.
     pub fn putVariant(self: *WireCache, idx: usize, owned_bytes: []u8, variant: u8) WireEntry {
         std.debug.assert(idx < self.entries.items.len);
         if (self.entries.items[idx]) |old| {
@@ -443,13 +436,11 @@ pub const WireCache = struct {
         return entry;
     }
 
-    /// Records item `idx` as omitted on the wire using the empty-slice sentinel.
     pub fn putSkipped(self: *WireCache, idx: usize) WireEntry {
         return self.put(idx, &.{});
     }
 };
 
-/// Counts estimated character weight of a single JSON transcript value (matches `compaction.estimateValue`).
 pub fn countItemChars(v: Value) u64 {
     return countItemCharsDepth(v, 0);
 }
@@ -580,7 +571,6 @@ pub const Transcript = struct {
         self.prefix_generation +%= 1;
     }
 
-    /// Invalidates cached raw, token, and wire item bytes from `start_idx` onward.
     pub fn invalidateFrom(self: *Transcript, start_idx: usize) void {
         if (start_idx < self.raw_items.items.len) {
             for (self.raw_items.items[start_idx..]) |slot| {
@@ -596,7 +586,6 @@ pub const Transcript = struct {
         self.generation +%= 1;
     }
 
-    /// Invalidates cached raw, token, and wire bytes for a single item index.
     pub fn invalidateItem(self: *Transcript, idx: usize) void {
         if (idx < self.raw_items.items.len) {
             if (self.raw_items.items[idx]) |buf| {
@@ -612,7 +601,6 @@ pub const Transcript = struct {
         self.generation +%= 1;
     }
 
-    /// Captures an O(1) stamp of the current `[0..items.len]` prefix for fast stability checks.
     pub fn stampPrefix(self: *Transcript) PrefixStamp {
         const n = self.items.items.len;
         if (self.append_only_count < n) {
@@ -625,7 +613,6 @@ pub const Transcript = struct {
         };
     }
 
-    /// O(1) check whether `[0..stamp.count]` is guaranteed unmodified since `stamp` was captured.
     pub fn isPrefixUnchanged(self: *const Transcript, stamp: PrefixStamp) bool {
         return self.prefix_generation == stamp.prefix_generation and
             stamp.count <= self.append_only_count and
@@ -679,7 +666,6 @@ pub const Transcript = struct {
         }
     }
 
-    /// Appends an item already allocated on `self.allocator()`, preserving all prior cache entries.
     pub fn appendOwned(self: *Transcript, item: Value) !void {
         const old_len = self.items.items.len;
         const aa = self.arena.allocator();
@@ -709,7 +695,6 @@ pub const Transcript = struct {
         }
     }
 
-    /// Shrinks the transcript to `new_len` items and invalidates truncated cache entries.
     pub fn truncate(self: *Transcript, new_len: usize) void {
         if (new_len == 0) {
             self.clear();
@@ -722,7 +707,6 @@ pub const Transcript = struct {
         self.assertValidItems();
     }
 
-    /// Removes all transcript items, clears all cached bytes, and releases arena memory.
     pub fn clear(self: *Transcript) void {
         self.items = .empty;
         _ = self.arena.reset(.free_all);
@@ -772,8 +756,6 @@ pub const Transcript = struct {
         self.assertValidItems();
     }
 
-    /// Replaces transcript items with compacted history, advancing generation/prefix counters
-    /// and marking compaction pending until the next accepted model call.
     pub fn markCompacted(self: *Transcript, new_items: []const Value) !void {
         try self.replaceItemsClone(new_items);
         self.compacted_pending = true;
@@ -822,7 +804,6 @@ pub const Transcript = struct {
         return out;
     }
 
-    /// Marks the current transcript as persisted; updates SHA, `saved_len`, and `last_good_json` if clean.
     pub fn markSaved(self: *Transcript, raw_bytes: []const u8, good: bool) !void {
         self.saved_sha = json_util.sha256Hex(raw_bytes);
         self.has_saved_sha = true;
@@ -897,7 +878,6 @@ pub const Transcript = struct {
         const bytes_before = self.saved_bytes;
         const tail = self.items.items[before_len..];
 
-        // Snapshot old and edited items into scratch for trace/token estimation.
         const old_snap = try scratch.alloc(Value, before_len);
         for (self.items.items[0..before_len], 0..) |it, idx| {
             old_snap[idx] = try json_util.clone(scratch, it);
@@ -907,7 +887,6 @@ pub const Transcript = struct {
             new_snap[idx] = try json_util.clone(scratch, it);
         }
 
-        // Rebuild internal arena with `edited + tail`.
         var next_arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer next_arena.deinit();
         const aa = next_arena.allocator();
@@ -976,7 +955,6 @@ pub const Transcript = struct {
 test "transcript image sniff, PNG dimensions, tail merge, and rollback" {
     const gpa = std.testing.allocator;
 
-    // Minimal valid 24-byte PNG header (width=320, height=240)
     var png: [24]u8 = @splat(0);
     @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
     std.mem.writeInt(u32, png[16..20], 320, .big);
@@ -992,7 +970,6 @@ test "transcript image sniff, PNG dimensions, tail merge, and rollback" {
     try std.testing.expectEqual(@as(?u32, 320), dims.w);
     try std.testing.expectEqual(@as(?u32, 240), dims.h);
 
-    // Mid-turn edit tail merge + rollback
     var tr = Transcript.init(gpa);
     defer tr.deinit();
 
@@ -1003,12 +980,10 @@ test "transcript image sniff, PNG dimensions, tail merge, and rollback" {
     defer gpa.free(saved);
     try tr.markSaved(saved, true);
 
-    // Append current turn tail item
     var p2 = try json_util.parse(gpa, "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}");
     defer p2.deinit();
     try tr.appendClone(p2.value);
 
-    // Simulate model editing transcript.json on disk to add an image
     var edit_arena = std.heap.ArenaAllocator.init(gpa);
     defer edit_arena.deinit();
     const img_json = try json_util.stringify(edit_arena.allocator(), img_part);
@@ -1024,12 +999,10 @@ test "transcript image sniff, PNG dimensions, tail merge, and rollback" {
     try std.testing.expectEqual(@as(usize, 2), tr.items.items.len);
     try std.testing.expect(tr.edited_pending);
 
-    // Rollback restores original 1-item transcript
     try std.testing.expect(try tr.revertToLastGood());
     try std.testing.expectEqual(@as(usize, 1), tr.items.items.len);
     try std.testing.expect(!tr.edited_pending);
 
-    // Deep nested JSON tree (> MAX_JSON_DEPTH) is bounded safely in textSize
     var deep: Value = .{ .string = "leaf" };
     for (0..120) |_| {
         var wrap = json_util.Array.init(arena.allocator());
@@ -1045,7 +1018,6 @@ test "transcript serialize byte cache matches uncached stringifyPretty and inval
     var tr = Transcript.init(gpa);
     defer tr.deinit();
 
-    // Helper matching the original uncached DOM serialization byte-for-byte
     const uncachedSerialize = struct {
         fn run(alloc: Allocator, items: []const Value) ![]u8 {
             var managed = json_util.Array.init(alloc);
@@ -1063,7 +1035,6 @@ test "transcript serialize byte cache matches uncached stringifyPretty and inval
         }
     }.run;
 
-    // 1. Empty transcript
     {
         const cached = try tr.serialize(gpa);
         defer gpa.free(cached);
@@ -1072,7 +1043,6 @@ test "transcript serialize byte cache matches uncached stringifyPretty and inval
         try std.testing.expectEqualStrings(expected, cached);
     }
 
-    // 2. Append items incrementally -> prefix cache entries reused, exact byte parity
     var p1 = try json_util.parse(gpa, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"line1\\n\\\"quoted\\\"\"}]}");
     defer p1.deinit();
     try tr.appendClone(p1.value);
@@ -1092,11 +1062,9 @@ test "transcript serialize byte cache matches uncached stringifyPretty and inval
     const e2 = try uncachedSerialize(gpa, tr.items.items);
     defer gpa.free(e2);
     try std.testing.expectEqualStrings(e2, s2);
-    // Item 0 stayed cached (exact same pointer, never re-serialized!)
     try std.testing.expectEqual(cached_ptr_0, tr.raw_items.items[0].?.ptr);
     try std.testing.expectEqual(@as(usize, 2), tr.raw_items.items.len);
 
-    // 3. WireCache tag switch invalidates automatically
     try tr.wire_cache.prepare(.responses, 2);
     _ = tr.wire_cache.put(0, try gpa.dupe(u8, "{\"a\":1}"));
     _ = tr.wire_cache.putSkipped(1);
@@ -1109,7 +1077,6 @@ test "transcript serialize byte cache matches uncached stringifyPretty and inval
     try std.testing.expect(tr.wire_cache.entries.items[0] == null);
     try std.testing.expect(tr.wire_cache.entries.items[1] == null);
 
-    // 4. adoptDiskBytes invalidates both raw_items and wire_cache
     _ = tr.wire_cache.put(0, try gpa.dupe(u8, "{\"x\":2}"));
     var edit_arena = std.heap.ArenaAllocator.init(gpa);
     defer edit_arena.deinit();
@@ -1125,7 +1092,6 @@ test "transcript serialize byte cache matches uncached stringifyPretty and inval
     try std.testing.expectEqualStrings(e_edited, s_edited);
     try std.testing.expect(std.mem.indexOf(u8, s_edited, "\"edited\"") != null);
 
-    // 5. truncate invalidates tail only; clear resets all
     tr.truncate(1);
     try std.testing.expectEqual(@as(usize, 1), tr.items.items.len);
     try std.testing.expectEqual(@as(usize, 1), tr.raw_items.items.len);
@@ -1135,7 +1101,6 @@ test "transcript serialize byte cache matches uncached stringifyPretty and inval
     defer gpa.free(e_trunc);
     try std.testing.expectEqualStrings(e_trunc, s_trunc);
 
-    // 6. revertToLastGood invalidates cache and restores original bytes
     try std.testing.expect(try tr.revertToLastGood());
     try std.testing.expectEqual(@as(usize, 0), tr.raw_items.items.len);
     const s_rev = try tr.serialize(gpa);
@@ -1150,7 +1115,6 @@ test "transcript serialize byte cache matches uncached stringifyPretty and inval
 test "transcript imageDimsFromBytes, generation/prefix stamps, item masking, and cached token estimates" {
     const gpa = std.testing.allocator;
 
-    // Raw PNG, GIF, and WebP VP8X dimension detection without base64 decode
     var png: [24]u8 = @splat(0);
     @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
     std.mem.writeInt(u32, png[16..20], 640, .big);
@@ -1171,7 +1135,6 @@ test "transcript imageDimsFromBytes, generation/prefix stamps, item masking, and
     @memcpy(webp[0..4], "RIFF");
     @memcpy(webp[8..12], "WEBP");
     @memcpy(webp[12..16], "VP8X");
-    // 800x600 encoded as (w-1), (h-1) little-endian 24-bit
     webp[24] = @intCast(799 & 0xFF);
     webp[25] = @intCast((799 >> 8) & 0xFF);
     webp[26] = @intCast((799 >> 16) & 0xFF);
@@ -1182,7 +1145,6 @@ test "transcript imageDimsFromBytes, generation/prefix stamps, item masking, and
     try std.testing.expectEqual(@as(?u32, 800), webp_dims.w);
     try std.testing.expectEqual(@as(?u32, 600), webp_dims.h);
 
-    // Generation tracking, O(1) prefix stability, masking, and cached token estimates
     var tr = Transcript.init(gpa);
     defer tr.deinit();
     try std.testing.expectEqual(@as(u64, 0), tr.generation);
@@ -1201,29 +1163,24 @@ test "transcript imageDimsFromBytes, generation/prefix stamps, item masking, and
     const stamp = tr.stampPrefix();
     try std.testing.expect(tr.isPrefixUnchanged(stamp));
 
-    // Appending preserves prefix stamp and advances generation
     try tr.appendClone(p_anth.value);
     try std.testing.expectEqual(@as(u64, 3), tr.generation);
     try std.testing.expect(tr.isPrefixUnchanged(stamp));
 
-    // Tail-only invalidation (index 2 >= stamp.count 2) preserves earlier prefix stamp
     tr.invalidateFrom(2);
     try std.testing.expect(tr.isPrefixUnchanged(stamp));
 
-    // Estimate cached tokens matches direct countItemChars sum
     const est_all = try tr.estimateItemsCached(0);
     var direct_chars: u64 = 0;
     for (tr.items.items) |it| direct_chars += countItemChars(it);
     try std.testing.expectEqual((direct_chars + 3) / 4, est_all);
 
-    // Invalidating item 0 breaks the old prefix stamp (index 0 < stamp.count 2) and refreshes cached token estimate
     tr.items.items[0].object.getPtr("output").?.* = .{ .string = "[omitted]" };
     tr.invalidateItem(0);
     try std.testing.expect(!tr.isPrefixUnchanged(stamp));
     const est_masked = try tr.estimateItemsCached(0);
     try std.testing.expect(est_masked < est_all);
 
-    // Truncate + re-append cannot fool a stamp via ABA length match
     const stamp2 = tr.stampPrefix();
     try std.testing.expect(tr.isPrefixUnchanged(stamp2));
     tr.truncate(1);
@@ -1232,7 +1189,6 @@ test "transcript imageDimsFromBytes, generation/prefix stamps, item masking, and
     try std.testing.expectEqual(@as(usize, 3), tr.items.items.len);
     try std.testing.expect(!tr.isPrefixUnchanged(stamp2));
 
-    // markCompacted advances generation and sets compacted_pending (distinct from user edited_pending)
     const gen_before = tr.generation;
     try tr.markCompacted(tr.items.items[0..1]);
     try std.testing.expect(tr.generation != gen_before);
@@ -1247,7 +1203,6 @@ test "resolveBashTimeout bounds huge, negative, zero, NaN, and Inf floats withou
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // Huge positive & negative floats (both JSON float and string) return range error without @intFromFloat panic
     const range_floats = [_]f64{ 1e30, -1e30, 0.0, -5.0, 99999.0 };
     for (range_floats) |f| {
         var obj: json_util.ObjectMap = .empty;
@@ -1267,7 +1222,6 @@ test "resolveBashTimeout bounds huge, negative, zero, NaN, and Inf floats withou
         try std.testing.expect(std.mem.indexOf(u8, res.err_msg, "between 1 and 86400 seconds") != null);
     }
 
-    // NaN / Inf return invalid-number error cleanly
     for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |nf| {
         var obj: json_util.ObjectMap = .empty;
         try json_util.putFloat(aa, &obj, "timeout_s", nf);
@@ -1277,7 +1231,6 @@ test "resolveBashTimeout bounds huge, negative, zero, NaN, and Inf floats withou
         try std.testing.expect(std.mem.indexOf(u8, res.err_msg, "must be a number of seconds") != null);
     }
 
-    // Valid int, float, and string timeouts succeed
     {
         var o1: json_util.ObjectMap = .empty;
         try json_util.putFloat(aa, &o1, "timeout_s", 45.0);
@@ -1295,7 +1248,6 @@ test "adoptDiskBytes updates saved_len and saved_bytes across chained edits with
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // Case A: before_call edit shrinks transcript (3 -> 1), turn appends 2 items, mid_turn edit replaces disk (1 -> 2)
     {
         var tr = Transcript.init(gpa);
         defer tr.deinit();
@@ -1314,12 +1266,10 @@ test "adoptDiskBytes updates saved_len and saved_bytes across chained edits with
         try std.testing.expectEqual(shrink_disk.len, tr.saved_bytes);
         try std.testing.expectEqual(@as(usize, 1), tr.items.items.len);
 
-        // Current turn appends 2 items without persisting yet
         try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"assistant\",\"content\":\"turn_call\"}"));
         try tr.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"tool\",\"content\":\"turn_res\"}"));
         try std.testing.expectEqual(@as(usize, 3), tr.items.items.len);
 
-        // Second mid-turn edit on disk (1 -> 2 items): must keep BOTH current-turn tail items!
         const mid_disk = "{\"items\":[{\"role\":\"user\",\"content\":\"mid1\"},{\"role\":\"user\",\"content\":\"mid2\"}]}\n";
         const out2 = try tr.adoptDiskBytes(aa, mid_disk);
         try std.testing.expect(out2 == .adopted);
@@ -1331,7 +1281,6 @@ test "adoptDiskBytes updates saved_len and saved_bytes across chained edits with
         try std.testing.expectEqualStrings("turn_res", json_util.getString(tr.items.items[3], "content").?);
     }
 
-    // Case B: before_call edit grows transcript (1 -> 3), turn appends 1 item, mid_turn edit runs -> no duplication
     {
         var tr = Transcript.init(gpa);
         defer tr.deinit();
@@ -1362,7 +1311,6 @@ test "invalidArguments and resolveBashTimeout preserve valid UTF-8 when truncati
     defer arena.deinit();
     const aa = arena.allocator();
 
-    // 4-byte emoji repeated so byte 200 and byte 500 land mid-codepoint
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(gpa);
     for (0..200) |_| try payload.appendSlice(gpa, "\xF0\x9F\x98\x80");
@@ -1386,7 +1334,6 @@ test "Transcript.compactArena and clear release pinned arena RSS while preservin
     var tr = Transcript.init(gpa);
     defer tr.deinit();
 
-    // Allocate a large 256 KiB tool output inside Transcript.arena
     const big = try gpa.alloc(u8, 256 * 1024);
     defer gpa.free(big);
     @memset(big, 'A');
@@ -1408,7 +1355,6 @@ test "Transcript.compactArena and clear release pinned arena RSS while preservin
         try tr.appendClone(.{ .object = m1 });
     }
 
-    // Warm raw_items & wire_cache for item 0
     const s_before = try tr.serialize(gpa);
     defer gpa.free(s_before);
     try tr.wire_cache.prepare(.responses, 2);
@@ -1418,7 +1364,6 @@ test "Transcript.compactArena and clear release pinned arena RSS while preservin
     const cap_before = tr.arena.queryCapacity();
     try std.testing.expect(cap_before >= 256 * 1024);
 
-    // Simulate in-place eviction of item 1's huge payload + compactArena
     tr.items.items[1].object.getPtr("output").?.* = .{ .string = "[evicted]" };
     tr.invalidateItem(1);
     try tr.compactArena();
@@ -1428,11 +1373,9 @@ test "Transcript.compactArena and clear release pinned arena RSS while preservin
     try std.testing.expectEqual(@as(usize, 2), tr.items.items.len);
     try std.testing.expectEqualStrings("keep me", json_util.getString(tr.items.items[0], "content").?);
     try std.testing.expectEqualStrings("[evicted]", json_util.getString(tr.items.items[1], "output").?);
-    // Unmodified item 0's raw & wire caches stayed warm (exact same pointers!)
     try std.testing.expectEqual(ptr0_raw, tr.raw_items.items[0].?.ptr);
     try std.testing.expectEqual(ptr0_wire, tr.wire_cache.entries.items[0].?.bytes.ptr);
 
-    // clear() releases all arena pages
     tr.clear();
     try std.testing.expectEqual(@as(usize, 0), tr.items.items.len);
     try std.testing.expectEqual(@as(usize, 0), tr.arena.queryCapacity());

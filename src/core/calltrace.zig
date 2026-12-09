@@ -184,7 +184,6 @@ pub const TraceEncoder = struct {
             hs[idx] = try self.put(it);
         }
 
-        // Build frame with key replaced by "<items>"
         var frame_obj: json_util.ObjectMap = .empty;
         if (body == .object) {
             var it = body.object.iterator();
@@ -691,7 +690,6 @@ test "calltrace encodes prefix deltas, transient cache_points, and verifies exac
     try std.testing.expect(try reader.verify(gpa, 2));
     try std.testing.expectEqual(@as(usize, 1), reader.requests.get(2).?.new_count);
 
-    // recordRequestFast matches recordRequest bit-for-bit
     var enc_fast = TraceEncoder.init(gpa);
     defer enc_fast.deinit();
     const frame1 = try json_util.parseLeaky(aa, "{\"model\":\"claude-opus-5-5\",\"messages\":\"<items>\"}");
@@ -760,9 +758,9 @@ test "calltrace prefix-first recordRequestFastWithRawTools and loadExisting [32]
     var enc = TraceEncoder.init(gpa);
     defer enc.deinit();
     _ = try enc.recordRequestFastWithRawTools(frame, "input", &.{item0}, &.{h0}, tools_raw, 1, 10.0, &.{}, wire1);
-    try std.testing.expectEqual(@as(usize, 2), enc.seen.count()); // item0 + frame
+    try std.testing.expectEqual(@as(usize, 2), enc.seen.count());
     _ = try enc.recordRequestFastWithRawTools(frame, "input", &.{ item0, item1 }, &.{ h0, h1 }, tools_raw, 2, 11.0, &.{}, wire2);
-    try std.testing.expectEqual(@as(usize, 3), enc.seen.count()); // item0 + frame + item1
+    try std.testing.expectEqual(@as(usize, 3), enc.seen.count());
 
     var blobs_buf: std.ArrayList(u8) = .empty;
     defer blobs_buf.deinit(gpa);
@@ -771,13 +769,12 @@ test "calltrace prefix-first recordRequestFastWithRawTools and loadExisting [32]
     defer reqs_buf.deinit(gpa);
     for (enc.pending_requests.items) |l| try reqs_buf.appendSlice(gpa, l);
 
-    // Rehydrate a fresh encoder from blobs + requests and verify [32]u8 dedup skips existing blobs
     var enc2 = TraceEncoder.init(gpa);
     defer enc2.deinit();
     try enc2.loadExisting(blobs_buf.items, reqs_buf.items);
     try std.testing.expectEqual(@as(usize, 3), enc2.seen.count());
     _ = try enc2.recordRequestFastWithRawTools(frame, "input", &.{ item0, item1, item2 }, &.{ h0, h1, h2 }, tools_raw, 3, 12.0, &.{}, wire3);
-    try std.testing.expectEqual(@as(usize, 1), enc2.pending_blobs.items.len); // only item2 emitted!
+    try std.testing.expectEqual(@as(usize, 1), enc2.pending_blobs.items.len);
 
     for (enc2.pending_blobs.items) |l| try blobs_buf.appendSlice(gpa, l);
     for (enc2.pending_requests.items) |l| try reqs_buf.appendSlice(gpa, l);

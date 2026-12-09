@@ -109,14 +109,12 @@ test "Stdio McpClient initialize, server ping/-32601, paginated tools/list, tool
     defer client.deinit();
     try client.initialize();
 
-    // Paginated tools/list across 2 pages (plus server ping + unsupported request handling)
     var tools = try client.listTools(gpa);
     defer tools.deinit();
     try std.testing.expectEqual(@as(usize, 2), tools.value.array.items.len);
     try std.testing.expectEqualStrings("echo_env", json_util.getString(tools.value.array.items[0], "name").?);
     try std.testing.expectEqualStrings("fail_tool", json_util.getString(tools.value.array.items[1], "name").?);
 
-    // tools/call success + verify env expansion + ping/unsupported reply confirmation
     var empty_args = try json_util.parse(gpa, "{}");
     defer empty_args.deinit();
     var res_ok = try client.callTool(gpa, "echo_env", empty_args.value);
@@ -126,7 +124,6 @@ test "Stdio McpClient initialize, server ping/-32601, paginated tools/list, tool
     defer gpa.free(txt_ok);
     try std.testing.expectEqualStrings("env=expanded-42 ping=1 unsup=1", txt_ok);
 
-    // tools/call returning isError: true
     var res_err = try client.callTool(gpa, "fail_tool", empty_args.value);
     defer res_err.deinit();
     try std.testing.expectEqual(true, json_util.getBool(res_err.value, "isError") orelse false);
@@ -134,7 +131,6 @@ test "Stdio McpClient initialize, server ping/-32601, paginated tools/list, tool
     defer gpa.free(txt_err);
     try std.testing.expectEqualStrings("boom failed", txt_err);
 
-    // Verify cursor cycle guard rejects repeated nextCursor
     const loop_script =
         \\while IFS= read -r line; do
         \\  case "$line" in
@@ -185,7 +181,6 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
         saw_session_on_call: bool = false,
 
         fn run(self: *@This()) !void {
-            // 1. initialize -> direct application/json + Mcp-Session-Id
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
@@ -208,7 +203,6 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
                 try http_server.writeAllStream(self.io, conn, resp);
             }
 
-            // 2. notifications/initialized -> 202 Accepted
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
@@ -218,7 +212,6 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
                 try http_server.writeAllStream(self.io, conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
 
-            // 3. tools/list -> text/event-stream SSE (notification + response across chunks)
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
@@ -243,7 +236,6 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
                 try http_server.writeAllStream(self.io, conn, resp);
             }
 
-            // 4. tools/call -> text/event-stream SSE returning text + image + resource_link
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
@@ -329,8 +321,6 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
         gpa.free(tmp_home);
     }
 
-    // Async stdio MCP server: each tools/call sleeps 120ms concurrently in a background subshell,
-    // and item-3 also emits a server-initiated ping to verify ping auto-reply during multiplexing.
     const async_script =
         \\while IFS= read -r line; do
         \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -392,7 +382,6 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
         daemon_thread.join();
     }
 
-    // Wait until multiplexed daemon is warm and answering ping.
     var ready = false;
     var tries: usize = 0;
     while (tries < 80) : (tries += 1) {
@@ -407,7 +396,6 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     }
     try std.testing.expect(ready);
 
-    // Dispatch 6 calls concurrently (mixing integer & string IDs, "args" & "arguments", and blank lines).
     const batch_input =
         \\{"id":1,"tool":"slow_echo","args":{"key":"item-1"}}
         \\
@@ -427,7 +415,6 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 6, 10_000, &batch_out);
     const elapsed_ms: i64 = @intCast(@divTrunc(start_ts.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
 
-    // Serial 6 x 120ms would be >= 720ms; parallel multiplexing must complete well under 450ms.
     try std.testing.expect(elapsed_ms < 450);
 
     var seen: [6]bool = @splat(false);
@@ -472,7 +459,6 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     try std.testing.expectEqual(@as(usize, 6), line_count);
     for (seen) |s| try std.testing.expect(s);
 
-    // Exercise `hz mcp batch` CLI end-to-end with blank lines, invalid JSON, missing tool, and valid call.
     var cli_stdout: std.ArrayList(u8) = .empty;
     defer cli_stdout.deinit(gpa);
     var cli_stderr: std.ArrayList(u8) = .empty;
@@ -521,7 +507,6 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     try std.testing.expectEqual(@as(usize, 1), ok_count);
     try std.testing.expectEqual(@as(usize, 2), err_count);
 
-    // Also test `--no-daemon` direct multiplexed batch mode (4 x 120ms concurrently < 450ms).
     cli_stdout.clearRetainingCapacity();
     config.test_stdin_data =
         \\{"id":1,"tool":"slow_echo","args":{"key":"d1"}}
@@ -549,7 +534,6 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     }
     try std.testing.expectEqual(@as(usize, 4), direct_ok);
 
-    // Explicit clean stop and exit code 0 check
     var stop_resp = try daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2_000, null);
     stop_resp.deinit();
     var wait_i: usize = 0;
@@ -643,7 +627,6 @@ test "Multiplexed Streamable HTTP daemon executes concurrent batch calls in para
                     }
                 }
 
-                // Sleep 120ms concurrently per request to verify parallel HTTP execution.
                 self.io.sleep(.fromMilliseconds(120), .awake) catch {};
 
                 const resp_body = std.fmt.allocPrint(
@@ -770,7 +753,6 @@ test "Multiplexed Streamable HTTP daemon executes concurrent batch calls in para
     try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 4, 10_000, &batch_out);
     const elapsed_ms: i64 = @intCast(@divTrunc(start_ts.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
 
-    // Serial 4 x 120ms = 480ms; parallel HTTP daemon must finish well under 450ms.
     try std.testing.expect(elapsed_ms < 450);
     try std.testing.expectEqual(@as(usize, 4), mock.calls_with_session.load(.seq_cst));
 
@@ -814,7 +796,6 @@ test "DaemonMux wakes all concurrent pending waiters cleanly when stdio child cr
         gpa.free(tmp_home);
     }
 
-    // Server initializes cleanly, then exits with status 7 after seeing 2 tools/call requests without replying.
     const crash_script =
         \\calls=0
         \\while IFS= read -r line; do
@@ -882,8 +863,6 @@ test "DaemonMux wakes all concurrent pending waiters cleanly when stdio child cr
     }
     try std.testing.expect(ready);
 
-    // Send 3 concurrent calls — after the 2nd arrives, child crashes with exit 7.
-    // All 3 batch workers MUST wake promptly (< 2s, not 10s timeout) with ok=false.
     const batch_input =
         \\{"id":1,"tool":"hang","args":{}}
         \\{"id":2,"tool":"hang","args":{}}
@@ -916,7 +895,6 @@ test "encodeDaemonError escapes quotes/newlines and cmdMcp add refuses to overwr
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. encodeDaemonError properly JSON-escapes control characters and quotes
     {
         const encoded = try daemon.encodeDaemonError(gpa, "bad \"quote\"\nline2");
         defer gpa.free(encoded);
@@ -925,7 +903,6 @@ test "encodeDaemonError escapes quotes/newlines and cmdMcp add refuses to overwr
         try std.testing.expectEqualStrings("bad \"quote\"\nline2", json_util.getString(parsed.value, "error").?);
     }
 
-    // 2. cmdMcp add refuses to clobber corrupt config.json
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
     const hex = std.fmt.bytesToHex(rand_bytes, .lower);
@@ -946,12 +923,10 @@ test "encodeDaemonError escapes quotes/newlines and cmdMcp add refuses to overwr
         "add", "s1", "--url", "https://example.com/mcp",
     }));
 
-    // Verify original corrupt file was NOT overwritten.
     const still_raw = (try store.loadSettingsRaw(gpa, io, tmp_home)).?;
     defer gpa.free(still_raw);
     try std.testing.expectEqualStrings("{corrupt json", still_raw);
 
-    // 3. cmdMcp list rejects unexpected extra arguments with exit 2.
     try std.testing.expectEqual(@as(u8, 2), try cli.cmdMcp(gpa, io, &env_map, &.{ "list", "--bogus" }));
 }
 
@@ -962,7 +937,6 @@ test "HttpTransport rejects CRLF header injection and answers mid-SSE server-ini
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Unsafe CRLF header value fails closed with error.InvalidHeader.
     {
         var hdrs = try gpa.alloc(KV, 1);
         hdrs[0] = .{
@@ -980,8 +954,6 @@ test "HttpTransport rejects CRLF header injection and answers mid-SSE server-ini
         try std.testing.expectError(error.InvalidHeader, ht.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", 1));
     }
 
-    // 2. Server sends a server-initiated `ping` over an open POST SSE stream and BLOCKS
-    //    sending the `wanted_id` reply until it receives the client's auxiliary POST reply.
     const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try listen_addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
@@ -994,7 +966,6 @@ test "HttpTransport rejects CRLF header injection and answers mid-SSE server-ini
         got_ping_reply: std.atomic.Value(bool) = .init(false),
 
         fn run(ctx: *@This()) !void {
-            // Connection 1: original client POST -> respond with SSE stream emitting server-initiated ping.
             const c1 = try ctx.srv.accept(ctx.io);
             defer c1.close(ctx.io);
             var req1 = try TestHttpReq.read(ctx.alloc, ctx.io, c1);
@@ -1012,7 +983,6 @@ test "HttpTransport rejects CRLF header injection and answers mid-SSE server-ini
             try sw.interface.print("{x}\r\n{s}\r\n", .{ ping_ev.len, ping_ev });
             try sw.interface.flush();
 
-            // Connection 2: auxiliary POST reply to ping id=999 MUST arrive while c1 is still open.
             const c2 = try ctx.srv.accept(ctx.io);
             defer c2.close(ctx.io);
             var req2 = try TestHttpReq.read(ctx.alloc, ctx.io, c2);
@@ -1024,7 +994,6 @@ test "HttpTransport rejects CRLF header injection and answers mid-SSE server-ini
             }
             try http_server.writeAllStream(ctx.io, c2, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 
-            // Now send the actual wanted_id=7 reply on c1 and finish the stream.
             const reply_ev = "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
             try sw.interface.print("{x}\r\n{s}\r\n0\r\n\r\n", .{ reply_ev.len, reply_ev });
             try sw.interface.flush();
@@ -1121,7 +1090,6 @@ test "serveDaemon lifetime exclusive lock prevents concurrent second daemon from
 
     const ino_before = (try Io.Dir.cwd().statFile(io, spath, .{})).inode;
 
-    // Starting a second daemon for the same server must exit 0 immediately without touching the live socket.
     const rc2 = try daemon.serveDaemon(gpa, io, tmp_home, "locktest", &spec, &env_map, 10_000);
     try std.testing.expectEqual(@as(u8, 0), rc2);
 

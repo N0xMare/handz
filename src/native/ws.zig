@@ -290,7 +290,6 @@ pub const WsClient = struct {
         const target_host = target.host();
         const target_port = target.port;
 
-        // 1. Proxy tunnel (CONNECT) if configured.
         if (proxy) |p| {
             if (p.secure) {
                 if (comptime build_options.enable_tls) {
@@ -335,7 +334,6 @@ pub const WsClient = struct {
             try sendConnectTunnel(state, target_host, target_port, target.is_ipv6, p, options.handshake_err_out);
         }
 
-        // 2. Target TLS handshake if `wss://` or `https://`.
         if (target.secure) {
             if (comptime build_options.enable_tls) {
                 const ca_cache = net_util.sharedCaBundleCache();
@@ -382,16 +380,13 @@ pub const WsClient = struct {
             }
         }
 
-        // 3. RFC 6455 HTTP/1.1 WebSocket Upgrade handshake.
         try performWebSocketHandshake(state, target, options.headers, options.handshake_err_out);
 
-        // Clear any connect/handshake deadline before returning the live socket.
         state.deadline_io.reset(0);
 
         return .{ .state = state };
     }
 
-    /// Underlying socket handle (`std.posix.fd_t`) so a caller / `SocketGuard` can track or abort it.
     pub fn socketHandle(self: *const WsClient) std.posix.fd_t {
         return self.state.stream.socket.handle;
     }
@@ -558,111 +553,29 @@ pub const WsClient = struct {
         }
         defer if (idle_timeout_ms > 0) state.deadline_io.setDeadlineNs(null);
 
-        out_buf.clearRetainingCapacity();
-        errdefer out_buf.clearRetainingCapacity();
+        const SocketIo = struct {
+            client: *WsClient,
+            wakeup_fd: ?std.posix.fd_t,
+            idle_timeout_ms: u32,
+            deadline_ns: *?i96,
+            on_wakeup: ?WakeupCallback,
 
-        var in_fragment = false;
-        var msg_opcode: u4 = 0;
-        var frame_count: u32 = 0;
-
-        while (frame_count < max_frames_per_message) : (frame_count += 1) {
-            var head2: [2]u8 = undefined;
-            try self.readExactWakeable(&head2, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
-
-            // RFC 6455 Section 5.2: RSV1-3 MUST be 0 when no extensions are negotiated.
-            if ((head2[0] & 0x70) != 0) return error.ProtocolError;
-
-            const fin = (head2[0] & 0x80) != 0;
-            const op: u4 = @truncate(head2[0] & 0x0F);
-            const masked = (head2[1] & 0x80) != 0;
-            var payload_len: u64 = head2[1] & 0x7F;
-
-            if (payload_len == 126) {
-                var ext2: [2]u8 = undefined;
-                try self.readExactWakeable(&ext2, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
-                payload_len = std.mem.readInt(u16, &ext2, .big);
-            } else if (payload_len == 127) {
-                var ext8: [8]u8 = undefined;
-                try self.readExactWakeable(&ext8, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
-                payload_len = std.mem.readInt(u64, &ext8, .big);
-                if ((payload_len & (@as(u64, 1) << 63)) != 0) return error.ProtocolError;
+            fn readExact(ctx: *@This(), buf: []u8) anyerror!void {
+                return ctx.client.readExactWakeable(buf, ctx.wakeup_fd, ctx.idle_timeout_ms, ctx.deadline_ns, ctx.on_wakeup);
             }
 
-            var mask_key: [4]u8 = undefined;
-            if (masked) {
-                try self.readExactWakeable(&mask_key, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
+            fn onPing(ctx: *@This(), payload: []const u8) anyerror!void {
+                return ctx.client.sendFrame(0xA, payload);
             }
-
-            // Control frames (0x8..0xF) may be interleaved between fragments and MUST NOT be fragmented.
-            if (op >= 0x8) {
-                if (!fin or payload_len > 125) return error.ProtocolError;
-                const ctrl_len: usize = @intCast(payload_len);
-                var ctrl_buf: [125]u8 = undefined;
-                const ctrl = ctrl_buf[0..ctrl_len];
-                if (ctrl_len > 0) {
-                    try self.readExactWakeable(ctrl, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
-                    if (masked) unmaskInPlace(ctrl, mask_key);
-                }
-
-                switch (op) {
-                    0x9 => {
-                        // Ping: reply with Pong carrying identical payload and continue reading.
-                        try self.sendFrame(0xA, ctrl);
-                        continue;
-                    },
-                    0xA => {
-                        // Pong: ignore and continue reading.
-                        continue;
-                    },
-                    0x8 => {
-                        // Close frame.
-                        return error.Closed;
-                    },
-                    else => return error.ProtocolError,
-                }
-            }
-
-            // Data frames: 0x0 (continuation), 0x1 (text), 0x2 (binary).
-            if (payload_len > max_frame_payload_bytes) return error.FrameTooLarge;
-            const frame_len: usize = @intCast(payload_len);
-
-            switch (op) {
-                0x1, 0x2 => {
-                    if (in_fragment) return error.ProtocolError;
-                    msg_opcode = op;
-                    in_fragment = !fin;
-                },
-                0x0 => {
-                    if (!in_fragment) return error.ProtocolError;
-                    if (fin) in_fragment = false;
-                },
-                else => return error.ProtocolError,
-            }
-
-            if (msg_opcode == 0x1) {
-                if (frame_len > max_message_bytes -| out_buf.items.len) return error.FrameTooLarge;
-                const start = out_buf.items.len;
-                try out_buf.resize(allocator, start + frame_len);
-                const dest = out_buf.items[start..];
-                if (frame_len > 0) {
-                    try self.readExactWakeable(dest, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
-                    if (masked) unmaskInPlace(dest, mask_key);
-                }
-                if (fin) {
-                    return out_buf.items;
-                }
-            } else {
-                // Binary frame: discard payload and keep waiting for next text frame.
-                var discard_buf: [4096]u8 = undefined;
-                var rem = frame_len;
-                while (rem > 0) {
-                    const n = @min(discard_buf.len, rem);
-                    try self.readExactWakeable(discard_buf[0..n], wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
-                    rem -= n;
-                }
-            }
-        }
-        return error.ProtocolError;
+        };
+        var io_ctx = SocketIo{
+            .client = self,
+            .wakeup_fd = wakeup_fd,
+            .idle_timeout_ms = idle_timeout_ms,
+            .deadline_ns = &deadline_ns,
+            .on_wakeup = on_wakeup,
+        };
+        return decodeTextMessage(allocator, out_buf, &io_ctx, max_frame_payload_bytes, max_message_bytes);
     }
 
     fn refreshDeadline(state: *State, idle_timeout_ms: u32, deadline_ns: *?i96) void {
@@ -781,6 +694,111 @@ pub const WsClient = struct {
     }
 };
 
+fn decodeTextMessage(
+    allocator: Allocator,
+    out_buf: *std.ArrayList(u8),
+    io_ctx: anytype,
+    max_frame_bytes: usize,
+    max_msg_bytes: usize,
+) ![]const u8 {
+    out_buf.clearRetainingCapacity();
+    errdefer out_buf.clearRetainingCapacity();
+
+    var in_fragment = false;
+    var msg_opcode: u4 = 0;
+    var frame_count: u32 = 0;
+
+    while (frame_count < max_frames_per_message) : (frame_count += 1) {
+        var head2: [2]u8 = undefined;
+        try io_ctx.readExact(&head2);
+
+        // RFC 6455 Section 5.2: RSV1-3 MUST be 0 when no extensions are negotiated.
+        if ((head2[0] & 0x70) != 0) return error.ProtocolError;
+
+        const fin = (head2[0] & 0x80) != 0;
+        const op: u4 = @truncate(head2[0] & 0x0F);
+        const masked = (head2[1] & 0x80) != 0;
+        var payload_len: u64 = head2[1] & 0x7F;
+
+        if (payload_len == 126) {
+            var ext2: [2]u8 = undefined;
+            try io_ctx.readExact(&ext2);
+            payload_len = std.mem.readInt(u16, &ext2, .big);
+        } else if (payload_len == 127) {
+            var ext8: [8]u8 = undefined;
+            try io_ctx.readExact(&ext8);
+            payload_len = std.mem.readInt(u64, &ext8, .big);
+            if ((payload_len & (@as(u64, 1) << 63)) != 0) return error.ProtocolError;
+        }
+
+        var mask_key: [4]u8 = undefined;
+        if (masked) {
+            try io_ctx.readExact(&mask_key);
+        }
+
+        // Control frames (0x8..0xF) may be interleaved between fragments and MUST NOT be fragmented.
+        if (op >= 0x8) {
+            if (!fin or payload_len > 125) return error.ProtocolError;
+            const ctrl_len: usize = @intCast(payload_len);
+            var ctrl_buf: [125]u8 = undefined;
+            const ctrl = ctrl_buf[0..ctrl_len];
+            if (ctrl_len > 0) {
+                try io_ctx.readExact(ctrl);
+                if (masked) unmaskInPlace(ctrl, mask_key);
+            }
+
+            switch (op) {
+                0x9 => {
+                    try io_ctx.onPing(ctrl);
+                    continue;
+                },
+                0xA => continue,
+                0x8 => return error.Closed,
+                else => return error.ProtocolError,
+            }
+        }
+
+        if (payload_len > max_frame_bytes) return error.FrameTooLarge;
+        const frame_len: usize = @intCast(payload_len);
+
+        switch (op) {
+            0x1, 0x2 => {
+                if (in_fragment) return error.ProtocolError;
+                msg_opcode = op;
+                in_fragment = !fin;
+            },
+            0x0 => {
+                if (!in_fragment) return error.ProtocolError;
+                if (fin) in_fragment = false;
+            },
+            else => return error.ProtocolError,
+        }
+
+        if (msg_opcode == 0x1) {
+            if (frame_len > max_msg_bytes -| out_buf.items.len) return error.FrameTooLarge;
+            const start = out_buf.items.len;
+            try out_buf.resize(allocator, start + frame_len);
+            const dest = out_buf.items[start..];
+            if (frame_len > 0) {
+                try io_ctx.readExact(dest);
+                if (masked) unmaskInPlace(dest, mask_key);
+            }
+            if (fin) {
+                return out_buf.items;
+            }
+        } else {
+            var discard_buf: [4096]u8 = undefined;
+            var rem = frame_len;
+            while (rem > 0) {
+                const n = @min(discard_buf.len, rem);
+                try io_ctx.readExact(discard_buf[0..n]);
+                rem -= n;
+            }
+        }
+    }
+    return error.ProtocolError;
+}
+
 fn hasCompleteTlsRecord(buf: []const u8) bool {
     if (comptime !build_options.enable_tls) return false;
     if (buf.len < 5) return false;
@@ -826,10 +844,6 @@ pub fn computeAcceptKey(sec_ws_key: []const u8, out_buf: *[28]u8) []const u8 {
     const digest = sha.finalResult();
     return std.base64.standard.Encoder.encode(out_buf, &digest);
 }
-
-// ============================================================================
-// URL & Proxy Resolution
-// ============================================================================
 
 const ParsedUrl = struct {
     scheme: []const u8,
@@ -935,7 +949,6 @@ fn stripIpv6Brackets(raw_host: []const u8) struct { host: []const u8, is_ipv6: b
     };
 }
 
-/// Format `host:port` (or `[ipv6]:port` for IPv6 literals) for HTTP `CONNECT` authority.
 pub fn formatAuthority(buf: []u8, host: []const u8, port: u16) ![]const u8 {
     if (std.mem.indexOfScalar(u8, host, ':') != null) {
         return std.fmt.bufPrint(buf, "[{s}]:{d}", .{ host, port });
@@ -943,14 +956,11 @@ pub fn formatAuthority(buf: []u8, host: []const u8, port: u16) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}:{d}", .{ host, port });
 }
 
-/// Return true if `host` (and optional `port`) should bypass proxies due to loopback or `NO_PROXY`/`no_proxy`.
 pub fn isProxyBypassed(environ_map: ?*const std.process.Environ.Map, host: []const u8, port: u16) bool {
     if (host.len == 0) return true;
     return net_util.shouldBypassProxyFromEnv(host, port, environ_map);
 }
 
-/// Resolve the HTTP(S) proxy URL for `(scheme, host, port)` from `environ_map`,
-/// respecting loopback and `NO_PROXY`/`no_proxy` bypass rules.
 pub fn resolveProxyUrl(
     environ_map: ?*const std.process.Environ.Map,
     scheme: []const u8,
@@ -1003,10 +1013,6 @@ fn connectTcp(io: Io, host: []const u8, port: u16, timeout_ms: u32) !Io.net.Stre
     setTcpNoDelay(stream.socket.handle);
     return stream;
 }
-
-// ============================================================================
-// HTTP CONNECT Proxy Tunnel & RFC 6455 Upgrade Handshake
-// ============================================================================
 
 fn sendConnectTunnel(
     state: *WsClient.State,
@@ -1329,14 +1335,10 @@ fn readHandshakeErrorBody(
 
 fn parseHttpStatusCode(status_line: []const u8) u16 {
     var it = std.mem.tokenizeAny(u8, status_line, " \t");
-    _ = it.next() orelse return 0; // HTTP/1.1
+    _ = it.next() orelse return 0;
     const code_str = it.next() orelse return 0;
     return std.fmt.parseInt(u16, code_str, 10) catch 0;
 }
-
-// ============================================================================
-// RFC 6455 XOR Masking Helpers
-// ============================================================================
 
 fn maskBytes(dest: []u8, src: []const u8, mask: [4]u8) void {
     std.debug.assert(dest.len == src.len);
@@ -1363,10 +1365,6 @@ fn unmaskInPlace(data: []u8, mask: [4]u8) void {
     }
 }
 
-// ============================================================================
-// Unit Tests
-// ============================================================================
-
 const TestFrame = struct {
     fin: bool,
     opcode: u4,
@@ -1392,7 +1390,7 @@ fn testReadHttpRequestHead(allocator: Allocator, r: *Io.Reader) ![]u8 {
 fn testExtractHeader(head: []const u8, want_name: []const u8) ?[]const u8 {
     const trimmed = std.mem.trimEnd(u8, head, "\r\n");
     var lines = std.mem.splitSequence(u8, trimmed, "\r\n");
-    _ = lines.next(); // request line
+    _ = lines.next();
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
@@ -1472,17 +1470,14 @@ fn testServerWriteFrame(w: *Io.Writer, fin: bool, opcode: u4, payload: []const u
 }
 
 test "RFC 6455 Sec-WebSocket-Accept vector and authority/proxy helpers" {
-    // RFC 6455 Section 1.3 exact example.
     var accept_buf: [28]u8 = undefined;
     const accept = computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==", &accept_buf);
     try std.testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", accept);
 
-    // IPv4 vs IPv6 CONNECT authority formatting.
     var auth_buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("api.openai.com:443", try formatAuthority(&auth_buf, "api.openai.com", 443));
     try std.testing.expectEqualStrings("[2001:db8::1]:443", try formatAuthority(&auth_buf, "2001:db8::1", 443));
 
-    // Proxy environment lookup, NO_PROXY, and loopback bypass.
     const allocator = std.testing.allocator;
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
@@ -1490,7 +1485,6 @@ test "RFC 6455 Sec-WebSocket-Accept vector and authority/proxy helpers" {
     try env.put("HTTPS_PROXY", "https://secproxy.corp:8443");
     try env.put("NO_PROXY", ".internal.corp, bypass.example:9000, *.local");
 
-    // Loopback is always bypassed (including full 127.0.0.0/8).
     try std.testing.expect(resolveProxyUrl(&env, "wss", "127.0.0.1", 443) == null);
     try std.testing.expect(resolveProxyUrl(&env, "wss", "127.0.0.2", 443) == null);
     try std.testing.expect(resolveProxyUrl(&env, "wss", "127.255.255.254", 443) == null);
@@ -1498,14 +1492,12 @@ test "RFC 6455 Sec-WebSocket-Accept vector and authority/proxy helpers" {
     try std.testing.expect(resolveProxyUrl(&env, "wss", "::1", 443) == null);
     try std.testing.expect(resolveProxyUrl(&env, "wss", "[::1]", 443) == null);
 
-    // NO_PROXY matches.
     try std.testing.expect(resolveProxyUrl(&env, "wss", "svc.internal.corp", 443) == null);
     try std.testing.expect(resolveProxyUrl(&env, "wss", "internal.corp", 443) == null);
     try std.testing.expect(resolveProxyUrl(&env, "ws", "bypass.example", 9000) == null);
     try std.testing.expectEqualStrings("http://proxy.corp:8080", resolveProxyUrl(&env, "ws", "bypass.example", 8080).?);
     try std.testing.expect(resolveProxyUrl(&env, "wss", "dev.local", 443) == null);
 
-    // Scheme mapping (`https`/`wss` -> HTTPS_PROXY, `http`/`ws` -> HTTP_PROXY).
     try std.testing.expectEqualStrings("https://secproxy.corp:8443", resolveProxyUrl(&env, "wss", "api.openai.com", 443).?);
     try std.testing.expectEqualStrings("https://secproxy.corp:8443", resolveProxyUrl(&env, "https", "api.openai.com", 443).?);
     try std.testing.expectEqualStrings("http://proxy.corp:8080", resolveProxyUrl(&env, "ws", "api.openai.com", 80).?);
@@ -1547,10 +1539,9 @@ test "WebSocket handshake, custom headers, http->ws upgrade, and bidirectional t
             defer f1.deinit(ctx.allocator);
             try std.testing.expect(f1.fin);
             try std.testing.expectEqual(@as(u4, 0x1), f1.opcode);
-            try std.testing.expect(f1.masked); // RFC 6455 requires client frames to be masked.
+            try std.testing.expect(f1.masked);
             try std.testing.expectEqualStrings("{\"type\":\"response.create\"}", f1.payload);
 
-            // Echo back an unmasked server text frame, then close frame.
             try testServerWriteFrame(&sw.interface, true, 0x1, "{\"type\":\"response.created\",\"id\":\"resp_1\"}");
             try testServerWriteFrame(&sw.interface, true, 0x8, &.{ 0x03, 0xe8 });
         }
@@ -1562,7 +1553,6 @@ test "WebSocket handshake, custom headers, http->ws upgrade, and bidirectional t
         .allocator = allocator,
     }});
 
-    // Use `http://` to verify automatic upgrade to `ws://`.
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/responses?mode=ws", .{port});
 
@@ -1574,7 +1564,6 @@ test "WebSocket handshake, custom headers, http->ws upgrade, and bidirectional t
     var ws = try WsClient.connect(allocator, io, url, .{ .headers = &hdrs });
     defer ws.deinit();
 
-    // Verify socketHandle returns a valid fd with TCP_NODELAY enabled.
     try std.testing.expect(ws.socketHandle() >= 0);
     if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
         var val: c_int = 0;
@@ -1596,7 +1585,6 @@ test "WebSocket handshake, custom headers, http->ws upgrade, and bidirectional t
     defer allocator.free(msg);
     try std.testing.expectEqualStrings("{\"type\":\"response.created\",\"id\":\"resp_1\"}", msg);
 
-    // Server sent Close frame (0x8) -> recvText returns error.Closed.
     try std.testing.expectError(error.Closed, ws.recvText(allocator));
 
     try srv_future.await(io);
@@ -1628,14 +1616,10 @@ test "Fragmented server frames reassembly and interleaved server ping -> client 
             const req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
             ctx.allocator.free(req);
 
-            // Fragment 1: FIN=0, opcode=0x1
             try testServerWriteFrame(&sw.interface, false, 0x1, "{\"delta\":\"hel");
-            // Unsolicited Pong (should be ignored cleanly mid-message).
             try testServerWriteFrame(&sw.interface, true, 0xA, "unsolicited");
-            // Interleaved Ping mid-fragment: client must immediately reply with masked Pong.
             try testServerWriteFrame(&sw.interface, true, 0x9, "hb-42");
 
-            // Verify client sent masked Pong with exact ping payload.
             var pong = try testServerReadFrame(ctx.allocator, &sr.interface);
             defer pong.deinit(ctx.allocator);
             try std.testing.expect(pong.fin);
@@ -1643,9 +1627,7 @@ test "Fragmented server frames reassembly and interleaved server ping -> client 
             try std.testing.expect(pong.masked);
             try std.testing.expectEqualStrings("hb-42", pong.payload);
 
-            // Fragment 2: FIN=0, opcode=0x0
             try testServerWriteFrame(&sw.interface, false, 0x0, "lo ");
-            // Fragment 3: FIN=1, opcode=0x0
             try testServerWriteFrame(&sw.interface, true, 0x0, "world\"}");
         }
     };
@@ -1678,8 +1660,8 @@ test "Large payloads (>126 bytes and >65536 bytes) in both directions" {
     defer server.deinit(io);
     const port = server.socket.address.getPort();
 
-    const medium_len: usize = 513; // 16-bit extended length (>125, <65536)
-    const large_len: usize = 70_003; // 64-bit extended length (>=65536)
+    const medium_len: usize = 513;
+    const large_len: usize = 70_003;
 
     const ServerCtx = struct {
         server: *Io.net.Server,
@@ -1698,14 +1680,12 @@ test "Large payloads (>126 bytes and >65536 bytes) in both directions" {
             const req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
             ctx.allocator.free(req);
 
-            // Echo medium frame (16-bit length).
             var f_med = try testServerReadFrame(ctx.allocator, &sr.interface);
             defer f_med.deinit(ctx.allocator);
             try std.testing.expect(f_med.masked);
             try std.testing.expectEqual(medium_len, f_med.payload.len);
             try testServerWriteFrame(&sw.interface, true, 0x1, f_med.payload);
 
-            // Echo large frame (64-bit length).
             var f_big = try testServerReadFrame(ctx.allocator, &sr.interface);
             defer f_big.deinit(ctx.allocator);
             try std.testing.expect(f_big.masked);
@@ -1876,14 +1856,12 @@ test "HTTP CONNECT proxy tunnel with Basic auth and zero tunnel byte over-read" 
             var sr = conn.reader(ctx.io, &rbuf);
             var sw = conn.writer(ctx.io, &wbuf);
 
-            // 1. Validate CONNECT request + Basic Proxy-Authorization.
             const connect_req = try testReadHttpRequestHead(ctx.allocator, &sr.interface);
             defer ctx.allocator.free(connect_req);
 
             try std.testing.expect(std.mem.startsWith(u8, connect_req, "CONNECT upstream.example:8080 HTTP/1.1\r\n"));
             try std.testing.expectEqualStrings("upstream.example:8080", testExtractHeader(connect_req, "Host").?);
 
-            // alice:s:ecret -> base64("alice:s:ecret") = "YWxpY2U6czplY3JldA=="
             try std.testing.expectEqualStrings(
                 "Basic YWxpY2U6czplY3JldA==",
                 testExtractHeader(connect_req, "Proxy-Authorization").?,
@@ -1892,7 +1870,6 @@ test "HTTP CONNECT proxy tunnel with Basic auth and zero tunnel byte over-read" 
             try sw.interface.writeAll("HTTP/1.1 200 Connection Established\r\n\r\n");
             try sw.interface.flush();
 
-            // 2. Immediately act as the tunneled WebSocket server on the same TCP stream.
             const ws_req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
             defer ctx.allocator.free(ws_req);
             try std.testing.expect(std.mem.startsWith(u8, ws_req, "GET /ws HTTP/1.1\r\n"));
@@ -1958,12 +1935,10 @@ test "close() from another thread cleanly unblocks recvText and concurrent sendT
             const req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
             ctx.allocator.free(req);
 
-            // Read the steered frame sent from the second client thread while client's reader blocks.
             var steer = try testServerReadFrame(ctx.allocator, &sr.interface);
             defer steer.deinit(ctx.allocator);
             try std.testing.expectEqualStrings("{\"type\":\"response.steer\"}", steer.payload);
 
-            // Keep connection open (send nothing) until the client calls close() from another thread.
             while (!ctx.done.load(.acquire)) {
                 var tmp: [1]u8 = undefined;
                 var vecs = [_][]u8{&tmp};
@@ -1991,14 +1966,10 @@ test "close() from another thread cleanly unblocks recvText and concurrent sendT
         io: Io,
 
         fn run(ctx: @This()) !void {
-            // Give main thread time to enter blocking recvText().
             try ctx.io.sleep(.fromMilliseconds(30), .awake);
-            // Send a live steer frame from this thread while main thread is blocked in recvText().
             try ctx.ws.sendText("{\"type\":\"response.steer\"}");
             try ctx.io.sleep(.fromMilliseconds(30), .awake);
-            // Now close from this thread; should unblock recvText() with error.Closed.
             ctx.ws.close();
-            // Calling close() a second time must be idempotent.
             ctx.ws.close();
         }
     };
@@ -2008,11 +1979,9 @@ test "close() from another thread cleanly unblocks recvText and concurrent sendT
         .io = io,
     }});
 
-    // Block in recvText until CloserCtx sends steer and calls ws.close().
     try std.testing.expectError(error.Closed, ws.recvText(allocator));
 
     try closer_future.await(io);
-    // Subsequent sends/recvs on closed client return error.Closed immediately.
     try std.testing.expectError(error.Closed, ws.sendText("after-close"));
     try std.testing.expectError(error.Closed, ws.recvText(allocator));
 
@@ -2024,7 +1993,6 @@ test "Pipelined 101 handshake + immediate WebSocket frame and proxy CONNECT 407 
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Server sends 101 headers + first WebSocket frame in one coalesced TCP write.
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var server = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2051,7 +2019,6 @@ test "Pipelined 101 handshake + immediate WebSocket frame and proxy CONNECT 407 
                 var accept_buf: [28]u8 = undefined;
                 const accept = computeAcceptKey(key, &accept_buf);
 
-                // Write 101 headers + first WS frame in a single flush.
                 const payload = "pipelined-hello";
                 try sw.interface.print(
                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
@@ -2076,7 +2043,6 @@ test "Pipelined 101 handshake + immediate WebSocket frame and proxy CONNECT 407 
         try fut.await(io);
     }
 
-    // 2. Proxy CONNECT to IPv6 target returning 407 Proxy Authentication Required.
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var proxy = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2129,7 +2095,6 @@ test "Pipelined 101 handshake + immediate WebSocket frame and proxy CONNECT 407 
         try fut.await(io);
     }
 
-    // 3. When TLS is disabled, wss:// returns error.TlsDisabled immediately.
     if (comptime !build_options.enable_tls) {
         try std.testing.expectError(error.TlsDisabled, WsClient.connect(allocator, io, "wss://example.com/v1/responses", .{}));
     }
@@ -2171,8 +2136,6 @@ test "close() does not deadlock when a writer is blocked inside sendFrame holdin
             const req = try testServerHandshake(ctx.allocator, &sr.interface, &sw.interface);
             ctx.allocator.free(req);
 
-            // Intentionally stop reading from `conn` so the client's `sendText()` fills kernel
-            // socket buffers and blocks inside `sendFrame()` while holding `send_mutex`.
             while (!ctx.done.load(.acquire)) {
                 ctx.io.sleep(.fromMilliseconds(5), .awake) catch break;
             }
@@ -2233,11 +2196,9 @@ test "close() does not deadlock when a writer is blocked inside sendFrame holdin
         io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
 
-    // Wait until the writer is holding `send_mutex` (blocked in kernel sendmsg due to full TCP window).
     var spins: usize = 0;
     while (spins < 250) : (spins += 1) {
         if (!ws.state.send_mutex.tryLock()) {
-            // Writer holds `send_mutex`; sleep briefly so it is stalled in the kernel write.
             io.sleep(.fromMilliseconds(15), .awake) catch {};
             break;
         }
@@ -2245,8 +2206,6 @@ test "close() does not deadlock when a writer is blocked inside sendFrame holdin
         io.sleep(.fromMilliseconds(2), .awake) catch {};
     }
 
-    // Lock-free close() must NOT deadlock waiting on `send_mutex`; shutdown(.both) must
-    // immediately unblock the stalled writer with `error.Closed`.
     ws.close();
 
     writer_future.await(io);
@@ -2262,7 +2221,6 @@ test "WS rejects CRLF headers, rejects non-zero RSV bits, decodes chunked handsh
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. CRLF injection in header value is rejected before sending.
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var srv = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2287,7 +2245,6 @@ test "WS rejects CRLF headers, rejects non-zero RSV bits, decodes chunked handsh
         fut.await(io);
     }
 
-    // 2. Non-101 chunked handshake error body is decoded cleanly.
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var srv = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2324,7 +2281,6 @@ test "WS rejects CRLF headers, rejects non-zero RSV bits, decodes chunked handsh
         try fut.await(io);
     }
 
-    // 3. Non-zero RSV1 bit on server frame returns error.ProtocolError.
     {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var srv = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2343,7 +2299,6 @@ test "WS rejects CRLF headers, rejects non-zero RSV bits, decodes chunked handsh
                 var sw = c.writer(ctx.io, &wbuf);
                 const req = try testServerHandshake(ctx.alloc, &sr.interface, &sw.interface);
                 ctx.alloc.free(req);
-                // FIN=1, RSV1=1 (0x40), opcode=0x1 -> 0xC1, payload "hi"
                 try sw.interface.writeAll(&.{ 0xC1, 0x02, 'h', 'i' });
                 try sw.interface.flush();
             }
@@ -2357,7 +2312,6 @@ test "WS rejects CRLF headers, rejects non-zero RSV bits, decodes chunked handsh
         try fut.await(io);
     }
 
-    // 4. recvTextWakeable wakes on wakeup_fd to send steer on the single owner thread, then times out when idle.
     if (comptime is_posix_sockets) {
         const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var srv = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -2380,13 +2334,11 @@ test "WS rejects CRLF headers, rejects non-zero RSV bits, decodes chunked handsh
                 const req = try testServerHandshake(ctx.alloc, &sr.interface, &sw.interface);
                 ctx.alloc.free(req);
 
-                // Expect steer frame driven by wakeup_fd callback on the client's single thread.
                 var steer = try testServerReadFrame(ctx.alloc, &sr.interface);
                 defer steer.deinit(ctx.alloc);
                 try std.testing.expectEqualStrings("{\"type\":\"response.steer\"}", steer.payload);
                 try testServerWriteFrame(&sw.interface, true, 0x1, "{\"ok\":true}");
 
-                // Then stall so second recvTextWakeable hits idle timeout.
                 while (!ctx.stop.load(.acquire)) {
                     ctx.io.sleep(.fromMilliseconds(5), .awake) catch break;
                 }
@@ -2438,7 +2390,6 @@ test "WS rejects CRLF headers, rejects non-zero RSV bits, decodes chunked handsh
         try std.testing.expectEqualStrings("{\"ok\":true}", msg);
         wfut.await(io);
 
-        // Next call must hit idle_timeout_ms cleanly.
         try std.testing.expectError(error.ConnectionTimedOut, ws.recvTextWakeable(allocator, pipe_fds[0], 60, null));
         srv_stop.store(true, .release);
         try fut.await(io);
@@ -2469,7 +2420,6 @@ test "recvTextWakeableInto reuses a single caller buffer across multiple frames"
             const req = try testServerHandshake(ctx.alloc, &sr.interface, &sw.interface);
             ctx.alloc.free(req);
 
-            // Frame 1: 64-byte payload, followed by Ping, followed by fragmented Frame 2, then Close.
             try testServerWriteFrame(&sw.interface, true, 0x1, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
             try testServerWriteFrame(&sw.interface, true, 0x9, "hb");
             var pong = try testServerReadFrame(ctx.alloc, &sr.interface);
@@ -2505,4 +2455,83 @@ test "recvTextWakeableInto reuses a single caller buffer across multiple frames"
     try std.testing.expectError(error.Closed, ws.recvTextWakeableInto(allocator, &frame_buf, null, 2000, null));
     try std.testing.expectEqual(@as(usize, 0), frame_buf.items.len);
     try fut.await(io);
+}
+
+fn fuzzSliceSeed(comptime data: []const u8) []const u8 {
+    return &struct {
+        const bytes: [4 + data.len]u8 = blk: {
+            var out: [4 + data.len]u8 = undefined;
+            std.mem.writeInt(u32, out[0..4], @intCast(data.len), .little);
+            @memcpy(out[4..], data);
+            break :blk out;
+        };
+    }.bytes;
+}
+
+fn fuzzWsFrameDecoder(_: void, smith: *std.testing.Smith) anyerror!void {
+    const allocator = std.testing.allocator;
+    var input_buf: [4096]u8 = undefined;
+    const input_len = smith.slice(&input_buf);
+    const input = input_buf[0..input_len];
+
+    if (input.len >= 4) {
+        const mask = input[0..4].*;
+        const raw = input[4..];
+        var roundtrip: [4096]u8 = undefined;
+        const masked = roundtrip[0..raw.len];
+        maskBytes(masked, raw, mask);
+        unmaskInPlace(masked, mask);
+        try std.testing.expectEqualSlices(u8, raw, masked);
+    }
+
+    const FixedIo = struct {
+        reader: Io.Reader,
+
+        fn readExact(ctx: *@This(), buf: []u8) error{Closed}!void {
+            ctx.reader.readSliceAll(buf) catch return error.Closed;
+        }
+
+        fn onPing(_: *@This(), payload: []const u8) error{TestUnexpectedResult}!void {
+            try std.testing.expect(payload.len <= 125);
+        }
+    };
+
+    var io_ctx = FixedIo{ .reader = Io.Reader.fixed(input) };
+    var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(allocator);
+
+    const fuzz_max_frame: usize = 8192;
+    const fuzz_max_msg: usize = 16384;
+    var msg_count: usize = 0;
+    while (msg_count < 32) : (msg_count += 1) {
+        const msg = decodeTextMessage(allocator, &out_buf, &io_ctx, fuzz_max_frame, fuzz_max_msg) catch |err| switch (err) {
+            error.Closed, error.ProtocolError, error.FrameTooLarge => break,
+            else => return err,
+        };
+        try std.testing.expect(msg.len <= fuzz_max_msg);
+    }
+}
+
+test "fuzz RFC 6455 frame decoder and masking" {
+    try std.testing.fuzz({}, fuzzWsFrameDecoder, .{
+        .corpus = &.{
+            fuzzSliceSeed(""),
+            fuzzSliceSeed(&.{0x81}),
+            fuzzSliceSeed(&.{ 0x81, 0x05, 'h', 'e', 'l', 'l', 'o' }),
+            fuzzSliceSeed(&.{ 0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58 }),
+            fuzzSliceSeed(&.{ 0x01, 0x03, 'a', 'b', 'c', 0x89, 0x02, 'h', 'i', 0x8a, 0x00, 0x80, 0x02, 'd', 'e' }),
+            fuzzSliceSeed(&.{ 0x82, 0x03, 0x01, 0x02, 0x03, 0x81, 0x02, 'o', 'k', 0x88, 0x02, 0x03, 0xe8 }),
+            fuzzSliceSeed(&.{ 0x81, 0x7e, 0x00, 0x04, 't', 'e', 's', 't' }),
+            fuzzSliceSeed(&.{ 0x81, 0x7e, 0xff, 0xff }),
+            fuzzSliceSeed(&.{ 0x81, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 'x', 'y' }),
+            fuzzSliceSeed(&.{ 0x81, 0x7f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }),
+            fuzzSliceSeed(&.{ 0xc1, 0x02, 'h', 'i' }),
+            fuzzSliceSeed(&.{ 0x09, 0x00 }),
+            fuzzSliceSeed(&.{ 0x89, 0x7e, 0x00, 0x7e }),
+            fuzzSliceSeed(&.{ 0x80, 0x01, 'x' }),
+            fuzzSliceSeed(&.{ 0x01, 0x01, 'a', 0x81, 0x01, 'b' }),
+            fuzzSliceSeed(&.{ 0x83, 0x00 }),
+            fuzzSliceSeed(&.{ 0x8f, 0x00 }),
+        },
+    });
 }

@@ -67,7 +67,6 @@ pub fn isLoopbackHost(host: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(without_dot, "localhost")) return true;
     if (std.mem.eql(u8, h, "::1") or std.mem.eql(u8, h, "0:0:0:0:0:0:0:1")) return true;
 
-    // RFC 1122 127.0.0.0/8 IPv4 loopback block (strict 4 decimal octets 0..255).
     if (std.mem.startsWith(u8, h, "127.")) {
         var octets: usize = 0;
         var it = std.mem.splitScalar(u8, h, '.');
@@ -163,7 +162,6 @@ pub fn shouldBypassProxy(host: []const u8, port: u16, no_proxy_env: []const u8) 
     return false;
 }
 
-/// Convenience wrapper reading `no_proxy` / `NO_PROXY` from `environ_map`.
 pub fn shouldBypassProxyFromEnv(
     host: []const u8,
     port: u16,
@@ -284,12 +282,7 @@ pub fn sharedCaAllocator() Allocator {
     return std.heap.smp_allocator;
 }
 
-// =============================================================================
-// Unit Tests
-// =============================================================================
-
 test "isLoopbackHost covers localhost, IPv6 ::1, full 127.0.0.0/8, and rejects invalid/non-loopback" {
-    // Positive cases
     try std.testing.expect(isLoopbackHost("localhost"));
     try std.testing.expect(isLoopbackHost("LOCALHOST"));
     try std.testing.expect(isLoopbackHost("LOCALHOST."));
@@ -305,7 +298,6 @@ test "isLoopbackHost covers localhost, IPv6 ::1, full 127.0.0.0/8, and rejects i
     try std.testing.expect(isLoopbackHost("127.255.255.254"));
     try std.testing.expect(isLoopbackHost("127.255.255.255"));
 
-    // Negative cases
     try std.testing.expect(!isLoopbackHost(""));
     try std.testing.expect(!isLoopbackHost("   "));
     try std.testing.expect(!isLoopbackHost("[]"));
@@ -324,7 +316,6 @@ test "isLoopbackHost covers localhost, IPv6 ::1, full 127.0.0.0/8, and rejects i
 }
 
 test "shouldBypassProxy handles loopback, *, exact host, .domain, *.domain, :port, and IPv6" {
-    // Always bypass loopback even with empty NO_PROXY
     try std.testing.expect(shouldBypassProxy("127.0.0.1", 80, ""));
     try std.testing.expect(shouldBypassProxy("127.0.0.2", 443, ""));
     try std.testing.expect(shouldBypassProxy("localhost", 8080, ""));
@@ -332,11 +323,9 @@ test "shouldBypassProxy handles loopback, *, exact host, .domain, *.domain, :por
     try std.testing.expect(!shouldBypassProxy("api.openai.com", 443, ""));
     try std.testing.expect(!shouldBypassProxy("", 80, ""));
 
-    // Wildcard '*'
     try std.testing.expect(shouldBypassProxy("api.openai.com", 443, "*"));
     try std.testing.expect(shouldBypassProxy("api.openai.com", 443, "foo.bar, * ,baz.qux"));
 
-    // Exact, .domain, *.domain, and :port
     const rules = "exact.corp, .internal.corp, *.local, api.port.example:9000, *.svc.io:8443, [2001:db8::1]:9443, 2001:db8::2, bad.port:notanum";
     try std.testing.expect(shouldBypassProxy("exact.corp", 443, rules));
     try std.testing.expect(shouldBypassProxy("EXACT.CORP.", 80, rules));
@@ -351,23 +340,19 @@ test "shouldBypassProxy handles loopback, *, exact host, .domain, *.domain, :por
     try std.testing.expect(shouldBypassProxy("local", 80, rules));
     try std.testing.expect(!shouldBypassProxy("notlocal", 80, rules));
 
-    // Port-scoped rules
     try std.testing.expect(shouldBypassProxy("api.port.example", 9000, rules));
     try std.testing.expect(!shouldBypassProxy("api.port.example", 8080, rules));
     try std.testing.expect(!shouldBypassProxy("api.port.example", 0, rules));
     try std.testing.expect(shouldBypassProxy("foo.svc.io", 8443, rules));
     try std.testing.expect(!shouldBypassProxy("foo.svc.io", 443, rules));
 
-    // IPv6 rules (bracketed with port and unbracketed without port)
     try std.testing.expect(shouldBypassProxy("2001:db8::1", 9443, rules));
     try std.testing.expect(shouldBypassProxy("[2001:db8::1]", 9443, rules));
     try std.testing.expect(!shouldBypassProxy("2001:db8::1", 443, rules));
     try std.testing.expect(shouldBypassProxy("2001:db8::2", 443, rules));
 
-    // Malformed port rule is ignored rather than matching all ports
     try std.testing.expect(!shouldBypassProxy("bad.port", 80, rules));
 
-    // Environment map helper prefers non-empty no_proxy / NO_PROXY
     const alloc = std.testing.allocator;
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
@@ -416,7 +401,6 @@ test "setTcpNoDelay configures TCP sockets safely and ignores AF_UNIX" {
     defer stream.close(io);
     const fd = stream.socket.handle;
 
-    // 1. TCP_NODELAY
     setTcpNoDelay(fd);
     {
         var val: c_int = 0;
@@ -434,7 +418,6 @@ test "setTcpNoDelay configures TCP sockets safely and ignores AF_UNIX" {
 
     try fut.await(io);
 
-    // 2. AF_UNIX socket ignores TCP_NODELAY gracefully without panicking
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
     const hex = std.fmt.bytesToHex(rand_bytes, .lower);
@@ -464,7 +447,6 @@ test "CaBundleCache lazily scans once across concurrent callers and populates st
     try std.testing.expect(!cache.isLoaded());
     try std.testing.expectEqual(@as(usize, 0), cache.rescanCount());
 
-    // Concurrent first load must only scan OS root certs once.
     const LoaderCtx = struct {
         cache: *CaBundleCache,
         alloc: Allocator,
@@ -483,11 +465,9 @@ test "CaBundleCache lazily scans once across concurrent callers and populates st
     try std.testing.expect(cache.isLoaded());
     try std.testing.expectEqual(@as(usize, 1), cache.rescanCount());
 
-    // Subsequent call reuses cache without rescanning.
     _ = try cache.ensureLoaded(alloc, io);
     try std.testing.expectEqual(@as(usize, 1), cache.rescanCount());
 
-    // Populating a fresh std.http.Client clones cached bundle cleanly without rescanning.
     var client: std.http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
     try cache.populateHttpClient(alloc, &client);
@@ -1099,7 +1079,6 @@ test "DeadlineIo safely forwards non-operate vtable slots and times out blocked 
     var dl = DeadlineIo.init(io, 60);
     const wrapped = dl.io();
 
-    // Non-operate slot (`now`) must forward to `orig_io.userdata` cleanly without type confusion.
     const t0 = Io.Clock.awake.now(wrapped);
     try std.testing.expect(t0.nanoseconds >= 0);
 
@@ -1144,7 +1123,6 @@ test "DeadlineIo MSG_DONTWAIT fast-path reads buffered data cleanly, times out o
     var accepted_open = true;
     defer if (accepted_open) accepted.close(io);
 
-    // Pre-buffer payload in the kernel recv buffer before reading through DeadlineIo.
     var wbuf: [64]u8 = undefined;
     var sw = accepted.writer(io, &wbuf);
     try sw.interface.writeAll("hello-fast-path!");
@@ -1155,19 +1133,16 @@ test "DeadlineIo MSG_DONTWAIT fast-path reads buffered data cleanly, times out o
     var rbuf: [8]u8 = undefined;
     var sr = client.reader(dl.io(), &rbuf);
 
-    // 1. Fast-path read (both single-iovec and multi-iovec readSliceAll) succeeds without timeout.
     var got: [16]u8 = undefined;
     try sr.interface.readSliceAll(&got);
     try std.testing.expectEqualStrings("hello-fast-path!", &got);
     try std.testing.expect(!dl.timed_out);
 
-    // 2. Socket is now empty -> MSG_DONTWAIT gets EAGAIN -> falls through to waitReady and times out cleanly.
     dl.reset(45);
     try std.testing.expectError(error.ReadFailed, sr.interface.takeByte());
     try std.testing.expectEqual(error.ConnectionTimedOut, sr.err.?);
     try std.testing.expect(dl.timed_out);
 
-    // 3. Peer closes -> fast-path recv returns 0 -> clean EndOfStream without timeout.
     accepted.close(io);
     accepted_open = false;
     io.sleep(.fromMilliseconds(5), .awake) catch {};

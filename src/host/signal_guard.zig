@@ -52,11 +52,8 @@ pub const SignalCallback = struct {
 };
 
 pub const Options = struct {
-    /// Optional `RunControl` cancelled automatically when a stop signal arrives.
     control: ?*runner.RunControl = null,
-    /// Optional atomic flag set to `true` when a stop signal arrives.
     stop_flag: ?*std.atomic.Value(bool) = null,
-    /// Optional callback invoked when a stop signal arrives.
     on_signal: ?SignalCallback = null,
     /// When `null` (default), spawns a zero-wakeup watcher thread whenever `control`,
     /// `stop_flag`, or `on_signal` is provided. Set to `false` when the caller will block
@@ -348,12 +345,10 @@ pub const SignalGuard = if (is_posix_signals) struct {
         self.writeDoneByte();
     }
 
-    /// Returns `true` if a stop signal was received or `requestStop()` was called.
     pub fn stopRequested(self: *const Self) bool {
         return g_signal_received.load(.acquire) != 0 or self.manual_stop.load(.acquire);
     }
 
-    /// Returns the first signal code received (`2` for `SIGINT`, `15` for `SIGTERM`), or `0` if none.
     pub fn triggeredSignal(_: *const Self) u8 {
         return g_signal_received.load(.acquire);
     }
@@ -412,10 +407,6 @@ pub const SignalGuard = if (is_posix_signals) struct {
     }
 };
 
-// =============================================================================
-// Unit Tests
-// =============================================================================
-
 test "signalExitCode maps SIGINT, SIGTERM, and generic signals" {
     try std.testing.expectEqual(@as(u8, 130), signalExitCode(2));
     try std.testing.expectEqual(@as(u8, 143), signalExitCode(15));
@@ -428,7 +419,6 @@ test "SignalGuard forwards SIGINT to RunControl, stop_flag, and callback without
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Normal teardown without signal does not cancel or invoke callback.
     {
         var ctrl = runner.RunControl.init(gpa, io);
         defer ctrl.deinit();
@@ -456,7 +446,6 @@ test "SignalGuard forwards SIGINT to RunControl, stop_flag, and callback without
         try std.testing.expectEqual(@as(u8, 0), guard.triggeredSignal());
     }
 
-    // 2. Simulated SIGINT wakes watcher -> cancels RunControl, sets stop_flag, invokes callback.
     {
         var ctrl = runner.RunControl.init(gpa, io);
         defer ctrl.deinit();
@@ -494,7 +483,6 @@ test "SignalGuard waitForStop blocks with zero wakeups and unblocks on SIGTERM o
     if (comptime !is_posix_signals) return;
     const io = std.testing.io;
 
-    // 1. waitForStop() unblocks on SIGTERM in no-watcher mode and exposes readFd().
     {
         var flag = std.atomic.Value(bool).init(false);
         var guard = SignalGuard.init(.{
@@ -524,7 +512,6 @@ test "SignalGuard waitForStop blocks with zero wakeups and unblocks on SIGTERM o
         try std.testing.expectEqual(@as(u8, 15), guard.triggeredSignal());
     }
 
-    // 2. requestStop() unblocks waitForStop() returning 0 with stopRequested() == true.
     {
         var guard = SignalGuard.init(.{ .spawn_watcher = false });
         guard.install();
@@ -552,7 +539,6 @@ test "SignalGuard waitForStop blocks with zero wakeups and unblocks on SIGTERM o
 test "SignalGuard preserves pre-existing SIG_IGN and libc errno" {
     if (comptime !is_posix_signals) return;
 
-    // 1. Preserve pre-existing SIG_IGN disposition on SIGINT without overwriting it.
     {
         var orig_int: std.posix.Sigaction = undefined;
         std.posix.sigaction(std.posix.SIG.INT, null, &orig_int);
@@ -575,11 +561,9 @@ test "SignalGuard preserves pre-existing SIG_IGN and libc errno" {
         try std.testing.expectEqual(std.posix.SIG.IGN, cur_int.handler.handler);
     }
 
-    // 2. Preserve libc errno even when pipe write fails with EBADF.
     if (comptime builtin.link_libc) {
         const fds = try native.exec.process.createPipe(true, true);
         defer native.exec.process.closePipe(fds);
-        // Point write target at the read end of the pipe so write() fails with EBADF (no SIGPIPE).
         g_signal_pipe_w.store(@intCast(fds[0]), .seq_cst);
         g_signal_received.store(0, .seq_cst);
         defer {
@@ -602,20 +586,17 @@ test "SignalGuard reuses process-lifetime pipe, drains stale bytes, and rejects 
     g1.install();
     const fd1 = g1.readFd().?;
 
-    // A second concurrent install must be a safe no-op that does not clobber g1.
     var g2 = SignalGuard.init(.{ .spawn_watcher = false });
     g2.install();
     try std.testing.expect(!g2.installed);
     try std.testing.expect(g2.readFd() == null);
     g2.deinit();
 
-    // Simulate a late byte written to the process-lifetime pipe write end after deinit.
     const wfd: std.posix.fd_t = @intCast(g_process_pipe_w.load(.acquire));
     g1.deinit();
     const stray = [_]u8{2};
     _ = std.posix.system.write(wfd, &stray, 1);
 
-    // Next install reuses the same process-lifetime pipe fd and drains the stray byte.
     var g3 = SignalGuard.init(.{ .spawn_watcher = false });
     g3.install();
     defer g3.deinit();

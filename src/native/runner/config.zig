@@ -527,8 +527,9 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
     };
 }
 
-/// Updates `provider`, `model`, `api_base`, `api_key_env`, and `auth` (plus `auth_mode` if
-/// already present) inside `<session_dir>/config.json` atomically while preserving unrelated keys.
+/// Updates `provider`, `model`, `api_base`, `api_key_env`, `auth` (plus `auth_mode` if already
+/// present), `speed`, and `service_tier` (removing the latter two when null) inside
+/// `<session_dir>/config.json` atomically while preserving unrelated keys.
 pub fn persistSwitchedSessionConfig(
     allocator: Allocator,
     io: Io,
@@ -583,7 +584,6 @@ pub fn persistSwitchedSessionConfig(
     try store.writeFileAtomicOpts(allocator, io, cfg_path, content, false, persist_mode == .durable);
 }
 
-/// Persists `<session_dir>/prompt.md` atomically after a provider switch.
 pub fn persistPromptFile(
     allocator: Allocator,
     io: Io,

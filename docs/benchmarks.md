@@ -1,12 +1,12 @@
 # `handz` Benchmarks & Bottleneck Analysis
 
-This document consolidates `handz` (`hz`) measurements across five complementary layers:
+This document consolidates `handz` (`hz`) measurements across five complementary layers (organized into Sections 1–8):
 
-1. **Binary, WASM & Memory Footprint** across compile-time build profiles (`aarch64-macos` & `x86_64-linux`).
-2. **Core 5-Seam Runtime Microbenchmarks** (`WireCache`, 3-Tier Bash Router, parallel tools, CodeMode MCP, mock `EnginePlugin`, 10k-seed VOPR simulator).
-3. **Live Cloud Head-to-Head (`gpt-6.2-sol`, `medium` + `ultrafast`)** comparing `handz` vs. Python `FreeHand` vs. `Codex CLI`.
-4. **Ultra-Fast Inference Stress Tests (1k–3k tok/s):** Local RTX PRO 6000 Blackwell (`qwengine` + zero-network `-Dno-net` `libqwengine_hz.so` `EnginePlugin`) and remote Cerebras wafer-scale (`qwen-3.8-27b`, `gpt-oss-120b`), plus the resulting 1k–5k tok/s bottleneck hierarchy.
-5. **Design Evolution — Minimal Baseline (`4a483e4`) vs. Current `handz`:** Controlled harness overhead, output hygiene, signal/PGID teardown, and live multi-provider E2E comparison.
+1. **Binary, WASM & Memory Footprint (§1)** across compile-time build profiles (`aarch64-macos`, `x86_64-linux`, & `aarch64-linux`).
+2. **Core 5-Seam Runtime Microbenchmarks (§2)** (`WireCache`, 3-Tier Bash Router, parallel tools, CodeMode MCP, mock `EnginePlugin`, 10k-seed VOPR simulator).
+3. **Live Cloud Head-to-Head (§3)** (`gpt-6.2-sol`, `medium` + `ultrafast`) comparing `handz` vs. Python `FreeHand` vs. `Codex CLI`.
+4. **Ultra-Fast Inference Stress Tests — 1k–3k tok/s (§4–§7):** Local RTX PRO 6000 Blackwell (`qwengine` + zero-network `-Dno-net` `libqwengine_hz.so` `EnginePlugin`, §4), reasoning effort sweep & KV-cache prefix invariant (§5), remote Cerebras wafer-scale (`qwen-3.8-27b`, `gpt-oss-120b`) & all 6 host surfaces (§6), and the resulting 1k–5k tok/s growing-context bottleneck curve (§7).
+5. **Design Evolution — Minimal Baseline (`4a483e4`) vs. Current `handz` (§8):** Controlled harness overhead, output hygiene, signal/PGID teardown, and live multi-provider E2E comparison.
 
 ---
 
@@ -37,7 +37,7 @@ This document consolidates `handz` (`hz`) measurements across five complementary
 | --- | ---: | ---: | ---: | ---: |
 | `hz` local-GPU `ReleaseFast` (`1.52 MiB`) | **2.05 ms** | 4.07 MiB | ~5.0 ms | **0.62 ms** |
 | `hz` full `ReleaseFast` (`3.11 MiB`, `--shell-mode fast`, Tier-1 NOFORK) | **2.08 ms** | 5.57 MiB | **5.0 ms** | **0.62 ms** |
-| `hz` local-GPU `ReleaseSmall` (`825 KiB`, Tier-1 NOFORK) | **2.37 ms** | **3.40 MiB** | ~5.0 ms | **0.62 ms** |
+| `hz` local-GPU `ReleaseSmall` (`825 KiB` earlier baseline; `919 KiB` static in `0.0.1`, Tier-1 NOFORK) | **2.37 ms** | **3.40 MiB** | ~5.0 ms | **0.62 ms** |
 | `hz` full (`--shell-mode login`, durable journal) | 2.08 ms | 5.90 MiB | 112.0 ms | 14.0 ms |
 | `/bin/bash --norc -c true` / `/bin/bash -lc true` | 3.62 ms / 10.68 ms | — | — | — |
 | Bare stdlib Python ReAct baseline (`bash -lc`) | **107.91 ms** (**52.5×**) | **18.07 MiB** (**5.3×**) | **124.0 ms** (**25×**) | 15.5 ms |
@@ -90,9 +90,9 @@ Measured on Apple Silicon (`aarch64-macos`) on the canonical 6-test `ledger.py` 
 
 Compiled `qwengine` as `-fPIC` static libraries and linked a 40 MB Seam 5 C-ABI shared library (`libqwengine_hz.so`) exporting `hz_engine_*` directly into `handz` with **zero HTTP, zero TCP, and zero sockets to the GPU**:
 
-- **Zero-network enforcement:** Running the **`726 KiB`** `hz-nonet-gnu-small` (`-Dsurfaces=cli -Dproviders=chat -Dno-net=true -Dlink-libc=true -Doptimize=ReleaseSmall`) without `--engine-plugin` fails immediately at startup (`networking is disabled in this build (-Dno-net=true)`).
+- **Zero-network enforcement:** Running `hz-nonet-gnu-small` (`-Dsurfaces=cli -Dproviders=chat -Dno-net=true -Dlink-libc=true -Doptimize=ReleaseSmall`; **`726 KiB`** earlier baseline run, **`809 KiB`** current `0.0.1` glibc) without `--engine-plugin` fails immediately at startup (`networking is disabled in this build (-Dno-net=true)`).
 - **Standalone zero-network `dlopen` (zero daemon, zero HTTP):**
-  - `hz-nonet-gnu-small` (**726 KiB**): passed **15/15 `minidb`** (`14,844 ms` incl. ~11 s 45 GiB VRAM load → `~3.9 s` active 5-turn coding loop, **`gaps = [0, 1, 1, 0] ms`**) and **6/6 `ledger.py`** (`14,559 ms` incl. load; **`1,566.0 ms`** pure C++ inference).
+  - `hz-nonet-gnu-small` (**726 KiB** earlier baseline; **809 KiB** current `0.0.1` glibc): passed **15/15 `minidb`** (`14,844 ms` incl. ~11 s 45 GiB VRAM load → `~3.9 s` active 5-turn coding loop, **`gaps = [0, 1, 1, 0] ms`**) and **6/6 `ledger.py`** (`14,559 ms` incl. load; **`1,566.0 ms`** pure C++ inference).
   - `hz-nonet-gnu-fast` (**1.30 MiB**): passed **6/6 `ledger.py`** (`12,929 ms` incl. load; **`1,313.1 ms`** pure C++ inference).
 - **Shared in-process VRAM daemon (`hz serve --socket ... --engine-plugin libqwengine_hz.so`):** Loads 45 GiB VRAM **once** at boot (`12.78 s`, `1.67 GiB` host `VmHWM` incl. CUDA + `qwengine`), then serves multiple agents in-process with clean `SIGTERM` exit (`rc=0`):
 
@@ -162,8 +162,8 @@ Turn-to-turn gap *including* Tier-1 NOFORK bash execution, durable disk journal,
 
 | Surface / Topology | Result | Measured Latency / Memory |
 | --- | --- | --- |
-| `hz` CLI (825 KiB local-GPU `ReleaseSmall`, HTTP loopback) | Pass | `2.37 ms` startup, **`3.40 MiB` `VmHWM`**, `1,110.7 ms` 8-turn (`status_line=false`) |
-| `hz` CLI (726 KiB `-Dno-net`, in-process `libqwengine_hz.so`) | **15/15 `minidb`, 6/6 `ledger`** | Zero HTTP/TCP; `gaps = [0, 1, 1, 0] ms` |
+| `hz` CLI (local-GPU `ReleaseSmall`, HTTP loopback; `825 KiB` earlier baseline, `919 KiB` static in `0.0.1`) | Pass | `2.37 ms` startup, **`3.40 MiB` `VmHWM`**, `1,110.7 ms` 8-turn (`status_line=false`) |
+| `hz` CLI (`-Dno-net`, in-process `libqwengine_hz.so`; `726 KiB` earlier baseline, `809 KiB` glibc in `0.0.1`) | **15/15 `minidb`, 6/6 `ledger`** | Zero HTTP/TCP; `gaps = [0, 1, 1, 0] ms` |
 | `hz serve` (`AF_UNIX` → `qwengine-serve`) | **4/4 & 8/8** | `B=4`: `871.8 ms` (`8.09 MiB` HWM); `B=8`: `1,701.7 ms` (`13.01 MiB` HWM = **`1.63 MiB/agent`**) |
 | `hz serve --engine-plugin` (in-process GPU, zero HTTP) | **4/4 + 3/3 cancel** | `B=4`: `889.2 ms`; live Blackwell cancel: **`2.30–3.14 ms`** C++ / **`7.77–10.14 ms`** e2e |
 | `hz rpc` (NDJSON stdio) | **Pass** | `202.1 ms` live 2-turn tool loop |

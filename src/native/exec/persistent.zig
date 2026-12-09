@@ -20,10 +20,10 @@ const PERSISTENT_CTRL_RETAIN_TAIL: usize = 8 * 1024;
 ///   and every child/background job cleanly via `-pgid`.
 /// - `fd 0` = stdin command pipe, `fd 1`/`fd 2` = `/dev/null`, `fd 3` = private control pipe
 ///   (`ctrl_wr` -> parent `ctrl_rd`).
-/// - Each command executes inside `{ eval -- '<quoted>'; } >| '<turn_out>' 2>&1 3>&-` (ephemeral
-///   per-turn `0600` file, unlinked after reading) or `>> '<output_file_path>' 2>&1 3>&-` (after
-///   creating a fresh inode with the `$ <cmd>\n` header) so background jobs from prior turns can
-///   never corrupt later turns and user code never touches `fd 3`.
+/// - Each command executes inside `{ \builtin eval '\n<quoted>'; } >| '<turn_out>' 2>&1 3>&-` (or
+///   `{ eval '\n<quoted>'; }` on `/bin/sh`; ephemeral per-turn `0600` file, unlinked after reading)
+///   or `>> '<output_file_path>' 2>&1 3>&-` (after creating a fresh inode with the `$ <cmd>\n` header)
+///   so background jobs from prior turns can never corrupt later turns and user code never touches `fd 3`.
 /// - Emits `<sentinel> <exit_code> <$PWD>\0` (NUL-terminated) on `fd 3` so directories containing
 ///   spaces, `\r`, or newlines round-trip cleanly into `last_cwd`.
 /// - Tracks `has_shell_overrides` (`alias`, `unalias`, `function`, `() {`, `PATH=`, `source`, `.`,
@@ -110,7 +110,6 @@ pub const PersistentShell = struct {
         else
             null;
 
-        // Tier 1: Ultra-strict read-only Zig NOFORK builtins (bypass even lazy Bash boot when safe!).
         if (!self.has_shell_overrides and self.env_policy == null) {
             const has_tracked_cwd = self.last_cwd.items.len > 0;
             const eff_cwd = if (has_tracked_cwd) self.last_cwd.items else self.workdir;
@@ -273,7 +272,6 @@ pub const PersistentShell = struct {
             );
             defer allocator.free(frame);
 
-            // Write command frame to bash stdin (non-blocking + poll-aware for arbitrarily large commands).
             const write_outcome = writeFrameWithPoll(
                 self.io,
                 in_wr,
@@ -432,7 +430,6 @@ pub const PersistentShell = struct {
         const dev_null = try process.openDevNull();
         defer process.closeFd(dev_null);
 
-        // 6 ?fd_t safe error cleanup (zero leaked fds on any error path).
         var in_r: ?std.posix.fd_t = null;
         var in_w: ?std.posix.fd_t = null;
         var ctrl_r: ?std.posix.fd_t = null;
@@ -572,7 +569,6 @@ pub const PersistentShell = struct {
                 if (ap.cancelled.load(.seq_cst)) return .cancelled;
             }
 
-            // Drain any already-buffered data from ctrl_rd before polling.
             var saw_eof = false;
             while (true) {
                 const rrc = process.retryEintr(std.posix.system.read, .{ ctrl_rd, @as([*]u8, &read_chunk), read_chunk.len });
@@ -782,7 +778,6 @@ fn openPerTurnOutput(
         };
     }
 
-    // Ephemeral per-turn `0600` file in `/tmp` — unlinked as soon as this turn finishes reading.
     var attempt: usize = 0;
     while (attempt < 8) : (attempt += 1) {
         var rand_bytes: [8]u8 = undefined;
@@ -1014,10 +1009,6 @@ fn writeFrameWithPoll(
     return .ok;
 }
 
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
-
 test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, override safety, bg jobs, timeout/cancel/exit respawn" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1050,18 +1041,16 @@ test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, ove
     var sh = PersistentShell.init(gpa, io, tmp_root, tmp_root, null, &base_env);
     defer sh.deinit();
 
-    // 0. Pure read-only Tier-1 NOFORK executes BEFORE Bash ever spawns!
     const out_nofork0 = try std.fmt.allocPrint(gpa, "{s}/nf0.txt", .{out_dir});
     defer gpa.free(out_nofork0);
     {
         var r0 = try sh.run(gpa, "ls", out_nofork0, 15, null);
         defer r0.deinit(gpa);
         try std.testing.expectEqual(@as(i32, 0), r0.exit_code);
-        try std.testing.expect(sh.pid == null); // Bash was NEVER spawned!
+        try std.testing.expect(sh.pid == null);
         try std.testing.expect(std.mem.indexOf(u8, r0.output, "sub\n") != null);
     }
 
-    // 1. Lazy spawn + cwd & env state persistence + HANDZ_SESSION + fd 3 $PWD tracking
     const out_setup = try std.fmt.allocPrint(gpa, "{s}/setup.txt", .{out_dir});
     defer gpa.free(out_setup);
     const setup_cmd = try std.fmt.allocPrint(gpa, "export FOO=bar_persist; cd '{s}'; echo SESS=$HANDZ_SESSION # trailing comment", .{sub_dir});
@@ -1078,13 +1067,11 @@ test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, ove
     defer gpa.free(exp_sess);
     try std.testing.expect(std.mem.indexOf(u8, r_setup.output, exp_sess) != null);
 
-    // Verify prefix "$ <cmd>\n" exists on disk and was stripped from output.
     try std.testing.expect(!std.mem.startsWith(u8, r_setup.output, "$ "));
     const setup_raw = try process.readFileUpTo(gpa, io, out_setup, 8192);
     defer gpa.free(setup_raw);
     try std.testing.expect(std.mem.startsWith(u8, setup_raw, "$ export FOO=bar_persist"));
 
-    // 1b. Tier-1 NOFORK uses tracked `$PWD` from Bash (`sub_dir`)!
     {
         var r_nf_sub = try sh.run(gpa, "nl -ba hello.txt | sed -n '2,3p'", "", 15, null);
         defer r_nf_sub.deinit(gpa);
@@ -1092,7 +1079,6 @@ test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, ove
         try std.testing.expectEqualStrings("     2\tbeta\n     3\tgamma\n", r_nf_sub.output);
     }
 
-    // 2. Run 20 sequential warm commands and verify state persists + fast total time (<500 ms even under CI compile load)
     const bench_start = Io.Clock.awake.now(io);
     for (0..20) |i| {
         const out_p = try std.fmt.allocPrint(gpa, "{s}/seq_{d}.txt", .{ out_dir, i });
@@ -1109,7 +1095,6 @@ test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, ove
     const bench_ms = bench_start.untilNow(io, .awake).toMilliseconds();
     try std.testing.expect(bench_ms < 500);
 
-    // 2b. Shell function override disables Tier-1 NOFORK so override is honored!
     const out_edge = try std.fmt.allocPrint(gpa, "{s}/edge.txt", .{out_dir});
     defer gpa.free(out_edge);
     {
@@ -1124,7 +1109,6 @@ test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, ove
         try std.testing.expectEqualStrings("OVERRIDDEN_CAT hello.txt\n", r_call.output);
     }
 
-    // 3. Stray fd 3 & fd 4 write attempts, stderr, syntax error, and comment-only command do NOT break shell
     var r_spoof = try sh.run(gpa, "echo stdout_ok; echo stderr_ok >&2; echo ___HZ_FAKE___ 99 >&3; echo bad4 >&4; true", out_edge, 15, null);
     defer r_spoof.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 0), r_spoof.exit_code);
@@ -1140,7 +1124,6 @@ test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, ove
     defer r_comment.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 0), r_comment.exit_code);
 
-    // 4. Backgrounded `(sleep 10 &)` returns immediately without hanging!
     const bg_start = Io.Clock.awake.now(io);
     var r_bg = try sh.run(gpa, "(sleep 10 &); echo BG_LAUNCHED", out_edge, 15, null);
     defer r_bg.deinit(gpa);
@@ -1150,7 +1133,6 @@ test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, ove
     try std.testing.expect(bg_ms < 500);
     try std.testing.expect(std.mem.indexOf(u8, r_bg.output, "BG_LAUNCHED") != null);
 
-    // 5. Explicit `exit 7` returns actual exit code 7 and next command respawns cleanly (resetting overrides & cwd!)
     var r_exit = try sh.run(gpa, "echo BYE; exit 7", out_edge, 15, null);
     defer r_exit.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 7), r_exit.exit_code);
@@ -1165,7 +1147,6 @@ test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, ove
     try std.testing.expect(std.mem.indexOf(u8, r_respawn1.output, "ALIVE_AFTER_EXIT") != null);
     try std.testing.expect(std.mem.indexOf(u8, r_respawn1.output, "OLD_FOO=\n") != null);
 
-    // 6. Timeout kills -pgid (including background child) and next command respawns cleanly
     var r_to = try sh.run(gpa, "sleep 30 & BG=$!; echo BGPID=$BG; wait", out_edge, 1, null);
     defer r_to.deinit(gpa);
     try std.testing.expect(r_to.timed_out);
@@ -1186,7 +1167,6 @@ test "PersistentShell speed, state persistence, cwd tracking, NOFORK bypass, ove
     try std.testing.expectEqual(@as(i32, 0), r_respawn2.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, r_respawn2.output, "ALIVE_AFTER_TIMEOUT") != null);
 
-    // 7. ActiveProcess.cancel() aborts sleep 30 in <100ms and next command respawns cleanly
     var active = ActiveProcess{};
     var cancel_ts_ns = std.atomic.Value(i64).init(0);
     const Canceller = struct {
@@ -1234,7 +1214,6 @@ test "PersistentShell isolates background jobs across turns (ephemeral and reuse
     var sh = PersistentShell.init(gpa, io, tmp_root, tmp_root, null, &base_env);
     defer sh.deinit();
 
-    // Case 1: Ephemeral per-turn files — background job from Turn 1 must NOT corrupt Turn 2.
     var r1 = try sh.run(gpa, "(sleep 0.15; echo STALE_BG) & echo CMD1_DONE", "", 15, null);
     defer r1.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 0), r1.exit_code);
@@ -1246,7 +1225,6 @@ test "PersistentShell isolates background jobs across turns (ephemeral and reuse
     try std.testing.expectEqualStrings("CMD2_CLEAN\n", r2.output);
     try std.testing.expect(std.mem.indexOf(u8, r2.output, "STALE_BG") == null);
 
-    // Case 2: Reused explicit output_file_path — Turn 2 unlinks before creating fresh inode.
     const shared_out = try std.fmt.allocPrint(gpa, "{s}/shared_out.txt", .{tmp_root});
     defer gpa.free(shared_out);
 
@@ -1261,12 +1239,10 @@ test "PersistentShell isolates background jobs across turns (ephemeral and reuse
     try std.testing.expectEqualStrings("CMD4_CLEAN\n", r4.output);
     try std.testing.expect(std.mem.indexOf(u8, r4.output, "STALE_BG_FILE") == null);
 
-    // Verify persistent file on disk has exact "$ <cmd>\n" header + clean output.
     const disk_raw = try process.readFileUpTo(gpa, io, shared_out, 8192);
     defer gpa.free(disk_raw);
     try std.testing.expectEqualStrings("$ sleep 0.25; echo CMD4_CLEAN\nCMD4_CLEAN\n", disk_raw);
 
-    // Case 3: noclobber (`set -C`) still works cleanly with ephemeral `>|` and persistent `>>`.
     var r5 = try sh.run(gpa, "set -C; echo NOCLOBBER_EPHEM", "", 15, null);
     defer r5.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 0), r5.exit_code);
@@ -1308,7 +1284,6 @@ test "PersistentShell NUL-terminated fd 3 framing preserves directories with spa
     try std.testing.expectEqual(@as(i32, 0), r_cd.exit_code);
     try std.testing.expect(std.mem.endsWith(u8, sh.currentCwd(), "/dir with spaces and cr\r"));
 
-    // Tier-1 NOFORK uses tracked `last_cwd` verbatim (including trailing `\r` and spaces).
     var r_cat = try sh.run(gpa, "cat probe.txt", "", 15, null);
     defer r_cat.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 0), r_cat.exit_code);
@@ -1400,8 +1375,6 @@ test "PersistentShell reports BashResult.cwd only when cwd changes and propagate
     sh.handz_depth = 3;
     defer sh.deinit();
 
-    // 1. Initial command without `cd` reports cwd == null (even across macOS /tmp -> /private/tmp)
-    //    and inherits HANDZ_DEPTH=3.
     {
         var r0 = try sh.run(gpa, "echo START DEPTH=$HANDZ_DEPTH", "", 15, null);
         defer r0.deinit(gpa);
@@ -1410,7 +1383,6 @@ test "PersistentShell reports BashResult.cwd only when cwd changes and propagate
         try std.testing.expect(r0.cwd == null);
     }
 
-    // 2. `cd subdir` reports the new cwd on BashResult.cwd.
     {
         var r1 = try sh.run(gpa, "cd subdir", "", 15, null);
         defer r1.deinit(gpa);
@@ -1419,7 +1391,6 @@ test "PersistentShell reports BashResult.cwd only when cwd changes and propagate
         try std.testing.expect(std.mem.endsWith(u8, r1.cwd.?, "/subdir"));
     }
 
-    // 3. Subsequent command in the same directory returns res.cwd == null (no spam).
     {
         var r2 = try sh.run(gpa, "echo hi", "", 15, null);
         defer r2.deinit(gpa);
@@ -1428,7 +1399,6 @@ test "PersistentShell reports BashResult.cwd only when cwd changes and propagate
         try std.testing.expect(r2.cwd == null);
     }
 
-    // 4. Tier-1 NOFORK read-only command also returns res.cwd == null.
     {
         var r3 = try sh.run(gpa, "ls", "", 15, null);
         defer r3.deinit(gpa);
@@ -1436,7 +1406,6 @@ test "PersistentShell reports BashResult.cwd only when cwd changes and propagate
         try std.testing.expect(r3.cwd == null);
     }
 
-    // 5. `cd ..` reports the changed parent directory again.
     {
         var r4 = try sh.run(gpa, "cd ..", "", 15, null);
         defer r4.deinit(gpa);
@@ -1462,7 +1431,6 @@ test "PersistentShell resists command()/eval() function hijacking, set -e across
     var sh = PersistentShell.init(gpa, io, tmp_root, tmp_root, null, &base_env);
     defer sh.deinit();
 
-    // 1. Defining `command()` / `eval()` / `printf()` functions must not hijack sentinel framing.
     {
         var r1 = try sh.run(gpa, "command() { echo HIJACK_CMD; }; eval() { echo HIJACK_EVAL; }; printf() { echo HIJACK_PRINTF; }; export KEEP=yes", "", 15, null);
         defer r1.deinit(gpa);
@@ -1475,7 +1443,6 @@ test "PersistentShell resists command()/eval() function hijacking, set -e across
         try std.testing.expectEqualStrings("STILL_ALIVE=yes\n", r2.output);
     }
 
-    // 2. `set -e` in turn 1 must not kill the persistent shell when turn 2 returns non-zero.
     {
         var r3 = try sh.run(gpa, "set -e; export SURVIVED=1", "", 15, null);
         defer r3.deinit(gpa);
@@ -1494,14 +1461,9 @@ test "PersistentShell resists command()/eval() function hijacking, set -e across
         try std.testing.expectEqualStrings("SURVIVED=1\n", r5.output);
     }
 
-    // 3. Stale-shell broken_pipe_unsent respawns once and executes the command cleanly.
     if (comptime process.isPosixPlatform()) {
-        // Close the parent's write fd? Instead kill the shell externally right before run()!
-        // Note: kill + sleep briefly until shell closes in_r; ensureAlive only sees it if reaped,
-        // so simulate an unsent broken pipe by killing the shell AFTER waitpidNoHang could miss it,
-        // or directly replacing in_wr with a closed-read-end pipe to deterministically test retry-once!
         const dead_pipe = try process.createPipe(true, true);
-        process.closeFd(dead_pipe[0]); // closed read end => immediate EPIPE on first write
+        process.closeFd(dead_pipe[0]);
         if (sh.in_wr) |old_wr| process.closeFd(old_wr);
         sh.in_wr = dead_pipe[1];
 

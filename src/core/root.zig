@@ -1,7 +1,7 @@
 const std = @import("std");
 pub const build_options = @import("build_options");
 
-pub const version = "0.0.1";
+pub const version = build_options.version;
 
 pub const json_util = @import("json_util.zig");
 pub const sse = @import("sse.zig");

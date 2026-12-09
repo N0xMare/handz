@@ -30,10 +30,6 @@ pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SOCKET_RESP_BYTES: usize = 64 * 1024 * 1024;
 
-// =============================================================================
-// Validation, ${VAR} Expansion & Server Configuration
-// =============================================================================
-
 /// Validates MCP server names against `[A-Za-z0-9][A-Za-z0-9_.-]*`.
 pub fn isValidServerName(name: []const u8) bool {
     if (name.len == 0) return false;
@@ -46,7 +42,6 @@ pub fn isValidServerName(name: []const u8) bool {
     return true;
 }
 
-/// Expands `${VAR}` placeholders using `environ_map` (delegated to `native.exec.hooks.expandEnvVars`).
 pub const expandEnvVars = native.exec.hooks.expandEnvVars;
 
 pub const KV = struct {
@@ -105,7 +100,6 @@ pub fn extractToolArgs(obj_val: Value) ?Value {
     return rv;
 }
 
-/// Copies a slice of `KV` headers, optionally expanding `${VAR}` placeholders in values.
 pub fn copyHeaders(
     allocator: Allocator,
     src: []const KV,
@@ -305,10 +299,6 @@ pub fn findServer(servers: []const NamedServer, name: []const u8) ?*const Server
     }
     return null;
 }
-
-// =============================================================================
-// Tool Result Formatting & JSON-RPC Wire Helpers
-// =============================================================================
 
 /// Formats an MCP `tools/call` result object into clean human/model-readable text.
 /// Handles `text`, `[image (mime)]`, `[audio (mime)]`, `resource.text`, `resource_link`,
@@ -618,10 +608,6 @@ pub const protocol = struct {
     }
 };
 
-// =============================================================================
-// Cross-Platform POSIX & I/O Helpers (aarch64-macos + x86_64-linux-none)
-// =============================================================================
-
 pub fn getUid() u32 {
     if (builtin.link_libc) {
         return @intCast(std.c.getuid());
@@ -694,14 +680,9 @@ pub fn readStdinAll(allocator: Allocator, io: Io) ![]u8 {
     return store.readStreamingBounded(allocator, io, Io.File.stdin(), MAX_LINE_BYTES);
 }
 
-// =============================================================================
-// Unit Tests
-// =============================================================================
-
 test "expandEnvVars, isValidServerName, and formatToolResult" {
     const gpa = std.testing.allocator;
 
-    // Server name validation
     try std.testing.expect(isValidServerName("files"));
     try std.testing.expect(isValidServerName("a"));
     try std.testing.expect(isValidServerName("my_srv-1.2"));
@@ -714,7 +695,6 @@ test "expandEnvVars, isValidServerName, and formatToolResult" {
     try std.testing.expect(!isValidServerName("bad/slash"));
     try std.testing.expect(!isValidServerName("bad:colon"));
 
-    // ${VAR} expansion
     var env_map = std.process.Environ.Map.init(gpa);
     defer env_map.deinit();
     try env_map.put("DOCS_TOKEN", "s3cr3t");
@@ -732,7 +712,6 @@ test "expandEnvVars, isValidServerName, and formatToolResult" {
         try std.testing.expectEqualStrings("foo_bar_!", s);
     }
     {
-        // Malformed placeholders are preserved verbatim
         const s = try expandEnvVars(gpa, "${} ${123} ${bad-name} ${UNCLOSED $DOCS_TOKEN", &env_map);
         defer gpa.free(s);
         try std.testing.expectEqualStrings("${} ${123} ${bad-name} ${UNCLOSED $DOCS_TOKEN", s);
@@ -743,7 +722,6 @@ test "expandEnvVars, isValidServerName, and formatToolResult" {
         try std.testing.expectEqualStrings("x=", s);
     }
 
-    // formatToolResult covering text, image, resource.text, resource_link, and structuredContent
     {
         var parsed = try json_util.parse(gpa,
             \\{"content":[

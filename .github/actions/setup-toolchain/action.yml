@@ -1,0 +1,115 @@
+name: Setup handz toolchain
+description: Install Zig, optional Python/Node.js, cached + SHA-256 verified Wasmtime, and scoped Zig global cache.
+
+inputs:
+  zig-version:
+    description: Zig compiler version
+    required: false
+    default: "0.17.1"
+  python:
+    description: Install Python 3.12
+    required: false
+    default: "true"
+  node:
+    description: Install Node.js 22
+    required: false
+    default: "true"
+  wasmtime:
+    description: Install cached and SHA-256 verified Wasmtime
+    required: false
+    default: "true"
+  wasmtime-version:
+    description: Wasmtime release tag
+    required: false
+    default: "v48.0.11"
+  cache-key-suffix:
+    description: Job-scoped suffix for Zig global cache key
+    required: false
+    default: "default"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Zig ${{ inputs.zig-version }}
+      uses: mlugg/setup-zig@v2
+      with:
+        version: ${{ inputs.zig-version }}
+
+    - name: Cache Zig global cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/zig
+        key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ inputs.zig-version }}-${{ inputs.cache-key-suffix }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+        restore-keys: |
+          zig-global-${{ runner.os }}-${{ runner.arch }}-${{ inputs.zig-version }}-${{ inputs.cache-key-suffix }}-
+          zig-global-${{ runner.os }}-${{ runner.arch }}-${{ inputs.zig-version }}-
+
+    - name: Setup Python 3.12
+      if: inputs.python == 'true'
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Setup Node.js 22
+      if: inputs.node == 'true'
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Cache Wasmtime (${{ inputs.wasmtime-version }})
+      if: inputs.wasmtime == 'true'
+      id: wasmtime-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.wasmtime
+        key: wasmtime-${{ runner.os }}-${{ runner.arch }}-${{ inputs.wasmtime-version }}
+
+    - name: Install Wasmtime (${{ inputs.wasmtime-version }})
+      if: inputs.wasmtime == 'true'
+      shell: bash
+      env:
+        WASMTIME_VER: ${{ inputs.wasmtime-version }}
+      run: |
+        set -euo pipefail
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64)   TARGET="x86_64-linux" ;;
+          Linux-aarch64)  TARGET="aarch64-linux" ;;
+          Darwin-arm64)   TARGET="aarch64-macos" ;;
+          Darwin-x86_64)  TARGET="x86_64-macos" ;;
+          *) echo "Unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+        esac
+        DIR="wasmtime-${WASMTIME_VER}-${TARGET}"
+
+        if [[ ! -x "$HOME/.wasmtime/${DIR}/wasmtime" ]]; then
+          if [[ "${WASMTIME_VER}" != "v48.0.11" ]]; then
+            echo "::error::No pinned SHA-256 checksum for Wasmtime ${WASMTIME_VER}; update .github/actions/setup-toolchain/action.yml" >&2
+            exit 1
+          fi
+          case "${TARGET}" in
+            x86_64-linux)   EXPECTED_SHA256="662d75719d9619feb70f4b365592c195dc9f62adf9707d4c7f10b0feac938192" ;;
+            aarch64-linux)  EXPECTED_SHA256="b849d6f371f4affed3e2ad81183dfa0ce15db71e6fdf5f1c0c65f46cd0854ec7" ;;
+            aarch64-macos)  EXPECTED_SHA256="1fe542a81cdcd4e5fb48304142c04fede010d18e5a337111c6ba30594f477f18" ;;
+            x86_64-macos)   EXPECTED_SHA256="6973c3a0e37c70ad83b454f33d257b768bf57604459ecaf106eed01d78efc5c9" ;;
+          esac
+
+          TMP_TAR="$(mktemp /tmp/wasmtime.XXXXXX.tar.xz)"
+          trap 'rm -f "${TMP_TAR}"' EXIT
+          curl --retry 3 --retry-delay 2 -fsSL \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VER}/${DIR}.tar.xz" \
+            -o "${TMP_TAR}"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA256="$(sha256sum "${TMP_TAR}" | awk '{print $1}')"
+          else
+            ACTUAL_SHA256="$(shasum -a 256 "${TMP_TAR}" | awk '{print $1}')"
+          fi
+          if [[ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]]; then
+            echo "::error::Wasmtime ${DIR}.tar.xz SHA-256 mismatch: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}" >&2
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.wasmtime"
+          tar -xJ -f "${TMP_TAR}" -C "$HOME/.wasmtime"
+        fi
+
+        echo "$HOME/.wasmtime/${DIR}" >> "$GITHUB_PATH"

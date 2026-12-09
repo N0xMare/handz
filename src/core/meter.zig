@@ -489,7 +489,6 @@ pub fn effectiveCompactionThreshold(
     );
 }
 
-/// Unified 3-rule compaction trigger derivation using an already-resolved `ModelSpec` (zero table scans).
 pub fn effectiveCompactionThresholdForSpec(
     spec: ModelSpec,
     explicit_window: ?u64,
@@ -506,14 +505,12 @@ pub fn effectiveCompactionThresholdForSpec(
 
     var ceiling: u64 = window orelse DEFAULT_SOFT_CAP_TOKENS;
 
-    // Rule 1: Pricing cliff
     if (pricing) |p| {
         if (p.long != null and p.long_above > 0) {
             ceiling = @min(ceiling, p.long_above);
         }
     }
 
-    // Rule 2: Mega-context soft cap when flat-priced
     if (pricing == null or pricing.?.long == null) {
         if (json_util.startsWithIgnoreCase(spec.model, "claude-") or json_util.startsWithIgnoreCase(spec.model, "gemini-4")) {
             ceiling = @min(ceiling, MEGA_CONTEXT_SOFT_CAP_TOKENS);
@@ -522,12 +519,10 @@ pub fn effectiveCompactionThresholdForSpec(
         }
     }
 
-    // Rule 3: Headroom
     const headroom = @max(@min(reserve_tokens, ceiling / 4), ceiling / 10);
     return @max(@as(u64, 1), ceiling -| headroom);
 }
 
-/// Unified 3-rule compaction trigger derivation taking an optional configured `pricing_override`.
 pub fn effectiveCompactionThresholdWithPricing(
     api_base: []const u8,
     model: []const u8,
@@ -628,10 +623,6 @@ pub const Meta = struct {
         return self.accountForHost(usage, "", model, pricing_override, latency_s);
     }
 
-    /// Cost accounting precedence:
-    /// 1. Explicit `pricing_override` (from `config.json`)
-    /// 2. Server-reported `usage.reported_cost_usd` (e.g. OpenRouter exact billed cost)
-    /// 3. `(host, model)` override table (`HOST_MODELS`), falling back to slug `BUILTIN_MODELS`
     fn isValidRates(r: RateTier) bool {
         return std.math.isFinite(r.input) and r.input >= 0.0 and
             std.math.isFinite(r.cached_input) and r.cached_input >= 0.0 and
@@ -645,6 +636,10 @@ pub const Meta = struct {
         return true;
     }
 
+    /// Cost accounting precedence:
+    /// 1. Explicit `pricing_override` (from `config.json`)
+    /// 2. Server-reported `usage.reported_cost_usd` (e.g. OpenRouter exact billed cost)
+    /// 3. `(host, model)` override table (`HOST_MODELS`), falling back to slug `BUILTIN_MODELS`
     pub fn accountForHost(
         self: *Meta,
         usage: Usage,
@@ -664,7 +659,6 @@ pub const Meta = struct {
         return res;
     }
 
-    /// Cost accounting using an already-resolved `default_pricing` (zero `BUILTIN_MODELS` table scans).
     pub fn accountWithDefaultPricing(
         self: *Meta,
         usage: Usage,
@@ -761,7 +755,6 @@ pub const Meta = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
 
-        // Turn section
         const show_cap = if (opts.max_turns) |mt| (opts.max_turns_explicit or mt < 1000) else false;
         if (show_cap) {
             const mt = opts.max_turns.?;
@@ -778,7 +771,6 @@ pub const Meta = struct {
             try out.print(allocator, "[harness] turn {d}", .{self.turn});
         }
 
-        // Context section
         var ctx_buf: [32]u8 = undefined;
         const ctx_s = formatCommas(&ctx_buf, self.last_context_tokens);
         try out.print(allocator, " | context {s}", .{ctx_s});
@@ -794,14 +786,12 @@ pub const Meta = struct {
             }
         }
 
-        // Totals section
         var in_buf: [32]u8 = undefined;
         var out_buf: [32]u8 = undefined;
         const in_s = formatCommas(&in_buf, self.input_tokens);
         const out_s = formatCommas(&out_buf, self.output_tokens);
         try out.print(allocator, " | total in {s} out {s}", .{ in_s, out_s });
 
-        // Cost section
         if (self.cost_known) {
             var cost_val_buf: [32]u8 = undefined;
             const cost_s = json_util.formatFixed(&cost_val_buf, self.cost_usd, 2);
@@ -815,7 +805,6 @@ pub const Meta = struct {
             }
         }
 
-        // Elapsed section
         var elapsed_buf: [32]u8 = undefined;
         const elapsed_ms: f64 = @floatFromInt(@max(@as(i64, 0), now_ms - self.t0_ms));
         const elapsed_min = elapsed_ms / 60000.0;
@@ -825,8 +814,6 @@ pub const Meta = struct {
         return out.toOwnedSlice(allocator);
     }
 
-    /// Appends cumulative usage counters (`model_calls`, `tool_calls`, token counts, `cost_usd`)
-    /// into an existing JSON object map using clamped `i64`s so `u64` never overflows.
     pub fn putUsageFields(self: *const Meta, allocator: Allocator, out: *json_util.ObjectMap) !void {
         try json_util.putInt(allocator, out, "model_calls", clampI64(self.model_calls));
         try json_util.putInt(allocator, out, "tool_calls", clampI64(self.tool_calls));
@@ -838,7 +825,6 @@ pub const Meta = struct {
         try json_util.putFloat(allocator, out, "cost_usd", self.cost_usd);
     }
 
-    /// Builds a JSON object containing `turns`, `model_calls`, `tool_calls`, token counters, and `cost_usd`.
     pub fn toUsageObject(self: *const Meta, allocator: Allocator) !json_util.ObjectMap {
         var out: json_util.ObjectMap = .empty;
         errdefer {
@@ -901,7 +887,6 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
         .output_tokens = 40,
     }, "claude-opus-5-5", null, 1.2);
     try std.testing.expect(c != null);
-    // (100*4 + 850*0.20 + 50*5 + 40*20) / 1e6 = 0.00162
     try std.testing.expectApproxEqAbs(@as(f64, 0.00162), c.?, 1e-9);
     try std.testing.expectEqual(@as(?u64, 850), m.last_cached_tokens);
 
@@ -912,7 +897,6 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
         line,
     );
 
-    // Unknown model marks cost_known = false, omits cost, and omits % cached when null
     var unk = Meta{ .turn = 2, .t0_ms = 0 };
     try std.testing.expect(unk.account(.{ .input_tokens = 500, .output_tokens = 10 }, "local-qwen4-35b-a3b", null, 0.1) == null);
     try std.testing.expect(!unk.cost_known);
@@ -922,14 +906,12 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
     try std.testing.expect(std.mem.indexOfScalar(u8, unk_line, '$') == null);
     try std.testing.expect(std.mem.indexOf(u8, unk_line, "cached") == null);
 
-    // Explicit 0 cached_tokens displays (0% cached) to expose real cache busts
     var bust = Meta{ .turn = 3, .t0_ms = 0 };
     _ = bust.account(.{ .input_tokens = 4000, .cached_tokens = 0, .output_tokens = 20 }, "claude-opus-5-5", null, 0.5);
     const bust_line = try bust.formatStatusLine(gpa, 200_000, 60_000);
     defer gpa.free(bust_line);
     try std.testing.expect(std.mem.indexOf(u8, bust_line, "(0% cached)") != null);
 
-    // Full budget-aware status line with turn cap + cost cap + per-turn cached %
     var budget = Meta{
         .turn = 18,
         .t0_ms = 0,
@@ -951,7 +933,6 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
         budget_line,
     );
 
-    // Resumed session (`start_turn > 0`) shows per-run progress; default max_turns=1000 hidden unless explicit
     const resumed_line = try budget.formatStatusLineWithOpts(gpa, .{
         .start_turn = 10,
         .max_turns = 20,
@@ -973,7 +954,6 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
     defer gpa.free(explicit_cap);
     try std.testing.expect(std.mem.startsWith(u8, explicit_cap, "[harness] turn 18/1000 | "));
 
-    // Non-positive or non-finite max_cost_usd is ignored in status line formatting
     for ([_]f64{ 0.0, -1.0, std.math.nan(f64), std.math.inf(f64) }) |bad_mc| {
         const bad_line = try budget.formatStatusLineWithOpts(gpa, .{
             .max_cost_usd = bad_mc,
@@ -983,7 +963,6 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
         try std.testing.expect(std.mem.indexOf(u8, bad_line, "/$") == null);
     }
 
-    // Negative clock skew clamps elapsed to 0.0 min
     var rich = Meta{
         .turn = 14,
         .t0_ms = 10_000,
@@ -1005,18 +984,14 @@ test "host+model pricing disambiguates open-weight hosts and respects reported_c
         .output_tokens = 1_000_000,
     };
 
-    // Same model slug `gpt-oss-120b` bills differently on Cerebras vs Groq/default
     var cb = Meta{ .turn = 1, .t0_ms = 0 };
     const cb_cost = cb.accountForHost(sample, "https://api.cerebras.ai/v1", "gpt-oss-120b", null, 0.5).?;
-    // Cerebras: 500k*0.35 + 500k*0.35 + 1M*0.75 = 1.10
     try std.testing.expectApproxEqAbs(@as(f64, 1.10), cb_cost, 1e-6);
 
     var groq = Meta{ .turn = 1, .t0_ms = 0 };
     const groq_cost = groq.accountForHost(sample, "https://api.groq.com/openai/v1", "gpt-oss-120b", null, 0.5).?;
-    // Default/Groq: 500k*0.15 + 500k*0.075 + 1M*0.60 = 0.7125
     try std.testing.expectApproxEqAbs(@as(f64, 0.7125), groq_cost, 1e-6);
 
-    // Server-reported cost (e.g. OpenRouter) wins over BUILTIN_MODELS, while explicit pricing_override wins over both
     var or_meta = Meta{ .turn = 1, .t0_ms = 0 };
     var reported = sample;
     reported.reported_cost_usd = 0.42;
@@ -1027,7 +1002,6 @@ test "host+model pricing disambiguates open-weight hosts and respects reported_c
     const ov_cost = ov_meta.accountForHost(reported, "https://openrouter.ai/api/v1", "gpt-oss-120b", flat(1.0, 1.0, 1.0, 2.0), 0.5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 3.0), ov_cost, 1e-6);
 
-    // Unified lookupModelForHost returns both pricing and window
     const spec = lookupModelForHost("https://api.cerebras.ai/v1", "qwen-3.8-27b");
     try std.testing.expectEqual(@as(?u64, 131_072), spec.context_window);
     try std.testing.expect(spec.pricing != null);
@@ -1039,27 +1013,22 @@ test "host+model pricing disambiguates open-weight hosts and respects reported_c
 test "effectiveCompactionThreshold 3-rule derivation across all model families and overrides" {
     const reserve: u64 = 16_384;
 
-    // Rule 1: Pricing cliffs
     try std.testing.expectEqual(@as(u64, 244_800), effectiveCompactionThreshold("", "gpt-6.2-sol", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 83_616), effectiveCompactionThreshold("", "claude-haiku-5-5", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "gemini-2.5-pro", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "grok-4.7", null, null, reserve));
 
-    // Rule 2: Flat-priced mega-context soft caps (400k Claude/Gemini-4, 256k others)
     try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "claude-opus-5-5", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "gemini-4-neon", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 230_400), effectiveCompactionThreshold("", "deepseek-v4-pro", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 114_688), effectiveCompactionThreshold("https://api.cerebras.ai/v1", "qwen-3.8-27b", null, null, reserve));
 
-    // Rule 3: Small explicit context windows (32k, 16k)
     try std.testing.expectEqual(@as(u64, 24_576), effectiveCompactionThreshold("", "local-model", 32_768, null, reserve));
     try std.testing.expectEqual(@as(u64, 12_288), effectiveCompactionThreshold("", "local-model", 16_384, null, reserve));
 
-    // Explicit threshold override wins verbatim (clamped >= 1)
     try std.testing.expectEqual(@as(u64, 50_000), effectiveCompactionThreshold("", "gpt-6.2-sol", null, 50_000, reserve));
     try std.testing.expectEqual(@as(u64, 1), effectiveCompactionThreshold("", "gpt-6.2-sol", null, 0, reserve));
 
-    // Dotted Claude slugs (e.g. OpenRouter `anthropic/claude-*-4.6` / `5.5`) normalize `.` -> `-`
     try std.testing.expectEqual(@as(?u64, 1_000_000), lookupContextWindow("anthropic/claude-sonnet-4.6"));
     try std.testing.expect(lookupPricing("anthropic/claude-sonnet-4.6") != null);
     try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "anthropic/claude-sonnet-4.6", null, null, reserve));
@@ -1072,7 +1041,6 @@ test "effectiveCompactionThreshold 3-rule derivation across all model families a
     try std.testing.expect(lookupPricing("anthropic/claude-haiku-5.5") != null);
     try std.testing.expectEqual(@as(u64, 83_616), effectiveCompactionThreshold("", "anthropic/claude-haiku-5.5", null, null, reserve));
 
-    // effectiveKeepRecent caps at trigger / 3
     try std.testing.expectEqual(@as(u64, 20_000), effectiveKeepRecent(20_000, 114_688));
     try std.testing.expectEqual(@as(u64, 4_096), effectiveKeepRecent(20_000, 12_288));
 }
@@ -1080,7 +1048,6 @@ test "effectiveCompactionThreshold 3-rule derivation across all model families a
 test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped qwen-3.8-27b" {
     const reserve: u64 = 16_384;
 
-    // qwen-3.8-27b: Cerebras host override vs self-hosted/local default
     const cb_qwen = lookupModelForHost("https://api.cerebras.ai/v1", "qwen-3.8-27b");
     try std.testing.expectEqual(@as(?u64, 131_072), cb_qwen.context_window);
     try std.testing.expect(cb_qwen.pricing != null);
@@ -1101,13 +1068,11 @@ test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped 
     ) == null);
     try std.testing.expect(!local_meta.cost_known);
 
-    // qwen4-35b-a3b: 262k window, no global pricing
     const q4 = lookupModelForHost("", "qwen4-35b-a3b");
     try std.testing.expectEqual(@as(?u64, 262_144), q4.context_window);
     try std.testing.expect(q4.pricing == null);
     try std.testing.expectEqual(@as(?u64, 262_144), lookupContextWindow("local-qwen4-35b-a3b"));
 
-    // gpt-5, gpt-5.2, gpt-5-mini, gpt-4.1, o3, o4-mini
     try std.testing.expectEqual(@as(?u64, 400_000), lookupContextWindow("gpt-5"));
     try std.testing.expectEqual(@as(?u64, 400_000), lookupContextWindow("gpt-5.2"));
     try std.testing.expectEqual(@as(?u64, 400_000), lookupContextWindow("gpt-5-mini"));
@@ -1121,7 +1086,6 @@ test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped 
         .cached_tokens = 400_000,
         .output_tokens = 100_000,
     }, "gpt-5", null, 0.5).?;
-    // (600k * 1.25 + 400k * 0.125 + 100k * 10.00) / 1e6 = 0.75 + 0.05 + 1.00 = 1.80
     try std.testing.expectApproxEqAbs(@as(f64, 1.80), c_gpt5, 1e-6);
 
     var m_o3 = Meta{ .turn = 1, .t0_ms = 0 };
@@ -1130,11 +1094,9 @@ test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped 
         .cached_tokens = 500_000,
         .output_tokens = 250_000,
     }, "o3", null, 0.5).?;
-    // (500k * 2.00 + 500k * 0.50 + 250k * 8.00) / 1e6 = 1.00 + 0.25 + 2.00 = 3.25
     try std.testing.expectApproxEqAbs(@as(f64, 3.25), c_o3, 1e-6);
     try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "o3", null, null, reserve));
 
-    // gpt-5.4: 1.05M window + tiered pricing at LONG_CONTEXT_ABOVE (272k)
     try std.testing.expectEqual(@as(?u64, 1_050_000), lookupContextWindow("gpt-5.4"));
     try std.testing.expectEqual(@as(u64, 244_800), effectiveCompactionThreshold("", "gpt-5.4", null, null, reserve));
 
@@ -1144,7 +1106,6 @@ test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped 
         .cached_tokens = 50_000,
         .output_tokens = 10_000,
     }, "gpt-5.4", null, 0.5).?;
-    // Standard tier: (50k * 2.50 + 50k * 0.25 + 10k * 15.00) / 1e6 = 0.2875
     try std.testing.expectApproxEqAbs(@as(f64, 0.2875), c54_std, 1e-6);
 
     var m54_long = Meta{ .turn = 1, .t0_ms = 0 };
@@ -1153,12 +1114,10 @@ test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped 
         .cached_tokens = 100_000,
         .output_tokens = 10_000,
     }, "gpt-5.4", null, 0.5).?;
-    // Long tier (>272k): (200k * 5.00 + 100k * 0.50 + 10k * 22.50) / 1e6 = 1.275
     try std.testing.expectApproxEqAbs(@as(f64, 1.275), c54_long, 1e-6);
 }
 
 test "meter rejects negative/NaN/Inf costs & pricing, saturates u64 tokens, and honors pricing_override cliff" {
-    // 1. Negative / NaN / Inf reported_cost_usd cannot lower cost_usd or turn it NaN
     var m = Meta{ .turn = 1, .t0_ms = 0 };
     _ = m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100, .reported_cost_usd = 0.50 }, "", "unknown-model", null, 0.2);
     try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
@@ -1171,14 +1130,12 @@ test "meter rejects negative/NaN/Inf costs & pricing, saturates u64 tokens, and 
     try std.testing.expect(std.math.isFinite(m.cost_usd));
     try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
 
-    // Invalid negative/NaN pricing_override is rejected cleanly
     const bad_pricing = ModelPricing{
         .standard = .{ .input = -1.0, .cached_input = 0.0, .cache_write = 0.0, .output = std.math.inf(f64) },
     };
     try std.testing.expect(m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100 }, "", "gpt-5", bad_pricing, 0.1) == null);
     try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
 
-    // 2. Saturating u64 token addition never panics on maxInt(u64)
     var sat = Meta{ .input_tokens = std.math.maxInt(u64) - 5, .cached_tokens = std.math.maxInt(u64) - 2 };
     _ = sat.accountForHost(.{
         .input_tokens = 100,
@@ -1189,14 +1146,12 @@ test "meter rejects negative/NaN/Inf costs & pricing, saturates u64 tokens, and 
     try std.testing.expectEqual(std.math.maxInt(u64), sat.input_tokens);
     try std.testing.expectEqual(std.math.maxInt(u64), sat.cached_tokens);
 
-    // 3. effectiveCompactionThresholdWithPricing honors custom tiered pricing_override.long_above
     const custom_tiered = ModelPricing{
         .standard = .{ .input = 1.0e-6, .cached_input = 0.1e-6, .cache_write = 1.0e-6, .output = 2.0e-6 },
         .long = .{ .input = 2.0e-6, .cached_input = 0.2e-6, .cache_write = 2.0e-6, .output = 4.0e-6 },
         .long_above = 100_000,
     };
     const thr = effectiveCompactionThresholdWithPricing("", "custom-1m-model", 1_000_000, null, 16_384, custom_tiered);
-    // ceiling = min(1_000_000, 100_000) = 100_000; headroom = max(min(16_384, 25_000), 10_000) = 16_384 -> 83_616
     try std.testing.expectEqual(@as(u64, 83_616), thr);
 }
 
@@ -1210,7 +1165,6 @@ test "packed BUILTIN_MODELS stays compact and lossless across all 69 models and 
     }
     try std.testing.expectEqual(@as(usize, 15), tiered_count);
 
-    // Extreme precision edges: smallest rate (0.003 $/1M), largest rate (75 $/1M), and 3-decimal rates
     const ds_flash = lookupPricing("deepseek-v4-flash").?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.15 / 1e6), ds_flash.standard.input, 1e-18);
     try std.testing.expectApproxEqAbs(@as(f64, 0.003 / 1e6), ds_flash.standard.cached_input, 1e-18);

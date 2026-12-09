@@ -15,7 +15,6 @@ const runner = native.runner;
 
 pub const Value = json_util.Value;
 
-/// Standard JSON-RPC 2.0 error codes.
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
@@ -314,7 +313,6 @@ pub const AcpServer = struct {
         self.joinAllWorkers();
     }
 
-    /// Waits for all active session worker threads to complete without cancelling them.
     pub fn waitAll(self: *AcpServer) void {
         self.joinAllWorkers();
     }
@@ -361,7 +359,6 @@ pub const AcpServer = struct {
         }
     }
 
-    /// Dispatches a single NDJSON JSON-RPC 2.0 message line.
     pub fn handleLine(self: *AcpServer, line: []const u8) !void {
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) return;
@@ -492,7 +489,6 @@ pub const AcpServer = struct {
         };
         defer self.allocator.free(cfg_json);
 
-        // Determine effective shell_mode from generated config.json for `<context>` metadata.
         const effective_shell_mode = store.parseShellModeFromConfigJson(self.allocator, cfg_json);
 
         const sdir = store.createSessionDir(self.allocator, self.io, self.home, cwd, true, cfg_json) catch |err| {
@@ -560,7 +556,6 @@ pub const AcpServer = struct {
 
         const canonical_id = std.fs.path.basename(std.mem.trimEnd(u8, resolved_dir, "/"));
 
-        // If already registered in memory, keep the existing instance cleanly.
         try self.sessions_mutex.lock(self.io);
         const already_loaded = self.sessions.contains(canonical_id);
         self.sessions_mutex.unlock(self.io);
@@ -744,7 +739,6 @@ pub const AcpServer = struct {
                 return;
             }
 
-            // If streaming was disabled (`stream: false`), emit the final reply text as an agent_message_chunk.
             if (!bridge.streamed_any_text and out.summary.len > 0 and (out.status == .done or out.status == .replied)) {
                 var aa = std.heap.ArenaAllocator.init(srv.allocator);
                 defer aa.deinit();
@@ -797,13 +791,11 @@ pub const AcpServer = struct {
         }
         errdefer sess.running.store(false, .seq_cst);
 
-        // Join any completed previous worker thread handle before spawning a new one.
         sess.joinWorker(self.io);
 
         var parsed_prompt = try parsePromptBlocks(self.allocator, prompt_blocks);
         errdefer parsed_prompt.deinit(self.allocator);
 
-        // Prepend `<context>` block (`AGENTS.md` + skills + MCP servers) on the very first prompt of a new session.
         var final_text: []u8 = undefined;
         if (sess.needs_context) {
             const ctx_block = store.buildContextBlockForSession(self.allocator, self.io, .{
@@ -896,8 +888,6 @@ pub const AcpServer = struct {
         }
         return match;
     }
-
-    // ---- Thread-safe NDJSON JSON-RPC 2.0 emission ----
 
     fn emitJsonLine(self: *AcpServer, line: []const u8) void {
         if (self.write_failed.load(.acquire)) return;
@@ -1024,8 +1014,6 @@ pub const AcpServer = struct {
     }
 };
 
-// ---- Helpers ----
-
 const ToolTitleAndInput = struct {
     title: []const u8,
     raw_input: Value,
@@ -1051,7 +1039,6 @@ fn extractToolTitleAndInput(a: Allocator, raw_args: []const u8) ToolTitleAndInpu
 
 fn resolveSessionDirOnDisk(allocator: Allocator, io: Io, home: []const u8, session_id: []const u8) !?[]u8 {
     if (session_id.len == 0) return null;
-    // Reject path separators or traversal segments.
     if (std.mem.indexOfAny(u8, session_id, "/\\") != null or std.mem.eql(u8, session_id, ".") or std.mem.eql(u8, session_id, "..")) {
         return null;
     }
@@ -1225,7 +1212,6 @@ pub fn parseAcpArgs(arena: Allocator, args: []const []const u8) ParseAcpArgsErro
     return .{ .overrides = overrides, .show_help = show_help };
 }
 
-/// CLI entry point for `hz acp`: runs the ACP JSON-RPC 2.0 server over stdio.
 pub fn cmdAcp(
     allocator: Allocator,
     io: Io,
@@ -1341,10 +1327,6 @@ pub fn cmdAcp(
     return if (sig != 0) signal_guard.signalExitCode(sig) else 0;
 }
 
-// ============================================================================
-// Unit Tests
-// ============================================================================
-
 fn testReadHttpRequest(allocator: Allocator, io: Io, stream: Io.net.Stream) ![]u8 {
     var rbuf: [4096]u8 = undefined;
     var sr = stream.reader(io, &rbuf);
@@ -1428,14 +1410,10 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
     try store.ensureDir(io, home);
     try store.ensureDir(io, ws_dir);
 
-    // Put AGENTS.md in workspace to verify first-prompt `<context>` injection.
     const agents_path = try std.fmt.allocPrint(gpa, "{s}/AGENTS.md", .{ws_dir});
     defer gpa.free(agents_path);
     try store.writeFileAtomic(gpa, io, agents_path, "# ACP Test Workspace\nAlways verify bash output.\n", false);
 
-    // Start mock OpenAI Responses loopback server handling 2 turns:
-    // Turn 1: reasoning delta + bash tool call (`echo acp_bash_ok`)
-    // Turn 2: streamed final assistant text (`All done!`)
     const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var http_srv = try listen_addr.listen(io, .{ .reuse_address = true });
     defer http_srv.deinit(io);
@@ -1449,7 +1427,6 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
         req2_body: ?[]u8 = null,
 
         fn run(self: *@This()) !void {
-            // Request 1: emit thought delta + function_call(bash)
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
@@ -1466,7 +1443,6 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
                 try testWriteSseResponse(self.io, conn, &sse1);
             }
 
-            // Request 2: emit assistant message chunks + completed
             {
                 const conn = try self.srv.accept(self.io);
                 defer conn.close(self.io);
@@ -1497,16 +1473,11 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
     var acp = try AcpServer.init(gpa, io, home, null, &out.writer, .{});
     defer acp.deinit();
 
-    // 1. initialize
     try acp.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
-    // 2. malformed JSON -> -32700
     try acp.handleLine("{not valid json");
-    // 3. unknown method with id -> -32601
     try acp.handleLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"unknown/method\"}");
-    // 4. unknown notification (no id) -> ignored silently
     try acp.handleLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
 
-    // 5. session/new
     const new_req = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"model\":\"gpt-6.1-sol\",\"shell_mode\":\"fast\"}}}}",
@@ -1515,14 +1486,12 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
     defer gpa.free(new_req);
     try acp.handleLine(new_req);
 
-    // Parse initial 4 responses (initialize, parse error, method not found, session/new).
     var session_id: []u8 = &.{};
     defer if (session_id.len > 0) gpa.free(session_id);
     {
         var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.written(), "\n"), '\n');
         var line_count: usize = 0;
 
-        // Line 0: initialize
         const l0 = it.next().?;
         line_count += 1;
         var p0 = try json_util.parse(gpa, l0);
@@ -1543,7 +1512,6 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
         try std.testing.expectEqualStrings(core.version, json_util.getString(info, "version").?);
         try std.testing.expectEqual(@as(usize, 0), json_util.getArray(r0, "authMethods").?.len);
 
-        // Line 1: parse error (-32700)
         const l1 = it.next().?;
         line_count += 1;
         var p1 = try json_util.parse(gpa, l1);
@@ -1551,7 +1519,6 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
         try std.testing.expect(p1.value.object.get("id").? == .null);
         try std.testing.expectEqual(ERR_PARSE, json_util.getInt(p1.value.object.get("error").?, "code").?);
 
-        // Line 2: unknown method (-32601)
         const l2 = it.next().?;
         line_count += 1;
         var p2 = try json_util.parse(gpa, l2);
@@ -1559,7 +1526,6 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
         try std.testing.expectEqual(@as(i64, 2), json_util.getInt(p2.value, "id").?);
         try std.testing.expectEqual(ERR_METHOD_NOT_FOUND, json_util.getInt(p2.value.object.get("error").?, "code").?);
 
-        // Line 3: session/new (unknown notification emitted nothing)
         const l3 = it.next().?;
         line_count += 1;
         var p3 = try json_util.parse(gpa, l3);
@@ -1574,7 +1540,6 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
 
     const before_prompt_len = out.written().len;
 
-    // 6. session/prompt with text + embedded resource + image block
     const prompt_req = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"Run bash check\"}},{{\"type\":\"resource\",\"resource\":{{\"uri\":\"file:///demo.zig\",\"text\":\"const x = 42;\"}}}},{{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}}]}}}}",
@@ -1583,11 +1548,9 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
     defer gpa.free(prompt_req);
     try acp.handleLine(prompt_req);
 
-    // Wait for background worker thread + mock HTTP server to finish.
     acp.waitAll();
     try srv_future.await(io);
 
-    // Verify request 1 carried `<context>` with AGENTS.md, embedded resource, and `input_image`!
     try std.testing.expect(mock.req1_body != null);
     try std.testing.expect(std.mem.indexOf(u8, mock.req1_body.?, "<context>") != null);
     try std.testing.expect(std.mem.indexOf(u8, mock.req1_body.?, "ACP Test Workspace") != null);
@@ -1596,11 +1559,9 @@ test "acp initialize -> session/new -> session/prompt with bash tool call and ex
     try std.testing.expect(std.mem.indexOf(u8, mock.req1_body.?, "input_image") != null);
     try std.testing.expect(std.mem.indexOf(u8, mock.req1_body.?, "data:image/png;base64,iVBORw0KGgo=") != null);
 
-    // Verify request 2 carried real `bash` tool output!
     try std.testing.expect(mock.req2_body != null);
     try std.testing.expect(std.mem.indexOf(u8, mock.req2_body.?, "acp_bash_ok") != null);
 
-    // Inspect all emitted ACP `session/update` notifications and final response!
     const prompt_output = std.mem.trimEnd(u8, out.written()[before_prompt_len..], "\n");
     var saw_thought = false;
     var saw_tool_call = false;
@@ -1685,7 +1646,6 @@ test "acp session/load on existing session (exact, prefix, missing -> -32602) an
     }
     try store.ensureDir(io, home);
 
-    // Start mock OpenAI Responses loopback server for one follow-up prompt on the loaded session.
     const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var http_srv = try listen_addr.listen(io, .{ .reuse_address = true });
     defer http_srv.deinit(io);
@@ -1702,7 +1662,6 @@ test "acp session/load on existing session (exact, prefix, missing -> -32602) an
     });
     defer gpa.free(cfg_json);
 
-    // Create an existing session on disk with an existing transcript.json (simulating prior turns).
     const sdir = try store.createSessionDir(gpa, io, home, home, true, cfg_json);
     defer gpa.free(sdir);
     const existing_id = std.fs.path.basename(sdir);
@@ -1719,7 +1678,6 @@ test "acp session/load on existing session (exact, prefix, missing -> -32602) an
     defer gpa.free(meta_path);
     try store.writeFileAtomic(gpa, io, meta_path, "{\"turn\":1,\"session_id\":\"00000000000040008000000000000002\"}\n", false);
 
-    // 1. Test `serve(*Io.Reader)` with initialize + missing session/load (-32602) + prefix session/load ({}) + exact session/load ({})
     {
         const prefix = existing_id[0..@min(existing_id.len, 15)];
         const input_ndjson = try std.fmt.allocPrint(
@@ -1741,26 +1699,22 @@ test "acp session/load on existing session (exact, prefix, missing -> -32602) an
         try acp.serve(&reader);
 
         var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.written(), "\n"), '\n');
-        // initialize
         var p0 = try json_util.parse(gpa, it.next().?);
         defer p0.deinit();
         try std.testing.expectEqualStrings("init", json_util.getString(p0.value, "id").?);
         try std.testing.expect(p0.value.object.get("result") != null);
 
-        // missing session/load -> -32602
         var p1 = try json_util.parse(gpa, it.next().?);
         defer p1.deinit();
         try std.testing.expectEqual(@as(i64, 10), json_util.getInt(p1.value, "id").?);
         try std.testing.expectEqual(ERR_INVALID_PARAMS, json_util.getInt(p1.value.object.get("error").?, "code").?);
 
-        // prefix session/load -> {}
         var p2 = try json_util.parse(gpa, it.next().?);
         defer p2.deinit();
         try std.testing.expectEqual(@as(i64, 11), json_util.getInt(p2.value, "id").?);
         try std.testing.expect(p2.value.object.get("result").? == .object);
         try std.testing.expectEqual(@as(usize, 0), p2.value.object.get("result").?.object.count());
 
-        // exact session/load -> {}
         var p3 = try json_util.parse(gpa, it.next().?);
         defer p3.deinit();
         try std.testing.expectEqual(@as(i64, 12), json_util.getInt(p3.value, "id").?);
@@ -1769,7 +1723,6 @@ test "acp session/load on existing session (exact, prefix, missing -> -32602) an
         try std.testing.expect(it.next() == null);
     }
 
-    // 2. Prompt the loaded session and verify it continues cleanly without re-prepending `<context>`.
     const MockLoadSrv = struct {
         srv: *Io.net.Server,
         io: Io,
@@ -1840,7 +1793,6 @@ test "acp session/cancel mid-turn returns stopReason cancelled immediately" {
     }
     try store.ensureDir(io, home);
 
-    // Mock loopback server that sends one SSE delta chunk and then stalls until released.
     const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var http_srv = try listen_addr.listen(io, .{ .reuse_address = true });
     defer http_srv.deinit(io);
@@ -1872,7 +1824,6 @@ test "acp session/cancel mid-turn returns stopReason cancelled immediately" {
             try w.print("{x}\r\n{s}\r\n", .{ chunk.len, chunk });
             try w.flush();
 
-            // Hold the stream open until the client finishes cancelling (up to 5s safety bound).
             var waited_ms: usize = 0;
             while (!self.release.load(.seq_cst) and waited_ms < 5000) : (waited_ms += 10) {
                 self.io.sleep(.fromMilliseconds(10), .awake) catch {};
@@ -1901,7 +1852,6 @@ test "acp session/cancel mid-turn returns stopReason cancelled immediately" {
     defer gpa.free(new_req);
     try acp.handleLine(new_req);
 
-    // Extract sessionId
     var p_new = try json_util.parse(gpa, std.mem.trimEnd(u8, out.written(), "\n"));
     defer p_new.deinit();
     const sid = try gpa.dupe(u8, json_util.getString(p_new.value.object.get("result").?, "sessionId").?);
@@ -1909,7 +1859,6 @@ test "acp session/cancel mid-turn returns stopReason cancelled immediately" {
 
     const before_prompt_len = out.written().len;
 
-    // Launch turn on background worker thread.
     const prompt_req = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"long task\"}}]}}}}",
@@ -1918,7 +1867,6 @@ test "acp session/cancel mid-turn returns stopReason cancelled immediately" {
     defer gpa.free(prompt_req);
     try acp.handleLine(prompt_req);
 
-    // Wait until the first streaming notification arrives, proving we are genuinely mid-turn!
     var saw_stream = false;
     var waited: usize = 0;
     while (waited < 3000) : (waited += 5) {
@@ -1933,7 +1881,6 @@ test "acp session/cancel mid-turn returns stopReason cancelled immediately" {
     }
     try std.testing.expect(saw_stream);
 
-    // Send `session/cancel` notification (no `id`).
     const cancel_notif = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{{\"sessionId\":\"{s}\"}}}}",
@@ -1942,7 +1889,6 @@ test "acp session/cancel mid-turn returns stopReason cancelled immediately" {
     defer gpa.free(cancel_notif);
     try acp.handleLine(cancel_notif);
 
-    // Worker must exit promptly with `stopReason: "cancelled"` matching original id=99.
     acp.waitAll();
     stall.release.store(true, .seq_cst);
 
@@ -1971,13 +1917,11 @@ test "acp parseAcpArgs parses --engine-plugin, --engine-config, and defaults" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Defaults
     const def = try parseAcpArgs(a, &.{});
     try std.testing.expect(!def.show_help);
     try std.testing.expect(def.overrides.engine_plugin == null);
     try std.testing.expect(def.overrides.engine_config == null);
 
-    // Space-separated flags
     const parsed = try parseAcpArgs(a, &.{
         "--model",
         "qwen3-local",
@@ -1997,7 +1941,6 @@ test "acp parseAcpArgs parses --engine-plugin, --engine-config, and defaults" {
     try std.testing.expectEqualStrings("/tmp/libmock_engine_plugin.dylib", parsed.overrides.engine_plugin.?);
     try std.testing.expectEqualStrings("{\"delay_ms\":5,\"gpu\":0}", parsed.overrides.engine_config.?);
 
-    // `=`-separated flags and --help
     const eq_parsed = try parseAcpArgs(a, &.{
         "--engine-plugin=/opt/libqwengine.so",
         "--engine-config={\"threads\":8}",
@@ -2007,7 +1950,6 @@ test "acp parseAcpArgs parses --engine-plugin, --engine-config, and defaults" {
     try std.testing.expectEqualStrings("/opt/libqwengine.so", eq_parsed.overrides.engine_plugin.?);
     try std.testing.expectEqualStrings("{\"threads\":8}", eq_parsed.overrides.engine_config.?);
 
-    // Fail closed on unknown flags, missing values, bad --header, and unknown --provider
     try std.testing.expectError(error.UnknownFlag, parseAcpArgs(a, &.{"--bogus"}));
     try std.testing.expectError(error.MissingValue, parseAcpArgs(a, &.{"--model"}));
     try std.testing.expectError(error.MissingValue, parseAcpArgs(a, &.{"--header"}));
@@ -2038,7 +1980,6 @@ test "acp: findLoadedSession rejects empty sessionId and emitPromptStopReason/Er
     try srv.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{}}");
     try std.testing.expect(srv.findLoadedSession("") == null);
 
-    // Inject FailingAllocator for emitPromptStopReason / emitPromptError -> raw id preserved via stack fallback.
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     const orig_alloc = srv.allocator;
     srv.allocator = failing.allocator();

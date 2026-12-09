@@ -26,19 +26,11 @@ pub const MAX_CONCURRENT_CONNS: usize = http_server.MAX_CONCURRENT_CONNS;
 
 const MAX_STREAM_PREVIEW_BYTES: usize = 512;
 
-// -------------------------------------------------------------------------
-// JSON-RPC 2.0 Error Codes
-// -------------------------------------------------------------------------
-
 const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 const ERR_INTERNAL: i64 = -32603;
-
-// -------------------------------------------------------------------------
-// Tool Argument & Result Types
-// -------------------------------------------------------------------------
 
 pub const ToolRunArgs = struct {
     task: []const u8,
@@ -143,10 +135,6 @@ const PreparedSession = struct {
         if (self.effort_override) |e| allocator.free(e);
     }
 };
-
-// -------------------------------------------------------------------------
-// Thread-Safe Async Job & JobManager
-// -------------------------------------------------------------------------
 
 const AsyncJob = struct {
     allocator: Allocator,
@@ -467,9 +455,7 @@ pub const JobManager = struct {
 
     /// Cancels every active async and sync run in parallel, joins all worker threads, and frees resources.
     pub fn deinit(self: *JobManager) void {
-        // Pass 1: cancel all active async and sync runs immediately so they unwind concurrently.
         self.cancelAll();
-        // Pass 2: join every worker thread before destroying job state.
         {
             var it = self.jobs.iterator();
             while (it.next()) |entry| {
@@ -480,7 +466,6 @@ pub const JobManager = struct {
                 }
             }
         }
-        // Pass 3: free all jobs and map entries.
         {
             var it = self.jobs.iterator();
             while (it.next()) |entry| {
@@ -500,7 +485,6 @@ pub const JobManager = struct {
 
         const steerable = args.steerable orelse (self.default_overrides.steerable or default_steerable);
 
-        // Continuing an existing session by ID or unique prefix.
         if (args.session_id) |sid_raw| {
             const sid_trimmed = std.mem.trim(u8, sid_raw, " \t\r\n");
             if (sid_trimmed.len > 0) {
@@ -537,7 +521,6 @@ pub const JobManager = struct {
             }
         }
 
-        // Fresh session directory
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd: []const u8 = if (args.cwd) |c| blk: {
             const ct = std.mem.trim(u8, c, " \t\r\n");
@@ -690,7 +673,6 @@ pub const JobManager = struct {
             return err;
         };
 
-        // Transfer ownership of `job_id`, `prep`, `home_dup`, `init_status`, `init_summary` into `job`.
         job.* = .{
             .allocator = self.allocator,
             .io = self.io,
@@ -946,10 +928,6 @@ pub const JobManager = struct {
         };
     }
 };
-
-// -------------------------------------------------------------------------
-// MCP JSON-RPC 2.0 Dispatcher (`McpServer`)
-// -------------------------------------------------------------------------
 
 pub const McpServer = struct {
     allocator: Allocator,
@@ -1262,10 +1240,6 @@ pub const McpServer = struct {
     }
 };
 
-// -------------------------------------------------------------------------
-// Streaming JSON-RPC Builders & Static Comptime MCP Schemas
-// -------------------------------------------------------------------------
-
 const INITIALIZE_RESULT_JSON =
     "{\"protocolVersion\":\"" ++ PROTOCOL_VERSION ++
     "\",\"capabilities\":{\"tools\":{}}" ++
@@ -1370,10 +1344,6 @@ fn buildMcpToolErrorFromErr(allocator: Allocator, id_val: Value, err: anyerror) 
     return try buildMcpToolError(allocator, id_val, msg);
 }
 
-// -------------------------------------------------------------------------
-// Transport 1: Stdio NDJSON JSON-RPC 2.0
-// -------------------------------------------------------------------------
-
 fn serveStdioReader(
     allocator: Allocator,
     mcp: *McpServer,
@@ -1459,10 +1429,6 @@ fn runStdioLoop(allocator: Allocator, io: Io, mcp: *McpServer) !u8 {
     const sig = sig_guard.triggeredSignal();
     return if (sig != 0) signal_guard.signalExitCode(sig) else 0;
 }
-
-// -------------------------------------------------------------------------
-// Transport 2: MCP Streamable HTTP (`std.http.Server`)
-// -------------------------------------------------------------------------
 
 const ConnWorker = struct {
     server: *HttpMcpServer,
@@ -1565,7 +1531,6 @@ pub const HttpMcpServer = struct {
         self.mcp.jobs.reapAndEvictFinishedJobs();
     }
 
-    /// Accept loop; returns once `shutdown()` is called.
     pub fn serve(self: *HttpMcpServer) void {
         while (!self.stop.load(.acquire)) {
             switch (http_server.pollListenerReadable(self.net_server.socket.handle, 1_000)) {
@@ -1680,7 +1645,6 @@ pub const HttpMcpServer = struct {
         else
             null;
 
-        // GET /health -> 200 {"ok":true} (exempt from bearer auth)
         if (method == .GET and std.mem.eql(u8, path, "/health")) {
             try http_server.respondJsonWithHeaders(
                 req,
@@ -1692,7 +1656,6 @@ pub const HttpMcpServer = struct {
             return;
         }
 
-        // Bearer token enforcement on all other routes (close without draining unread body)
         if (!self.isAuthorized(head.header("authorization"))) {
             try http_server.respond(req, .unauthorized, false, &.{
                 .{ .name = "content-type", .value = "application/json" },
@@ -1739,7 +1702,6 @@ pub const HttpMcpServer = struct {
         };
         defer self.allocator.free(body);
 
-        // Determine Mcp-Session-Id: echo client's header, or mint a fresh UUID on `initialize`.
         var fresh_sid_buf: [36]u8 = undefined;
         const session_id_hdr: []const u8 = if (client_sid) |cs| cs else blk: {
             if (isInitializeJsonRpcRequest(self.allocator, body)) {
@@ -1777,7 +1739,6 @@ pub const HttpMcpServer = struct {
                 reply,
             );
         } else {
-            // Notifications (e.g., notifications/initialized) return 202 Accepted with empty body.
             try http_server.respond(
                 req,
                 .accepted,
@@ -1880,10 +1841,6 @@ fn resolveBindHost(http_spec: ?[]const u8, host_opt: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(clean, "localhost")) return "127.0.0.1";
     return clean;
 }
-
-// -------------------------------------------------------------------------
-// CLI Entry Point (`hz mcp-serve`)
-// -------------------------------------------------------------------------
 
 fn writeStderr(io: Io, text: []const u8) void {
     http_server.writeStderrBestEffort(io, text);
@@ -2107,13 +2064,8 @@ pub fn cmdMcpServe(
     var mcp = try McpServer.init(allocator, io, home, environ_map, flags.defaults);
     defer mcp.deinit();
 
-    // Default: stdio NDJSON JSON-RPC 2.0 transport.
     return try runStdioLoop(allocator, io, &mcp);
 }
-
-// -------------------------------------------------------------------------
-// Unit Tests
-// -------------------------------------------------------------------------
 
 fn testDrainHttpRequest(allocator: Allocator, io: Io, conn: Io.net.Stream) void {
     var rbuf: [16 * 1024]u8 = undefined;
@@ -2142,7 +2094,6 @@ test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 t
     var mcp = try McpServer.init(gpa, io, home, null, .{});
     defer mcp.deinit();
 
-    // 1. initialize
     {
         const reply = (try mcp.handleJsonRpc(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}",
@@ -2163,13 +2114,11 @@ test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 t
         try std.testing.expectEqualStrings(core.version, json_util.getString(info, "version").?);
     }
 
-    // 2. notifications/initialized -> no response
     {
         const reply = try mcp.handleJsonRpc("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
         try std.testing.expect(reply == null);
     }
 
-    // 3. ping -> {}
     {
         const reply = (try mcp.handleJsonRpc("{\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"method\":\"ping\"}")).?;
         defer gpa.free(reply);
@@ -2179,7 +2128,6 @@ test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 t
         try std.testing.expectEqual(@as(usize, 0), p.value.object.get("result").?.object.count());
     }
 
-    // 4. tools/list -> all 5 tools with complete inputSchema
     {
         const reply = (try mcp.handleJsonRpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")).?;
         defer gpa.free(reply);
@@ -2223,7 +2171,6 @@ test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 t
         }
     }
 
-    // 5. Error responses (unknown method, unknown tool, parse error)
     {
         const rep1 = (try mcp.handleJsonRpc("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown/method\"}")).?;
         defer gpa.free(rep1);
@@ -2265,7 +2212,6 @@ test "mcp_serve hz_run and handz_run alias against local mock OpenAI Responses H
     try store.ensureDir(io, home);
     try store.ensureDir(io, workdir);
 
-    // Local mock OpenAI Responses HTTP server handling 2 sequential requests (initial + alias continuation).
     const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var mock_srv = try listen_addr.listen(io, .{ .reuse_address = true });
     defer mock_srv.deinit(io);
@@ -2320,7 +2266,6 @@ test "mcp_serve hz_run and handz_run alias against local mock OpenAI Responses H
     var mcp = try McpServer.init(gpa, io, home, null, .{});
     defer mcp.deinit();
 
-    // Call 1: hz_run
     const req1 = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_run\",\"arguments\":{{\"task\":\"fix build\",\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6.1-sol\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"effort\":\"low\",\"shell_mode\":\"fast\",\"no_project_instructions\":true}}}}}}",
@@ -2350,7 +2295,6 @@ test "mcp_serve hz_run and handz_run alias against local mock OpenAI Responses H
     try std.testing.expectEqual(@as(i64, 42), json_util.getInt(usage1, "output_tokens").?);
     try std.testing.expectEqual(@as(i64, 1), json_util.getInt(usage1, "model_calls").?);
 
-    // Call 2: handz_run alias continuing the same session_id
     const req2 = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{{\"name\":\"handz_run\",\"arguments\":{{\"task\":\"verify follow-up\",\"session_id\":\"{s}\"}}}}}}",
@@ -2394,7 +2338,6 @@ test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecyc
     try store.ensureDir(io, home);
     try store.ensureDir(io, workdir);
 
-    // Mock streaming Responses server that sends a partial SSE event then pauses until cancelled.
     const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var mock_srv = try listen_addr.listen(io, .{ .reuse_address = true });
     defer mock_srv.deinit(io);
@@ -2422,7 +2365,6 @@ test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecyc
             http_server.writeAllStream(ctx.io, conn, chunk) catch return;
             ctx.started.store(true, .seq_cst);
 
-            // Hold open until test stops us (or client aborts socket via RunControl.cancel).
             var ticks: usize = 0;
             while (!ctx.stop.load(.seq_cst) and ticks < 250) : (ticks += 1) {
                 ctx.io.sleep(.fromMilliseconds(20), .awake) catch break;
@@ -2441,7 +2383,6 @@ test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecyc
     var mcp = try McpServer.init(gpa, io, home, null, .{});
     defer mcp.deinit();
 
-    // 1. hz_start
     const start_req = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_start\",\"arguments\":{{\"task\":\"long refactor\",\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6.1-sol\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"shell_mode\":\"fast\",\"no_project_instructions\":true}}}}}}",
@@ -2466,7 +2407,6 @@ test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecyc
     defer gpa.free(session_id);
     try std.testing.expectEqualStrings("running", json_util.getString(sdata.value, "status").?);
 
-    // Wait briefly until mock server has accepted and sent the first SSE delta.
     var wait_i: usize = 0;
     while (!mctx.started.load(.seq_cst) and wait_i < 200) : (wait_i += 1) {
         io.sleep(.fromMilliseconds(10), .awake) catch break;
@@ -2474,7 +2414,6 @@ test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecyc
     try std.testing.expect(mctx.started.load(.seq_cst));
     io.sleep(.fromMilliseconds(30), .awake) catch {};
 
-    // 2. hz_steer
     const steer_req = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_steer\",\"arguments\":{{\"job_id\":\"{s}\",\"text\":\"focus on unit tests\"}}}}}}",
@@ -2487,7 +2426,6 @@ test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecyc
     defer stp.deinit();
     try std.testing.expectEqual(false, json_util.getBool(stp.value.object.get("result").?, "isError").?);
 
-    // 3. hz_status while running
     const status_req = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_status\",\"arguments\":{{\"job_id\":\"{s}\"}}}}}}",
@@ -2509,7 +2447,6 @@ test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecyc
         try std.testing.expect(json_util.getArray(inner.value, "recent_events").?.len > 0);
     }
 
-    // 4. hz_cancel (using handz_cancel alias to verify alias dispatch too)
     const cancel_req = try std.fmt.allocPrint(
         gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{{\"name\":\"handz_cancel\",\"arguments\":{{\"job_id\":\"{s}\"}}}}}}",
@@ -2528,7 +2465,6 @@ test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecyc
         try std.testing.expectEqual(true, json_util.getBool(inner.value, "cancelled").?);
     }
 
-    // Poll hz_status until worker finishes in "interrupted" state.
     var final_interrupted = false;
     var poll_i: usize = 0;
     while (poll_i < 200) : (poll_i += 1) {
@@ -2679,7 +2615,6 @@ test "mcp_serve Streamable HTTP GET /health, POST /mcp, POST / round-trip over e
     const root_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/", .{port_num});
     defer gpa.free(root_url);
 
-    // 1. GET /health -> 200 {"ok":true}
     {
         var rep = try testHttpRequest(gpa, io, .GET, health_url, null, null);
         defer rep.deinit(gpa);
@@ -2687,7 +2622,6 @@ test "mcp_serve Streamable HTTP GET /health, POST /mcp, POST / round-trip over e
         try std.testing.expectEqualStrings("{\"ok\":true}", rep.body);
     }
 
-    // 2. POST /mcp initialize -> 200 application/json + Mcp-Session-Id header
     var session_id: []u8 = &.{};
     defer if (session_id.len > 0) gpa.free(session_id);
     {
@@ -2711,7 +2645,6 @@ test "mcp_serve Streamable HTTP GET /health, POST /mcp, POST / round-trip over e
         try std.testing.expectEqualStrings("2025-06-18", json_util.getString(res, "protocolVersion").?);
     }
 
-    // 3. POST /mcp notifications/initialized -> 202 Accepted
     {
         var rep = try testHttpRequest(
             gpa,
@@ -2726,7 +2659,6 @@ test "mcp_serve Streamable HTTP GET /health, POST /mcp, POST / round-trip over e
         try std.testing.expectEqualStrings(session_id, rep.mcp_session_id.?);
     }
 
-    // 4. POST /mcp tools/list -> 200 with echoed Mcp-Session-Id and all 5 tools
     {
         var rep = try testHttpRequest(
             gpa,
@@ -2745,7 +2677,6 @@ test "mcp_serve Streamable HTTP GET /health, POST /mcp, POST / round-trip over e
         try std.testing.expectEqual(@as(usize, 5), tools.len);
     }
 
-    // 5. POST / ping -> 200 {}
     {
         var rep = try testHttpRequest(
             gpa,
@@ -2784,7 +2715,6 @@ test "mcp_serve event detail truncation preserves valid UTF-8 across multi-byte 
     };
     defer job.deinit();
 
-    // 1. Direct appendEventLocked clipping at 256 bytes where a 4-byte emoji (🚀) straddles index 256.
     var s256: std.ArrayList(u8) = .empty;
     defer s256.deinit(gpa);
     try s256.appendNTimes(gpa, 'a', 254);
@@ -2795,27 +2725,24 @@ test "mcp_serve event detail truncation preserves valid UTF-8 across multi-byte 
     try std.testing.expect(std.unicode.utf8ValidateSlice(clipped_log));
     try std.testing.expectEqual(@as(usize, 254), clipped_log.len);
 
-    // 2. Coalesced stream_text_delta clipping at 512 bytes where a 3-byte char (日) straddles index 512.
     var s255: std.ArrayList(u8) = .empty;
     defer s255.deinit(gpa);
     try s255.appendNTimes(gpa, 'b', 255);
     job.appendEventLocked("stream_text_delta", 1, s255.items);
-    job.appendEventLocked("stream_text_delta", 1, s255.items); // 510 bytes
-    job.appendEventLocked("stream_text_delta", 1, "日本語🚀"); // 2 bytes left -> must not split '日'
+    job.appendEventLocked("stream_text_delta", 1, s255.items);
+    job.appendEventLocked("stream_text_delta", 1, "日本語🚀");
     const coalesced = job.recent_events.items[job.recent_events.items.len - 1].detail;
     try std.testing.expect(std.unicode.utf8ValidateSlice(coalesced));
     try std.testing.expectEqual(@as(usize, 510), coalesced.len);
 
-    // Partial ASCII fit before straddling 4-byte emoji at 512-byte boundary (509 + "xy🚀" -> 511 ending with "xy").
     job.appendEventLocked("stream_reasoning_delta", 2, s255.items);
-    job.appendEventLocked("stream_reasoning_delta", 2, s255.items[0..254]); // 509 bytes
+    job.appendEventLocked("stream_reasoning_delta", 2, s255.items[0..254]);
     job.appendEventLocked("stream_reasoning_delta", 2, "xy🚀");
     const coalesced2 = job.recent_events.items[job.recent_events.items.len - 1].detail;
     try std.testing.expect(std.unicode.utf8ValidateSlice(coalesced2));
     try std.testing.expectEqual(@as(usize, 511), coalesced2.len);
     try std.testing.expect(std.mem.endsWith(u8, coalesced2, "xy"));
 
-    // 3. JobSinkBridge.onEvent slicing for tool_start (200), tool_end (200), retry (160), transcript_edit (160).
     var bridge = JobSinkBridge{ .job = &job };
     var bash_name = "bash".*;
     var s200: std.ArrayList(u8) = .empty;
@@ -2859,7 +2786,6 @@ test "mcp_serve event detail truncation preserves valid UTF-8 across multi-byte 
     JobSinkBridge.onEvent(@ptrCast(&bridge), &ev_retry);
     JobSinkBridge.onEvent(@ptrCast(&bridge), &ev_edit);
 
-    // Every recorded event detail must be valid UTF-8 and survive JSON stringify + parse cleanly.
     for (job.recent_events.items) |ev| {
         try std.testing.expect(std.unicode.utf8ValidateSlice(ev.detail));
         var aa = std.heap.ArenaAllocator.init(gpa);
@@ -2937,32 +2863,26 @@ test "mcp_serve resolveBindHost handles IPv4, localhost, IPv6 brackets, and port
 test "mcp_serve isInitializeJsonRpcRequest parses JSON cleanly and avoids substring false positives" {
     const gpa = std.testing.allocator;
 
-    // Real initialize request
     try std.testing.expect(isInitializeJsonRpcRequest(
         gpa,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
     ));
-    // Batch array containing an initialize object
     try std.testing.expect(isInitializeJsonRpcRequest(
         gpa,
         "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}]",
     ));
-    // False-positive: literal "initialize" inside tool argument string
     try std.testing.expect(!isInitializeJsonRpcRequest(
         gpa,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_run\",\"arguments\":{\"task\":\"explain \\\"initialize\\\" handshake\"}}}",
     ));
-    // False-positive: nested "method":"initialize" inside params (not top-level)
     try std.testing.expect(!isInitializeJsonRpcRequest(
         gpa,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"method\":\"initialize\"}}",
     ));
-    // Batch without any initialize method
     try std.testing.expect(!isInitializeJsonRpcRequest(
         gpa,
         "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"note\":\"initialize\"}}]",
     ));
-    // Bare JSON string, empty input, and malformed JSON
     try std.testing.expect(!isInitializeJsonRpcRequest(gpa, "\"initialize\""));
     try std.testing.expect(!isInitializeJsonRpcRequest(gpa, "[\"initialize\"]"));
     try std.testing.expect(!isInitializeJsonRpcRequest(gpa, ""));
@@ -3001,14 +2921,12 @@ test "mcp_serve Streamable HTTP --token bearer auth enforces 401/200 and allows 
     const mcp_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/mcp", .{port_num});
     defer gpa.free(mcp_url);
 
-    // 1. GET /health succeeds without token
     {
         var rep = try testHttpRequestWithAuth(gpa, io, .GET, health_url, null, null, null);
         defer rep.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), rep.status);
     }
 
-    // 2. POST /mcp without token -> 401
     {
         var rep = try testHttpRequestWithAuth(
             gpa,
@@ -3023,7 +2941,6 @@ test "mcp_serve Streamable HTTP --token bearer auth enforces 401/200 and allows 
         try std.testing.expectEqual(@as(u16, 401), rep.status);
     }
 
-    // 3. POST /mcp with wrong token -> 401
     {
         var rep = try testHttpRequestWithAuth(
             gpa,
@@ -3038,7 +2955,6 @@ test "mcp_serve Streamable HTTP --token bearer auth enforces 401/200 and allows 
         try std.testing.expectEqual(@as(u16, 401), rep.status);
     }
 
-    // 4. POST /mcp with valid Bearer token -> 200
     {
         var rep = try testHttpRequestWithAuth(
             gpa,
@@ -3059,28 +2975,23 @@ test "mcp_serve non-loopback HTTP bind fails closed without --token or --allow-u
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // Loopback allowed without token
     try std.testing.expect(!requiresTokenForHttpBind("127.0.0.1", null, false));
     try std.testing.expect(!requiresTokenForHttpBind("localhost", null, false));
     try std.testing.expect(!requiresTokenForHttpBind("::1", null, false));
 
-    // Non-loopback rejected without token or --allow-unauthenticated (including empty --token "")
     try std.testing.expect(requiresTokenForHttpBind("0.0.0.0", null, false));
     try std.testing.expect(requiresTokenForHttpBind("0.0.0.0", "", false));
     try std.testing.expect(requiresTokenForHttpBind("::", null, false));
     try std.testing.expect(requiresTokenForHttpBind("10.0.0.5", null, false));
 
-    // Allowed when --token or --allow-unauthenticated is set
     try std.testing.expect(!requiresTokenForHttpBind("0.0.0.0", "secret", false));
     try std.testing.expect(!requiresTokenForHttpBind("0.0.0.0", null, true));
 
-    // cmdMcpServe returns exit 2 on non-loopback without auth and on missing --token value
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--http", "0.0.0.0:0" }));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--host", "0.0.0.0", "--port", "0" }));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--http", "0.0.0.0:0", "--token", "" }));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--token"}));
 
-    // Connection cap: when active_conns >= max_concurrent_conns, respond 503 Service Unavailable
     var r: [4]u8 = undefined;
     io.random(&r);
     const rh = std.fmt.bytesToHex(r, .lower);
@@ -3146,7 +3057,6 @@ test "mcp_serve: empty JSON object returns -32600, bracketed [::1] strips cleanl
     var mcp = try McpServer.init(gpa, io, home, null, .{});
     defer mcp.deinit();
 
-    // `{}` without `id` or `method` must return -32600 Invalid Request (not null).
     const empty_reply = (try mcp.handleJsonRpc("{}")).?;
     defer gpa.free(empty_reply);
     var ep = try json_util.parse(gpa, empty_reply);
@@ -3154,10 +3064,8 @@ test "mcp_serve: empty JSON object returns -32600, bracketed [::1] strips cleanl
     try std.testing.expectEqual(Value.null, ep.value.object.get("id").?);
     try std.testing.expectEqual(@as(i64, ERR_INVALID_REQUEST), json_util.getInt(ep.value.object.get("error").?, "code").?);
 
-    // `[::1]` brackets stripped in resolveBindHost.
     try std.testing.expectEqualStrings("::1", resolveBindHost(null, "[::1]"));
 
-    // Missing values on flags return exit 2.
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--http"}));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--port"}));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--host"}));
@@ -3254,7 +3162,6 @@ test "mcp_serve: JobManager reaps finished worker threads and caps retained fini
         }
     }
 
-    // Reap worker thread on job-1 (also assigns it the newest finished_seq), then pin job-2.
     mgr.reapFinishedJobThreads();
     try std.testing.expect(mgr.jobs.get("job-1").?.worker == null);
 
@@ -3263,7 +3170,6 @@ test "mcp_serve: JobManager reaps finished worker threads and caps retained fini
     defer if (pinned_held) mgr.releaseJob(pinned);
 
     mgr.reapAndEvictFinishedJobs();
-    // job-2 is pinned; job-3 is oldest unpinned so evicted; job-4 and job-1 survive (plus pinned job-2 = 3).
     try std.testing.expect(mgr.jobs.get("job-2") != null);
     try std.testing.expect(mgr.jobs.get("job-3") == null);
     try std.testing.expect(mgr.jobs.get("job-4") != null);
@@ -3272,7 +3178,6 @@ test "mcp_serve: JobManager reaps finished worker threads and caps retained fini
     mgr.releaseJob(pinned);
     pinned_held = false;
     mgr.reapAndEvictFinishedJobs();
-    // Now job-2 (oldest unpinned) is evicted, leaving exactly 2 finished jobs (job-4 and job-1).
     try std.testing.expectEqual(@as(usize, 2), mgr.jobs.count());
     try std.testing.expect(mgr.jobs.get("job-2") == null);
     try std.testing.expect(mgr.jobs.get("job-4") != null);

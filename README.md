@@ -21,9 +21,10 @@ See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/use
 - **Build from source (Zig 0.17.1):**
   ```sh
   zig build -Doptimize=ReleaseFast                       # Native hz binary (zig-out/bin/hz)
+  zig build check                                        # Format check, lint, unit tests, 500-seed VOPR smoke
   zig build test                                         # Unit tests across core, abi, native, and host
   zig build sim -Doptimize=ReleaseSafe -- --seeds 10000  # 10,000-seed VOPR-lite simulator
-  zig build all -Doptimize=ReleaseSmall                  # Native hz, libhandz, wasm/wasi, x86_64-linux-none
+  zig build all -Doptimize=ReleaseSmall                  # Native hz, libhandz, wasm32-freestanding, wasm32-wasi
   ```
 - **Zig sans-IO library (`build.zig.zon`):** Fetch a release tarball with `zig fetch --save <release-tarball-url>` and import the exported `handz` module (`b.dependency("handz", .{}).module("handz")`) in your `build.zig`.
 
@@ -83,9 +84,9 @@ Full methodology, 6-surface live traces, effort sweeps, growing-context curves, 
 - **[examples/README.md](examples/README.md)** — Runnable consumers (`c_embed.c`, `wasm_host.mjs`, `sys1_router.py`, `codemode_mcp.py`, `sqlite-memory-hook/`).
 
 Verification suites (run in CI on both `macos-latest` and `ubuntu-latest`):
-- `zig build test` (unit tests across compile-time provider, surface, networking, and libc profiles)
+- `zig build check` (`fmt-check`, `lint`, `test`, `sim-smoke`) & `zig build test` across compile-time provider, surface, networking, and libc profiles
 - `zig build sim -Doptimize=ReleaseSafe -- --seeds 10000` (10,000-seed deterministic VOPR-lite fault-injection simulator)
-- `python3 tests/wire_conformance.py` (17 suites), `tests/host_surfaces_e2e.py`, `tests/seams_e2e.py`, `tests/abi_smoke.py`
+- `python3 tests/wire_conformance.py` (17 suites), `tests/host_surfaces_e2e.py` (6 suites), `tests/seams_e2e.py` (5 suites), `tests/abi_smoke.py`, `tests/examples_smoke.py`
 
 ## References
 
