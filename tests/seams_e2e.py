@@ -265,7 +265,7 @@ def test_seam2_persistent_shell_and_parallel():
                         if c0_msgs:
                             cap["content"] = c0_msgs[-1].get("content", "")
                     if idx < 49:
-                        return chat_tool_reply([(f"c{idx}", "echo ok")])
+                        return chat_tool_reply([(f"c{idx}", "v=ok; echo $v")])
                     if idx == 49:
                         return chat_tool_reply([("c49", 'echo "VAL=$HZ_STATE_TOKEN DIR=$(basename "$PWD")"')])
                     # Check last tool output on final turn (messages[-1] is the [harness] status line!)
