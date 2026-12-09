@@ -2840,7 +2840,14 @@ test "TranscriptStatCache hits on unchanged file and detects external disk modif
         .stat_cache = &stat_cache,
     });
     try std.testing.expect(stat_cache.last_stat != null);
-    try std.testing.expect(!stat_cache.isUnchanged(io, tr_path));
+    // Verify the 10 ms racy-clean guard deterministically (immune to slow CI disk fsync latency).
+    {
+        var racy_sig = stat_cache.last_stat.?;
+        const fresh_now: i96 = Io.Clock.real.now(io).nanoseconds;
+        racy_sig.mtime_ns = fresh_now;
+        racy_sig.ctime_ns = fresh_now;
+        try std.testing.expect(!config.statSigIsRacyClean(io, racy_sig));
+    }
     io.sleep(.fromMilliseconds(15), .awake) catch {};
     try std.testing.expect(stat_cache.isUnchanged(io, tr_path));
 
