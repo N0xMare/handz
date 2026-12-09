@@ -2,6 +2,34 @@
 
 All notable changes to `handz` (`hz`) are documented in this file.
 
+## [0.0.2] - 2026-12-09
+
+Hardening, durability, performance, and simplicity release of `handz` (`hz`), battle-tested across multi-provider live dogfooding (`136/136` byte-identical KV-prefix traces, up to 94 continuous turns with live 2-stage auto-compaction) and 10,000-seed VOPR fault injection on macOS and Linux.
+
+### Breaking / Behavioral Changes
+- **Provider-bound sessions:** Removed cross-provider `--resume` and `src/core/providers/convert.zig` (`-857` LOC). Resuming or patching an existing session with a different provider now fails closed (`ProviderSwitchNotSupported`) across CLI, `hz serve`, `hz rpc`, `hz acp`, and `hz mcp-serve`. Same-provider `--model` switching remains supported and now resets overflow compaction flags and strips incompatible reasoning items automatically.
+- **Per-item `EnginePlugin` C ABI:** Replaced flat `messages_json_ptr`/`messages_json_len` with structured `WireItem{json_ptr, json_len, sha256[32]}` plus `items_ptr`, `item_count`, `stable_prefix_count`, `prompt_sha256[32]`, and `session_id_ptr`/`len`, skipping unused HTTP body serialization on plugin turns.
+- **Unified system prompt:** Removed `INTERACTIVE_NOTE` and unified `PROMPT_SUFFIX` so system prompts stay 100% byte-identical across headless and multi-turn resumes (preventing Anthropic 400 errors and KV-cache invalidation on resume).
+
+### New Capabilities & Performance
+- **Generic custom-tool seam (sans-IO core + C/WASM ABI):** Opt-in `ToolSpec` definitions and `feedToolOutput` / `hz_feed_tool_output` in `core` and C/WASM ABI while keeping the native `hz` binary on the single `bash` tool.
+- **Warm daemon sessions (`WarmSession` + `WarmPool`):** Full stat-gated in-memory `harness.Session` reuse (`16 MiB` cap, validated on `config.json`, `prompt.md`, `transcript.json`, and `.state/meta.json` stat signatures plus incremental journal offset and structural-override isolation), paired with an exclusive-lease `WarmPool` in `hz mcp-serve`.
+- **Hot-path speed & binary size cuts:** O(delta) SHA-256 midstate hashing, compact `[32]u8` digests in `WireCache` and `calltrace`, zero-DOM `json_util.writeAny` / `writeEventJson` emitters across all host surfaces, static-kind seq-on-insert SSE ring + batch drain, shared fast-scanner object-key step, zero-copy capped file reads & UTF-8 sanitization, and removal of dead `std.compress.zstd` (`0` `zstd` symbols, **1.26 MiB** stripped macOS ARM64 / **1.54 MiB** static Linux x86_64 `hz`, **761 KiB** `-Dno-net`).
+- **Live MCP telemetry & runtime overrides:** Exposed full runtime override fields on `hz_run` / `hz_start` and added live mid-turn `UsageSink` token/cost reporting in `hz_status`.
+
+### Correctness, Durability & Security Hardening
+- **Crash-proof `--persist durable`:** Turn-boundary `fsync(2)` + final `F_FULLFSYNC` (macOS, with `ENOTSUP` fallback to `fsync`) and `fdatasync(2)` on logs; `save_meta` refreshed on every transcript write (`transcript_sha` offline-edit detection); torn-tail `\n` guard and pending journal/trace line retention across append failures; crash-safe deferred deletion of `attachments.drain.*.jsonl` after transcript persist.
+- **Transport, exec & daemon safety:** Reclassified `error.TlsAlert` and TLS record errors as stale keep-alive connection resets for transparent retry; RFC 3986 redirect resolution via `std.Uri.resolveInPlace`; fast-fail deterministic policy rejections; `</dev/null` stdin isolation in `PersistentShell`; cancel/deadline enforcement in NOFORK builtins; end-to-end absolute send+wait deadlines & partial-frame poisoning in `hz mcp` mux; `BoundUnixListener` exclusive `0600` `.lock` + `(dev, ino)`-verified unlink; loopback `Host`/`Origin` `403 forbidden_origin` CSRF guard on unauthenticated `hz serve` and `hz mcp-serve --http`.
+- **Session & lifecycle fixes:** Disarmed `CachedSessionState` `errdefer` double-free on cold restore errors; `forkSession` source locking, `log/outputs/` copy/rewrite, fresh `session_id`, and `transcript_sha` update; `removeSession` active-lock check & error propagation; `auth.waitForAsyncRefresh()` on exit; SQLite FTS5 memory hook v2 schema keyed by `(dev, ino, prefix_sha256)`.
+
+### Verify Checksums
+```sh
+# Linux
+sha256sum -c SHA256SUMS.txt
+# macOS
+shasum -a 256 -c SHA256SUMS.txt
+```
+
 ## [0.0.1] - 2026-12-08
 
 Initial public release of `handz` (`hz`), a zero-dependency, pure **Zig 0.17.1 (`std`-only)** coding-agent harness loosely based on Microsoft's FreeHand design.

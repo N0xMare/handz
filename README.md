@@ -67,8 +67,8 @@ Full methodology, 6-surface live traces, effort sweeps, growing-context curves, 
 
 | Metric | Measured Result |
 | --- | --- |
-| Binary size (`ReleaseSmall`, stripped) | **1.55 MiB** macOS ARM64 / **1.49 MiB** static ARM64 Linux / **1.69 MiB** static x86_64 Linux full; **778 KiB** macOS / **809 KiB** glibc Linux zero-network chat (`-Dno-net`) |
-| WASM core (`handz.wasm`, `ReleaseSmall`) | **432 KiB** (**169 KiB** gz) all 3 providers / **311 KiB** (**124 KiB** gz) single-provider (`435 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
+| Binary size (`ReleaseSmall`, stripped) | **1.26 MiB** macOS ARM64 (`1.45 MiB` unstripped) / **1.54 MiB** static x86_64 Linux full; **761 KiB** macOS / **780 KiB** static x86_64 Linux zero-network chat (`-Dno-net`) |
+| WASM core (`handz.wasm`, `ReleaseSmall`) | **435 KiB** (**174 KiB** gz) all 3 providers / **320 KiB** (**131 KiB** gz) single-provider (`438 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
 | Cold startup & peak RSS (Xeon 6960P Linux) | **2.05 ms** cold start (52.5× faster than Python stdlib); **3.40 MiB** own `VmHWM` (`1.63 MiB/agent` in `hz serve` at `B=8`) |
 | 3-Tier Bash Router (`nl -ba \| sed -n`) | **39 µs** Tier-1 NOFORK / **122 µs** PersistentShell / `11,071 µs` cold bash (**284×**) |
 | Live RTX PRO 6000 Blackwell (`qwengine` ~1,000 tok/s) | `-Dno-net` in-process `EnginePlugin` (`726 KiB` earlier baseline run; `809 KiB` current `0.0.1` glibc) passed 15/15 `minidb`; **0.56 ms** harness gap; **2.30–3.14 ms** mid-decode CUDA-graph cancel |
@@ -80,7 +80,7 @@ Full methodology, 6-surface live traces, effort sweeps, growing-context curves, 
 - **[docs/user-guide.md](docs/user-guide.md)** — Install/build profiles, auth, CLI flags, virtual memory compaction, `hz attach`, live `transcript.json` editing, daemon/ACP/MCP/RPC, lifecycle hooks & memory indexing.
 - **[docs/benchmarks.md](docs/benchmarks.md)** — Live RTX PRO 6000 Blackwell (`qwengine`) & Cerebras (`qwen-3.8-27b`, `gpt-oss-120b`) traces and high-throughput bottleneck analysis.
 - **[SECURITY.md](SECURITY.md)** — Execution threat model, host/network hardening (`--token`, loopback `Host`/`Origin` `403` guard, `0600` `AF_UNIX` lifetime locking, `MAX_CONCURRENT_CONNS`), credential/blob confinement, and vulnerability reporting.
-- **[CHANGELOG.md](CHANGELOG.md)** — Release history and `v0.0.1` summary.
+- **[CHANGELOG.md](CHANGELOG.md)** — Release history and changelog.
 - **[examples/README.md](examples/README.md)** — Runnable consumers (`c_embed.c`, `wasm_host.mjs`, `sys1_router.py`, `codemode_mcp.py`, `sqlite-memory-hook/`).
 
 Verification suites (run in CI on both `macos-latest` and `ubuntu-latest`):

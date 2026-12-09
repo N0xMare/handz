@@ -1,6 +1,6 @@
 # `handz` Technical Specification & Architecture
 
-`handz` (`hz` `0.0.1`, declared in `build.zig.zon` and `core.version`) is a lightweight, zero-dependency coding-agent harness in pure **Zig 0.17.1 (`std`-only)** designed for performance and simplicity, based loosely on Microsoft's FreeHand harness design ([arXiv:2612.02442](https://arxiv.org/abs/2612.02442)) and raw-log context management. It centers on one ReAct loop, a single `bash` tool, a concise KV-cache-aware prompt, editable provider-native `transcript.json`, and a budget-aware turn meter — built natively for KV-cache systems physics, shell & output hygiene, 2-stage virtual-memory paging, and 1k–5k tok/s local GPU / wafer-scale remote inference. See [SECURITY.md](../SECURITY.md) for the threat model and hardening controls.
+`handz` (`hz` `0.0.2`, declared in `build.zig.zon` and `core.version`) is a lightweight, zero-dependency coding-agent harness in pure **Zig 0.17.1 (`std`-only)** designed for performance and simplicity, based loosely on Microsoft's FreeHand harness design ([arXiv:2612.02442](https://arxiv.org/abs/2612.02442)) and raw-log context management. It centers on one ReAct loop, a single `bash` tool, a concise KV-cache-aware prompt, editable provider-native `transcript.json`, and a budget-aware turn meter — built natively for KV-cache systems physics, shell & output hygiene, 2-stage virtual-memory paging, and 1k–5k tok/s local GPU / wafer-scale remote inference. See [SECURITY.md](../SECURITY.md) for the threat model and hardening controls.
 
 ---
 
