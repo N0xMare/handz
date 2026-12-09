@@ -1765,16 +1765,8 @@ fn tryScanFastChatDelta(
     var out = FastChatDelta{};
     var saw_choice = false;
 
-    var outer_closed = false;
-    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |outer_idx| {
-        const peek = scanner.peekNextTokenType() catch return null;
-        if (peek == .object_end) {
-            _ = scanner.next() catch return null;
-            outer_closed = true;
-            break;
-        }
-        if (outer_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
-        const key = json_util.scanSimpleKey(&scanner) orelse return null;
+    var outer_fields: usize = 0;
+    while (common.nextFastObjectKey(&scanner, &outer_fields) catch return null) |key| {
         if (std.mem.eql(u8, key, "error") or std.mem.eql(u8, key, "usage")) {
             const vp = scanner.peekNextTokenType() catch return null;
             if (vp == .null) {
@@ -1799,16 +1791,8 @@ fn tryScanFastChatDelta(
             _ = scanner.next() catch return null;
             saw_choice = true;
 
-            var choice_closed = false;
-            for (0..common.MAX_FAST_SCAN_FIELDS + 1) |choice_idx| {
-                const cp = scanner.peekNextTokenType() catch return null;
-                if (cp == .object_end) {
-                    _ = scanner.next() catch return null;
-                    choice_closed = true;
-                    break;
-                }
-                if (choice_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
-                const ckey = json_util.scanSimpleKey(&scanner) orelse return null;
+            var choice_fields: usize = 0;
+            while (common.nextFastObjectKey(&scanner, &choice_fields) catch return null) |ckey| {
                 if (std.mem.eql(u8, ckey, "finish_reason")) {
                     const vp = scanner.peekNextTokenType() catch return null;
                     if (vp == .null) {
@@ -1819,16 +1803,8 @@ fn tryScanFastChatDelta(
                 } else if (std.mem.eql(u8, ckey, "delta")) {
                     const d_open = scanner.next() catch return null;
                     if (d_open != .object_begin) return null;
-                    var delta_closed = false;
-                    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |delta_idx| {
-                        const dp = scanner.peekNextTokenType() catch return null;
-                        if (dp == .object_end) {
-                            _ = scanner.next() catch return null;
-                            delta_closed = true;
-                            break;
-                        }
-                        if (delta_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
-                        const dkey = json_util.scanSimpleKey(&scanner) orelse return null;
+                    var delta_fields: usize = 0;
+                    while (common.nextFastObjectKey(&scanner, &delta_fields) catch return null) |dkey| {
                         if (std.mem.eql(u8, dkey, "content")) {
                             const vp = scanner.peekNextTokenType() catch return null;
                             if (vp == .string) {
@@ -1886,16 +1862,8 @@ fn tryScanFastChatDelta(
                                     var tc_args: ?[]const u8 = null;
                                     var saw_fn = false;
 
-                                    var tc_closed = false;
-                                    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |tc_fidx| {
-                                        const tp = scanner.peekNextTokenType() catch return null;
-                                        if (tp == .object_end) {
-                                            _ = scanner.next() catch return null;
-                                            tc_closed = true;
-                                            break;
-                                        }
-                                        if (tc_fidx >= common.MAX_FAST_SCAN_FIELDS) return null;
-                                        const tkey = json_util.scanSimpleKey(&scanner) orelse return null;
+                                    var tc_fields: usize = 0;
+                                    while (common.nextFastObjectKey(&scanner, &tc_fields) catch return null) |tkey| {
                                         if (std.mem.eql(u8, tkey, "index")) {
                                             tc_idx = json_util.scanInt(&scanner) orelse return null;
                                         } else if (std.mem.eql(u8, tkey, "type")) {
@@ -1918,16 +1886,8 @@ fn tryScanFastChatDelta(
                                             const fn_open = scanner.next() catch return null;
                                             if (fn_open != .object_begin) return null;
                                             saw_fn = true;
-                                            var fn_closed = false;
-                                            for (0..common.MAX_FAST_SCAN_FIELDS + 1) |fn_fidx| {
-                                                const fp = scanner.peekNextTokenType() catch return null;
-                                                if (fp == .object_end) {
-                                                    _ = scanner.next() catch return null;
-                                                    fn_closed = true;
-                                                    break;
-                                                }
-                                                if (fn_fidx >= common.MAX_FAST_SCAN_FIELDS) return null;
-                                                const fkey = json_util.scanSimpleKey(&scanner) orelse return null;
+                                            var fn_fields: usize = 0;
+                                            while (common.nextFastObjectKey(&scanner, &fn_fields) catch return null) |fkey| {
                                                 if (std.mem.eql(u8, fkey, "arguments")) {
                                                     const fvp = scanner.peekNextTokenType() catch return null;
                                                     if (fvp == .string) {
@@ -1952,13 +1912,11 @@ fn tryScanFastChatDelta(
                                                     return null;
                                                 }
                                             }
-                                            if (!fn_closed) return null;
                                         } else {
                                             // Unknown tool-call field (e.g. `extra_content`) -> DOM fallback to preserve `slot.extra`.
                                             return null;
                                         }
                                     }
-                                    if (!tc_closed) return null;
 
                                     const tc_arr_end = scanner.next() catch return null;
                                     if (tc_arr_end != .array_end) return null; // >1 tool call -> DOM fallback
@@ -1980,13 +1938,11 @@ fn tryScanFastChatDelta(
                             scanner.skipValue() catch return null;
                         }
                     }
-                    if (!delta_closed) return null;
                 } else {
                     // Unknown choice keys (e.g. `index`, `logprobs`, OpenRouter `native_finish_reason`, vLLM `stop_reason`/`matched_stop`).
                     scanner.skipValue() catch return null;
                 }
             }
-            if (!choice_closed) return null;
 
             const arr_end = scanner.next() catch return null;
             if (arr_end != .array_end) return null; // more than 1 choice -> fall back
@@ -1994,7 +1950,6 @@ fn tryScanFastChatDelta(
             scanner.skipValue() catch return null;
         }
     }
-    if (!outer_closed) return null;
 
     const end_tok = scanner.next() catch return null;
     if (end_tok != .end_of_document) return null;

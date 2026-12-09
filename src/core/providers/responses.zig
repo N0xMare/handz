@@ -1044,16 +1044,8 @@ fn tryScanFastDelta(raw: []const u8, sse_event: ?[]const u8, delta_buf: []u8) ?F
     var out_idx_opt: ?i64 = null;
     var call_id_opt: ?[]const u8 = null;
 
-    var closed = false;
-    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |field_idx| {
-        const peek = scanner.peekNextTokenType() catch return null;
-        if (peek == .object_end) {
-            _ = scanner.next() catch return null;
-            closed = true;
-            break;
-        }
-        if (field_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
-        const key = json_util.scanSimpleKey(&scanner) orelse return null;
+    var fields: usize = 0;
+    while (common.nextFastObjectKey(&scanner, &fields) catch return null) |key| {
         if (std.mem.eql(u8, key, "type")) {
             const vpeek = scanner.peekNextTokenType() catch return null;
             if (vpeek == .string) {
@@ -1101,7 +1093,6 @@ fn tryScanFastDelta(raw: []const u8, sse_event: ?[]const u8, delta_buf: []u8) ?F
             scanner.skipValue() catch return null;
         }
     }
-    if (!closed) return null;
 
     const end_tok = scanner.next() catch return null;
     if (end_tok != .end_of_document) return null;

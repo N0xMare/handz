@@ -341,6 +341,10 @@ pub const RpcEngine = struct {
             try self.emitError(id_val, "missing 'text'");
             return;
         };
+        const provider_override = cli.parseJsonProviderOverride(req) catch {
+            try self.emitError(id_val, "unknown provider");
+            return;
+        };
 
         try self.mutex.lock(self.io);
         const sess_opt = self.sessions.get(sid);
@@ -384,7 +388,9 @@ pub const RpcEngine = struct {
         if (req.object.get("images")) |im| {
             if (im != .null) wctx.images_json = try json_util.stringify(self.allocator, im);
         }
-        wctx.overrides = try cli.TurnOverrides.parseJson(req).dupeOwned(self.allocator);
+        var turn_ovr = cli.TurnOverrides.parseJson(req);
+        turn_ovr.provider_override = provider_override;
+        wctx.overrides = try turn_ovr.dupeOwned(self.allocator);
         sess.worker = try std.Thread.spawn(.{}, workerMain, .{wctx});
         spawned = true;
     }
@@ -411,6 +417,10 @@ pub const RpcEngine = struct {
         const updated = cli.patchSessionConfigFile(self.allocator, self.io, sess.dir, req) catch |err| switch (err) {
             error.InvalidConfigValue => {
                 try self.emitError(id_val, "invalid config value");
+                return;
+            },
+            error.ProviderSwitchNotSupported => {
+                try self.emitError(id_val, "cannot switch provider on an existing session");
                 return;
             },
             else => {
@@ -898,19 +908,34 @@ test "rpc: opStatus reports running while active, idle steer fails closed, and w
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"ok\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "not running") != null);
 
-    const sess = eng.sessions.get(sid).?;
-    sess.running.store(true, .seq_cst);
-    defer sess.running.store(false, .seq_cst);
-    out_buf.clearRetainingCapacity();
-    const st_cmd = try std.fmt.allocPrint(gpa, "{{\"id\":3,\"op\":\"status\",\"session_id\":\"{s}\"}}", .{sid});
-    defer gpa.free(st_cmd);
-    try eng.handleLine(st_cmd);
-    try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"running\":true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"status\":\"running\"") != null);
+    {
+        const sess = eng.sessions.get(sid).?;
+        sess.running.store(true, .seq_cst);
+        defer sess.running.store(false, .seq_cst);
+        out_buf.clearRetainingCapacity();
+        const st_cmd = try std.fmt.allocPrint(gpa, "{{\"id\":3,\"op\":\"status\",\"session_id\":\"{s}\"}}", .{sid});
+        defer gpa.free(st_cmd);
+        try eng.handleLine(st_cmd);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"running\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "\"status\":\"running\"") != null);
+    }
 
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, RpcEngine.buildWorkerCompletionJson(failing.allocator(), "77", sid, null, error.Unexpected));
     out_buf.clearRetainingCapacity();
     RpcEngine.emitWorkerOomFallback(&writer, "77");
     try std.testing.expectEqualStrings("{\"id\":77,\"ok\":false,\"error\":\"out_of_memory\"}\n", out_buf.items);
+
+    // Provider switch in configure and unknown provider in submit fail closed.
+    out_buf.clearRetainingCapacity();
+    const bad_cfg = try std.fmt.allocPrint(gpa, "{{\"id\":4,\"op\":\"configure\",\"session_id\":\"{s}\",\"provider\":\"anthropic\"}}", .{sid});
+    defer gpa.free(bad_cfg);
+    try eng.handleLine(bad_cfg);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "cannot switch provider") != null);
+
+    out_buf.clearRetainingCapacity();
+    const bad_sub = try std.fmt.allocPrint(gpa, "{{\"id\":5,\"op\":\"submit\",\"session_id\":\"{s}\",\"text\":\"hi\",\"provider\":\"bogus\"}}", .{sid});
+    defer gpa.free(bad_sub);
+    try eng.handleLine(bad_sub);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "unknown provider") != null);
 }

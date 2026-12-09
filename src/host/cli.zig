@@ -62,6 +62,7 @@ pub const TurnOverrides = struct {
     ws_mode: ?harness.WsMode = null,
     persist_mode: ?store.PersistMode = null,
     parallel_tools: ?u8 = null,
+    provider_override: ?pmod.ProviderKind = null,
 
     pub fn parseJson(obj: Value) TurnOverrides {
         return .{
@@ -82,6 +83,7 @@ pub const TurnOverrides = struct {
             .ws_mode = self.ws_mode,
             .persist_mode = self.persist_mode,
             .parallel_tools = self.parallel_tools,
+            .provider_override = self.provider_override,
         };
         errdefer out.deinit(allocator);
         if (self.model) |m| out.model = try allocator.dupe(u8, m);
@@ -102,6 +104,7 @@ pub const OwnedTurnOverrides = struct {
     ws_mode: ?harness.WsMode = null,
     persist_mode: ?store.PersistMode = null,
     parallel_tools: ?u8 = null,
+    provider_override: ?pmod.ProviderKind = null,
 
     pub fn deinit(self: *OwnedTurnOverrides, allocator: Allocator) void {
         if (self.model) |m| allocator.free(m);
@@ -120,6 +123,7 @@ pub const OwnedTurnOverrides = struct {
         opts.parallel_tools_override = self.parallel_tools;
         opts.speed_override = self.speed;
         opts.service_tier_override = self.service_tier;
+        if (self.provider_override) |po| opts.provider_override = po;
     }
 };
 
@@ -672,8 +676,27 @@ fn parseProviderKind(raw: []const u8) ?pmod.ProviderKind {
     return null;
 }
 
+pub fn resolveProviderKind(raw: []const u8) ?pmod.ProviderKind {
+    if (store.findServicePreset(raw)) |preset| return preset.provider;
+    return parseProviderKind(raw);
+}
+
+pub fn parseJsonProviderOverride(obj: Value) error{UnknownProvider}!?pmod.ProviderKind {
+    if (obj != .object) return null;
+    const pv = obj.object.get("provider") orelse return null;
+    return switch (pv) {
+        .null => null,
+        .string => |s| blk: {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) break :blk null;
+            break :blk resolveProviderKind(trimmed) orelse error.UnknownProvider;
+        },
+        else => error.UnknownProvider,
+    };
+}
+
 pub fn isKnownProviderName(raw: []const u8) bool {
-    return store.findServicePreset(raw) != null or parseProviderKind(raw) != null;
+    return resolveProviderKind(raw) != null;
 }
 
 fn defaultModelForProvider(prov: pmod.ProviderKind) []const u8 {
@@ -776,17 +799,17 @@ pub fn resolveResumeOverrides(
     return out;
 }
 
-const ExistingSessionEndpoint = struct {
+pub const ExistingSessionEndpoint = struct {
     provider: ?pmod.ProviderKind = null,
     api_base: ?[]u8 = null,
 
-    fn deinit(self: *ExistingSessionEndpoint, allocator: Allocator) void {
+    pub fn deinit(self: *ExistingSessionEndpoint, allocator: Allocator) void {
         if (self.api_base) |ab| allocator.free(ab);
         self.* = .{};
     }
 };
 
-fn readExistingSessionEndpoint(allocator: Allocator, io: Io, session_dir: []const u8) ExistingSessionEndpoint {
+pub fn readExistingSessionEndpoint(allocator: Allocator, io: Io, session_dir: []const u8) ExistingSessionEndpoint {
     const cfg_path = std.fmt.allocPrint(allocator, "{s}/config.json", .{session_dir}) catch return .{};
     defer allocator.free(cfg_path);
     const raw = store.readFileAllocAuto(allocator, io, cfg_path, 4 * 1024 * 1024) catch return .{};
@@ -796,11 +819,7 @@ fn readExistingSessionEndpoint(allocator: Allocator, io: Io, session_dir: []cons
 
     var out: ExistingSessionEndpoint = .{};
     if (json_util.getString(parsed.value, "provider")) |p_str| {
-        if (store.findServicePreset(p_str)) |preset| {
-            out.provider = preset.provider;
-        } else {
-            out.provider = parseProviderKind(p_str);
-        }
+        out.provider = resolveProviderKind(p_str);
     }
     if (json_util.getString(parsed.value, "api_base")) |ab| {
         if (ab.len > 0) {
@@ -822,7 +841,7 @@ fn loadGlobalDefaults(a: Allocator, io: Io, home: []const u8, cfg: *json_util.Ob
     if (v != .object) return saved;
 
     if (json_util.getString(v, "provider")) |sp| {
-        saved.provider = if (store.findServicePreset(sp)) |preset| preset.provider else parseProviderKind(sp);
+        saved.provider = resolveProviderKind(sp);
     }
     if (json_util.getString(v, "api_base")) |ab| {
         if (ab.len > 0) saved.api_base = ab;
@@ -1008,6 +1027,27 @@ pub fn parsePersistModeFromConfigJson(allocator: Allocator, cfg_json: []const u8
     return .durable;
 }
 
+pub fn parseShellModeValue(raw: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(raw, "fast")) return "fast";
+    if (std.ascii.eqlIgnoreCase(raw, "login")) return "login";
+    if (std.ascii.eqlIgnoreCase(raw, "persistent")) return "persistent";
+    return null;
+}
+
+pub fn parsePersistModeValue(raw: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(raw, "durable")) return "durable";
+    if (std.ascii.eqlIgnoreCase(raw, "fast")) return "fast";
+    if (std.ascii.eqlIgnoreCase(raw, "ephemeral")) return "ephemeral";
+    return null;
+}
+
+pub fn parseWsModeValue(raw: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(raw, "auto")) return "auto";
+    if (std.ascii.eqlIgnoreCase(raw, "on")) return "on";
+    if (std.ascii.eqlIgnoreCase(raw, "off")) return "off";
+    return null;
+}
+
 /// Reads `<session_dir>/config.json`, merges allowed safe fields (`model`, `reasoning_effort`/`effort`,
 /// `speed`, `service_tier`, `shell_mode`, `ws_mode`, `persist_mode`, `parallel_tools`,
 /// `max_output_tokens`/`max_tokens`), writes `<session_dir>/config.json` atomically, and returns
@@ -1032,6 +1072,17 @@ pub fn patchSessionConfigFile(
         } else |_| {}
     } else |_| {}
 
+    if (patch.object.get("provider")) |pv| {
+        if (pv != .string) return error.InvalidConfigValue;
+        const want = resolveProviderKind(std.mem.trim(u8, pv.string, " \t\r\n")) orelse return error.InvalidConfigValue;
+        const cur: ?pmod.ProviderKind = if (json_util.getString(.{ .object = cfg }, "provider")) |cs|
+            resolveProviderKind(cs)
+        else
+            pmod.defaultEnabledProvider();
+        if (cur) |c| {
+            if (c != want) return error.ProviderSwitchNotSupported;
+        }
+    }
     if (patch.object.get("model")) |mv| {
         if (mv != .string or mv.string.len == 0) return error.InvalidConfigValue;
         try json_util.putString(a, &cfg, "model", mv.string);
@@ -1059,38 +1110,23 @@ pub fn patchSessionConfigFile(
     }
     if (patch.object.get("shell_mode")) |smv| {
         if (smv != .string) return error.InvalidConfigValue;
-        const norm: []const u8 = if (std.ascii.eqlIgnoreCase(smv.string, "login"))
-            "login"
-        else if (std.ascii.eqlIgnoreCase(smv.string, "fast"))
-            "fast"
-        else if (std.ascii.eqlIgnoreCase(smv.string, "persistent"))
-            "persistent"
-        else
-            return error.InvalidConfigValue;
+        const norm = parseShellModeValue(smv.string) orelse return error.InvalidConfigValue;
         try json_util.putString(a, &cfg, "shell_mode", norm);
     }
     if (patch.object.get("ws_mode")) |wmv| {
         if (wmv != .string) return error.InvalidConfigValue;
-        const norm: []const u8 = if (std.ascii.eqlIgnoreCase(wmv.string, "auto"))
-            "auto"
-        else if (std.ascii.eqlIgnoreCase(wmv.string, "on") or std.ascii.eqlIgnoreCase(wmv.string, "true"))
-            "on"
-        else if (std.ascii.eqlIgnoreCase(wmv.string, "off") or std.ascii.eqlIgnoreCase(wmv.string, "false"))
-            "off"
-        else
-            return error.InvalidConfigValue;
+        const norm = parseWsModeValue(wmv.string) orelse
+            (if (std.ascii.eqlIgnoreCase(wmv.string, "true"))
+                @as([]const u8, "on")
+            else if (std.ascii.eqlIgnoreCase(wmv.string, "false"))
+                @as([]const u8, "off")
+            else
+                return error.InvalidConfigValue);
         try json_util.putString(a, &cfg, "ws_mode", norm);
     }
     if (patch.object.get("persist_mode")) |pmv| {
         if (pmv != .string) return error.InvalidConfigValue;
-        const norm: []const u8 = if (std.ascii.eqlIgnoreCase(pmv.string, "durable"))
-            "durable"
-        else if (std.ascii.eqlIgnoreCase(pmv.string, "fast"))
-            "fast"
-        else if (std.ascii.eqlIgnoreCase(pmv.string, "ephemeral"))
-            "ephemeral"
-        else
-            return error.InvalidConfigValue;
+        const norm = parsePersistModeValue(pmv.string) orelse return error.InvalidConfigValue;
         try json_util.putString(a, &cfg, "persist_mode", norm);
     }
     if (patch.object.get("parallel_tools")) |ptv| {
@@ -2553,11 +2589,11 @@ test "patchSessionConfigFile merges allowed safe fields and ignores unsafe field
     try store.ensureDir(io, sdir);
     const cfg_path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{sdir});
     defer gpa.free(cfg_path);
-    try store.writeFileAtomic(gpa, io, cfg_path, "{\"model\":\"old\",\"workdir\":\"/safe\",\"auth\":\"none\"}\n", false);
+    try store.writeFileAtomic(gpa, io, cfg_path, "{\"provider\":\"openai-responses\",\"model\":\"old\",\"workdir\":\"/safe\",\"auth\":\"none\"}\n", false);
 
     var patch_parsed = try json_util.parse(
         gpa,
-        "{\"model\":\"new-m\",\"effort\":\"low\",\"speed\":\"fast\",\"service_tier\":\"priority\",\"shell_mode\":\"persistent\",\"ws_mode\":\"off\",\"persist_mode\":\"fast\",\"parallel_tools\":6,\"workdir\":\"/evil\",\"auth\":\"chatgpt\"}",
+        "{\"provider\":\"openai\",\"model\":\"new-m\",\"effort\":\"low\",\"speed\":\"fast\",\"service_tier\":\"priority\",\"shell_mode\":\"persistent\",\"ws_mode\":\"true\",\"persist_mode\":\"fast\",\"parallel_tools\":6,\"workdir\":\"/evil\",\"auth\":\"chatgpt\"}",
     );
     defer patch_parsed.deinit();
 
@@ -2571,15 +2607,31 @@ test "patchSessionConfigFile merges allowed safe fields and ignores unsafe field
     try std.testing.expectEqualStrings("fast", json_util.getString(u.value, "speed").?);
     try std.testing.expectEqualStrings("priority", json_util.getString(u.value, "service_tier").?);
     try std.testing.expectEqualStrings("persistent", json_util.getString(u.value, "shell_mode").?);
-    try std.testing.expectEqualStrings("off", json_util.getString(u.value, "ws_mode").?);
+    try std.testing.expectEqualStrings("on", json_util.getString(u.value, "ws_mode").?);
     try std.testing.expectEqualStrings("fast", json_util.getString(u.value, "persist_mode").?);
     try std.testing.expectEqual(@as(i64, 6), json_util.getInt(u.value, "parallel_tools").?);
     try std.testing.expectEqualStrings("/safe", json_util.getString(u.value, "workdir").?);
     try std.testing.expectEqualStrings("none", json_util.getString(u.value, "auth").?);
 
+    var ws_false = try json_util.parse(gpa, "{\"ws_mode\":\"false\"}");
+    defer ws_false.deinit();
+    const updated_false = try patchSessionConfigFile(gpa, io, sdir, ws_false.value);
+    defer gpa.free(updated_false);
+    var u_false = try json_util.parse(gpa, updated_false);
+    defer u_false.deinit();
+    try std.testing.expectEqualStrings("off", json_util.getString(u_false.value, "ws_mode").?);
+
     var bad = try json_util.parse(gpa, "{\"persist_mode\":\"bogus\"}");
     defer bad.deinit();
     try std.testing.expectError(error.InvalidConfigValue, patchSessionConfigFile(gpa, io, sdir, bad.value));
+
+    var bad_prov = try json_util.parse(gpa, "{\"provider\":\"bogus\"}");
+    defer bad_prov.deinit();
+    try std.testing.expectError(error.InvalidConfigValue, patchSessionConfigFile(gpa, io, sdir, bad_prov.value));
+
+    var switch_prov = try json_util.parse(gpa, "{\"provider\":\"cerebras\"}");
+    defer switch_prov.deinit();
+    try std.testing.expectError(error.ProviderSwitchNotSupported, patchSessionConfigFile(gpa, io, sdir, switch_prov.value));
 }
 
 test "buildSessionConfigJson writes budget/compaction/raw-output overrides and defaults shell_mode to fast" {
@@ -2696,15 +2748,13 @@ test "cmdAttach stores PNG blob, queues attachment, prints confirmation, and han
         try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "32x16") != null);
         try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "visible on next turn") != null);
 
-        const drained = try store.drainPendingAttachments(gpa, io, sess_dir);
-        defer {
-            for (drained) |*att| att.deinit(gpa);
-            gpa.free(drained);
-        }
-        try std.testing.expectEqual(@as(usize, 1), drained.len);
-        try std.testing.expectEqualStrings(img_path, drained[0].orig_path);
-        try std.testing.expectEqualStrings("image/png", drained[0].media_type);
-        try std.testing.expect(store.fileExists(io, drained[0].blob_path));
+        var drained = try store.drainPendingAttachments(gpa, io, sess_dir);
+        defer drained.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), drained.items.len);
+        try std.testing.expectEqualStrings(img_path, drained.items[0].orig_path);
+        try std.testing.expectEqualStrings("image/png", drained.items[0].media_type);
+        try std.testing.expect(store.fileExists(io, drained.items[0].blob_path));
+        drained.commitDrainFiles(gpa, io);
     }
 
     {

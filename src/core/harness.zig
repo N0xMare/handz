@@ -772,6 +772,7 @@ pub const Session = struct {
     fn drainPersistAction(self: *Session) ?Action {
         if (!self.persist_save_transcript and !self.persist_save_meta) return null;
         std.debug.assert(!self.persist_save_last_good or self.persist_save_transcript);
+        std.debug.assert(!self.persist_save_transcript or self.persist_save_meta);
         const act = Action{ .persist = .{
             .save_transcript = self.persist_save_transcript,
             .save_last_good = self.persist_save_last_good,
@@ -812,11 +813,15 @@ pub const Session = struct {
 
     fn stepBeforeCall(self: *Session, now_ms: i64) !void {
         try self.flushNotes();
-        try self.drainInbox(now_ms);
+        if (try self.drainInbox(now_ms)) {
+            self.schedulePersist(.before_call_check_edit, true, true, true);
+            return;
+        }
         self.meta.turn +|= 1;
 
         if (self.compaction.active) {
             self.compaction.original_items_count = self.transcript.items.items.len;
+            self.compaction.original_sha = self.transcript.saved_sha;
             self.compaction.need_before_call_finish = true;
             self.resetRetryCounters();
             self.phase = .prepare_call;
@@ -862,7 +867,7 @@ pub const Session = struct {
                 const jdata = try std.fmt.allocPrint(self.gpa, "{{\"count\":{d}}}", .{rem.sent});
                 defer self.gpa.free(jdata);
                 try self.appendJournal(now_ms, "progress_reminder", jdata);
-                self.schedulePersist(.prepare_call, true, !self.transcript.hasPendingEdit(), false);
+                self.schedulePersist(.prepare_call, true, !self.transcript.hasPendingEdit(), true);
             }
         }
 
@@ -1121,7 +1126,7 @@ pub const Session = struct {
                 self.gpa.free(im);
                 self.pending_submit_images = null;
             }
-            self.schedulePersist(.turn_start, true, true, false);
+            self.schedulePersist(.turn_start, true, true, true);
             self.phase = .turn_start;
         } else if (self.phase == .compaction_check_concurrent_edit) {
             try self.finalizeCompaction(now_ms);
@@ -1563,6 +1568,22 @@ pub const Session = struct {
         );
     }
 
+    const PreparedToolResult = struct {
+        call: *const PendingToolCall,
+        effective_full_path: ?[]const u8,
+        shown: []u8,
+    };
+
+    fn prepareToolResult(self: *Session, call_id: []const u8, output_text: []const u8, full_output_path: ?[]const u8) !?PreparedToolResult {
+        if (self.phase != .executing_tools or self.next_call_idx >= self.pending_calls.items.len) return null;
+        const call = &self.pending_calls.items[self.next_call_idx];
+        if (!std.mem.eql(u8, call_id, call.call_id)) return error.ToolCallIdMismatch;
+        const eff_path: ?[]const u8 = if (!self.cfg.ephemeral and full_output_path != null and full_output_path.?.len > 0) full_output_path.? else null;
+        if (eff_path) |p| try self.registerToolOutputPath(call_id, p);
+        const shown = try output_mod.sanitizeAndTruncate(self.gpa, output_text, self.cfg.tool_output_max_chars, eff_path, self.cfg.raw_output);
+        return .{ .call = call, .effective_full_path = eff_path, .shown = shown };
+    }
+
     /// Feed execution result for the active `.tool_exec` action, with optional updated working directory
     /// (for persistent shell sessions) and full output hygiene (binary guard, ANSI/CR cleaning, 25/75 truncation).
     pub fn feedToolResultWithCwd(
@@ -1576,30 +1597,11 @@ pub const Session = struct {
         cwd_changed: ?[]const u8,
         now_ms: i64,
     ) !void {
-        if (self.phase != .executing_tools or self.next_call_idx >= self.pending_calls.items.len) return;
-        const call = &self.pending_calls.items[self.next_call_idx];
-        if (!std.mem.eql(u8, call_id, call.call_id)) return error.ToolCallIdMismatch;
-
-        const effective_full_path: ?[]const u8 = if (!self.cfg.ephemeral) blk: {
-            if (full_output_path) |p| {
-                if (p.len > 0) {
-                    try self.registerToolOutputPath(call_id, p);
-                    break :blk p;
-                }
-            }
-            break :blk null;
-        } else null;
-
-        const shown = try output_mod.sanitizeAndTruncate(
-            self.gpa,
-            output_text,
-            self.cfg.tool_output_max_chars,
-            effective_full_path,
-            self.cfg.raw_output,
-        );
-        defer self.gpa.free(shown);
-        const trimmed_shown = std.mem.trimEnd(u8, shown, "\n");
-        const has_body = std.mem.trim(u8, shown, " \t\r\n").len > 0;
+        const prep = (try self.prepareToolResult(call_id, output_text, full_output_path)) orelse return;
+        defer self.gpa.free(prep.shown);
+        const call = prep.call;
+        const trimmed_shown = std.mem.trimEnd(u8, prep.shown, "\n");
+        const has_body = std.mem.trim(u8, prep.shown, " \t\r\n").len > 0;
 
         var dur_buf: [32]u8 = undefined;
         const dur_s = json_util.formatFixed(&dur_buf, duration_s, 1);
@@ -1629,7 +1631,7 @@ pub const Session = struct {
             .killed = timed_out,
             .duration_s = meter.round1(duration_s),
             .chars = clampI64(@intCast(output_text.len)),
-            .output = effective_full_path,
+            .output = prep.effective_full_path,
         });
         defer self.gpa.free(js);
         const jline = try events.formatJournalLine(self.gpa, now_ms, self.meta.turn, "tool_result", js);
@@ -1649,39 +1651,20 @@ pub const Session = struct {
         full_output_path: ?[]const u8,
         now_ms: i64,
     ) !void {
-        if (self.phase != .executing_tools or self.next_call_idx >= self.pending_calls.items.len) return;
-        const call = &self.pending_calls.items[self.next_call_idx];
-        if (!std.mem.eql(u8, call_id, call.call_id)) return error.ToolCallIdMismatch;
-
-        const effective_full_path: ?[]const u8 = if (!self.cfg.ephemeral) blk: {
-            if (full_output_path) |p| {
-                if (p.len > 0) {
-                    try self.registerToolOutputPath(call_id, p);
-                    break :blk p;
-                }
-            }
-            break :blk null;
-        } else null;
-
-        const shown = try output_mod.sanitizeAndTruncate(
-            self.gpa,
-            output_text,
-            self.cfg.tool_output_max_chars,
-            effective_full_path,
-            self.cfg.raw_output,
-        );
-        defer self.gpa.free(shown);
+        const prep = (try self.prepareToolResult(call_id, output_text, full_output_path)) orelse return;
+        defer self.gpa.free(prep.shown);
+        const call = prep.call;
 
         const js = try json_util.stringifyAny(self.gpa, .{
             .tool = call.name,
             .call_id = call_id,
             .is_error = is_error,
             .chars = clampI64(@intCast(output_text.len)),
-            .output = effective_full_path,
+            .output = prep.effective_full_path,
         });
         defer self.gpa.free(js);
         const jline = try events.formatJournalLine(self.gpa, now_ms, self.meta.turn, "tool_result", js);
-        try self.commitToolResult(call_id, call.name, shown, is_error, call.is_builtin_bash, jline);
+        try self.commitToolResult(call_id, call.name, prep.shown, is_error, call.is_builtin_bash, jline);
     }
 
     /// Feed an explicit hook-blocked or tool-exception text result for the active `.tool_exec`.
@@ -3187,7 +3170,8 @@ pub const Session = struct {
         }
     }
 
-    fn drainInbox(self: *Session, now_ms: i64) !void {
+    fn drainInbox(self: *Session, now_ms: i64) !bool {
+        if (self.inbox.items.len == 0) return false;
         while (self.inbox.items.len > 0) {
             var q = self.inbox.orderedRemove(0);
             defer q.deinit(self.gpa);
@@ -3206,6 +3190,7 @@ pub const Session = struct {
             const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
             try self.appendJournal(now_ms, "user", js);
         }
+        return true;
     }
 
     fn appendUserMessage(self: *Session, text: []const u8, images_json: ?[]const u8) !void {
@@ -3313,6 +3298,7 @@ pub const Session = struct {
     fn schedulePersist(self: *Session, next_phase: Phase, tr: bool, lg: bool, meta: bool) void {
         std.debug.assert(tr or meta);
         if (lg) std.debug.assert(tr);
+        if (tr) std.debug.assert(meta);
         std.debug.assert(next_phase != .idle);
         self.phase = next_phase;
         self.persist_save_transcript = self.persist_save_transcript or tr;
@@ -3320,6 +3306,7 @@ pub const Session = struct {
         self.persist_save_meta = self.persist_save_meta or meta;
         std.debug.assert(self.persist_save_transcript or self.persist_save_meta);
         std.debug.assert(!self.persist_save_last_good or self.persist_save_transcript);
+        std.debug.assert(!self.persist_save_transcript or self.persist_save_meta);
     }
 
     fn setFinishSummary(self: *Session, s: []const u8) !void {

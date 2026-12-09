@@ -3969,3 +3969,214 @@ test "harness policy rejection fast-fail, same-provider model_changed strip, OOM
         }
     }
 }
+
+test "harness B3: submit and progress-reminder persists always request save_meta when save_transcript is true" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    var sess = try Session.init(gpa, .{
+        .provider = .openai_responses,
+        .model = "gpt-6-astra",
+        .stream = false,
+        .ws_mode = .off,
+        .progress_updates = true,
+    }, 1000);
+    defer sess.deinit();
+
+    try sess.submit("initial task", null, 1000);
+
+    // 1. submit_check_edit -> submit persist must set save_transcript=true AND save_meta=true.
+    const a_chk = try sess.step(1000);
+    try std.testing.expect(a_chk == .check_transcript_edit);
+    try sess.feedTranscriptUnchanged(1000);
+
+    const a_submit_persist = try sess.step(1000);
+    try std.testing.expect(a_submit_persist == .persist);
+    try std.testing.expect(a_submit_persist.persist.save_transcript);
+    try std.testing.expect(a_submit_persist.persist.save_last_good);
+    try std.testing.expect(a_submit_persist.persist.save_meta);
+    {
+        const raw = try sess.transcript.serialize(gpa);
+        defer gpa.free(raw);
+        try sess.transcript.markSaved(raw, a_submit_persist.persist.save_last_good);
+    }
+
+    // 2. Run Turn 1 silent tool call, then advance past SILENT_MS so progress reminder fires on Turn 2.
+    var req_n: usize = 0;
+    var saw_reminder_persist = false;
+    var saw_reminder_journal = false;
+    var finished = false;
+    var now_ms: i64 = 1100;
+
+    for (0..30) |_| {
+        const act = try sess.step(now_ms);
+        for (sess.pending_journal.items) |line| {
+            if (std.mem.indexOf(u8, line, "\"kind\":\"progress_reminder\"") != null) {
+                saw_reminder_journal = true;
+            }
+        }
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptUnchanged(now_ms),
+            .persist => |p| {
+                if (p.save_transcript) {
+                    try std.testing.expect(p.save_meta);
+                    const raw = try sess.transcript.serialize(gpa);
+                    defer gpa.free(raw);
+                    try sess.transcript.markSaved(raw, p.save_last_good);
+                }
+                if (saw_reminder_journal and req_n == 1) {
+                    try std.testing.expect(p.save_transcript);
+                    try std.testing.expect(p.save_meta);
+                    saw_reminder_persist = true;
+                }
+            },
+            .http_request => |req| {
+                req_n += 1;
+                if (req_n == 1) {
+                    try sess.feedHttpResponse(200, null,
+                        \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                        \\ {"type":"function_call","id":"fc1","call_id":"c_rem","name":"bash","arguments":"{\"command\":\"true\"}"}
+                        \\],"usage":{"input_tokens":50,"output_tokens":10}}
+                    , now_ms);
+                } else {
+                    try std.testing.expect(std.mem.indexOf(u8, req.body_json, "The user hasn't heard from you") != null);
+                    try sess.feedHttpResponse(200, null,
+                        \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+                        \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"update sent"}]}
+                        \\],"usage":{"input_tokens":80,"output_tokens":8}}
+                    , now_ms);
+                }
+            },
+            .tool_exec => |t| {
+                try sess.feedToolResult(t.call_id, "", 0, false, 0.1, null, now_ms);
+                // Advance clock past SILENT_MS so Turn 2 emits a progress reminder.
+                now_ms = 1000 + prompt_mod.SILENT_MS + 1000;
+            },
+            .done => |d| {
+                try std.testing.expectEqual(SessionStatus.done, d.status);
+                finished = true;
+                break;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(saw_reminder_journal);
+    try std.testing.expect(saw_reminder_persist);
+    try std.testing.expect(finished);
+}
+
+test "harness B4: draining inbox/attachments emits durable persist before model_call without looping" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    var sess = try Session.init(gpa, .{
+        .provider = .openai_responses,
+        .model = "gpt-6-astra",
+        .stream = false,
+        .ws_mode = .off,
+    }, 1000);
+    defer sess.deinit();
+
+    // Wrong phase is a no-op for tool result / tool output helpers.
+    try sess.feedToolResult("ignored", "out", 0, false, 0.1, "/tmp/ignored.txt", 1000);
+    try sess.feedToolOutput("ignored", "out", false, "/tmp/ignored.txt", 1000);
+    try std.testing.expectEqual(@as(usize, 0), sess.tool_output_paths.count());
+
+    try sess.submit("run tool", null, 1000);
+
+    // Advance through Turn 1 tool execution and mid-turn persist up to Turn 2's before_call check.
+    var reached_turn2_check = false;
+    for (0..20) |_| {
+        const act = try sess.step(1100);
+        switch (act) {
+            .check_transcript_edit => |when| {
+                if (when == .before_call and sess.meta.turn == 1) {
+                    try sess.feedTranscriptUnchanged(2000);
+                    reached_turn2_check = true;
+                    break;
+                }
+                try sess.feedTranscriptUnchanged(1100);
+            },
+            .persist => |p| {
+                if (p.save_transcript) {
+                    try std.testing.expect(p.save_meta);
+                    const raw = try sess.transcript.serialize(gpa);
+                    defer gpa.free(raw);
+                    try sess.transcript.markSaved(raw, p.save_last_good);
+                }
+            },
+            .http_request => {
+                try sess.feedHttpResponse(200, null,
+                    \\{"id":"r1","status":"completed","model":"gpt-6-astra","output":[
+                    \\ {"type":"function_call","id":"fc1","call_id":"c_b4","name":"bash","arguments":"{\"command\":\"hz attach shot.png\"}"}
+                    \\],"usage":{"input_tokens":50,"output_tokens":10}}
+                , 1200);
+            },
+            .tool_exec => |t| {
+                try sess.queueAttachedImage("/tmp/blobs/shot.png", "shot.png");
+                try sess.queueMessage("queued follow-up", null);
+                // Empty full_output_path must never be registered in tool_output_paths.
+                try sess.feedToolResult(t.call_id, "attached\n", 0, false, 0.1, "", 1300);
+                try std.testing.expectEqual(@as(usize, 0), sess.tool_output_paths.count());
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(reached_turn2_check);
+    try std.testing.expectEqual(@as(usize, 2), sess.inbox.items.len);
+
+    // Next step drains inbox and MUST emit .persist (save_transcript=true, save_meta=true) BEFORE .model_call.
+    sess.clearEvents();
+    const act_persist = try sess.step(2000);
+    try std.testing.expect(act_persist == .persist);
+    try std.testing.expect(act_persist.persist.save_transcript);
+    try std.testing.expect(act_persist.persist.save_last_good);
+    try std.testing.expect(act_persist.persist.save_meta);
+    try std.testing.expectEqual(@as(usize, 0), sess.inbox.items.len);
+    try std.testing.expectEqual(@as(u64, 1), sess.meta.turn);
+    for (sess.pending_events.items) |ev| {
+        try std.testing.expect(ev.kind != .model_call);
+    }
+
+    const tr_raw = try sess.transcript.serialize(gpa);
+    defer gpa.free(tr_raw);
+    try std.testing.expect(std.mem.indexOf(u8, tr_raw, "[attached image: shot.png]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tr_raw, "queued follow-up") != null);
+    try sess.transcript.markSaved(tr_raw, act_persist.persist.save_last_good);
+
+    // Resuming after .persist must proceed straight to .http_request with zero loop and emit .model_call.
+    sess.clearEvents();
+    const act_http = try sess.step(2000);
+    try std.testing.expect(act_http == .http_request);
+    try std.testing.expectEqual(@as(u64, 2), sess.meta.turn);
+    try std.testing.expect(std.mem.indexOf(u8, act_http.http_request.body_json, "queued follow-up") != null);
+    var saw_model_call = false;
+    for (sess.pending_events.items) |ev| {
+        if (ev.kind == .model_call) saw_model_call = true;
+    }
+    try std.testing.expect(saw_model_call);
+
+    try sess.feedHttpResponse(200, null,
+        \\{"id":"r2","status":"completed","model":"gpt-6-astra","output":[
+        \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"all done"}]}
+        \\],"usage":{"input_tokens":100,"output_tokens":5}}
+    , 2100);
+    var finished = false;
+    for (0..10) |_| {
+        const act = try sess.step(2200);
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptUnchanged(2200),
+            .persist => |p| {
+                if (p.save_transcript) try std.testing.expect(p.save_meta);
+            },
+            .done => |d| {
+                try std.testing.expectEqual(SessionStatus.done, d.status);
+                try std.testing.expectEqualStrings("all done", d.summary);
+                finished = true;
+                break;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(finished);
+}

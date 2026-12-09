@@ -9,6 +9,22 @@ pub const Value = json_util.Value;
 /// to the full DOM parser, bounding work on deeply-padded or hostile JSON objects.
 pub const MAX_FAST_SCAN_FIELDS: u32 = 64;
 
+pub const FastScanError = error{Fallback};
+
+/// Advances a fast-path `std.json.Scanner` one key inside an already-opened JSON object.
+/// Returns `null` after consuming `.object_end`, an unescaped key slice on success, or
+/// `error.Fallback` on malformed input, escaped/non-string keys, or >`MAX_FAST_SCAN_FIELDS`.
+pub inline fn nextFastObjectKey(scanner: *std.json.Scanner, fields: *usize) FastScanError!?[]const u8 {
+    const peek = scanner.peekNextTokenType() catch return error.Fallback;
+    if (peek == .object_end) {
+        _ = scanner.next() catch return error.Fallback;
+        return null;
+    }
+    if (fields.* >= MAX_FAST_SCAN_FIELDS) return error.Fallback;
+    fields.* += 1;
+    return json_util.scanSimpleKey(scanner) orelse error.Fallback;
+}
+
 pub const AuthHeaderMode = enum {
     bearer,
     x_api_key,
@@ -432,4 +448,45 @@ test "providers/common: upsertHeader, isTruthy, getU64/getOptU64, validImageSour
     try std.testing.expectEqual(@as(usize, 4), wl.itemsSlice().len);
     try std.testing.expectEqual(@as(usize, 4), wl.digestsSlice().len);
     try std.testing.expectEqual(@as(usize, 2), wl.stable_prefix_count);
+}
+
+test "providers/common: nextFastObjectKey 64-field boundary, 65-field fallback, malformed, and escaped keys" {
+    const gpa = std.testing.allocator;
+
+    const scanAllKeys = struct {
+        fn run(raw: []const u8) !usize {
+            var fba_buf: [json_util.SCANNER_STACK_BYTES]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+            var scanner = std.json.Scanner.initCompleteInput(fba.allocator(), raw);
+            if ((scanner.next() catch return error.Fallback) != .object_begin) return error.Fallback;
+            var fields: usize = 0;
+            while (try nextFastObjectKey(&scanner, &fields)) |_| {
+                scanner.skipValue() catch return error.Fallback;
+            }
+            if ((scanner.next() catch return error.Fallback) != .end_of_document) return error.Fallback;
+            return fields;
+        }
+    }.run;
+
+    try std.testing.expectEqual(@as(usize, 0), try scanAllKeys("{}"));
+    try std.testing.expectError(error.Fallback, scanAllKeys("{\"a\":1"));
+    try std.testing.expectError(error.Fallback, scanAllKeys("{\"a\\nb\":1}"));
+
+    var obj64: std.ArrayList(u8) = .empty;
+    defer obj64.deinit(gpa);
+    try obj64.append(gpa, '{');
+    var kv_buf: [32]u8 = undefined;
+    for (0..MAX_FAST_SCAN_FIELDS) |i| {
+        if (i > 0) try obj64.append(gpa, ',');
+        const kv = std.fmt.bufPrint(&kv_buf, "\"f{d}\":{d}", .{ i, i }) catch unreachable;
+        try obj64.appendSlice(gpa, kv);
+    }
+    try obj64.append(gpa, '}');
+    try std.testing.expectEqual(@as(usize, MAX_FAST_SCAN_FIELDS), try scanAllKeys(obj64.items));
+
+    var obj65: std.ArrayList(u8) = .empty;
+    defer obj65.deinit(gpa);
+    try obj65.appendSlice(gpa, obj64.items[0 .. obj64.items.len - 1]);
+    try obj65.appendSlice(gpa, ",\"overflow\":64}");
+    try std.testing.expectError(error.Fallback, scanAllKeys(obj65.items));
 }

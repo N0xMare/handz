@@ -90,7 +90,7 @@ pub const JobEvent = struct {
 pub const JobStatusSnapshot = struct {
     job_id: []u8,
     session_id: []u8,
-    status: []u8,
+    status: harness.SessionStatus,
     done: bool,
     turns: u64,
     tool_calls: u64,
@@ -107,7 +107,6 @@ pub const JobStatusSnapshot = struct {
     pub fn deinit(self: *JobStatusSnapshot, allocator: Allocator) void {
         allocator.free(self.job_id);
         allocator.free(self.session_id);
-        allocator.free(self.status);
         allocator.free(self.summary);
         for (self.recent_events) |*ev| ev.deinit(allocator);
         allocator.free(self.recent_events);
@@ -116,11 +115,7 @@ pub const JobStatusSnapshot = struct {
 
 pub const CancelJobResult = struct {
     cancelled: bool,
-    status: []u8,
-
-    pub fn deinit(self: *CancelJobResult, allocator: Allocator) void {
-        allocator.free(self.status);
-    }
+    status: harness.SessionStatus,
 };
 
 const PreparedSession = struct {
@@ -129,6 +124,7 @@ const PreparedSession = struct {
     message: ?[]u8,
     interactive: bool,
     turn_overrides: cli.OwnedTurnOverrides = .{},
+    provider_override: ?core.providers.mod.ProviderKind = null,
     steerable: bool,
 
     fn deinit(self: *PreparedSession, allocator: Allocator) void {
@@ -326,6 +322,7 @@ const AsyncJob = struct {
     message: ?[]u8,
     interactive: bool,
     turn_overrides: cli.OwnedTurnOverrides = .{},
+    provider_override: ?core.providers.mod.ProviderKind = null,
     steerable: bool,
     warm_pool: ?*WarmPool = null,
 
@@ -338,7 +335,7 @@ const AsyncJob = struct {
     finished_seq: u64 = 0,
 
     state_mutex: Io.Mutex = .init,
-    status: []u8,
+    status: harness.SessionStatus = .running,
     done: bool = false,
     turns: u64 = 0,
     tool_calls: u64 = 0,
@@ -365,7 +362,6 @@ const AsyncJob = struct {
         alloc.free(self.home_dir);
         if (self.message) |m| alloc.free(m);
         self.turn_overrides.deinit(alloc);
-        alloc.free(self.status);
         alloc.free(self.summary);
         if (self.stream_preview_active and self.recent_events.items.len > 0) {
             self.recent_events.items[self.recent_events.items.len - 1].detail = &.{};
@@ -459,12 +455,6 @@ const AsyncJob = struct {
         };
     }
 
-    fn setStatusLocked(self: *AsyncJob, new_status: []const u8) void {
-        const dup = self.allocator.dupe(u8, new_status) catch return;
-        self.allocator.free(self.status);
-        self.status = dup;
-    }
-
     fn setSummaryLocked(self: *AsyncJob, new_summary: []const u8) void {
         const dup = self.allocator.dupe(u8, new_summary) catch return;
         self.allocator.free(self.summary);
@@ -546,7 +536,7 @@ fn jobWorkerMain(job: *AsyncJob) void {
 
     if (job.cancel_requested.load(.seq_cst)) {
         job.state_mutex.lockUncancelable(job.io);
-        job.setStatusLocked("interrupted");
+        job.status = .interrupted;
         job.setSummaryLocked("Cancelled before start.");
         job.appendEventLocked("done", job.turns, "interrupted");
         job.done = true;
@@ -577,6 +567,7 @@ fn jobWorkerMain(job: *AsyncJob) void {
         .message = job.message,
         .interactive = job.interactive,
         .steerable = job.steerable,
+        .provider_override = job.provider_override,
         .sink = sink,
         .usage_sink = usage_sink,
         .control = &job.control,
@@ -590,21 +581,21 @@ fn jobWorkerMain(job: *AsyncJob) void {
     if (res) |out_val| {
         var out = out_val;
         defer out.deinit(job.allocator);
-        const final_status = if (job.cancel_requested.load(.seq_cst) and out.status == .@"error")
-            "interrupted"
+        const final_status: harness.SessionStatus = if (job.cancel_requested.load(.seq_cst) and out.status == .@"error")
+            .interrupted
         else
-            out.status.toString();
-        job.setStatusLocked(final_status);
+            out.status;
+        job.status = final_status;
         job.setSummaryLocked(out.summary);
         job.applyMetaLocked(&out.meta);
-        job.appendEventLocked("done", job.turns, final_status);
+        job.appendEventLocked("done", job.turns, final_status.toString());
     } else |err| {
         if (job.cancel_requested.load(.seq_cst)) {
-            job.setStatusLocked("interrupted");
+            job.status = .interrupted;
             job.setSummaryLocked("Cancelled.");
             job.appendEventLocked("done", job.turns, "interrupted");
         } else {
-            job.setStatusLocked("error");
+            job.status = .@"error";
             var msg_buf: [160]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "runner error: {s}", .{@errorName(err)}) catch @errorName(err);
             job.setSummaryLocked(msg);
@@ -703,6 +694,17 @@ pub const JobManager = struct {
                     return error.SessionNotFound;
                 errdefer self.allocator.free(sdir);
 
+                const provider_override: ?core.providers.mod.ProviderKind = if (args.provider) |raw_p| blk: {
+                    const tp = std.mem.trim(u8, raw_p, " \t\r\n");
+                    if (tp.len > 0) {
+                        break :blk cli.resolveProviderKind(tp) orelse return error.UnknownProvider;
+                    }
+                    break :blk if (args.raw_args) |rv| try cli.parseJsonProviderOverride(rv) else null;
+                } else if (args.raw_args) |rv|
+                    try cli.parseJsonProviderOverride(rv)
+                else
+                    null;
+
                 const sid = try self.allocator.dupe(u8, std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/")));
                 errdefer self.allocator.free(sid);
 
@@ -740,6 +742,7 @@ pub const JobManager = struct {
                     .message = msg,
                     .interactive = true,
                     .turn_overrides = owned_ovr,
+                    .provider_override = provider_override,
                     .steerable = steerable,
                 };
             }
@@ -846,6 +849,7 @@ pub const JobManager = struct {
             .message = prep.message,
             .interactive = prep.interactive,
             .steerable = prep.steerable,
+            .provider_override = prep.provider_override,
             .control = &control,
             .warm = leased_warm,
         };
@@ -888,13 +892,7 @@ pub const JobManager = struct {
             self.allocator.destroy(job);
             return err;
         };
-        const init_status = self.allocator.dupe(u8, "running") catch |err| {
-            self.allocator.free(home_dup);
-            self.allocator.destroy(job);
-            return err;
-        };
         const init_summary = self.allocator.dupe(u8, "") catch |err| {
-            self.allocator.free(init_status);
             self.allocator.free(home_dup);
             self.allocator.destroy(job);
             return err;
@@ -911,10 +909,11 @@ pub const JobManager = struct {
             .message = prep.message,
             .interactive = prep.interactive,
             .turn_overrides = prep.turn_overrides,
+            .provider_override = prep.provider_override,
             .steerable = prep.steerable,
             .warm_pool = &self.warm_pool,
             .control = runner.RunControl.init(self.allocator, self.io),
-            .status = init_status,
+            .status = .running,
             .summary = init_summary,
         };
         // Disarm `prep` and `job_id` cleanup — `job` now owns them exclusively.
@@ -1091,8 +1090,6 @@ pub const JobManager = struct {
         errdefer allocator.free(jid);
         const sid = try allocator.dupe(u8, job.session_id);
         errdefer allocator.free(sid);
-        const st = try allocator.dupe(u8, job.status);
-        errdefer allocator.free(st);
         const sum = try allocator.dupe(u8, job.summary);
         errdefer allocator.free(sum);
 
@@ -1118,7 +1115,7 @@ pub const JobManager = struct {
         return .{
             .job_id = jid,
             .session_id = sid,
-            .status = st,
+            .status = job.status,
             .done = job.done,
             .turns = job.turns,
             .tool_calls = job.tool_calls,
@@ -1134,7 +1131,7 @@ pub const JobManager = struct {
         };
     }
 
-    pub fn cancelJob(self: *JobManager, allocator: Allocator, job_id: []const u8) !?CancelJobResult {
+    pub fn cancelJob(self: *JobManager, job_id: []const u8) !?CancelJobResult {
         const job = (try self.acquireJob(job_id)) orelse return null;
         defer self.reapFinishedJobThreads();
         defer self.releaseJob(job);
@@ -1145,7 +1142,7 @@ pub const JobManager = struct {
             job.cancel_requested.store(true, .seq_cst);
             job.appendEventLocked("cancel_requested", job.turns, "cancelled via hz_cancel");
         }
-        const st = try allocator.dupe(u8, job.status);
+        const st = job.status;
         job.state_mutex.unlock(self.io);
 
         if (!already_done) {
@@ -1442,7 +1439,7 @@ pub const McpServer = struct {
         const text = try json_util.stringifyAny(self.allocator, .{
             .job_id = snap.job_id,
             .session_id = snap.session_id,
-            .status = snap.status,
+            .status = snap.status.toString(),
             .turns = snap.turns,
             .tool_calls = snap.tool_calls,
             .summary = snap.summary,
@@ -1459,15 +1456,14 @@ pub const McpServer = struct {
             return try buildMcpToolError(self.allocator, id_val, "missing required argument 'job_id'");
         };
 
-        var res = (try self.jobs.cancelJob(self.allocator, job_id)) orelse {
+        const res = (try self.jobs.cancelJob(job_id)) orelse {
             return try buildMcpToolError(self.allocator, id_val, "unknown job_id");
         };
-        defer res.deinit(self.allocator);
 
         const text = try json_util.stringifyAny(self.allocator, .{
             .job_id = job_id,
             .cancelled = res.cancelled,
-            .status = res.status,
+            .status = res.status.toString(),
         });
         defer self.allocator.free(text);
         return try buildMcpToolResult(self.allocator, id_val, text, false);
@@ -1567,6 +1563,7 @@ fn buildMcpToolErrorFromErr(allocator: Allocator, id_val: Value, err: anyerror) 
         error.SessionBusy => "session is already locked by another active run",
         error.UnknownJob => "unknown job_id",
         error.JobNotRunning => "job is no longer running",
+        error.UnknownProvider => "unknown provider (expected openai-responses, anthropic, openai-chat, openai, openrouter, gemini, or cerebras)",
         else => if (std.mem.eql(u8, @errorName(err), "ProviderSwitchNotSupported"))
             "cannot switch provider on an existing session; start a new session or use the same provider"
         else
@@ -2929,7 +2926,7 @@ test "mcp_serve event detail truncation preserves valid UTF-8 across multi-byte 
         .interactive = false,
         .steerable = false,
         .control = runner.RunControl.init(gpa, io),
-        .status = try gpa.dupe(u8, "running"),
+        .status = .running,
         .summary = try gpa.dupe(u8, ""),
     };
     defer job.deinit();
@@ -3369,7 +3366,7 @@ test "mcp_serve: JobManager reaps finished worker threads and caps retained fini
             .interactive = false,
             .steerable = false,
             .control = runner.RunControl.init(gpa, io),
-            .status = try gpa.dupe(u8, "done"),
+            .status = .done,
             .summary = try gpa.dupe(u8, ""),
         };
         const key = try gpa.dupe(u8, jid);
@@ -3766,4 +3763,206 @@ test "mcp_serve hz_status reports live non-zero usage while async job is still r
     const cancel_rep = (try mcp.handleJsonRpc(cancel_req)).?;
     defer gpa.free(cancel_rep);
     mctx.release.store(true, .seq_cst);
+}
+
+test "mcp_serve B2: resuming existing session rejects cross-provider switches and unknown providers while allowing same/omitted provider" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const tmp_root = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-b2-test-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+    const home = try std.fmt.allocPrint(gpa, "{s}/home", .{tmp_root});
+    defer gpa.free(home);
+    const workdir = try std.fmt.allocPrint(gpa, "{s}/work", .{tmp_root});
+    defer gpa.free(workdir);
+    try store.ensureDir(io, home);
+    try store.ensureDir(io, workdir);
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var mock_srv = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer mock_srv.deinit(io);
+    const mock_port = mock_srv.socket.address.getPort();
+
+    const MockCtx = struct {
+        alloc: Allocator,
+        srv: *Io.net.Server,
+        io: Io,
+        requests_served: std.atomic.Value(u32) = .init(0),
+
+        fn run(ctx: *@This()) void {
+            const replies = [_][]const u8{
+                "Initial ok.",
+                "Wire same ok.",
+                "Preset same ok.",
+                "Omitted same ok.",
+            };
+            for (replies, 0..) |reply_text, idx| {
+                const conn = ctx.srv.accept(ctx.io) catch return;
+                defer conn.close(ctx.io);
+                testDrainHttpRequest(ctx.alloc, ctx.io, conn);
+
+                var sse_buf: [2048]u8 = undefined;
+                const sse_body = std.fmt.bufPrint(
+                    &sse_buf,
+                    "event: response.output_text.delta\n" ++
+                        "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{s}\"}}\n\n" ++
+                        "event: response.completed\n" ++
+                        "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_b2_{d}\",\"status\":\"completed\",\"model\":\"gpt-6.1-sol\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"msg_b2_{d}\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{s}\"}}]}}],\"usage\":{{\"input_tokens\":50,\"output_tokens\":10}}}}}}\n\n",
+                    .{ reply_text, idx + 1, idx + 1, reply_text },
+                ) catch return;
+
+                var resp_buf: [4096]u8 = undefined;
+                const http_resp = std.fmt.bufPrint(
+                    &resp_buf,
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: text/event-stream\r\n" ++
+                        "Content-Length: {d}\r\n" ++
+                        "Connection: close\r\n\r\n" ++
+                        "{s}",
+                    .{ sse_body.len, sse_body },
+                ) catch return;
+                http_server.writeAllStream(ctx.io, conn, http_resp) catch return;
+                _ = ctx.requests_served.fetchAdd(1, .seq_cst);
+            }
+        }
+    };
+
+    var mctx = MockCtx{ .alloc = gpa, .srv = &mock_srv, .io = io };
+    var mock_thread = try std.Thread.spawn(.{}, MockCtx.run, .{&mctx});
+    defer mock_thread.join();
+
+    // Server defaults to a DIFFERENT provider ("anthropic") to verify omitted per-call
+    // `provider` on resumed sessions does NOT trigger a false ProviderSwitchNotSupported.
+    var mcp = try McpServer.init(gpa, io, home, null, .{ .provider = "anthropic" });
+    defer mcp.deinit();
+
+    // 1. Create an `openai-responses` session.
+    const req1 = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_run\",\"arguments\":{{\"task\":\"init\",\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6.1-sol\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\",\"shell_mode\":\"fast\",\"no_project_instructions\":true}}}}}}",
+        .{ workdir, mock_port },
+    );
+    defer gpa.free(req1);
+    const rep1 = (try mcp.handleJsonRpc(req1)).?;
+    defer gpa.free(rep1);
+    var p1 = try json_util.parse(gpa, rep1);
+    defer p1.deinit();
+    const res1 = p1.value.object.get("result").?;
+    try std.testing.expectEqual(false, json_util.getBool(res1, "isError").?);
+    var inner1 = try json_util.parse(gpa, json_util.getString(json_util.getArray(res1, "content").?[0], "text").?);
+    defer inner1.deinit();
+    const sid = try gpa.dupe(u8, json_util.getString(inner1.value, "session_id").?);
+    defer gpa.free(sid);
+
+    // Create a second session persisted with `anthropic` to test preset `"cerebras"` vs `"anthropic"`.
+    const ant_sdir = try store.createSessionDir(
+        gpa,
+        io,
+        home,
+        workdir,
+        false,
+        "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"auth\":\"none\"}\n",
+    );
+    defer gpa.free(ant_sdir);
+    const ant_sid = std.fs.path.basename(std.mem.trimEnd(u8, ant_sdir, "/"));
+
+    // 2. Cross-provider switches (wire name, preset name, and cerebras vs anthropic) fail closed.
+    const fail_cases = [_]struct { sid: []const u8, prov: []const u8, expect_substr: []const u8 }{
+        .{ .sid = sid, .prov = "anthropic", .expect_substr = "cannot switch provider on an existing session" },
+        .{ .sid = sid, .prov = "cerebras", .expect_substr = "cannot switch provider on an existing session" },
+        .{ .sid = ant_sid, .prov = "cerebras", .expect_substr = "cannot switch provider on an existing session" },
+        .{ .sid = sid, .prov = "not-a-provider", .expect_substr = "unknown provider" },
+    };
+    for (fail_cases, 2..) |fc, id_num| {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_run\",\"arguments\":{{\"task\":\"follow-up\",\"session_id\":\"{s}\",\"provider\":\"{s}\"}}}}}}",
+            .{ id_num, fc.sid, fc.prov },
+        );
+        defer gpa.free(req);
+        const rep = (try mcp.handleJsonRpc(req)).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        try std.testing.expectEqual(true, json_util.getBool(res, "isError").?);
+        const err_text = json_util.getString(json_util.getArray(res, "content").?[0], "text").?;
+        try std.testing.expect(std.mem.indexOf(u8, err_text, fc.expect_substr) != null);
+    }
+
+    // 3. Async `hz_start` with cross-provider override also forwards `provider_override` and fails closed.
+    {
+        const start_req = try std.fmt.allocPrint(
+            gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_start\",\"arguments\":{{\"task\":\"async switch\",\"session_id\":\"{s}\",\"provider\":\"anthropic\"}}}}}}",
+            .{sid},
+        );
+        defer gpa.free(start_req);
+        const start_rep = (try mcp.handleJsonRpc(start_req)).?;
+        defer gpa.free(start_rep);
+        var sp = try json_util.parse(gpa, start_rep);
+        defer sp.deinit();
+        var sdata = try json_util.parse(gpa, json_util.getString(json_util.getArray(sp.value.object.get("result").?, "content").?[0], "text").?);
+        defer sdata.deinit();
+        const job_id = try gpa.dupe(u8, json_util.getString(sdata.value, "job_id").?);
+        defer gpa.free(job_id);
+
+        const status_req = try std.fmt.allocPrint(
+            gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_status\",\"arguments\":{{\"job_id\":\"{s}\"}}}}}}",
+            .{job_id},
+        );
+        defer gpa.free(status_req);
+        var saw_err = false;
+        for (0..200) |_| {
+            const rep = (try mcp.handleJsonRpc(status_req)).?;
+            defer gpa.free(rep);
+            var p = try json_util.parse(gpa, rep);
+            defer p.deinit();
+            var inner = try json_util.parse(gpa, json_util.getString(json_util.getArray(p.value.object.get("result").?, "content").?[0], "text").?);
+            defer inner.deinit();
+            if (json_util.getBool(inner.value, "done").?) {
+                try std.testing.expectEqualStrings("error", json_util.getString(inner.value, "status").?);
+                try std.testing.expect(std.mem.indexOf(u8, json_util.getString(inner.value, "summary").?, "ProviderSwitchNotSupported") != null);
+                saw_err = true;
+                break;
+            }
+            io.sleep(.fromMilliseconds(10), .awake) catch break;
+        }
+        try std.testing.expect(saw_err);
+    }
+
+    // 4. Same provider (wire name, matching preset "openai") and omitted provider all succeed.
+    const ok_cases = [_]struct { extra: []const u8, expect_summary: []const u8 }{
+        .{ .extra = ",\"provider\":\"openai-responses\"", .expect_summary = "Wire same ok." },
+        .{ .extra = ",\"provider\":\"openai\"", .expect_summary = "Preset same ok." },
+        .{ .extra = "", .expect_summary = "Omitted same ok." },
+    };
+    for (ok_cases, 20..) |oc, id_num| {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_run\",\"arguments\":{{\"task\":\"continue\",\"session_id\":\"{s}\"{s}}}}}}}",
+            .{ id_num, sid, oc.extra },
+        );
+        defer gpa.free(req);
+        const rep = (try mcp.handleJsonRpc(req)).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        try std.testing.expectEqual(false, json_util.getBool(res, "isError").?);
+        var inner = try json_util.parse(gpa, json_util.getString(json_util.getArray(res, "content").?[0], "text").?);
+        defer inner.deinit();
+        try std.testing.expectEqualStrings("replied", json_util.getString(inner.value, "status").?);
+        try std.testing.expectEqualStrings(oc.expect_summary, json_util.getString(inner.value, "summary").?);
+    }
+
+    try std.testing.expectEqual(@as(u32, 4), mctx.requests_served.load(.seq_cst));
 }

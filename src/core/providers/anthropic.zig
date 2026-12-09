@@ -1409,16 +1409,8 @@ fn tryScanFastContentBlockDelta(raw: []const u8, sse_event: ?[]const u8, text_bu
     var val_field: FastDeltaKind = .none;
     var val_slice: []const u8 = "";
 
-    var outer_closed = false;
-    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |outer_idx| {
-        const peek = scanner.peekNextTokenType() catch return null;
-        if (peek == .object_end) {
-            _ = scanner.next() catch return null;
-            outer_closed = true;
-            break;
-        }
-        if (outer_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
-        const key = json_util.scanSimpleKey(&scanner) orelse return null;
+    var outer_fields: usize = 0;
+    while (common.nextFastObjectKey(&scanner, &outer_fields) catch return null) |key| {
         if (std.mem.eql(u8, key, "error")) {
             return null;
         } else if (std.mem.eql(u8, key, "type")) {
@@ -1436,16 +1428,8 @@ fn tryScanFastContentBlockDelta(raw: []const u8, sse_event: ?[]const u8, text_bu
             dkind = .none;
             val_field = .none;
             val_slice = "";
-            var inner_closed = false;
-            for (0..common.MAX_FAST_SCAN_FIELDS + 1) |inner_idx| {
-                const dp = scanner.peekNextTokenType() catch return null;
-                if (dp == .object_end) {
-                    _ = scanner.next() catch return null;
-                    inner_closed = true;
-                    break;
-                }
-                if (inner_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
-                const dkey = json_util.scanSimpleKey(&scanner) orelse return null;
+            var inner_fields: usize = 0;
+            while (common.nextFastObjectKey(&scanner, &inner_fields) catch return null) |dkey| {
                 if (std.mem.eql(u8, dkey, "type")) {
                     const dt = json_util.scanSimpleKey(&scanner) orelse return null;
                     if (std.mem.eql(u8, dt, "text_delta")) {
@@ -1488,12 +1472,10 @@ fn tryScanFastContentBlockDelta(raw: []const u8, sse_event: ?[]const u8, text_bu
                     }
                 }
             }
-            if (!inner_closed) return null;
         } else {
             scanner.skipValue() catch return null;
         }
     }
-    if (!outer_closed) return null;
 
     const end_tok = scanner.next() catch return null;
     if (end_tok != .end_of_document) return null;

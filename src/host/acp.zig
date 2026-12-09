@@ -328,11 +328,10 @@ pub const AcpServer = struct {
 
     pub fn deinit(self: *AcpServer) void {
         self.shutdown();
-        var it = self.sessions.iterator();
-        while (it.next()) |e| {
-            e.value_ptr.*.deinit(self.allocator, self.io);
-            self.allocator.destroy(e.value_ptr.*);
-            self.allocator.free(e.key_ptr.*);
+        var it = self.sessions.valueIterator();
+        while (it.next()) |sp| {
+            sp.*.deinit(self.allocator, self.io);
+            self.allocator.destroy(sp.*);
         }
         self.sessions.deinit();
         self.unloadOwnedSharedEngine();
@@ -440,6 +439,44 @@ pub const AcpServer = struct {
         });
     }
 
+    /// Allocates and registers an `AcpSession` in `self.sessions`, taking ownership of
+    /// `dir` and `cwd` (freeing both on error). Returns the session's immutable `id`,
+    /// which the map key borrows directly.
+    fn registerSession(
+        self: *AcpServer,
+        dir: []u8,
+        cwd: []u8,
+        shell_mode: core.prompt.ShellMode,
+        include_project: bool,
+        steerable: bool,
+        needs_context: bool,
+    ) ![]const u8 {
+        errdefer self.allocator.free(dir);
+        errdefer self.allocator.free(cwd);
+
+        const sid = try self.allocator.dupe(u8, std.fs.path.basename(std.mem.trimEnd(u8, dir, "/")));
+        errdefer self.allocator.free(sid);
+
+        const sess = try self.allocator.create(AcpSession);
+        errdefer self.allocator.destroy(sess);
+        sess.* = .{
+            .id = sid,
+            .dir = dir,
+            .cwd = cwd,
+            .shell_mode = shell_mode,
+            .include_project = include_project,
+            .steerable = steerable,
+            .needs_context = needs_context,
+            .control = runner.RunControl.init(self.allocator, self.io),
+        };
+        errdefer sess.control.deinit();
+
+        try self.sessions_mutex.lock(self.io);
+        defer self.sessions_mutex.unlock(self.io);
+        try self.sessions.put(sess.id, sess);
+        return sess.id;
+    }
+
     fn handleSessionNew(self: *AcpServer, id_val: ?Value, params: ?Value) !void {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd: []const u8 = blk: {
@@ -496,34 +533,19 @@ pub const AcpServer = struct {
             if (id_val) |iv| try self.emitError(iv, ERR_INTERNAL, @errorName(err));
             return;
         };
-        errdefer self.allocator.free(sdir);
-
-        const sid = try self.allocator.dupe(u8, std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/")));
-        errdefer self.allocator.free(sid);
-
-        const cwd_copy = try self.allocator.dupe(u8, cwd);
-        errdefer self.allocator.free(cwd_copy);
-
-        const sess = try self.allocator.create(AcpSession);
-        errdefer self.allocator.destroy(sess);
-        sess.* = .{
-            .id = sid,
-            .dir = sdir,
-            .cwd = cwd_copy,
-            .shell_mode = effective_shell_mode,
-            .include_project = !overrides.no_project_instructions,
-            .steerable = overrides.steerable,
-            .needs_context = true,
-            .control = runner.RunControl.init(self.allocator, self.io),
+        const cwd_copy = self.allocator.dupe(u8, cwd) catch |err| {
+            self.allocator.free(sdir);
+            return err;
         };
 
-        const key = try self.allocator.dupe(u8, sid);
-        errdefer self.allocator.free(key);
-
-        try self.sessions_mutex.lock(self.io);
-        errdefer self.sessions_mutex.unlock(self.io);
-        try self.sessions.put(key, sess);
-        self.sessions_mutex.unlock(self.io);
+        const sid = try self.registerSession(
+            sdir,
+            cwd_copy,
+            effective_shell_mode,
+            !overrides.no_project_instructions,
+            overrides.steerable,
+            true,
+        );
 
         if (id_val) |iv| {
             try self.emitResultAny(iv, .{ .sessionId = sid });
@@ -543,12 +565,28 @@ pub const AcpServer = struct {
             if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "Empty 'sessionId'");
             return;
         }
+        const want_prov = cli.parseJsonProviderOverride(p) catch {
+            if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "Unknown provider");
+            return;
+        };
 
         const resolved_dir = try resolveSessionDirOnDisk(self.allocator, self.io, self.home, req_sid) orelse {
             if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "Session not found");
             return;
         };
-        errdefer self.allocator.free(resolved_dir);
+        var dir_owned = true;
+        defer if (dir_owned) self.allocator.free(resolved_dir);
+
+        if (want_prov) |wp| {
+            var ep = cli.readExistingSessionEndpoint(self.allocator, self.io, resolved_dir);
+            defer ep.deinit(self.allocator);
+            if (ep.provider) |cur| {
+                if (cur != wp) {
+                    if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "cannot switch provider on an existing session; start a new session or use the same provider");
+                    return;
+                }
+            }
+        }
 
         const canonical_id = std.fs.path.basename(std.mem.trimEnd(u8, resolved_dir, "/"));
 
@@ -556,41 +594,14 @@ pub const AcpServer = struct {
         const already_loaded = self.sessions.contains(canonical_id);
         self.sessions_mutex.unlock(self.io);
 
-        if (already_loaded) {
-            self.allocator.free(resolved_dir);
-        } else {
-            const meta = try readSessionDiskInfo(self.allocator, self.io, resolved_dir, json_util.getString(p, "cwd"));
-            defer self.allocator.free(meta.cwd);
-
+        if (!already_loaded) {
             const tr_path = try std.fmt.allocPrint(self.allocator, "{s}/transcript.json", .{resolved_dir});
-            defer self.allocator.free(tr_path);
             const has_transcript = store.fileExists(self.io, tr_path);
+            self.allocator.free(tr_path);
 
-            const sid_copy = try self.allocator.dupe(u8, canonical_id);
-            errdefer self.allocator.free(sid_copy);
-            const cwd_copy = try self.allocator.dupe(u8, meta.cwd);
-            errdefer self.allocator.free(cwd_copy);
-
-            const sess = try self.allocator.create(AcpSession);
-            errdefer self.allocator.destroy(sess);
-            sess.* = .{
-                .id = sid_copy,
-                .dir = resolved_dir,
-                .cwd = cwd_copy,
-                .shell_mode = meta.shell_mode,
-                .include_project = !self.default_overrides.no_project_instructions,
-                .steerable = self.default_overrides.steerable,
-                .needs_context = !has_transcript,
-                .control = runner.RunControl.init(self.allocator, self.io),
-            };
-
-            const key = try self.allocator.dupe(u8, canonical_id);
-            errdefer self.allocator.free(key);
-
-            try self.sessions_mutex.lock(self.io);
-            errdefer self.sessions_mutex.unlock(self.io);
-            try self.sessions.put(key, sess);
-            self.sessions_mutex.unlock(self.io);
+            const meta = try readSessionDiskInfo(self.allocator, self.io, resolved_dir, json_util.getString(p, "cwd"));
+            dir_owned = false;
+            _ = try self.registerSession(resolved_dir, meta.cwd, meta.shell_mode, !self.default_overrides.no_project_instructions, self.default_overrides.steerable, !has_transcript);
         }
 
         if (id_val) |iv| {
@@ -605,6 +616,7 @@ pub const AcpServer = struct {
         id_json: ?[]u8,
         text: []u8,
         images_json: ?[]u8,
+        provider_override: ?core.providers.mod.ProviderKind = null,
     };
 
     const SinkBridge = struct {
@@ -715,6 +727,7 @@ pub const AcpServer = struct {
             .images_json = wctx.images_json,
             .interactive = true,
             .steerable = sess.steerable,
+            .provider_override = wctx.provider_override,
             .sink = sink,
             .control = &sess.control,
             .shared_engine = srv.shared_engine,
@@ -762,6 +775,10 @@ pub const AcpServer = struct {
         };
         const prompt_blocks = json_util.getArray(p, "prompt") orelse {
             if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "Missing or invalid 'prompt' array");
+            return;
+        };
+        const provider_override = cli.parseJsonProviderOverride(p) catch {
+            if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "Unknown provider");
             return;
         };
 
@@ -817,6 +834,7 @@ pub const AcpServer = struct {
             .id_json = id_json,
             .text = final_text,
             .images_json = parsed_prompt.images_json,
+            .provider_override = provider_override,
         };
 
         sess.cancel_requested.store(false, .seq_cst);
@@ -999,16 +1017,19 @@ fn resolveSessionDirOnDisk(allocator: Allocator, io: Io, home: []const u8, sessi
     const sroot = try store.sessionsDir(allocator, home);
     defer allocator.free(sroot);
 
-    const exact_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ sroot, session_id });
-    const exact_sj = try std.fmt.allocPrint(allocator, "{s}/session.json", .{exact_dir});
-    defer allocator.free(exact_sj);
-    const exact_cfg = try std.fmt.allocPrint(allocator, "{s}/config.json", .{exact_dir});
-    defer allocator.free(exact_cfg);
+    {
+        const exact_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ sroot, session_id });
+        errdefer allocator.free(exact_dir);
+        const exact_sj = try std.fmt.allocPrint(allocator, "{s}/session.json", .{exact_dir});
+        defer allocator.free(exact_sj);
+        const exact_cfg = try std.fmt.allocPrint(allocator, "{s}/config.json", .{exact_dir});
+        defer allocator.free(exact_cfg);
 
-    if (store.fileExists(io, exact_sj) or store.fileExists(io, exact_cfg)) {
-        return exact_dir;
+        if (store.fileExists(io, exact_sj) or store.fileExists(io, exact_cfg)) {
+            return exact_dir;
+        }
+        allocator.free(exact_dir);
     }
-    allocator.free(exact_dir);
 
     return try store.findSessionByPrefix(allocator, io, home, session_id);
 }
@@ -1944,4 +1965,104 @@ test "acp: findLoadedSession rejects empty sessionId and emitPromptStopReason/Er
     out_w.clearRetainingCapacity();
     srv.emitPromptError("99", ERR_INTERNAL, "boom");
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":99,\"error\":{\"code\":-32603,\"message\":\"Out of memory\"}}\n", out_w.written());
+}
+
+test "acp: session/load validates provider switches and post-registration reply OOM stays leak-free" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-acp-reg-oom-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+    try store.ensureDir(io, home);
+
+    const sdir = try store.createSessionDir(
+        gpa,
+        io,
+        home,
+        home,
+        true,
+        "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.1-sol\",\"shell_mode\":\"fast\"}\n",
+    );
+    defer gpa.free(sdir);
+    const sid = std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/"));
+
+    var out_w: Io.Writer.Allocating = .init(gpa);
+    defer out_w.deinit();
+    var srv = try AcpServer.init(gpa, io, home, null, &out_w.writer, .{});
+    defer srv.deinit();
+
+    // Cross-provider and unknown provider on session/load fail closed with -32602.
+    {
+        const req = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/load\",\"params\":{{\"sessionId\":\"{s}\",\"provider\":\"cerebras\"}}}}", .{sid});
+        defer gpa.free(req);
+        try srv.handleLine(req);
+        try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "cannot switch provider") != null);
+        try std.testing.expect(srv.findLoadedSession(sid) == null);
+    }
+    {
+        out_w.clearRetainingCapacity();
+        const req = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{{\"sessionId\":\"{s}\",\"provider\":\"bogus\"}}}}", .{sid});
+        defer gpa.free(req);
+        try srv.handleLine(req);
+        try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "Unknown provider") != null);
+    }
+
+    // Same provider via preset ("openai") succeeds and registers the session.
+    {
+        out_w.clearRetainingCapacity();
+        const req = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/load\",\"params\":{{\"sessionId\":\"{s}\",\"provider\":\"openai\"}}}}", .{sid});
+        defer gpa.free(req);
+        try srv.handleLine(req);
+        try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"result\":{}") != null);
+        try std.testing.expect(srv.findLoadedSession(sid) != null);
+    }
+
+    // Unknown provider on session/prompt fails closed with -32602.
+    {
+        out_w.clearRetainingCapacity();
+        const req = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"provider\":\"bogus\",\"prompt\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}}}}", .{sid});
+        defer gpa.free(req);
+        try srv.handleLine(req);
+        try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "Unknown provider") != null);
+    }
+
+    // Sweep every OOM point in handleSessionLoad (including post-registration reply formatting)
+    // to verify registerSession's ownership-transfer boundary never double-frees or double-unlocks.
+    const load_params_json = try std.fmt.allocPrint(gpa, "{{\"sessionId\":\"{s}\"}}", .{sid});
+    defer gpa.free(load_params_json);
+    var load_params = try json_util.parse(gpa, load_params_json);
+    defer load_params.deinit();
+
+    var saw_post_reg_oom = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 128) : (fail_idx += 1) {
+        var oom_out: Io.Writer.Allocating = .init(gpa);
+        defer oom_out.deinit();
+        var oom_srv = try AcpServer.init(gpa, io, home, null, &oom_out.writer, .{});
+        defer oom_srv.deinit();
+
+        // Disable in-place resize/remap so allocation indices are deterministic across OS/heap layouts.
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx, .resize_fail_index = 0 });
+        const saved_alloc = oom_srv.allocator;
+        oom_srv.allocator = failing.allocator();
+        oom_srv.sessions.allocator = failing.allocator();
+        const res = oom_srv.handleSessionLoad(.{ .integer = 5 }, load_params.value);
+        oom_srv.allocator = saved_alloc;
+        oom_srv.sessions.allocator = saved_alloc;
+        if (res) |_| {
+            try std.testing.expect(oom_srv.findLoadedSession(sid) != null);
+            if (!failing.has_induced_failure) break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            if (oom_srv.findLoadedSession(sid) != null) saw_post_reg_oom = true;
+        }
+    }
+    try std.testing.expect(fail_idx > 0 and fail_idx < 128);
+    try std.testing.expect(saw_post_reg_oom);
 }

@@ -1304,6 +1304,41 @@ pub const DaemonHub = struct {
         respondJsonAny(aa, req, .internal_server_error, keep_alive, .{ .@"error" = @errorName(err) });
     }
 
+    fn acquireSessionOrReply(
+        self: *DaemonHub,
+        req: *std.http.Server.Request,
+        sid: []const u8,
+        err_keep_alive: bool,
+    ) ?*ManagedSession {
+        return (self.acquireSession(sid) catch {
+            http_server.respondJsonBestEffort(req, .internal_server_error, err_keep_alive, "{\"error\":\"failed to load session\"}");
+            return null;
+        }) orelse {
+            http_server.respondJsonBestEffort(req, .not_found, err_keep_alive, "{\"error\":\"session not found\"}");
+            return null;
+        };
+    }
+
+    fn parseJsonObjectOrReply(
+        aa: Allocator,
+        req: *std.http.Server.Request,
+        body: []const u8,
+        keep_alive: bool,
+        allow_empty: bool,
+    ) ?Value {
+        const trimmed = std.mem.trim(u8, body, " \t\r\n");
+        if (allow_empty and trimmed.len == 0) return .{ .object = .empty };
+        const parsed = json_util.parseLeaky(aa, trimmed) catch {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
+            return null;
+        };
+        if (parsed != .object) {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"expected JSON object\"}");
+            return null;
+        }
+        return parsed;
+    }
+
     fn routeHealth(self: *DaemonHub, aa: Allocator, req: *std.http.Server.Request, keep_alive: bool) void {
         respondJsonAny(aa, req, .ok, keep_alive, .{
             .ok = true,
@@ -1319,18 +1354,7 @@ pub const DaemonHub = struct {
         body: []const u8,
         keep_alive: bool,
     ) void {
-        var parsed_val: Value = .{ .object = .empty };
-        const trimmed = std.mem.trim(u8, body, " \t\r\n");
-        if (trimmed.len > 0) {
-            parsed_val = json_util.parseLeaky(aa, trimmed) catch {
-                http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
-                return;
-            };
-            if (parsed_val != .object) {
-                http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"expected JSON object\"}");
-                return;
-            }
-        }
+        const parsed_val = parseJsonObjectOrReply(aa, req, body, keep_alive, true) orelse return;
 
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd: []const u8 = blk: {
@@ -1501,13 +1525,7 @@ pub const DaemonHub = struct {
         sid: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.acquireSession(sid) catch {
-            http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
-            return;
-        }) orelse {
-            http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"session not found\"}");
-            return;
-        };
+        const sess = self.acquireSessionOrReply(req, sid, false) orelse return;
         defer self.releaseSession(sess);
 
         sess.reapFinishedWorker();
@@ -1556,25 +1574,16 @@ pub const DaemonHub = struct {
         body: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.acquireSession(sid) catch {
-            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
-            return;
-        }) orelse {
-            http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
-            return;
-        };
+        const sess = self.acquireSessionOrReply(req, sid, keep_alive) orelse return;
         defer self.releaseSession(sess);
 
-        const parsed = json_util.parseLeaky(aa, std.mem.trim(u8, body, " \t\r\n")) catch {
-            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
-            return;
-        };
-        if (parsed != .object) {
-            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"expected JSON object\"}");
-            return;
-        }
+        const parsed = parseJsonObjectOrReply(aa, req, body, keep_alive, false) orelse return;
         const text = json_util.getString(parsed, "text") orelse {
             http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"missing 'text' field\"}");
+            return;
+        };
+        const provider_override = cli.parseJsonProviderOverride(parsed) catch {
+            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"unknown provider\"}");
             return;
         };
 
@@ -1588,11 +1597,13 @@ pub const DaemonHub = struct {
             }
         }
 
+        var turn_overrides = cli.TurnOverrides.parseJson(parsed);
+        turn_overrides.provider_override = provider_override;
         _ = self.startTurn(sess, .{
             .text = text,
             .images_json = images_json,
             .steerable = json_util.getBool(parsed, "steerable") orelse false,
-            .overrides = cli.TurnOverrides.parseJson(parsed),
+            .overrides = turn_overrides,
         }) catch |err| switch (err) {
             error.AlreadyRunning => {
                 http_server.respondJsonBestEffort(req, .conflict, keep_alive, "{\"error\":\"session is already running a turn\"}");
@@ -1619,23 +1630,10 @@ pub const DaemonHub = struct {
         body: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.acquireSession(sid) catch {
-            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
-            return;
-        }) orelse {
-            http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
-            return;
-        };
+        const sess = self.acquireSessionOrReply(req, sid, keep_alive) orelse return;
         defer self.releaseSession(sess);
 
-        const parsed = json_util.parseLeaky(aa, std.mem.trim(u8, body, " \t\r\n")) catch {
-            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
-            return;
-        };
-        if (parsed != .object) {
-            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"expected JSON object\"}");
-            return;
-        }
+        const parsed = parseJsonObjectOrReply(aa, req, body, keep_alive, false) orelse return;
         const text = json_util.getString(parsed, "text") orelse {
             http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"missing 'text' field\"}");
             return;
@@ -1660,13 +1658,7 @@ pub const DaemonHub = struct {
         sid: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.acquireSession(sid) catch {
-            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
-            return;
-        }) orelse {
-            http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
-            return;
-        };
+        const sess = self.acquireSessionOrReply(req, sid, keep_alive) orelse return;
         defer self.releaseSession(sess);
 
         sess.requestCancel();
@@ -1708,13 +1700,7 @@ pub const DaemonHub = struct {
         last_event_id: ?[]const u8,
         client_fd: ?std.posix.fd_t,
     ) void {
-        const sess = (self.acquireSession(sid) catch {
-            http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
-            return;
-        }) orelse {
-            http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"session not found\"}");
-            return;
-        };
+        const sess = self.acquireSessionOrReply(req, sid, false) orelse return;
         defer {
             sess.reapFinishedWorker();
             self.releaseSession(sess);
@@ -1868,13 +1854,7 @@ pub const DaemonHub = struct {
         sid: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.acquireSession(sid) catch {
-            http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"failed to load session\"}");
-            return;
-        }) orelse {
-            http_server.respondJsonBestEffort(req, .not_found, false, "{\"error\":\"session not found\"}");
-            return;
-        };
+        const sess = self.acquireSessionOrReply(req, sid, false) orelse return;
         defer self.releaseSession(sess);
 
         const tr_path = std.fmt.allocPrint(aa, "{s}/transcript.json", .{sess.dir}) catch {
@@ -1902,23 +1882,10 @@ pub const DaemonHub = struct {
         body: []const u8,
         keep_alive: bool,
     ) void {
-        const sess = (self.acquireSession(sid) catch {
-            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, "{\"error\":\"failed to load session\"}");
-            return;
-        }) orelse {
-            http_server.respondJsonBestEffort(req, .not_found, keep_alive, "{\"error\":\"session not found\"}");
-            return;
-        };
+        const sess = self.acquireSessionOrReply(req, sid, keep_alive) orelse return;
         defer self.releaseSession(sess);
 
-        const parsed = json_util.parseLeaky(aa, std.mem.trim(u8, body, " \t\r\n")) catch {
-            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid JSON body\"}");
-            return;
-        };
-        if (parsed != .object) {
-            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"expected JSON object\"}");
-            return;
-        }
+        const parsed = parseJsonObjectOrReply(aa, req, body, keep_alive, false) orelse return;
 
         sess.reapFinishedWorker();
         sess.mutex.lockUncancelable(self.io);
@@ -1938,6 +1905,10 @@ pub const DaemonHub = struct {
         const updated_json = updated_res catch |err| switch (err) {
             error.InvalidConfigValue => {
                 http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"invalid config value\"}");
+                return;
+            },
+            error.ProviderSwitchNotSupported => {
+                http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"cannot switch provider on an existing session\"}");
                 return;
             },
             else => {
@@ -3765,5 +3736,96 @@ test "unauthenticated loopback TCP daemon rejects non-loopback Host and Origin w
         const resp = try RawHttp.send(gpa, io, addr, req);
         defer gpa.free(resp);
         try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    }
+}
+
+test "daemon routes enforce acquire-before-parse, empty create body, and reject provider switches" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-b2");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const transport = native.http.Transport.init(gpa, io, null);
+    const base = srv.url;
+
+    // 1. POST /sessions accepts an empty body as `{}`.
+    const empty_sid: []u8 = blk: {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, "", false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 201), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        break :blk try gpa.dupe(u8, json_util.getString(p.value, "id").?);
+    };
+    defer gpa.free(empty_sid);
+
+    // 2. Missing session wins (404) over malformed JSON body (400) on session-specific routes.
+    {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions/no-such-session/turns", .{base});
+        defer gpa.free(url);
+        var resp = try transport.post(url, &.{}, "{not valid json", false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
+    }
+
+    // 3. Create an explicit `openai-responses` session and verify provider switch rejection on config & turns.
+    const sid: []u8 = blk: {
+        const url = try std.fmt.allocPrint(gpa, "{s}/sessions", .{base});
+        defer gpa.free(url);
+        const body = try std.fmt.allocPrint(
+            gpa,
+            "{{\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6.1-sol\",\"auth\":\"none\"}}",
+            .{home},
+        );
+        defer gpa.free(body);
+        var resp = try transport.post(url, &.{}, body, false, null, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 201), resp.status);
+        var p = try json_util.parse(gpa, resp.body);
+        defer p.deinit();
+        break :blk try gpa.dupe(u8, json_util.getString(p.value, "id").?);
+    };
+    defer gpa.free(sid);
+
+    {
+        const cfg_url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/config", .{ base, sid });
+        defer gpa.free(cfg_url);
+        const res = try testSendJsonMethod(gpa, io, .PATCH, cfg_url, "{\"provider\":\"anthropic\"}");
+        defer gpa.free(res.body);
+        try std.testing.expectEqual(@as(u16, 400), res.status);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "cannot switch provider") != null);
+    }
+
+    {
+        const turns_url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/turns", .{ base, sid });
+        defer gpa.free(turns_url);
+        var bad_resp = try transport.post(turns_url, &.{}, "{\"text\":\"hi\",\"provider\":\"bogus\"}", false, null, null);
+        defer bad_resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), bad_resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, bad_resp.body, "unknown provider") != null);
+
+        var sw_resp = try transport.post(turns_url, &.{}, "{\"text\":\"hi\",\"provider\":\"cerebras\"}", false, null, null);
+        defer sw_resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 202), sw_resp.status);
+
+        const ev_url = try std.fmt.allocPrint(gpa, "{s}/sessions/{s}/events", .{ base, sid });
+        defer gpa.free(ev_url);
+        var ev_resp = try transport.get(ev_url, &.{}, null);
+        defer ev_resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), ev_resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, ev_resp.body, "ProviderSwitchNotSupported") != null);
     }
 }

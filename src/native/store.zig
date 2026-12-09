@@ -1473,6 +1473,64 @@ fn openSubdirNoFollow(io: Io, base_fd: std.posix.fd_t, name: []const u8) !std.po
     };
 }
 
+fn openConfinedSessionSubdir(
+    allocator: Allocator,
+    io: Io,
+    src_session_dir: []const u8,
+    src_subdir: []const u8,
+    subs: [2][]const u8,
+    comptime propagate_oom: bool,
+) Allocator.Error!?Io.Dir {
+    const real_session = Io.Dir.cwd().realPathFileAlloc(io, src_session_dir, allocator) catch |err| switch (err) {
+        error.OutOfMemory => if (comptime propagate_oom) return error.OutOfMemory else return null,
+        else => return null,
+    };
+    defer allocator.free(real_session);
+    const real_subdir = Io.Dir.cwd().realPathFileAlloc(io, src_subdir, allocator) catch |err| switch (err) {
+        error.OutOfMemory => if (comptime propagate_oom) return error.OutOfMemory else return null,
+        else => return null,
+    };
+    defer allocator.free(real_subdir);
+    if (!isPathWithinDir(real_subdir, real_session)) return null;
+
+    if (comptime isPosixFs()) {
+        // Traverse `src_session_dir` -> `subs[0]` -> `subs[1]` with `O_NOFOLLOW` on BOTH components.
+        const sess_fd = std.posix.openat(std.posix.AT.FDCWD, real_session, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0) catch return null;
+        defer _ = std.posix.system.close(sess_fd);
+        const mid_fd = openSubdirNoFollow(io, sess_fd, subs[0]) catch return null;
+        defer _ = std.posix.system.close(mid_fd);
+        return .{ .handle = openSubdirNoFollow(io, mid_fd, subs[1]) catch return null };
+    }
+    return (if (std.fs.path.isAbsolute(src_subdir))
+        Io.Dir.openDirAbsolute(io, src_subdir, .{ .iterate = true })
+    else
+        Io.Dir.cwd().openDir(io, src_subdir, .{ .iterate = true })) catch null;
+}
+
+const ConfinedLeaf = struct { file: Io.File, size: u64 };
+
+fn openConfinedRegularLeaf(allocator: Allocator, io: Io, src_dir: Io.Dir, src_dir_path: []const u8, ent: anytype) Allocator.Error!?ConfinedLeaf {
+    if (ent.kind != .file and ent.kind != .unknown) return null;
+    if (ent.name.len == 0 or std.mem.indexOfAny(u8, ent.name, "/\\") != null) return null;
+    const f: Io.File = if (comptime isPosixFs()) .{
+        .handle = std.posix.openat(src_dir.handle, ent.name, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return null,
+        .flags = .{ .nonblocking = true },
+    } else blk: {
+        const p = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src_dir_path, ent.name });
+        defer allocator.free(p);
+        break :blk openFileAuto(io, p, .{ .mode = .read_only }) catch return null;
+    };
+    const st = f.stat(io) catch {
+        f.close(io);
+        return null;
+    };
+    if (st.kind != .file) {
+        f.close(io);
+        return null;
+    }
+    return .{ .file = f, .size = st.size };
+}
+
 fn copySessionBlobs(
     allocator: Allocator,
     io: Io,
@@ -1480,65 +1538,20 @@ fn copySessionBlobs(
     src_blobs_dir: []const u8,
     dst_blobs_dir: []const u8,
 ) !usize {
-    // Verify `src_blobs_dir` stays strictly confined inside `src_session_dir` before opening.
-    const real_session = Io.Dir.cwd().realPathFileAlloc(io, src_session_dir, allocator) catch return 0;
-    defer allocator.free(real_session);
-    const real_blobs = Io.Dir.cwd().realPathFileAlloc(io, src_blobs_dir, allocator) catch return 0;
-    defer allocator.free(real_blobs);
-    if (!isPathWithinDir(real_blobs, real_session)) return 0;
-
-    var src_dir: Io.Dir = if (comptime isPosixFs()) blk: {
-        // Traverse `src_session_dir` -> `.state` -> `blobs` with `O_NOFOLLOW` on BOTH components
-        // so neither `.state` nor `blobs` can be swapped to a symlink outside `src_session_dir`.
-        const sess_fd = std.posix.openat(
-            std.posix.AT.FDCWD,
-            real_session,
-            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
-            0,
-        ) catch return 0;
-        defer _ = std.posix.system.close(sess_fd);
-        const state_fd = openSubdirNoFollow(io, sess_fd, ".state") catch return 0;
-        defer _ = std.posix.system.close(state_fd);
-        const blobs_fd = openSubdirNoFollow(io, state_fd, "blobs") catch return 0;
-        break :blk .{ .handle = blobs_fd };
-    } else (if (std.fs.path.isAbsolute(src_blobs_dir))
-        Io.Dir.openDirAbsolute(io, src_blobs_dir, .{ .iterate = true })
-    else
-        Io.Dir.cwd().openDir(io, src_blobs_dir, .{ .iterate = true })) catch return 0;
+    var src_dir = (try openConfinedSessionSubdir(allocator, io, src_session_dir, src_blobs_dir, .{ ".state", "blobs" }, false)) orelse return 0;
     defer src_dir.close(io);
 
     var copied: usize = 0;
     var it = src_dir.iterate();
     while (it.next(io) catch null) |ent| {
-        if (ent.kind != .file and ent.kind != .unknown) continue;
-        if (ent.name.len == 0 or std.mem.indexOfAny(u8, ent.name, "/\\") != null) continue;
-
-        const f: Io.File = if (comptime isPosixFs()) blk: {
-            const fd = std.posix.openat(
-                src_dir.handle,
-                ent.name,
-                .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true },
-                0,
-            ) catch continue;
-            break :blk .{
-                .handle = fd,
-                .flags = .{ .nonblocking = true },
-            };
-        } else blk: {
-            const src_file_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src_blobs_dir, ent.name });
-            defer allocator.free(src_file_path);
-            break :blk openFileAuto(io, src_file_path, .{ .mode = .read_only }) catch continue;
-        };
-        defer f.close(io);
-
-        const st = f.stat(io) catch continue;
-        if (st.kind != .file) continue;
-        if (st.size > 64 * 1024 * 1024) continue;
+        const leaf = (try openConfinedRegularLeaf(allocator, io, src_dir, src_blobs_dir, ent)) orelse continue;
+        defer leaf.file.close(io);
+        if (leaf.size > 64 * 1024 * 1024) continue;
 
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
-        try buf.ensureTotalCapacity(allocator, @intCast(st.size));
-        appendStreamingBounded(allocator, io, f, &buf, 64 * 1024 * 1024) catch |err| switch (err) {
+        try buf.ensureTotalCapacity(allocator, @intCast(leaf.size));
+        appendStreamingBounded(allocator, io, leaf.file, &buf, 64 * 1024 * 1024) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
@@ -1563,64 +1576,15 @@ fn copySessionOutputs(
     src_outputs_dir: []const u8,
     dst_outputs_dir: []const u8,
 ) !usize {
-    const real_session = Io.Dir.cwd().realPathFileAlloc(io, src_session_dir, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return 0,
-    };
-    defer allocator.free(real_session);
-    const real_outputs = Io.Dir.cwd().realPathFileAlloc(io, src_outputs_dir, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return 0,
-    };
-    defer allocator.free(real_outputs);
-    if (!isPathWithinDir(real_outputs, real_session)) return 0;
-
-    var src_dir: Io.Dir = if (comptime isPosixFs()) blk: {
-        // Traverse `src_session_dir` -> `log` -> `outputs` with `O_NOFOLLOW` on BOTH components.
-        const sess_fd = std.posix.openat(
-            std.posix.AT.FDCWD,
-            real_session,
-            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
-            0,
-        ) catch return 0;
-        defer _ = std.posix.system.close(sess_fd);
-        const log_fd = openSubdirNoFollow(io, sess_fd, "log") catch return 0;
-        defer _ = std.posix.system.close(log_fd);
-        const outputs_fd = openSubdirNoFollow(io, log_fd, "outputs") catch return 0;
-        break :blk .{ .handle = outputs_fd };
-    } else (if (std.fs.path.isAbsolute(src_outputs_dir))
-        Io.Dir.openDirAbsolute(io, src_outputs_dir, .{ .iterate = true })
-    else
-        Io.Dir.cwd().openDir(io, src_outputs_dir, .{ .iterate = true })) catch return 0;
+    var src_dir = (try openConfinedSessionSubdir(allocator, io, src_session_dir, src_outputs_dir, .{ "log", "outputs" }, true)) orelse return 0;
     defer src_dir.close(io);
 
     var copied: usize = 0;
     var chunk: [64 * 1024]u8 = undefined;
     var it = src_dir.iterate();
     while (it.next(io) catch null) |ent| {
-        if (ent.kind != .file and ent.kind != .unknown) continue;
-        if (ent.name.len == 0 or std.mem.indexOfAny(u8, ent.name, "/\\") != null) continue;
-
-        const src_f: Io.File = if (comptime isPosixFs()) blk: {
-            const fd = std.posix.openat(
-                src_dir.handle,
-                ent.name,
-                .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true },
-                0,
-            ) catch continue;
-            break :blk .{
-                .handle = fd,
-                .flags = .{ .nonblocking = true },
-            };
-        } else blk: {
-            const src_file_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src_outputs_dir, ent.name });
-            defer allocator.free(src_file_path);
-            break :blk openFileAuto(io, src_file_path, .{ .mode = .read_only }) catch continue;
-        };
-        defer src_f.close(io);
-
-        const st = src_f.stat(io) catch continue;
-        if (st.kind != .file) continue;
+        const leaf = (try openConfinedRegularLeaf(allocator, io, src_dir, src_outputs_dir, ent)) orelse continue;
+        defer leaf.file.close(io);
 
         if (copied == 0) {
             try ensureDir(io, dst_outputs_dir);
@@ -1635,7 +1599,7 @@ fn copySessionOutputs(
             deleteFileAuto(io, dst_file_path);
         }
         while (true) {
-            const n = try readStreamingChunk(io, src_f, &chunk);
+            const n = try readStreamingChunk(io, leaf.file, &chunk);
             if (n == 0) break;
             try dst_f.writeStreamingAll(io, chunk[0..n]);
         }
@@ -2485,6 +2449,45 @@ pub const PendingAttachment = struct {
     }
 };
 
+pub const DrainedAttachments = struct {
+    items: []PendingAttachment = &.{},
+    drain_files: [][]u8 = &.{},
+
+    /// Unlinks committed `.drain.*.jsonl` files on disk and clears `drain_files`.
+    /// Call ONLY after the drained attachments have been persisted into the session transcript.
+    pub fn commitDrainFiles(self: *DrainedAttachments, allocator: Allocator, io: Io) void {
+        deleteDrainFiles(allocator, io, self.drain_files);
+        if (self.drain_files.len > 0) allocator.free(self.drain_files);
+        self.drain_files = &.{};
+    }
+
+    /// Frees memory WITHOUT deleting `drain_files` on disk so a crash or OOM before
+    /// transcript persistence leaves the `.drain.*.jsonl` files recoverable on next startup.
+    pub fn deinit(self: *DrainedAttachments, allocator: Allocator) void {
+        for (self.items) |*item| item.deinit(allocator);
+        if (self.items.len > 0) allocator.free(self.items);
+        for (self.drain_files) |p| allocator.free(p);
+        if (self.drain_files.len > 0) allocator.free(self.drain_files);
+        self.* = .{};
+    }
+};
+
+/// Unlinks each committed `.drain.*.jsonl` file on disk and frees its owned path string.
+/// Callers storing paths in a list/slice should clear it immediately afterward without re-freeing elements.
+pub fn deleteDrainFiles(allocator: Allocator, io: Io, paths: []const []u8) void {
+    for (paths) |p| {
+        deleteFileAuto(io, p);
+        allocator.free(p);
+    }
+}
+
+fn pathSliceContains(haystack: []const []u8, needle: []const u8) bool {
+    for (haystack) |p| {
+        if (std.mem.eql(u8, p, needle)) return true;
+    }
+    return false;
+}
+
 fn isOrphanedDrainFilename(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "attachments.drain.") and
         std.mem.endsWith(u8, name, ".jsonl") and
@@ -2506,7 +2509,13 @@ fn hasOrphanedDrainFiles(io: Io, state_dir: []const u8) bool {
     return false;
 }
 
-fn collectOrphanedDrainFiles(allocator: Allocator, io: Io, state_dir: []const u8, out: *std.ArrayList([]u8)) !void {
+fn collectOrphanedDrainFiles(
+    allocator: Allocator,
+    io: Io,
+    state_dir: []const u8,
+    skip_paths: []const []u8,
+    out: *std.ArrayList([]u8),
+) !void {
     var dir = (if (std.fs.path.isAbsolute(state_dir))
         Io.Dir.openDirAbsolute(io, state_dir, .{ .iterate = true })
     else
@@ -2540,11 +2549,24 @@ fn collectOrphanedDrainFiles(allocator: Allocator, io: Io, state_dir: []const u8
     try out.ensureUnusedCapacity(allocator, names.items.len);
     for (names.items) |name| {
         const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ state_dir, name });
+        if (pathSliceContains(skip_paths, full)) {
+            allocator.free(full);
+            continue;
+        }
         out.appendAssumeCapacity(full);
     }
 }
 
-pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []const u8) ![]PendingAttachment {
+pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []const u8) !DrainedAttachments {
+    return drainPendingAttachmentsExcluding(allocator, io, session_dir, &.{});
+}
+
+pub fn drainPendingAttachmentsExcluding(
+    allocator: Allocator,
+    io: Io,
+    session_dir: []const u8,
+    skip_paths: []const []u8,
+) !DrainedAttachments {
     const clean_dir = std.mem.trimEnd(u8, session_dir, "/");
     const state_dir = try std.fmt.allocPrint(allocator, "{s}/.state", .{clean_dir});
     defer allocator.free(state_dir);
@@ -2556,21 +2578,22 @@ pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []cons
     // Avoid creating `.state/attachments.lock` when neither queue, lock, nor orphaned drain files exist
     // (preserves zero-file `.ephemeral` sessions while remaining race-free with `enqueueAttachment`).
     if (!fileExists(io, qpath) and !fileExists(io, lock_path) and !hasOrphanedDrainFiles(io, state_dir)) {
-        return allocator.alloc(PendingAttachment, 0);
+        return .{};
     }
 
     var lk = try FileLock.acquire(io, lock_path);
     defer lk.release();
 
     var drain_files: std.ArrayList([]u8) = .empty;
-    defer {
+    var drain_files_owned = true;
+    defer if (drain_files_owned) {
         for (drain_files.items) |p| allocator.free(p);
         drain_files.deinit(allocator);
-    }
+    };
 
     // Sweep any orphaned `attachments.drain.*.jsonl` files left behind by a prior crash FIRST
     // so older attachments are delivered ahead of newly enqueued ones.
-    try collectOrphanedDrainFiles(allocator, io, state_dir, &drain_files);
+    try collectOrphanedDrainFiles(allocator, io, state_dir, skip_paths, &drain_files);
 
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
@@ -2579,9 +2602,9 @@ pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []cons
     var owns_fresh_path = true;
     defer if (owns_fresh_path) allocator.free(fresh_drain_path);
 
-    // Only delete drained files once all queues have been fully read & parsed. On read/OOM/operational
-    // error, restore any newly renamed `fresh_drain_path` back to `qpath` (best-effort) and leave
-    // orphaned drain files intact so pending attachments are never lost.
+    // Keep `.drain.*.jsonl` files on disk until callers commit them via `deleteDrainFiles`
+    // after persisting `transcript.json`. On read/OOM/operational error here, restore any newly
+    // renamed `fresh_drain_path` back to `qpath` (best-effort) and leave orphaned drain files intact.
     var renamed_fresh = false;
     var drained_ok = false;
     errdefer if (!drained_ok and renamed_fresh) {
@@ -2600,7 +2623,7 @@ pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []cons
     }
 
     if (drain_files.items.len == 0) {
-        return allocator.alloc(PendingAttachment, 0);
+        return .{};
     }
 
     const blobs_dir = try std.fmt.allocPrint(allocator, "{s}/blobs", .{state_dir});
@@ -2618,10 +2641,9 @@ pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []cons
     }
 
     const expected_blobs_root = blobs_real orelse {
-        const empty = try out.toOwnedSlice(allocator);
         drained_ok = true;
         for (drain_files.items) |dp| deleteFileAuto(io, dp);
-        return empty;
+        return .{};
     };
 
     const blobs_dir_norm: ?[]u8 = if (std.fs.path.isAbsolute(blobs_dir))
@@ -2685,10 +2707,24 @@ pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []cons
         }
     }
 
-    const result = try out.toOwnedSlice(allocator);
+    if (out.items.len == 0) {
+        drained_ok = true;
+        for (drain_files.items) |dp| deleteFileAuto(io, dp);
+        return .{};
+    }
+
+    const items = try out.toOwnedSlice(allocator);
+    errdefer {
+        for (items) |*item| item.deinit(allocator);
+        allocator.free(items);
+    }
+    const owned_drain_files = try drain_files.toOwnedSlice(allocator);
+    drain_files_owned = false;
     drained_ok = true;
-    for (drain_files.items) |dp| deleteFileAuto(io, dp);
-    return result;
+    return .{
+        .items = items,
+        .drain_files = owned_drain_files,
+    };
 }
 
 test "store traceDir, atomic write, AGENTS.md-only discovery (ignoring CLAUDE.md), and session lock" {
@@ -2978,27 +3014,28 @@ test "store content-addressed attachment blobs, dedup, immutability, and pending
     try std.testing.expectError(error.UnsupportedImageFormat, storeAttachmentBlob(gpa, io, session_dir, "note.txt", work_dir, 4_000_000));
     try std.testing.expectError(error.InvalidPath, storeAttachmentBlob(gpa, io, session_dir, "bad\x00.png", work_dir, 4_000_000));
 
-    const empty_before = try drainPendingAttachments(gpa, io, session_dir);
-    defer gpa.free(empty_before);
-    try std.testing.expectEqual(@as(usize, 0), empty_before.len);
+    var empty_before = try drainPendingAttachments(gpa, io, session_dir);
+    defer empty_before.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), empty_before.items.len);
+    try std.testing.expectEqual(@as(usize, 0), empty_before.drain_files.len);
 
     try enqueueAttachment(gpa, io, session_dir, blob1.blob_path, "shot.png", blob1.media_type);
     try enqueueAttachment(gpa, io, session_dir, blob2.blob_path, "dir/\"quoted\".png", blob2.media_type);
 
-    const drained = try drainPendingAttachments(gpa, io, session_dir);
-    defer {
-        for (drained) |*item| item.deinit(gpa);
-        gpa.free(drained);
-    }
-    try std.testing.expectEqual(@as(usize, 2), drained.len);
-    try std.testing.expectEqualStrings(blob1.blob_path, drained[0].blob_path);
-    try std.testing.expectEqualStrings("shot.png", drained[0].orig_path);
-    try std.testing.expectEqualStrings("image/png", drained[0].media_type);
-    try std.testing.expectEqualStrings("dir/\"quoted\".png", drained[1].orig_path);
+    var drained = try drainPendingAttachments(gpa, io, session_dir);
+    defer drained.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), drained.items.len);
+    try std.testing.expectEqual(@as(usize, 1), drained.drain_files.len);
+    try std.testing.expect(fileExists(io, drained.drain_files[0]));
+    try std.testing.expectEqualStrings(blob1.blob_path, drained.items[0].blob_path);
+    try std.testing.expectEqualStrings("shot.png", drained.items[0].orig_path);
+    try std.testing.expectEqualStrings("image/png", drained.items[0].media_type);
+    try std.testing.expectEqualStrings("dir/\"quoted\".png", drained.items[1].orig_path);
+    drained.commitDrainFiles(gpa, io);
 
-    const drained_again = try drainPendingAttachments(gpa, io, session_dir);
-    defer gpa.free(drained_again);
-    try std.testing.expectEqual(@as(usize, 0), drained_again.len);
+    var drained_again = try drainPendingAttachments(gpa, io, session_dir);
+    defer drained_again.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), drained_again.items.len);
 }
 
 test "loadImageBlob confines paths, flags immutable blobs, drops forged drain entries, and rejects FIFOs non-blockingly" {
@@ -3129,14 +3166,12 @@ test "loadImageBlob confines paths, flags immutable blobs, drops forged drain en
 
     try enqueueAttachment(gpa, io, session_dir, outside_img, "forged.png", "image/png");
     try enqueueAttachment(gpa, io, session_dir, stored.blob_path, "legit.png", "image/png");
-    const drained = try drainPendingAttachments(gpa, io, session_dir);
-    defer {
-        for (drained) |*item| item.deinit(gpa);
-        gpa.free(drained);
-    }
-    try std.testing.expectEqual(@as(usize, 1), drained.len);
-    try std.testing.expectEqualStrings(stored.blob_path, drained[0].blob_path);
-    try std.testing.expectEqualStrings("legit.png", drained[0].orig_path);
+    var drained = try drainPendingAttachments(gpa, io, session_dir);
+    defer drained.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), drained.items.len);
+    try std.testing.expectEqualStrings(stored.blob_path, drained.items[0].blob_path);
+    try std.testing.expectEqualStrings("legit.png", drained.items[0].orig_path);
+    drained.commitDrainFiles(gpa, io);
 }
 
 test "forkSession copies .state/blobs with 0700/0600 modes, rewrites transcript.json paths, and passes loadImageBlob" {
@@ -3851,8 +3886,9 @@ test "drainPendingAttachments recovers orphaned drain files and preserves queue 
     var blob = try storeAttachmentBlob(gpa, io, sess_dir, "a.png", work_dir, DEFAULT_MAX_ATTACHMENT_BYTES);
     defer blob.deinit(gpa);
 
-    // 1. Simulate a prior crash that left an orphaned `attachments.drain.<hex>.jsonl` with NO `attachments.jsonl`.
-    const orphan_path = try std.fmt.allocPrint(gpa, "{s}/.state/attachments.drain.0001deadbeef.jsonl", .{sess_dir});
+    // 1. Simulate a prior crash that left an orphaned `attachments.drain.<id>.jsonl` with NO `attachments.jsonl`.
+    //    Leading `-` (0x2D) always sorts before hex digits (`0`..`f`) so crash-replay order is 100% deterministic.
+    const orphan_path = try std.fmt.allocPrint(gpa, "{s}/.state/attachments.drain.-orphan.jsonl", .{sess_dir});
     defer gpa.free(orphan_path);
     const orphan_line = try std.fmt.allocPrint(
         gpa,
@@ -3869,19 +3905,45 @@ test "drainPendingAttachments recovers orphaned drain files and preserves queue 
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 6 });
     try std.testing.expectError(error.OutOfMemory, drainPendingAttachments(failing.allocator(), io, sess_dir));
 
-    // Subsequent normal drain must recover BOTH the orphaned drain entry and the fresh entry, then clean up.
-    const recovered = try drainPendingAttachments(gpa, io, sess_dir);
-    defer {
-        for (recovered) |*item| item.deinit(gpa);
-        gpa.free(recovered);
+    // 2. First drain recovers BOTH orphan + fresh, leaving `.drain.*.jsonl` files intact on disk
+    //    until explicitly committed via `deleteDrainFiles`. Simulate a crash before persist by
+    //    calling `deinit` without committing.
+    {
+        var crashed = try drainPendingAttachments(gpa, io, sess_dir);
+        defer crashed.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), crashed.items.len);
+        try std.testing.expectEqualStrings("orphan.png", crashed.items[0].orig_path);
+        try std.testing.expectEqualStrings("fresh.png", crashed.items[1].orig_path);
+        try std.testing.expectEqual(@as(usize, 2), crashed.drain_files.len);
+        for (crashed.drain_files) |dp| {
+            try std.testing.expect(fileExists(io, dp));
+        }
+
+        // Excluding already-tracked drain files returns 0 items (prevents duplicate delivery across tools).
+        var dup_check = try drainPendingAttachmentsExcluding(gpa, io, sess_dir, crashed.drain_files);
+        defer dup_check.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), dup_check.items.len);
+        try std.testing.expectEqual(@as(usize, 0), dup_check.drain_files.len);
     }
-    try std.testing.expectEqual(@as(usize, 2), recovered.len);
-    try std.testing.expectEqualStrings("orphan.png", recovered[0].orig_path);
-    try std.testing.expectEqualStrings("fresh.png", recovered[1].orig_path);
+
+    // 3. After simulated crash (deinit without commit), the next startup drain MUST recover BOTH
+    //    entries again, and committing via `deleteDrainFiles` removes all `.drain.*.jsonl` files.
+    var recovered = try drainPendingAttachments(gpa, io, sess_dir);
+    defer recovered.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), recovered.items.len);
+    try std.testing.expectEqualStrings("orphan.png", recovered.items[0].orig_path);
+    try std.testing.expectEqualStrings("fresh.png", recovered.items[1].orig_path);
+    try std.testing.expectEqual(@as(usize, 2), recovered.drain_files.len);
+    try std.testing.expect(fileExists(io, orphan_path));
+
+    deleteDrainFiles(gpa, io, recovered.drain_files);
+    gpa.free(recovered.drain_files);
+    recovered.drain_files = &.{};
     try std.testing.expect(!fileExists(io, orphan_path));
 
-    // A second drain must be empty.
-    const empty = try drainPendingAttachments(gpa, io, sess_dir);
-    defer gpa.free(empty);
-    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    // 4. Once committed via `deleteDrainFiles`, subsequent drains must return 0 items.
+    var empty = try drainPendingAttachments(gpa, io, sess_dir);
+    defer empty.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), empty.items.len);
+    try std.testing.expectEqual(@as(usize, 0), empty.drain_files.len);
 }

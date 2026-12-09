@@ -594,44 +594,20 @@ pub const RunOptions = struct {
     warm: ?*WarmSession = null,
 
     pub fn toConfigLoadOptions(self: RunOptions) config.ConfigLoadOptions {
-        return .{
-            .session_dir = self.session_dir,
-            .environ_map = self.environ_map,
-            .interactive = self.interactive,
-            .steerable = self.steerable,
-            .model_override = self.model_override,
-            .effort_override = self.effort_override,
-            .persist_mode_override = self.persist_mode_override,
-            .ws_mode_override = self.ws_mode_override,
-            .shell_mode_override = self.shell_mode_override,
-            .parallel_tools_override = self.parallel_tools_override,
-            .speed_override = self.speed_override,
-            .service_tier_override = self.service_tier_override,
-            .max_turns_override = self.max_turns_override,
-            .max_cost_override = self.max_cost_override,
-            .bash_timeout_override = self.bash_timeout_override,
-            .context_window_override = self.context_window_override,
-            .compaction_mode_override = self.compaction_mode_override,
-            .compaction_threshold_override = self.compaction_threshold_override,
-            .raw_output_override = self.raw_output_override,
-            .engine_plugin_path = self.engine_plugin_path,
-            .engine_config_json = self.engine_config_json,
-            .provider_override = self.provider_override,
-            .api_base_override = self.api_base_override,
-            .api_key_env_override = self.api_key_env_override,
-            .auth_mode_override = self.auth_mode_override,
-            .no_stream_override = self.no_stream_override,
-            .max_output_tokens_override = self.max_output_tokens_override,
-            .extra_headers_override = self.extra_headers_override,
-        };
+        var out: config.ConfigLoadOptions = undefined;
+        inline for (@typeInfo(config.ConfigLoadOptions).@"struct".field_names) |fname| {
+            @field(out, fname) = @field(self, fname);
+        }
+        return out;
     }
 
-    pub fn toTransportContext(self: RunOptions) transports.TransportContext {
+    pub fn toTransportContext(self: RunOptions, log_handles: *SessionLogHandles) transports.TransportContext {
         return .{
             .session_dir = self.session_dir,
             .environ_map = self.environ_map,
             .sink = self.sink,
             .control = self.control,
+            .log_handles = log_handles,
         };
     }
 };
@@ -818,6 +794,7 @@ const SessionRuntime = struct {
     local_proc: exec.ActiveProcess = .{},
     hook_cfg: exec.HookConfig = .{},
     control_wired: bool = false,
+    pending_drain_files: std.ArrayList([]u8) = .empty,
 
     resumed: bool = false,
     reused_warm_session: bool = false,
@@ -856,6 +833,10 @@ const SessionRuntime = struct {
             self.allocator.free(self.final_summary);
             self.final_summary = &.{};
         }
+        // Free tracked `.drain.*.jsonl` path memory WITHOUT unlinking unpersisted files on disk
+        // so an error or crash before transcript persistence preserves attachments for next resume.
+        for (self.pending_drain_files.items) |p| self.allocator.free(p);
+        self.pending_drain_files.deinit(self.allocator);
         if (self.control_wired) {
             if (self.opts.control) |ctrl| {
                 ctrl.mutex.lockUncancelable(self.io);
@@ -995,6 +976,13 @@ const SessionRuntime = struct {
         }
     }
 
+    fn hasQueuedInboxImages(s: *const harness.Session) bool {
+        for (s.inbox.items) |item| {
+            if (item.images_json.len > 2) return true;
+        }
+        return false;
+    }
+
     fn persistFiles(self: *SessionRuntime, save_transcript: bool, save_last_good: bool, save_meta: bool, is_final: bool) !void {
         const cs = self.active_state.?;
         try config.persistSessionFiles(self.allocator, self.io, &cs.sess, .{
@@ -1008,6 +996,10 @@ const SessionRuntime = struct {
             .stat_cache = &cs.stat_cache,
             .log_handles = self.logHandles(),
         });
+        if (save_transcript and self.pending_drain_files.items.len > 0 and !hasQueuedInboxImages(&cs.sess)) {
+            store.deleteDrainFiles(self.allocator, self.io, self.pending_drain_files.items);
+            self.pending_drain_files.clearRetainingCapacity();
+        }
     }
 
     fn bindRunLocalPointers(self: *SessionRuntime) void {
@@ -1310,13 +1302,16 @@ const SessionRuntime = struct {
 
         const state_alloc = self.stateAllocator();
         const cs = try state_alloc.create(CachedSessionState);
-        errdefer state_alloc.destroy(cs);
         cs.* = .{
             .cfg_arena = std.heap.ArenaAllocator.init(state_alloc),
             .loaded = undefined,
             .sess = undefined,
         };
-        errdefer cs.cfg_arena.deinit();
+        var cs_owned = true;
+        errdefer if (cs_owned) {
+            cs.cfg_arena.deinit();
+            state_alloc.destroy(cs);
+        };
 
         cs.loaded = try config.loadSessionConfig(cs.cfg_arena.allocator(), self.io, self.opts.toConfigLoadOptions());
 
@@ -1371,6 +1366,7 @@ const SessionRuntime = struct {
         cs.sess.trace.enabled = (cs.persist_mode != .ephemeral);
         // Transfer ownership to `self.active_state` so `SessionRuntime.deinit` cleans up on any subsequent error.
         self.active_state = cs;
+        cs_owned = false;
 
         self.bindRunLocalPointers();
 
@@ -1490,7 +1486,7 @@ const SessionRuntime = struct {
 
         const s = self.sess();
         if (!self.activeCfg().ephemeral) {
-            try config.drainPendingAttachmentsToSession(self.allocator, self.io, self.opts.session_dir, s);
+            try config.drainPendingAttachmentsToSession(self.allocator, self.io, self.opts.session_dir, s, &self.pending_drain_files);
         }
         if (self.opts.message) |msg| {
             if (self.resumed) {
@@ -1871,7 +1867,7 @@ const SessionRuntime = struct {
                 bres.cwd,
                 store.nowMs(self.io),
             );
-            try config.drainPendingAttachmentsToSession(self.allocator, self.io, self.opts.session_dir, s);
+            try config.drainPendingAttachmentsToSession(self.allocator, self.io, self.opts.session_dir, s, &self.pending_drain_files);
         } else |err| {
             const err_msg = try std.fmt.allocPrint(self.allocator, "bash: the tool call failed ({s})", .{@errorName(err)});
             defer self.allocator.free(err_msg);
@@ -2081,7 +2077,7 @@ const SessionRuntime = struct {
                 );
             }
         }
-        try config.drainPendingAttachmentsToSession(self.allocator, self.io, self.opts.session_dir, s);
+        try config.drainPendingAttachmentsToSession(self.allocator, self.io, self.opts.session_dir, s, &self.pending_drain_files);
         try self.flushLogs();
     }
 
@@ -2116,6 +2112,7 @@ const SessionRuntime = struct {
         {
             return;
         }
+        if (self.pending_drain_files.items.len > 0) return;
         if (cs.sess.transcript.hasPendingEdit()) return;
         if (!cs.sess.transcript.has_saved_sha or cs.sess.transcript.saved_bytes > WARM_SESSION_MAX_BYTES) return;
         const tr_sig = cs.stat_cache.last_stat orelse (store.statFileSig(self.io, cs.sess.cfg.transcript_path) orelse return);
@@ -2391,13 +2388,15 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         var pws = PersistentWs.init();
         defer pws.deinit(alloc);
 
+        var log_handles: SessionLogHandles = .{};
+        defer log_handles.close(io);
         const opts = RunOptions{
             .session_dir = tmp_dir,
             .home_dir = tmp_dir,
             .steerable = true,
             .control = &ctrl,
         };
-        var tctx = opts.toTransportContext();
+        var tctx = opts.toTransportContext(&log_handles);
         tctx.trace_dir = dirs.trace_dir;
         tctx.persist_mode = .durable;
 
@@ -2552,13 +2551,15 @@ test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnect
         var pws = PersistentWs.init();
         defer pws.deinit(alloc);
 
+        var log_handles: SessionLogHandles = .{};
+        defer log_handles.close(io);
         const opts = RunOptions{
             .session_dir = tmp_dir,
             .home_dir = tmp_dir,
             .steerable = true,
             .control = &ctrl,
         };
-        var tctx = opts.toTransportContext();
+        var tctx = opts.toTransportContext(&log_handles);
         tctx.trace_dir = dirs.trace_dir;
         tctx.persist_mode = .durable;
 
@@ -5627,4 +5628,179 @@ test "WarmSession does not stash Turn-1 structural overrides and cold resume dra
         try std.testing.expectEqual(harness.SessionStatus.replied, out2.status);
         try std.testing.expect(eng_st.saw_image_on_call2.load(.acquire));
     }
+
+    var leftover = try store.drainPendingAttachments(alloc, io, tmp_dir);
+    defer leftover.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), leftover.items.len);
+    try std.testing.expectEqual(@as(usize, 0), leftover.drain_files.len);
+}
+
+test "runSession cold restore on corrupt transcript.json returns error.CorruptTranscript without double-free or leaks" {
+    if (comptime pmod.enabled_provider_count == 0) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const DummyEngine = struct {
+        fn versionFn() callconv(.c) [*:0]const u8 {
+            return "corrupt-tr-1";
+        }
+        fn createFn(_: [*]const u8, _: usize) callconv(.c) ?engine_plugin.HzEngineHandle {
+            return null;
+        }
+        fn destroyFn(_: engine_plugin.HzEngineHandle) callconv(.c) void {}
+        fn generateFn(
+            _: engine_plugin.HzEngineHandle,
+            _: *const engine_plugin.GenerateParams,
+            out: *engine_plugin.GenerateResult,
+        ) callconv(.c) c_int {
+            out.status = -1;
+            return -1;
+        }
+    };
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_dir = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-corrupt-tr-{s}", .{&hex});
+    defer alloc.free(tmp_dir);
+    defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try store.ensureDir(io, tmp_dir);
+
+    const tr_path = try std.fmt.allocPrint(alloc, "{s}/transcript.json", .{tmp_dir});
+    defer alloc.free(tr_path);
+    try store.writeFileAtomicOpts(alloc, io, tr_path, "{corrupt json\n", false, false);
+
+    var dummy: u8 = 0;
+    var shared = engine_plugin.SharedEngine{
+        .plugin = .{
+            .lib = undefined,
+            .version_fn = DummyEngine.versionFn,
+            .create_fn = DummyEngine.createFn,
+            .destroy_fn = DummyEngine.destroyFn,
+            .generate_fn = DummyEngine.generateFn,
+            .free_result_fn = null,
+            .cancel_fn = null,
+        },
+        .handle = @ptrCast(&dummy),
+    };
+
+    try std.testing.expectError(error.CorruptTranscript, runSession(alloc, io, .{
+        .session_dir = tmp_dir,
+        .home_dir = tmp_dir,
+        .message = "cold restore corrupt",
+        .provider_override = pmod.defaultEnabledProvider(),
+        .persist_mode_override = .fast,
+        .shared_engine = &shared,
+    }));
+
+    var warm = try WarmSession.init(alloc, io, null, tmp_dir);
+    defer warm.deinit();
+    try std.testing.expectError(error.CorruptTranscript, runSession(alloc, io, .{
+        .session_dir = tmp_dir,
+        .home_dir = tmp_dir,
+        .message = "cold restore corrupt with warm",
+        .provider_override = pmod.defaultEnabledProvider(),
+        .persist_mode_override = .fast,
+        .shared_engine = &shared,
+        .warm = &warm,
+    }));
+    try std.testing.expect(warm.cached_session == null);
+
+    const untouched = try store.readFileAllocAuto(alloc, io, tr_path, 1024);
+    defer alloc.free(untouched);
+    try std.testing.expectEqualStrings("{corrupt json\n", untouched);
+}
+
+test "drainPendingAttachmentsToSession propagates OOM, preserves drain files until commit, and avoids duplicate drains" {
+    if (comptime pmod.enabled_provider_count == 0) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_dir = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-b4-drain-{s}", .{&hex});
+    defer alloc.free(tmp_dir);
+    defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    const work_dir = try std.fmt.allocPrint(alloc, "{s}/work", .{tmp_dir});
+    defer alloc.free(work_dir);
+    try store.ensureDir(io, tmp_dir);
+    try store.ensureDir(io, work_dir);
+
+    const png_bytes = [_]u8{
+        0x89, 'P',  'N',  'G',  0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I',  'H',  'D',  'R',
+        0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04,
+        0x08, 0x02, 0x00, 0x00, 0x00,
+    };
+    const img_path = try std.fmt.allocPrint(alloc, "{s}/att.png", .{work_dir});
+    defer alloc.free(img_path);
+    try store.writeFileAtomicOpts(alloc, io, img_path, &png_bytes, false, false);
+    var blob = try store.storeAttachmentBlob(alloc, io, tmp_dir, "att.png", work_dir, store.DEFAULT_MAX_ATTACHMENT_BYTES);
+    defer blob.deinit(alloc);
+
+    try store.enqueueAttachment(alloc, io, tmp_dir, blob.blob_path, "first.png", "image/png");
+    try store.enqueueAttachment(alloc, io, tmp_dir, blob.blob_path, "second.png", "image/png");
+
+    {
+        var oom_hits: usize = 0;
+        var succeeded = false;
+        for (0..128) |fail_idx| {
+            var sess_oom = try harness.Session.init(alloc, .{
+                .provider = pmod.defaultEnabledProvider(),
+                .model = "gpt-6-astra",
+            }, 1000);
+            defer sess_oom.deinit();
+
+            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_idx });
+            const falloc = failing.allocator();
+            var tracked_oom: std.ArrayList([]u8) = .empty;
+            defer {
+                for (tracked_oom.items) |p| falloc.free(p);
+                tracked_oom.deinit(falloc);
+            }
+
+            if (config.drainPendingAttachmentsToSession(falloc, io, tmp_dir, &sess_oom, &tracked_oom)) |_| {
+                try std.testing.expectEqual(@as(usize, 2), sess_oom.inbox.items.len);
+                try std.testing.expectEqual(@as(usize, 1), tracked_oom.items.len);
+                succeeded = true;
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqual(@as(usize, 0), sess_oom.inbox.items.len);
+                try std.testing.expectEqual(@as(usize, 0), tracked_oom.items.len);
+                oom_hits += 1;
+            }
+        }
+        try std.testing.expect(oom_hits > 0);
+        try std.testing.expect(succeeded);
+    }
+
+    var sess = try harness.Session.init(alloc, .{
+        .provider = pmod.defaultEnabledProvider(),
+        .model = "gpt-6-astra",
+    }, 1000);
+    defer sess.deinit();
+
+    var tracked: std.ArrayList([]u8) = .empty;
+    defer {
+        for (tracked.items) |p| alloc.free(p);
+        tracked.deinit(alloc);
+    }
+
+    try config.drainPendingAttachmentsToSession(alloc, io, tmp_dir, &sess, &tracked);
+    try std.testing.expectEqual(@as(usize, 2), sess.inbox.items.len);
+    try std.testing.expectEqual(@as(usize, 1), tracked.items.len);
+    try std.testing.expect(store.fileExists(io, tracked.items[0]));
+
+    // Second drain before persist skips already-tracked drain files without duplicating inbox entries.
+    try config.drainPendingAttachmentsToSession(alloc, io, tmp_dir, &sess, &tracked);
+    try std.testing.expectEqual(@as(usize, 2), sess.inbox.items.len);
+    try std.testing.expectEqual(@as(usize, 1), tracked.items.len);
+
+    const saved_path = try alloc.dupe(u8, tracked.items[0]);
+    defer alloc.free(saved_path);
+    store.deleteDrainFiles(alloc, io, tracked.items);
+    tracked.clearRetainingCapacity();
+    try std.testing.expect(!store.fileExists(io, saved_path));
 }

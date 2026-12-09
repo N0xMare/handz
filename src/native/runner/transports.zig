@@ -30,7 +30,7 @@ pub const TransportContext = struct {
     sink: ?config.EventSink = null,
     control: ?*runner.RunControl = null,
     persist_mode: store.PersistMode = .durable,
-    log_handles: ?*config.SessionLogHandles = null,
+    log_handles: *config.SessionLogHandles,
 
     pub fn toFlushOptions(self: TransportContext) config.FlushOptions {
         return .{

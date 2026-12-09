@@ -206,27 +206,6 @@ fn parseAuthValue(raw: []const u8) ?[]const u8 {
     return null;
 }
 
-fn parseShellModeValue(raw: []const u8) ?[]const u8 {
-    if (std.ascii.eqlIgnoreCase(raw, "fast")) return "fast";
-    if (std.ascii.eqlIgnoreCase(raw, "login")) return "login";
-    if (std.ascii.eqlIgnoreCase(raw, "persistent")) return "persistent";
-    return null;
-}
-
-fn parsePersistModeValue(raw: []const u8) ?[]const u8 {
-    if (std.ascii.eqlIgnoreCase(raw, "durable")) return "durable";
-    if (std.ascii.eqlIgnoreCase(raw, "fast")) return "fast";
-    if (std.ascii.eqlIgnoreCase(raw, "ephemeral")) return "ephemeral";
-    return null;
-}
-
-fn parseWsModeValue(raw: []const u8) ?[]const u8 {
-    if (std.ascii.eqlIgnoreCase(raw, "auto")) return "auto";
-    if (std.ascii.eqlIgnoreCase(raw, "on")) return "on";
-    if (std.ascii.eqlIgnoreCase(raw, "off")) return "off";
-    return null;
-}
-
 fn parseRunFlags(arena: std.mem.Allocator, args: []const []const u8) ParseRunFlagsError!cli.RunFlags {
     return parseRunFlagsDetailed(arena, args, null);
 }
@@ -304,15 +283,15 @@ fn parseRunFlagsDetailed(
                     return failParse(arena, err_msg_out, error.InvalidValue, "invalid --auth value '{s}' (expected auto|chatgpt|api_key|api-key|none)", .{val});
             } else if (std.mem.eql(u8, a, "--shell-mode")) {
                 const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
-                flags.overrides.shell_mode = parseShellModeValue(val) orelse
+                flags.overrides.shell_mode = cli.parseShellModeValue(val) orelse
                     return failParse(arena, err_msg_out, error.InvalidValue, "invalid --shell-mode value '{s}' (expected fast|login|persistent)", .{val});
             } else if (std.mem.eql(u8, a, "--persist")) {
                 const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
-                flags.overrides.persist_mode = parsePersistModeValue(val) orelse
+                flags.overrides.persist_mode = cli.parsePersistModeValue(val) orelse
                     return failParse(arena, err_msg_out, error.InvalidValue, "invalid --persist value '{s}' (expected durable|fast|ephemeral)", .{val});
             } else if (std.mem.eql(u8, a, "--ws")) {
                 const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
-                flags.overrides.ws_mode = parseWsModeValue(val) orelse
+                flags.overrides.ws_mode = cli.parseWsModeValue(val) orelse
                     return failParse(arena, err_msg_out, error.InvalidValue, "invalid --ws value '{s}' (expected auto|on|off)", .{val});
             } else if (std.mem.eql(u8, a, "--no-ws")) {
                 flags.overrides.ws_mode = "off";
@@ -597,6 +576,8 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--shell-mode", "bogus" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--persist", "bogus" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--ws", "bogus" }));
+    try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--ws", "true" }));
+    try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--ws", "false" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--auth", "bogus" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--effort", "bogus" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "t", "--header", "NoColonHere" }));

@@ -115,17 +115,6 @@ fn fileNeedsLeadingNewline(io: Io, path: []const u8) bool {
     return n == 1 and last_byte[0] != '\n';
 }
 
-fn appendJsonlDirect(io: Io, path: []const u8, data: []const u8) !void {
-    if (data.len == 0) return;
-    const need_nl = fileNeedsLeadingNewline(io, path);
-    var ah = try store.AppendHandle.open(io, path);
-    defer ah.close(io);
-    if (need_nl and data[0] != '\n') {
-        try ah.append(io, "\n");
-    }
-    try ah.append(io, data);
-}
-
 /// Lazily opened persistent append handles for `journal.jsonl`, `blobs.jsonl`, and `requests.jsonl`
 /// (zero open/stat/close syscalls per flush; completely unused in `.ephemeral` mode).
 /// Guards against torn previous tails by inserting a leading `\n` when an existing non-empty
@@ -716,18 +705,46 @@ pub fn drainPendingAttachmentsToSession(
     io: Io,
     session_dir: []const u8,
     sess: *harness.Session,
+    pending_drain_files: *std.ArrayList([]u8),
 ) !void {
-    const pending = store.drainPendingAttachments(allocator, io, session_dir) catch |err| {
-        warnRunner(io, "failed to drain pending attachments", err);
-        return;
+    var drained = store.drainPendingAttachmentsExcluding(
+        allocator,
+        io,
+        session_dir,
+        pending_drain_files.items,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            warnRunner(io, "failed to drain pending attachments", err);
+            return;
+        },
     };
-    defer {
-        for (pending) |*att| att.deinit(allocator);
-        allocator.free(pending);
+    defer drained.deinit(allocator);
+
+    if (drained.items.len == 0) return;
+
+    // Reserve drain-file tracking capacity BEFORE mutating `sess.inbox`, and roll back
+    // partially queued inbox items on OOM so `.drain.*.jsonl` files stay intact for replay.
+    try pending_drain_files.ensureUnusedCapacity(allocator, drained.drain_files.len);
+    const inbox_start = sess.inbox.items.len;
+    errdefer {
+        while (sess.inbox.items.len > inbox_start) {
+            const rem = sess.inbox.items[sess.inbox.items.len - 1];
+            sess.inbox.items.len -= 1;
+            sess.gpa.free(rem.text);
+            if (rem.images_json.len > 0) sess.gpa.free(rem.images_json);
+        }
     }
-    for (pending) |att| {
+
+    for (drained.items) |att| {
         try sess.queueAttachedImage(att.blob_path, att.orig_path);
     }
+
+    for (drained.drain_files) |p| {
+        pending_drain_files.appendAssumeCapacity(p);
+    }
+    if (drained.drain_files.len > 0) allocator.free(drained.drain_files);
+    drained.drain_files = &.{};
 }
 
 fn streamJsonlFile(
@@ -1115,7 +1132,7 @@ pub const FlushOptions = struct {
     trace_dir: []const u8,
     sink: ?EventSink = null,
     persist_mode: store.PersistMode = .durable,
-    log_handles: ?*SessionLogHandles = null,
+    log_handles: *SessionLogHandles,
 };
 
 fn clearOwnedLines(gpa: Allocator, list: *std.ArrayList([]u8)) void {
@@ -1144,55 +1161,25 @@ pub fn flushEventsAndLogs(
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
         for (sess.pending_journal.items) |line| try buf.appendSlice(allocator, line);
-        const ok = if (opts.log_handles) |lh|
-            lh.appendJournal(allocator, io, opts.session_dir, buf.items)
-        else blk: {
-            const jpath = try std.fmt.allocPrint(allocator, "{s}/log/journal.jsonl", .{opts.session_dir});
-            defer allocator.free(jpath);
-            if (appendJsonlDirect(io, jpath, buf.items)) |_| {
-                break :blk true;
-            } else |err| {
-                warnRunner(io, "failed to append log/journal.jsonl", err);
-                break :blk false;
-            }
-        };
-        if (ok) sess.clearJournal();
+        if (opts.log_handles.appendJournal(allocator, io, opts.session_dir, buf.items)) {
+            sess.clearJournal();
+        }
     }
     if (sess.trace.pending_blobs.items.len > 0) {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
         for (sess.trace.pending_blobs.items) |line| try buf.appendSlice(allocator, line);
-        const ok = if (opts.log_handles) |lh|
-            lh.appendBlobs(allocator, io, opts.trace_dir, buf.items)
-        else if (opts.trace_dir.len > 0) blk: {
-            const bpath = try std.fmt.allocPrint(allocator, "{s}/blobs.jsonl", .{opts.trace_dir});
-            defer allocator.free(bpath);
-            if (appendJsonlDirect(io, bpath, buf.items)) |_| {
-                break :blk true;
-            } else |err| {
-                warnRunner(io, "failed to append trace/blobs.jsonl", err);
-                break :blk false;
-            }
-        } else true;
-        if (ok) clearOwnedLines(sess.trace.gpa, &sess.trace.pending_blobs);
+        if (opts.log_handles.appendBlobs(allocator, io, opts.trace_dir, buf.items)) {
+            clearOwnedLines(sess.trace.gpa, &sess.trace.pending_blobs);
+        }
     }
     if (sess.trace.pending_blobs.items.len == 0 and sess.trace.pending_requests.items.len > 0) {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
         for (sess.trace.pending_requests.items) |line| try buf.appendSlice(allocator, line);
-        const ok = if (opts.log_handles) |lh|
-            lh.appendRequests(allocator, io, opts.trace_dir, buf.items)
-        else if (opts.trace_dir.len > 0) blk: {
-            const rpath = try std.fmt.allocPrint(allocator, "{s}/requests.jsonl", .{opts.trace_dir});
-            defer allocator.free(rpath);
-            if (appendJsonlDirect(io, rpath, buf.items)) |_| {
-                break :blk true;
-            } else |err| {
-                warnRunner(io, "failed to append trace/requests.jsonl", err);
-                break :blk false;
-            }
-        } else true;
-        if (ok) clearOwnedLines(sess.trace.gpa, &sess.trace.pending_requests);
+        if (opts.log_handles.appendRequests(allocator, io, opts.trace_dir, buf.items)) {
+            clearOwnedLines(sess.trace.gpa, &sess.trace.pending_requests);
+        }
     }
 }
 
