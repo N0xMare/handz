@@ -928,7 +928,8 @@ test "rpc: opStatus reports running while active, idle steer fails closed, and w
 
     // Provider switch in configure and unknown provider in submit fail closed.
     out_buf.clearRetainingCapacity();
-    const bad_cfg = try std.fmt.allocPrint(gpa, "{{\"id\":4,\"op\":\"configure\",\"session_id\":\"{s}\",\"provider\":\"anthropic\"}}", .{sid});
+    const alt_provider = if (core.providers.mod.defaultEnabledProvider() == .anthropic) "openai-responses" else "anthropic";
+    const bad_cfg = try std.fmt.allocPrint(gpa, "{{\"id\":4,\"op\":\"configure\",\"session_id\":\"{s}\",\"provider\":\"{s}\"}}", .{ sid, alt_provider });
     defer gpa.free(bad_cfg);
     try eng.handleLine(bad_cfg);
     try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "cannot switch provider") != null);

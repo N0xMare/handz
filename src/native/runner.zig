@@ -5510,6 +5510,7 @@ test "UsageSink receives live monotonic token and call-count updates across a mu
 }
 
 test "WarmSession does not stash Turn-1 structural overrides and cold resume drains pending hz attach images" {
+    if (comptime !build_options.enable_responses) return;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 

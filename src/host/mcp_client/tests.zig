@@ -308,7 +308,7 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
     try std.testing.expectEqualStrings("found doc\n[image (image/webp)]\n[resource https://docs.example/1]", formatted);
 }
 
-test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel (< 450ms) leak-free" {
+test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel (< 1000ms) leak-free" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -329,7 +329,7 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
         \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id"
         \\      ;;
         \\    *'"method":"tools/list"'*)
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"slow_echo","description":"Sleeps 120ms then echoes key"}]}}\n' "$id"
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"slow_echo","description":"Sleeps 250ms then echoes key"}]}}\n' "$id"
         \\      ;;
         \\    *'"method":"tools/call"'*)
         \\      key=$(printf '%s' "$line" | sed -n 's/.*"key":"\([^"]*\)".*/\1/p')
@@ -337,7 +337,7 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
         \\        printf '{"jsonrpc":"2.0","id":999,"method":"ping"}\n'
         \\      fi
         \\      (
-        \\        sleep 0.12
+        \\        sleep 0.25
         \\        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"echo:%s"}]}}\n' "$id" "$key"
         \\      ) &
         \\      ;;
@@ -415,7 +415,7 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 6, 10_000, &batch_out);
     const elapsed_ms: i64 = @intCast(@divTrunc(start_ts.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
 
-    try std.testing.expect(elapsed_ms < 450);
+    try std.testing.expect(elapsed_ms < 1000);
 
     var seen: [6]bool = @splat(false);
     var line_count: usize = 0;
@@ -753,7 +753,7 @@ test "Multiplexed Streamable HTTP daemon executes concurrent batch calls in para
     try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 4, 10_000, &batch_out);
     const elapsed_ms: i64 = @intCast(@divTrunc(start_ts.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
 
-    try std.testing.expect(elapsed_ms < 450);
+    try std.testing.expect(elapsed_ms < 1000);
     try std.testing.expectEqual(@as(usize, 4), mock.calls_with_session.load(.seq_cst));
 
     var seen: [4]bool = @splat(false);

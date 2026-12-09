@@ -4679,7 +4679,7 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
                 ctx.alloc.free(req);
                 try writeAllStream(ctx.io, c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
                 for (0..4) |_| {
-                    ctx.io.sleep(.fromMilliseconds(45), .awake) catch {};
+                    ctx.io.sleep(.fromMilliseconds(120), .awake) catch {};
                     try writeAllStream(ctx.io, c, "6\r\ndata:x\r\n");
                 }
                 try writeAllStream(ctx.io, c, "0\r\n\r\n");
@@ -4688,7 +4688,12 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
     };
 
     var sctx = Srv{ .srv = &server, .io = io, .alloc = alloc };
+    defer if (sctx.bodiless_post_req) |b| alloc.free(b);
     var fut = try io.concurrent(Srv.run, .{&sctx});
+    var fut_awaited = false;
+    defer if (!fut_awaited) {
+        _ = fut.cancel(io) catch {};
+    };
 
     var st = SessionTransport.init(alloc, io, null);
     defer st.deinit();
@@ -4710,14 +4715,14 @@ test "Chunked trailer EOF returns HttpChunkTruncated without pooling, conflictin
         .body = "{}",
         .expect_stream = true,
         .on_chunk = col.callback(),
-        .socket_timeout_ms = 110,
+        .socket_timeout_ms = 320,
     });
     defer r3.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), r3.status);
     try std.testing.expectEqualStrings("data:xdata:xdata:xdata:x", col.all.items);
 
+    fut_awaited = true;
     try fut.await(io);
-    defer if (sctx.bodiless_post_req) |b| alloc.free(b);
     try std.testing.expect(core.errors.containsIgnoreCase(sctx.bodiless_post_req.?, "content-length: 0"));
 }
 
