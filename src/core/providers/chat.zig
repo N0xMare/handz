@@ -997,8 +997,9 @@ fn transformOneChatItem(
 
 const PreparedMessages = struct {
     wire_message_count: usize,
-    wire_slices: []const []const u8 = &.{},
-    wire_hashes: []const [64]u8 = &.{},
+    wire_items: []const []const u8 = &.{},
+    wire_digests: []const [32]u8 = &.{},
+    stable_prefix_count: usize = 0,
     messages_val: Value,
 };
 
@@ -1022,8 +1023,7 @@ fn prepareWireMessagesFast(
         .chat_reasoning;
     try wc.prepare(wire_tag, ctx.items.len);
 
-    const slices_buf = try aa.alloc([]const u8, ctx.items.len + 1);
-    const hashes_buf = try aa.alloc([64]u8, ctx.items.len + 1);
+    var wire = try common.WireItemList.init(aa, ctx.items.len + 1);
 
     {
         var sys_tmp = std.heap.ArenaAllocator.init(gpa);
@@ -1038,17 +1038,20 @@ fn prepareWireMessagesFast(
             try markOpenRouterAnthropicCache(sta, &sys_arr);
         }
         const sys_json = try json_util.stringify(aa, sys_arr.items[0]);
-        slices_buf[0] = sys_json;
-        hashes_buf[0] = json_util.sha256Hex(sys_json);
+        const sys_digest = json_util.sha256Bytes(sys_json);
+        if (wc.has_header_digest and std.mem.eql(u8, &wc.header_digest, &sys_digest)) {
+            wire.appendHit(sys_json, sys_digest);
+        } else {
+            wc.header_digest = sys_digest;
+            wc.has_header_digest = true;
+            wire.appendMiss(sys_json, sys_digest);
+        }
     }
-    var wire_message_count: usize = 1;
 
     for (ctx.items, 0..) |it, i| {
         if (wc.entries.items[i]) |cached| {
             if (cached.bytes.len > 0) {
-                slices_buf[wire_message_count] = cached.bytes;
-                hashes_buf[wire_message_count] = cached.sha256;
-                wire_message_count += 1;
+                wire.appendHit(cached.bytes, cached.sha256);
             }
             continue;
         }
@@ -1071,27 +1074,24 @@ fn prepareWireMessagesFast(
             if (all_blobs_immutable) {
                 const raw_bytes = try json_util.stringify(wc.gpa, val);
                 const entry = wc.put(i, raw_bytes);
-                slices_buf[wire_message_count] = entry.bytes;
-                hashes_buf[wire_message_count] = entry.sha256;
-                wire_message_count += 1;
+                wire.appendMiss(entry.bytes, entry.sha256);
             } else {
                 const raw_bytes = try json_util.stringify(aa, val);
-                slices_buf[wire_message_count] = raw_bytes;
-                hashes_buf[wire_message_count] = json_util.sha256Hex(raw_bytes);
-                wire_message_count += 1;
+                wire.appendUncached(raw_bytes);
             }
         } else {
             _ = wc.putSkipped(i);
+            wire.breakPrefix();
         }
     }
 
     // OpenRouter Anthropic cache marks the final wire message in-place (leaving cache entry unmarked
     // and reusing already-materialized wire JSON without re-invoking image_loader_fn!).
-    if (openrouter_ant_cache and wire_message_count > 1) {
+    if (openrouter_ant_cache and wire.len > 1) {
         var last_tmp = std.heap.ArenaAllocator.init(gpa);
         defer last_tmp.deinit();
         const lta = last_tmp.allocator();
-        const parsed_last = json_util.parseLeaky(lta, slices_buf[wire_message_count - 1]) catch |err| switch (err) {
+        const parsed_last = json_util.parseLeaky(lta, wire.items[wire.len - 1]) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
@@ -1100,19 +1100,23 @@ fn prepareWireMessagesFast(
             try arr.append(pl);
             try markOpenRouterAnthropicCache(lta, &arr);
             const marked_json = try json_util.stringify(aa, arr.items[0]);
-            slices_buf[wire_message_count - 1] = marked_json;
-            hashes_buf[wire_message_count - 1] = json_util.sha256Hex(marked_json);
+            wire.items[wire.len - 1] = marked_json;
+            wire.digests[wire.len - 1] = json_util.sha256Bytes(marked_json);
+            if (wire.stable_prefix_count >= wire.len) {
+                wire.stable_prefix_count = wire.len - 1;
+            }
         }
     }
 
-    const wire_slices = slices_buf[0..wire_message_count];
-    const wire_hashes = hashes_buf[0..wire_message_count];
-    std.debug.assert(wire_slices.len == wire_hashes.len);
-    std.debug.assert(wire_slices.len == wire_message_count);
+    const wire_items = wire.itemsSlice();
+    const wire_digests = wire.digestsSlice();
+    std.debug.assert(wire_items.len == wire_digests.len);
+    std.debug.assert(wire.stable_prefix_count <= wire_items.len);
     return .{
-        .wire_message_count = wire_message_count,
-        .wire_slices = wire_slices,
-        .wire_hashes = wire_hashes,
+        .wire_message_count = wire.len,
+        .wire_items = wire_items,
+        .wire_digests = wire_digests,
+        .stable_prefix_count = wire.stable_prefix_count,
         .messages_val = .{ .string = "<items>" },
     };
 }
@@ -1262,12 +1266,15 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
     const system_prompt = try aa.dupe(u8, ctx.system_prompt);
     const trace_body: Value = if (use_fast) .null else body_val;
     const trace_frame: Value = if (use_fast) body_val else .null;
-    const body_json = if (use_fast)
+    const can_skip_body = ctx.skip_body_json and use_fast;
+    const body_json: []const u8 = if (can_skip_body)
+        ""
+    else if (use_fast)
         try json_util.stringifyObjectWithRawArrayAndField(
             aa,
             body,
             "messages",
-            prep.wire_slices,
+            prep.wire_items,
             if (tools_json != null) "tools" else null,
             tools_json,
         )
@@ -1286,10 +1293,10 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
     const trimmed_base = std.mem.trimEnd(u8, ctx.api_base, "/");
     const url = try std.fmt.allocPrint(aa, "{s}/chat/completions", .{trimmed_base});
 
-    std.debug.assert(body_json.len > 0);
+    std.debug.assert(can_skip_body or body_json.len > 0);
     if (use_fast) {
-        std.debug.assert(prep.wire_slices.len == prep.wire_hashes.len);
-        std.debug.assert(prep.wire_slices.len == prep.wire_message_count);
+        std.debug.assert(prep.wire_items.len == prep.wire_digests.len);
+        std.debug.assert(prep.wire_items.len == prep.wire_message_count);
     }
 
     return .{
@@ -1299,8 +1306,9 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
         .body_json = body_json,
         .trace_body = trace_body,
         .trace_frame = trace_frame,
-        .wire_items_json = prep.wire_slices,
-        .wire_item_hashes = prep.wire_hashes,
+        .wire_items = prep.wire_items,
+        .wire_digests = prep.wire_digests,
+        .stable_prefix_count = prep.stable_prefix_count,
         .tools_json = tools_json,
         .system_prompt = system_prompt,
         .trace_key = "messages",
@@ -3237,6 +3245,24 @@ test "cerebras wire parity: effort mapping, reasoning key remap, max_completion_
 
     try std.testing.expectEqualStrings(uncached.body_json, cached.body_json);
     try std.testing.expectEqual(transcript.WireCacheTag.chat_reasoning_key_reasoning, tr.wire_cache.tag);
+    try std.testing.expectEqual(@as(usize, 0), cached.stable_prefix_count);
+
+    // Second build with skip_body_json hits system header + all cached items.
+    var cached_skip_ctx = cached_ctx;
+    cached_skip_ctx.skip_body_json = true;
+    var cached_skip = try buildRequest(gpa, cached_skip_ctx);
+    defer cached_skip.deinit();
+    try std.testing.expectEqual(@as(usize, 0), cached_skip.body_json.len);
+    try std.testing.expectEqual(@as(usize, 4), cached_skip.stable_prefix_count);
+    try std.testing.expectEqual(@as(usize, 4), cached_skip.wire_items.len);
+    try std.testing.expectEqual(@as(usize, 4), cached_skip.wire_digests.len);
+
+    // Changing system prompt resets stable_prefix_count to 0.
+    var changed_sys_ctx = cached_ctx;
+    changed_sys_ctx.system_prompt = "sys-v2";
+    var changed_sys = try buildRequest(gpa, changed_sys_ctx);
+    defer changed_sys.deinit();
+    try std.testing.expectEqual(@as(usize, 0), changed_sys.stable_prefix_count);
 
     var parsed = try json_util.parse(gpa, cached.body_json);
     defer parsed.deinit();

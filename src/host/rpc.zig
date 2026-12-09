@@ -106,10 +106,10 @@ pub const RpcEngine = struct {
         };
 
         if (std.mem.eql(u8, op, "ping")) {
-            try self.emitOkFields(id_val, "\"pong\":true");
+            try self.emitAny(.{ .id = id_val, .ok = true, .pong = true });
         } else if (std.mem.eql(u8, op, "shutdown")) {
             self.should_exit = true;
-            try self.emitOkFields(id_val, "\"shutting_down\":true");
+            try self.emitAny(.{ .id = id_val, .ok = true, .shutting_down = true });
         } else if (std.mem.eql(u8, op, "create")) {
             try self.opCreate(id_val, parsed.value);
         } else if (std.mem.eql(u8, op, "submit")) {
@@ -170,15 +170,12 @@ pub const RpcEngine = struct {
             owned_in_map = true;
         }
 
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        var o: json_util.ObjectMap = .empty;
-        if (id_val) |iv| try json_util.putValue(aa.allocator(), &o, "id", iv);
-        try json_util.putBool(aa.allocator(), &o, "ok", true);
-        try json_util.putString(aa.allocator(), &o, "session_id", sid);
-        try json_util.putString(aa.allocator(), &o, "path", sdir);
-        const encoded = try json_util.stringify(aa.allocator(), Value{ .object = o });
-        self.writer.writeLineBestEffort(encoded);
+        try self.emitAny(.{
+            .id = id_val,
+            .ok = true,
+            .session_id = sid,
+            .path = sdir,
+        });
     }
 
     const WorkerCtx = struct {
@@ -202,22 +199,38 @@ pub const RpcEngine = struct {
     const SinkBridge = struct {
         engine: *RpcEngine,
         session_id: []const u8,
+        buf: Io.Writer.Allocating,
 
         fn onEvent(ctx_ptr: *anyopaque, ev: *const harness.HarnessEvent) void {
             const self: *SinkBridge = @ptrCast(@alignCast(ctx_ptr));
-            var aa = std.heap.ArenaAllocator.init(self.engine.allocator);
-            defer aa.deinit();
-            const a = aa.allocator();
-            var o: json_util.ObjectMap = .empty;
-            json_util.putString(a, &o, "type", "event") catch return;
-            json_util.putString(a, &o, "session_id", self.session_id) catch return;
-            json_util.putString(a, &o, "event", @tagName(ev.kind)) catch return;
-            json_util.putInt(a, &o, "turn", @intCast(ev.turn)) catch return;
-            if (ev.text.len > 0) json_util.putString(a, &o, "text", ev.text) catch return;
-            if (ev.tool_name.len > 0) json_util.putString(a, &o, "tool", ev.tool_name) catch return;
-            if (ev.tool_call_id.len > 0) json_util.putString(a, &o, "call_id", ev.tool_call_id) catch return;
-            const s = json_util.stringify(a, Value{ .object = o }) catch return;
-            self.engine.writer.writeLineBestEffort(s);
+            self.buf.clearRetainingCapacity();
+            switch (ev.kind) {
+                .stream_text_delta, .stream_reasoning_delta => {
+                    json_util.writeAny(&self.buf.writer, .{
+                        .type = "event",
+                        .session_id = self.session_id,
+                        .event = ev.kind,
+                        .turn = ev.turn,
+                        .text = if (ev.text.len > 0) @as(?[]const u8, ev.text) else null,
+                    }) catch return;
+                },
+                else => {
+                    json_util.writeAny(&self.buf.writer, .{
+                        .type = "event",
+                        .session_id = self.session_id,
+                        .event = ev.kind,
+                        .turn = ev.turn,
+                        .text = if (ev.text.len > 0) @as(?[]const u8, ev.text) else null,
+                        .tool = if (ev.tool_name.len > 0) @as(?[]const u8, ev.tool_name) else null,
+                        .call_id = if (ev.tool_call_id.len > 0) @as(?[]const u8, ev.tool_call_id) else null,
+                    }) catch return;
+                },
+            }
+            self.engine.writer.writeLineBestEffort(self.buf.written());
+            if (self.buf.written().len > 64 * 1024) {
+                self.buf.deinit();
+                self.buf = .init(self.engine.allocator);
+            }
         }
     };
 
@@ -228,26 +241,25 @@ pub const RpcEngine = struct {
         res_ok: ?*const runner.RunOutcome,
         res_err: ?anyerror,
     ) ![]u8 {
-        var aa = std.heap.ArenaAllocator.init(allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-        var o: json_util.ObjectMap = .empty;
-        if (id_json) |ij| {
-            const iv = try json_util.parseLeaky(a, ij);
-            try json_util.putValue(a, &o, "id", iv);
-        }
+        const raw_id: ?json_util.Raw = if (id_json) |ij| .{ .bytes = ij } else null;
         if (res_ok) |out| {
-            try json_util.putBool(a, &o, "ok", !out.status.isErrorExit());
-            try json_util.putString(a, &o, "session_id", session_id);
-            try json_util.putString(a, &o, "status", out.status.toString());
-            try json_util.putString(a, &o, "summary", out.summary);
-            try json_util.putValue(a, &o, "usage", .{ .object = try out.meta.toUsageObject(a) });
+            return json_util.stringifyAny(allocator, .{
+                .id = raw_id,
+                .ok = !out.status.isErrorExit(),
+                .session_id = session_id,
+                .status = out.status.toString(),
+                .summary = out.summary,
+                .usage = cli.usageJson(out.meta),
+            });
         } else if (res_err) |err| {
-            try json_util.putBool(a, &o, "ok", false);
-            try json_util.putString(a, &o, "session_id", session_id);
-            try json_util.putString(a, &o, "error", @errorName(err));
+            return json_util.stringifyAny(allocator, .{
+                .id = raw_id,
+                .ok = false,
+                .session_id = session_id,
+                .@"error" = @errorName(err),
+            });
         }
-        return json_util.stringify(allocator, Value{ .object = o });
+        return json_util.stringifyAny(allocator, .{ .id = raw_id });
     }
 
     fn emitWorkerOomFallback(writer: *stdio_rpc.LockedLineWriter, id_json: ?[]const u8) void {
@@ -269,7 +281,12 @@ pub const RpcEngine = struct {
             sess.running.store(false, .seq_cst);
         }
 
-        var bridge = SinkBridge{ .engine = eng, .session_id = sess.id };
+        var bridge = SinkBridge{
+            .engine = eng,
+            .session_id = sess.id,
+            .buf = .init(eng.allocator),
+        };
+        defer bridge.buf.deinit();
         const sink = runner.EventSink{ .ctx = @ptrCast(&bridge), .func = SinkBridge.onEvent };
 
         var run_opts: runner.RunOptions = .{
@@ -403,7 +420,7 @@ pub const RpcEngine = struct {
         };
         self.allocator.free(updated);
 
-        try self.emitOkFields(id_val, "\"data\":{\"configured\":true}");
+        try self.emitAny(.{ .id = id_val, .ok = true, .data = .{ .configured = true } });
     }
 
     fn opSteer(self: *RpcEngine, id_val: ?Value, req: Value) !void {
@@ -424,7 +441,7 @@ pub const RpcEngine = struct {
                 return;
             }
             try s.control.steer(text);
-            try self.emitOkFields(id_val, "\"steered\":true");
+            try self.emitAny(.{ .id = id_val, .ok = true, .steered = true });
         } else {
             try self.emitError(id_val, "unknown session_id");
         }
@@ -440,7 +457,7 @@ pub const RpcEngine = struct {
         self.mutex.unlock(self.io);
         if (sess) |s| {
             s.control.cancel();
-            try self.emitOkFields(id_val, "\"cancelled\":true");
+            try self.emitAny(.{ .id = id_val, .ok = true, .cancelled = true });
         } else {
             try self.emitError(id_val, "unknown session_id");
         }
@@ -460,54 +477,33 @@ pub const RpcEngine = struct {
             null;
         self.mutex.unlock(self.io);
         if (sess) |s| {
-            var aa = std.heap.ArenaAllocator.init(self.allocator);
-            defer aa.deinit();
-            var o: json_util.ObjectMap = .empty;
-            if (id_val) |iv| try json_util.putValue(aa.allocator(), &o, "id", iv);
-            try json_util.putBool(aa.allocator(), &o, "ok", true);
-            try json_util.putString(aa.allocator(), &o, "session_id", s.id);
-            try json_util.putBool(aa.allocator(), &o, "running", is_run);
-            try json_util.putString(aa.allocator(), &o, "status", status_str.?);
-            const encoded = try json_util.stringify(aa.allocator(), Value{ .object = o });
-            self.writer.writeLineBestEffort(encoded);
+            try self.emitAny(.{
+                .id = id_val,
+                .ok = true,
+                .session_id = s.id,
+                .running = is_run,
+                .status = status_str.?,
+            });
         } else {
             try self.emitError(id_val, "unknown session_id");
         }
     }
 
-    fn emitOkFields(self: *RpcEngine, id_val: ?Value, extra_fields_json: []const u8) !void {
+    fn emitAny(self: *RpcEngine, val: anytype) !void {
         var out: Io.Writer.Allocating = .init(self.allocator);
         defer out.deinit();
-        const w = &out.writer;
-        try w.writeByte('{');
-        if (id_val) |iv| {
-            try w.writeAll("\"id\":");
-            try std.json.Stringify.value(iv, .{}, w);
-            try w.writeByte(',');
-        }
-        try w.writeAll("\"ok\":true");
-        if (extra_fields_json.len > 0) {
-            try w.writeByte(',');
-            try w.writeAll(extra_fields_json);
-        }
-        try w.writeByte('}');
+        json_util.writeAny(&out.writer, val) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
         self.writer.writeLineBestEffort(out.written());
     }
 
     fn emitError(self: *RpcEngine, id_val: ?Value, msg: []const u8) !void {
-        var out: Io.Writer.Allocating = .init(self.allocator);
-        defer out.deinit();
-        const w = &out.writer;
-        try w.writeByte('{');
-        if (id_val) |iv| {
-            try w.writeAll("\"id\":");
-            try std.json.Stringify.value(iv, .{}, w);
-            try w.writeByte(',');
-        }
-        try w.writeAll("\"ok\":false,\"error\":");
-        try std.json.Stringify.value(msg, .{}, w);
-        try w.writeByte('}');
-        self.writer.writeLineBestEffort(out.written());
+        try self.emitAny(.{
+            .id = id_val,
+            .ok = false,
+            .@"error" = msg,
+        });
     }
 
     /// Reads bounded NDJSON RPC requests from `reader` until EOF or `shutdown`.

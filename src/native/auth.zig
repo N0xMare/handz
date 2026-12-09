@@ -47,12 +47,20 @@ pub fn isAsyncRefreshInflight() bool {
 
 /// Waits until any in-flight background OAuth refresh completes.
 pub fn waitForAsyncRefresh() void {
+    if (!async_refresh_inflight.load(.acquire)) return;
     const io = Io.Threaded.global_single_threaded.io();
     while (async_refresh_inflight.load(.acquire)) {
         io.sleep(.fromMilliseconds(1), .awake) catch {
             std.Thread.yield() catch {};
         };
     }
+}
+
+fn warnAuth(io: Io, context: []const u8, err: anyerror) void {
+    var buf: [256]u8 = undefined;
+    var w: Io.File.Writer = .init(.stderr(), io, &buf);
+    w.interface.print("hz warning: {s}: {s}\n", .{ context, @errorName(err) }) catch return;
+    w.interface.flush() catch {};
 }
 
 const AsyncRefreshCtx = struct {
@@ -425,7 +433,7 @@ pub const AuthStore = struct {
         const with_nl = try std.fmt.allocPrint(self.allocator, "{s}\n", .{value});
         defer self.allocator.free(with_nl);
 
-        try store.writeFileAtomic(self.allocator, self.io, path, with_nl, true);
+        try store.writeFileAtomicSync(self.allocator, self.io, path, with_nl, true, .full);
         return value;
     }
 
@@ -473,7 +481,7 @@ pub const AuthStore = struct {
         const path = try self.authPath(aa);
         const encoded = try json_util.stringifyPretty(aa, Value{ .object = root });
         const with_nl = try std.fmt.allocPrint(aa, "{s}\n", .{encoded});
-        try store.writeFileAtomic(self.allocator, self.io, path, with_nl, true);
+        try store.writeFileAtomicSync(self.allocator, self.io, path, with_nl, true, .full);
     }
 
     fn getActiveAccount(root: json_util.ObjectMap) ?Value {
@@ -577,7 +585,7 @@ pub const AuthStore = struct {
             }
         }
 
-        std.mem.sort([]u8, out.items, {}, struct {
+        std.sort.insertion([]u8, out.items, {}, struct {
             fn lt(_: void, a: []u8, b: []u8) bool {
                 return std.mem.order(u8, a, b) == .lt;
             }
@@ -854,7 +862,15 @@ pub const AuthStore = struct {
 
         self.saveAuthObj(aa, root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.AuthFailed,
+            else => {
+                warnAuth(self.io, "failed to persist refreshed auth.json; retrying once", err);
+                self.saveAuthObj(aa, root) catch |retry_err| switch (retry_err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        warnAuth(self.io, "failed to persist refreshed auth.json after retry; using in-memory token", retry_err);
+                    },
+                };
+            },
         };
 
         const updated_tok = json_util.getString(Value{ .object = acct_ptr.* }, "access_token") orelse return error.AuthFailed;
@@ -1231,10 +1247,7 @@ pub const AuthStore = struct {
         {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const root = self.loadAuthObjLeaky(arena.allocator()) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return true,
-            };
+            const root = try self.loadAuthObjLeaky(arena.allocator());
             const active_val = root.get("active") orelse return true;
             if (active_val != .string or active_val.string.len == 0) return true;
             const acct = getActiveAccount(root) orelse return true;
@@ -2751,4 +2764,119 @@ test "CallbackServer times out stalled speculative preconnects, aborts active cl
         cb_fut.await(io);
         try std.testing.expect(t0.untilNow(io, .awake).toMilliseconds() < 1000);
     }
+}
+
+test "logoutChatGpt propagates unreadable and corrupt auth.json errors truthfully" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try testTmpHome(alloc, io, "logout-err");
+    defer {
+        store.deleteTreeAuto(io, home);
+        alloc.free(home);
+    }
+
+    const st = AuthStore.init(alloc, io, home, null);
+
+    // 1. Missing auth.json: already signed out -> returns true.
+    try std.testing.expect(try st.logoutChatGpt());
+
+    // 2. Corrupt JSON in auth.json: must return an error, NOT true.
+    const apath = try st.authPath(alloc);
+    defer alloc.free(apath);
+    try store.writeFileAtomic(alloc, io, apath, "{corrupt json", true);
+    try std.testing.expect(std.meta.isError(st.logoutChatGpt()));
+
+    // 3. Unreadable auth.json (directory at auth.json path -> IsDir): must return an error, NOT true.
+    store.deleteFileAuto(io, apath);
+    try store.ensureDir(io, apath);
+    try std.testing.expectError(error.IsDir, st.logoutChatGpt());
+}
+
+test "refreshLocked returns in-memory rotated token when saveAuthObj fails after token rotation" {
+    if (comptime !build_options.enable_oauth) return;
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    if (comptime builtin.link_libc) {
+        if (std.c.geteuid() == 0) return;
+    }
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try testTmpHome(alloc, io, "save-fail-tok");
+    defer {
+        Io.Dir.cwd().setFilePermissions(io, home, Io.File.Permissions.fromMode(0o700), .{}) catch {};
+        store.deleteTreeAuto(io, home);
+        alloc.free(home);
+    }
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
+    defer alloc.free(base_url);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HANDZ_AUTH_BASE", base_url);
+
+    const st = AuthStore.init(alloc, io, home, &env_map);
+    const apath = try st.authPath(alloc);
+    defer alloc.free(apath);
+
+    const now_s = @as(f64, @floatFromInt(store.nowMs(io))) / 1000.0;
+    const seed_raw = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\ "active": "sub-savefail",
+        \\ "accounts": {{
+        \\  "sub-savefail": {{
+        \\   "subject": "sub-savefail",
+        \\   "email": "sf@example.com",
+        \\   "client_id": "cid-sf",
+        \\   "access_token": "old-tok",
+        \\   "refresh_token": "rt-old",
+        \\   "expires_at": {d:.1},
+        \\   "scopes": ["openid", "chatgpt.tokens.use.direct"],
+        \\   "plan_usage": true
+        \\  }}
+        \\ }}
+        \\}}
+        \\
+    , .{now_s + 10.0});
+    defer alloc.free(seed_raw);
+    try store.writeFileAtomic(alloc, io, apath, seed_raw, true);
+
+    const SrvCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        home_dir: []const u8,
+
+        fn run(ctx: *@This()) !void {
+            const conn = try ctx.srv.accept(ctx.io);
+            defer conn.close(ctx.io);
+            const req = try testReadHttpRequest(ctx.alloc, ctx.io, conn);
+            ctx.alloc.free(req);
+            // Make home read-only while refresh is in flight so saveAuthObj fails with AccessDenied.
+            try Io.Dir.cwd().setFilePermissions(ctx.io, ctx.home_dir, Io.File.Permissions.fromMode(0o500), .{});
+            try testWriteHttpResponse(
+                ctx.io,
+                conn,
+                "200 OK",
+                "{\"access_token\":\"inmem-rotated-tok\",\"refresh_token\":\"rt-new\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
+            );
+        }
+    };
+
+    var sctx = SrvCtx{ .srv = &server, .io = io, .alloc = alloc, .home_dir = home };
+    var fut = try io.concurrent(SrvCtx.run, .{&sctx});
+
+    const tok = try st.accessToken(false);
+    defer alloc.free(tok);
+    try fut.await(io);
+
+    // Restore permissions before cleanup and verify we received the rotated token in memory.
+    Io.Dir.cwd().setFilePermissions(io, home, Io.File.Permissions.fromMode(0o700), .{}) catch {};
+    try std.testing.expectEqualStrings("inmem-rotated-tok", tok);
 }

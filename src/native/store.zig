@@ -304,16 +304,26 @@ pub const AppendHandle = struct {
     pos: u64 = 0,
 
     pub fn open(io: Io, path: []const u8) !AppendHandle {
-        if (std.fs.path.dirname(path)) |parent| {
-            try ensureDir(io, parent);
-        }
         if (comptime isPosixFs()) {
-            const fd = try std.posix.openat(
+            const fd = std.posix.openat(
                 std.posix.AT.FDCWD,
                 path,
                 .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
                 0o666,
-            );
+            ) catch |err| switch (err) {
+                error.FileNotFound => blk: {
+                    if (std.fs.path.dirname(path)) |parent| {
+                        if (parent.len > 0) try ensureDir(io, parent);
+                    }
+                    break :blk try std.posix.openat(
+                        std.posix.AT.FDCWD,
+                        path,
+                        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
+                        0o666,
+                    );
+                },
+                else => return err,
+            };
             return .{
                 .file = .{
                     .handle = fd,
@@ -322,7 +332,15 @@ pub const AppendHandle = struct {
                 .pos = 0,
             };
         }
-        const f = try createFileAuto(io, path, .{ .truncate = false, .read = false });
+        const f = createFileAuto(io, path, .{ .truncate = false, .read = false }) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                if (std.fs.path.dirname(path)) |parent| {
+                    if (parent.len > 0) try ensureDir(io, parent);
+                }
+                break :blk try createFileAuto(io, path, .{ .truncate = false, .read = false });
+            },
+            else => return err,
+        };
         errdefer f.close(io);
         const st = f.stat(io) catch null;
         const pos: u64 = if (st) |s| s.size else 0;
@@ -343,6 +361,19 @@ pub const AppendHandle = struct {
         self.pos += data.len;
     }
 
+    /// Flushes appended bytes to stable storage (`fdatasync`, falling back to `fsync`).
+    pub fn sync(self: *AppendHandle, io: Io) !void {
+        const f = self.file orelse return;
+        if (comptime isPosixFs()) {
+            try syncFdData(f.handle);
+        } else {
+            f.sync(io) catch |err| switch (err) {
+                error.AccessDenied => {},
+                else => return err,
+            };
+        }
+    }
+
     pub fn close(self: *AppendHandle, io: Io) void {
         if (self.file) |f| {
             f.close(io);
@@ -352,6 +383,17 @@ pub const AppendHandle = struct {
     }
 };
 
+/// Durability level for atomic writes.
+/// - `.none`: write + rename with no fsync (fastest; for `.fast` persist mode / caches).
+/// - `.fsync`: POSIX `fsync(2)` on file and parent directory.
+/// - `.full`: macOS/iOS `fcntl(F_FULLFSYNC)` with fallback to `fsync(2)` on unsupported filesystems
+///   (and `fsync(2)` on Linux/other POSIX) for crash-proof durability across power loss.
+pub const SyncMode = enum {
+    none,
+    fsync,
+    full,
+};
+
 fn isBenignFsyncErrno(err: std.posix.E) bool {
     return switch (err) {
         .INVAL, .BADF, .OPNOTSUPP => true,
@@ -359,7 +401,58 @@ fn isBenignFsyncErrno(err: std.posix.E) bool {
     };
 }
 
-fn syncFdDurable(fd: std.posix.fd_t) !void {
+fn isUnsupportedFullFsyncErrno(err: std.posix.E) bool {
+    return switch (err) {
+        .INVAL, .OPNOTSUPP => true,
+        else => (@hasField(std.posix.E, "NOTSUP") and err == .NOTSUP),
+    };
+}
+
+fn syncFdData(fd: std.posix.fd_t) !void {
+    if (comptime @hasDecl(std.posix.system, "fdatasync") and @TypeOf(std.posix.system.fdatasync) != void) {
+        while (true) {
+            const rc = std.posix.system.fdatasync(fd);
+            const e = std.posix.errno(rc);
+            switch (e) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .IO => return error.InputOutput,
+                .NOSPC => return error.NoSpaceLeft,
+                .DQUOT => return error.DiskQuota,
+                .ROFS => return error.ReadOnlyFileSystem,
+                .NOSYS => break,
+                else => {
+                    if (isBenignFsyncErrno(e)) break;
+                    return std.posix.unexpectedErrno(e);
+                },
+            }
+        }
+    }
+    try syncFdDurable(fd, false);
+}
+
+fn syncFdDurable(fd: std.posix.fd_t, full: bool) !void {
+    if (comptime (builtin.os.tag == .macos or builtin.os.tag == .ios) and @hasDecl(std.posix.F, "FULLFSYNC")) {
+        if (full) {
+            const zero_arg: if (builtin.link_libc) c_int else usize = 0;
+            while (true) {
+                const rc = std.posix.system.fcntl(fd, std.posix.F.FULLFSYNC, zero_arg);
+                const e = std.posix.errno(rc);
+                switch (e) {
+                    .SUCCESS => return,
+                    .INTR => continue,
+                    .IO => return error.InputOutput,
+                    .NOSPC => return error.NoSpaceLeft,
+                    .DQUOT => return error.DiskQuota,
+                    .ROFS => return error.ReadOnlyFileSystem,
+                    else => {
+                        if (isUnsupportedFullFsyncErrno(e)) break;
+                        return std.posix.unexpectedErrno(e);
+                    },
+                }
+            }
+        }
+    }
     while (true) {
         const rc = std.posix.system.fsync(fd);
         const e = std.posix.errno(rc);
@@ -378,7 +471,7 @@ fn syncFdDurable(fd: std.posix.fd_t) !void {
     }
 }
 
-fn syncParentDirDurable(path: []const u8) !void {
+fn syncParentDirDurable(path: []const u8, full: bool) !void {
     if (comptime !isPosixFs()) return;
     const parent = std.fs.path.dirname(path) orelse ".";
     const dir_fd = std.posix.openat(
@@ -391,47 +484,69 @@ fn syncParentDirDurable(path: []const u8) !void {
         else => return err,
     };
     defer _ = std.posix.system.close(dir_fd);
-    try syncFdDurable(dir_fd);
+    try syncFdDurable(dir_fd, full);
 }
 
-/// Atomic file write (`O_EXCL` tmp -> write -> optional durable `fsync` -> `rename` -> `fstat` open fd
-/// -> optional parent-dir `fsync`), returning the exact `FileStatSig` of the written inode without
-/// a post-rename double-open TOCTOU window.
-pub fn writeFileAtomicWithStat(
+/// Atomic file write (`O_EXCL` tmp -> write -> optional durable sync -> `rename` -> `fstat` open fd
+/// -> optional parent-dir sync), returning the exact `FileStatSig` of the written inode without
+/// a post-rename double-open TOCTOU window. Lazily creates parent directories only on `FileNotFound`
+/// to save an `openat` syscall on the hot path.
+pub fn writeFileAtomicWithStatSync(
     allocator: Allocator,
     io: Io,
     path: []const u8,
     data: []const u8,
     private: bool,
-    do_fsync: bool,
+    sync_mode: SyncMode,
 ) !?FileStatSig {
     std.debug.assert(path.len > 0 and !std.mem.endsWith(u8, path, "/"));
-    if (std.fs.path.dirname(path)) |parent| {
-        try ensureDir(io, parent);
-    }
 
     var tmp_path: []u8 = &.{};
     defer if (tmp_path.len > 0) allocator.free(tmp_path);
 
+    const create_opts: Io.Dir.CreateFileOptions = .{
+        .exclusive = true,
+        .truncate = true,
+        .permissions = if (private) Io.File.Permissions.fromMode(0o600) else .default_file,
+    };
+
     var f: Io.File = undefined;
     var created = false;
+    var ensured_parent = false;
     var attempt: u8 = 0;
     while (attempt < 8) : (attempt += 1) {
         var rand_bytes: [6]u8 = undefined;
         io.random(&rand_bytes);
         const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
         const candidate = try std.fmt.allocPrint(allocator, "{s}.{s}.tmp", .{ path, &rand_hex });
-        const file_res = createFileAuto(io, candidate, .{
-            .exclusive = true,
-            .truncate = true,
-            .permissions = if (private) Io.File.Permissions.fromMode(0o600) else .default_file,
-        });
+        const file_res = createFileAuto(io, candidate, create_opts);
         if (file_res) |opened| {
             tmp_path = candidate;
             f = opened;
             created = true;
             break;
         } else |err| {
+            if (err == error.FileNotFound and !ensured_parent) {
+                ensured_parent = true;
+                if (std.fs.path.dirname(path)) |parent| {
+                    if (parent.len > 0) {
+                        ensureDir(io, parent) catch |dir_err| {
+                            allocator.free(candidate);
+                            return dir_err;
+                        };
+                        if (createFileAuto(io, candidate, create_opts)) |opened2| {
+                            tmp_path = candidate;
+                            f = opened2;
+                            created = true;
+                            break;
+                        } else |err2| {
+                            allocator.free(candidate);
+                            if (err2 == error.PathAlreadyExists and attempt + 1 < 8) continue;
+                            return err2;
+                        }
+                    }
+                }
+            }
             allocator.free(candidate);
             if (err == error.PathAlreadyExists and attempt + 1 < 8) continue;
             return err;
@@ -447,9 +562,10 @@ pub fn writeFileAtomicWithStat(
     }
 
     try f.writeStreamingAll(io, data);
-    if (do_fsync) {
+    const full_sync = (sync_mode == .full);
+    if (sync_mode != .none) {
         if (comptime isPosixFs()) {
-            try syncFdDurable(f.handle);
+            try syncFdDurable(f.handle, full_sync);
         } else {
             f.sync(io) catch |err| switch (err) {
                 error.AccessDenied => {},
@@ -471,8 +587,8 @@ pub fn writeFileAtomicWithStat(
         sig = statFromFile(io, f);
         f.close(io);
         file_open = false;
-        if (do_fsync) {
-            try syncParentDirDurable(path);
+        if (sync_mode != .none) {
+            try syncParentDirDurable(path, full_sync);
         }
     } else {
         sig = statFromFile(io, f);
@@ -485,6 +601,31 @@ pub fn writeFileAtomicWithStat(
     return sig;
 }
 
+pub fn writeFileAtomicSync(
+    allocator: Allocator,
+    io: Io,
+    path: []const u8,
+    data: []const u8,
+    private: bool,
+    sync_mode: SyncMode,
+) !void {
+    std.debug.assert(path.len > 0 and !std.mem.endsWith(u8, path, "/"));
+    _ = try writeFileAtomicWithStatSync(allocator, io, path, data, private, sync_mode);
+}
+
+/// Atomic file write (`O_EXCL` tmp -> write -> optional durable `fsync` -> `rename` -> `fstat` open fd
+/// -> optional parent-dir `fsync`), returning the exact `FileStatSig` of the written inode.
+pub fn writeFileAtomicWithStat(
+    allocator: Allocator,
+    io: Io,
+    path: []const u8,
+    data: []const u8,
+    private: bool,
+    do_fsync: bool,
+) !?FileStatSig {
+    return writeFileAtomicWithStatSync(allocator, io, path, data, private, if (do_fsync) .fsync else .none);
+}
+
 /// Atomic file write (`tmp` -> write -> optional `sync` -> `rename`), optionally enforcing `0600` permissions.
 pub fn writeFileAtomicOpts(
     allocator: Allocator,
@@ -495,11 +636,11 @@ pub fn writeFileAtomicOpts(
     do_fsync: bool,
 ) !void {
     std.debug.assert(path.len > 0 and !std.mem.endsWith(u8, path, "/"));
-    _ = try writeFileAtomicWithStat(allocator, io, path, data, private, do_fsync);
+    _ = try writeFileAtomicWithStatSync(allocator, io, path, data, private, if (do_fsync) .fsync else .none);
 }
 
 pub fn writeFileAtomic(allocator: Allocator, io: Io, path: []const u8, data: []const u8, private: bool) !void {
-    return writeFileAtomicOpts(allocator, io, path, data, private, true);
+    return writeFileAtomicSync(allocator, io, path, data, private, .fsync);
 }
 
 pub fn appendFile(io: Io, path: []const u8, data: []const u8) !void {
@@ -525,16 +666,29 @@ pub fn deleteFileAuto(io: Io, path: []const u8) void {
     }
 }
 
-pub fn deleteTreeAuto(io: Io, path: []const u8) void {
-    if (std.fs.path.isAbsolute(path)) {
-        if (std.fs.path.dirname(path)) |parent| {
-            var dir = Io.Dir.openDirAbsolute(io, parent, .{}) catch return;
-            defer dir.close(io);
-            dir.deleteTree(io, std.fs.path.basename(path)) catch {};
-        }
-    } else {
-        Io.Dir.cwd().deleteTree(io, path) catch {};
+pub fn deleteTreeStrict(io: Io, path: []const u8) !void {
+    const clean = std.mem.trimEnd(u8, path, "/");
+    if (clean.len == 0) {
+        if (path.len > 0) return error.AccessDenied;
+        return;
     }
+    if (std.fs.path.isAbsolute(clean)) {
+        const parent = std.fs.path.dirname(clean) orelse return error.AccessDenied;
+        const base = std.fs.path.basename(clean);
+        if (base.len == 0) return error.AccessDenied;
+        var dir = Io.Dir.openDirAbsolute(io, parent, .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer dir.close(io);
+        try dir.deleteTree(io, base);
+    } else {
+        try Io.Dir.cwd().deleteTree(io, clean);
+    }
+}
+
+pub fn deleteTreeAuto(io: Io, path: []const u8) void {
+    deleteTreeStrict(io, path) catch {};
 }
 
 /// Non-blocking advisory lock on `<session>/.state/session.lock`.
@@ -542,8 +696,11 @@ pub const SessionLock = struct {
     file: Io.File,
     io: Io,
 
-    pub fn acquire(allocator: Allocator, io: Io, session_dir: []const u8) !SessionLock {
-        const state_dir = try std.fmt.allocPrint(allocator, "{s}/.state", .{session_dir});
+    /// Attempts a non-blocking exclusive advisory lock on `<session>/.state/session.lock`.
+    /// Returns `null` when another runner/handle already holds the lock.
+    pub fn tryAcquire(allocator: Allocator, io: Io, session_dir: []const u8) !?SessionLock {
+        const clean_dir = std.mem.trimEnd(u8, session_dir, "/");
+        const state_dir = try std.fmt.allocPrint(allocator, "{s}/.state", .{clean_dir});
         defer allocator.free(state_dir);
         try ensureDir(io, state_dir);
 
@@ -553,9 +710,16 @@ pub const SessionLock = struct {
         const f = try createFileAuto(io, lock_path, .{ .truncate = false, .read = true });
         errdefer f.close(io);
 
-        const locked = f.tryLock(io, .exclusive) catch return error.SessionBusy;
-        if (!locked) return error.SessionBusy;
+        const locked = try f.tryLock(io, .exclusive);
+        if (!locked) {
+            f.close(io);
+            return null;
+        }
         return .{ .file = f, .io = io };
+    }
+
+    pub fn acquire(allocator: Allocator, io: Io, session_dir: []const u8) !SessionLock {
+        return (try tryAcquire(allocator, io, session_dir)) orelse error.SessionBusy;
     }
 
     pub fn release(self: *SessionLock) void {
@@ -808,99 +972,69 @@ pub fn discoverSkills(
     git_root_opt: ?[]const u8,
     include_project: bool,
 ) ![]OwnedSkill {
-    var roots: std.ArrayList([]u8) = .empty;
-    defer {
-        for (roots.items) |r| allocator.free(r);
-        roots.deinit(allocator);
-    }
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const aa = scratch.allocator();
 
-    try roots.append(allocator, try std.fmt.allocPrint(allocator, "{s}/skills", .{std.mem.trimEnd(u8, home, "/")}));
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.append(aa, try std.fmt.allocPrint(aa, "{s}/skills", .{std.mem.trimEnd(u8, home, "/")}));
     if (include_project) {
         if (git_root_opt) |gr| {
-            try roots.append(allocator, try std.fmt.allocPrint(allocator, "{s}/.agents/skills", .{gr}));
-            try roots.append(allocator, try std.fmt.allocPrint(allocator, "{s}/.handz/skills", .{gr}));
+            try roots.append(aa, try std.fmt.allocPrint(aa, "{s}/.agents/skills", .{gr}));
+            try roots.append(aa, try std.fmt.allocPrint(aa, "{s}/.handz/skills", .{gr}));
         }
         if (git_root_opt == null or !std.mem.eql(u8, git_root_opt.?, cwd)) {
-            try roots.append(allocator, try std.fmt.allocPrint(allocator, "{s}/.agents/skills", .{cwd}));
-            try roots.append(allocator, try std.fmt.allocPrint(allocator, "{s}/.handz/skills", .{cwd}));
+            try roots.append(aa, try std.fmt.allocPrint(aa, "{s}/.agents/skills", .{cwd}));
+            try roots.append(aa, try std.fmt.allocPrint(aa, "{s}/.handz/skills", .{cwd}));
         }
     }
 
-    var map = std.StringHashMap(OwnedSkill).init(allocator);
-    defer {
-        var it = map.iterator();
-        while (it.next()) |e| {
-            allocator.free(e.key_ptr.*);
-            e.value_ptr.deinit(allocator);
-        }
-        map.deinit();
-    }
-
+    const SkillTmp = struct {
+        name: []const u8,
+        description: []const u8,
+        path: []const u8,
+    };
+    var map = std.StringHashMap(SkillTmp).init(aa);
     var order: std.ArrayList([]const u8) = .empty;
-    defer order.deinit(allocator);
 
     for (roots.items) |root_path| {
-        var dir = if (std.fs.path.isAbsolute(root_path))
-            Io.Dir.openDirAbsolute(io, root_path, .{ .iterate = true }) catch continue
+        var dir = (if (std.fs.path.isAbsolute(root_path))
+            Io.Dir.openDirAbsolute(io, root_path, .{ .iterate = true })
         else
-            Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch continue;
+            Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true })) catch continue;
         defer dir.close(io);
 
-        var names: std.ArrayList([]u8) = .empty;
-        defer {
-            for (names.items) |n| allocator.free(n);
-            names.deinit(allocator);
-        }
+        var names: std.ArrayList([]const u8) = .empty;
         var it = dir.iterate();
         while (it.next(io) catch null) |ent| {
             if (ent.kind == .directory or ent.kind == .sym_link) {
-                try names.append(allocator, try allocator.dupe(u8, ent.name));
+                try names.append(aa, try aa.dupe(u8, ent.name));
             }
         }
-        std.mem.sort([]u8, names.items, {}, struct {
-            fn lt(_: void, a: []u8, b: []u8) bool {
+        std.sort.insertion([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
                 return std.mem.order(u8, a, b) == .lt;
             }
         }.lt);
 
         for (names.items) |dname| {
-            const skill_path = try std.fmt.allocPrint(allocator, "{s}/{s}/SKILL.md", .{ root_path, dname });
-            defer allocator.free(skill_path);
-            const content = readFileAllocAuto(allocator, io, skill_path, 16 * 1024) catch continue;
-            defer allocator.free(content);
-            var fm = try prompt_mod.parseFrontMatter(allocator, content[0..core.output.utf8FloorBoundary(content, 8000)]);
-            defer fm.deinit(allocator);
+            const skill_path = try std.fmt.allocPrint(aa, "{s}/{s}/SKILL.md", .{ root_path, dname });
+            const content = readFileAllocAuto(aa, io, skill_path, 16 * 1024) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            const fm = try prompt_mod.parseFrontMatter(aa, content[0..core.output.utf8FloorBoundary(content, 8000)]);
 
             const name = if (fm.name != null and fm.name.?.len > 0) fm.name.? else dname;
             const desc_raw = fm.description orelse "";
             const desc = desc_raw[0..core.output.utf8FloorBoundary(desc_raw, 500)];
 
             if (map.getPtr(name)) |existing| {
-                const new_desc = try allocator.dupe(u8, desc);
-                errdefer allocator.free(new_desc);
-                const new_path = try allocator.dupe(u8, skill_path);
-                allocator.free(existing.description);
-                allocator.free(existing.path);
-                existing.description = new_desc;
-                existing.path = new_path;
+                existing.description = desc;
+                existing.path = skill_path;
             } else {
-                const k = try allocator.dupe(u8, name);
-                errdefer allocator.free(k);
-                var sk = OwnedSkill{
-                    .name = try allocator.dupe(u8, name),
-                    .description = &.{},
-                    .path = &.{},
-                };
-                errdefer {
-                    if (sk.name.len > 0) allocator.free(sk.name);
-                    if (sk.description.len > 0) allocator.free(sk.description);
-                    if (sk.path.len > 0) allocator.free(sk.path);
-                }
-                sk.description = try allocator.dupe(u8, desc);
-                sk.path = try allocator.dupe(u8, skill_path);
-                try order.ensureUnusedCapacity(allocator, 1);
-                try map.put(k, sk);
-                order.appendAssumeCapacity(k);
+                try map.put(name, .{ .name = name, .description = desc, .path = skill_path });
+                try order.append(aa, name);
             }
         }
     }
@@ -910,12 +1044,18 @@ pub fn discoverSkills(
         for (out.items) |*s| s.deinit(allocator);
         out.deinit(allocator);
     }
+    try out.ensureTotalCapacity(allocator, order.items.len);
     for (order.items) |k| {
         if (map.get(k)) |sk| {
-            try out.append(allocator, .{
-                .name = try allocator.dupe(u8, sk.name),
-                .description = try allocator.dupe(u8, sk.description),
-                .path = try allocator.dupe(u8, sk.path),
+            const name_dup = try allocator.dupe(u8, sk.name);
+            errdefer allocator.free(name_dup);
+            const desc_dup = try allocator.dupe(u8, sk.description);
+            errdefer allocator.free(desc_dup);
+            const path_dup = try allocator.dupe(u8, sk.path);
+            out.appendAssumeCapacity(.{
+                .name = name_dup,
+                .description = desc_dup,
+                .path = path_dup,
             });
         }
     }
@@ -1120,12 +1260,7 @@ pub fn createSessionDir(
 
     const prompt_path = try std.fmt.allocPrint(allocator, "{s}/prompt.md", .{sdir});
     defer allocator.free(prompt_path);
-    const prompt_text = if (interactive)
-        try std.fmt.allocPrint(allocator, "{s}{s}", .{ prompt_mod.PROMPT_MD, prompt_mod.INTERACTIVE_NOTE })
-    else
-        try allocator.dupe(u8, prompt_mod.PROMPT_MD);
-    defer allocator.free(prompt_text);
-    try writeFileAtomic(allocator, io, prompt_path, prompt_text, false);
+    try writeFileAtomic(allocator, io, prompt_path, prompt_mod.PROMPT_MD, false);
 
     const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{sdir});
     defer allocator.free(cfg_path);
@@ -1172,10 +1307,16 @@ pub fn listSessions(allocator: Allocator, io: Io, home: []const u8, filter_cwd: 
         defer allocator.free(sdir);
         const sjson_path = try std.fmt.allocPrint(allocator, "{s}/session.json", .{sdir});
         defer allocator.free(sjson_path);
-        const sraw = readFileAllocAuto(allocator, io, sjson_path, 256 * 1024) catch continue;
+        const sraw = readFileAllocAuto(allocator, io, sjson_path, 256 * 1024) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer allocator.free(sraw);
 
-        var sp = json_util.parse(allocator, sraw) catch continue;
+        var sp = json_util.parse(allocator, sraw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer sp.deinit();
         if (sp.value != .object) continue;
 
@@ -1185,14 +1326,21 @@ pub fn listSessions(allocator: Allocator, io: Io, home: []const u8, filter_cwd: 
         }
 
         var summary = SessionMetaSummary{
-            .id = try allocator.dupe(u8, ent.name),
-            .path = try allocator.dupe(u8, sdir),
-            .cwd = try allocator.dupe(u8, cwd_val),
-            .created = try allocator.dupe(u8, json_util.getString(sp.value, "created") orelse ""),
-            .title = try allocator.dupe(u8, json_util.getString(sp.value, "title") orelse ""),
-            .model = try allocator.dupe(u8, ""),
-            .provider = try allocator.dupe(u8, ""),
+            .id = &.{},
+            .path = &.{},
+            .cwd = &.{},
+            .created = &.{},
+            .title = &.{},
+            .model = &.{},
+            .provider = &.{},
         };
+        errdefer summary.deinit(allocator);
+
+        summary.id = try allocator.dupe(u8, ent.name);
+        summary.path = try allocator.dupe(u8, sdir);
+        summary.cwd = try allocator.dupe(u8, cwd_val);
+        summary.created = try allocator.dupe(u8, json_util.getString(sp.value, "created") orelse "");
+        summary.title = try allocator.dupe(u8, json_util.getString(sp.value, "title") orelse "");
 
         const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{sdir});
         defer allocator.free(cfg_path);
@@ -1202,41 +1350,52 @@ pub fn listSessions(allocator: Allocator, io: Io, home: []const u8, filter_cwd: 
                 var cp = cp_val;
                 defer cp.deinit();
                 if (json_util.getString(cp.value, "model")) |m| {
+                    const new_model = try allocator.dupe(u8, m);
                     allocator.free(summary.model);
-                    summary.model = try allocator.dupe(u8, m);
+                    summary.model = new_model;
                 }
                 if (json_util.getString(cp.value, "provider")) |pr| {
+                    const new_provider = try allocator.dupe(u8, pr);
                     allocator.free(summary.provider);
-                    summary.provider = try allocator.dupe(u8, pr);
+                    summary.provider = new_provider;
                 }
-            } else |_| {}
-        } else |_| {}
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
 
         const meta_path = try std.fmt.allocPrint(allocator, "{s}/.state/meta.json", .{sdir});
         defer allocator.free(meta_path);
-        if (openFileAuto(io, meta_path, .{ .mode = .read_only })) |mf| {
-            if (mf.stat(io)) |st| {
-                summary.updated_s = @intCast(@divFloor(st.mtime.nanoseconds, std.time.ns_per_s));
-            } else |_| {}
-            mf.close(io);
-            if (readFileAllocAuto(allocator, io, meta_path, 256 * 1024)) |mraw| {
-                defer allocator.free(mraw);
-                if (json_util.parse(allocator, mraw)) |mp_val| {
-                    var mp = mp_val;
-                    defer mp.deinit();
-                    summary.turns = @intCast(@max(0, json_util.getInt(mp.value, "turn") orelse 0));
-                    summary.model_calls = @intCast(@max(0, json_util.getInt(mp.value, "model_calls") orelse 0));
-                    summary.input_tokens = @intCast(@max(0, json_util.getInt(mp.value, "input_tokens") orelse 0));
-                    summary.output_tokens = @intCast(@max(0, json_util.getInt(mp.value, "output_tokens") orelse 0));
-                    summary.cost_usd = json_util.getFloat(mp.value, "cost_usd") orelse 0.0;
-                } else |_| {}
-            } else |_| {}
-        } else |_| {}
+        if (readFileWithStatSig(allocator, io, meta_path, 256 * 1024)) |mres| {
+            defer allocator.free(mres.bytes);
+            if (mres.stat) |st| {
+                summary.updated_s = @intCast(@divFloor(st.mtime_ns, std.time.ns_per_s));
+            }
+            if (json_util.parse(allocator, mres.bytes)) |mp_val| {
+                var mp = mp_val;
+                defer mp.deinit();
+                summary.turns = @intCast(@max(0, json_util.getInt(mp.value, "turn") orelse 0));
+                summary.model_calls = @intCast(@max(0, json_util.getInt(mp.value, "model_calls") orelse 0));
+                summary.input_tokens = @intCast(@max(0, json_util.getInt(mp.value, "input_tokens") orelse 0));
+                summary.output_tokens = @intCast(@max(0, json_util.getInt(mp.value, "output_tokens") orelse 0));
+                summary.cost_usd = json_util.getFloat(mp.value, "cost_usd") orelse 0.0;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
 
         try out.append(allocator, summary);
     }
 
-    std.mem.sort(SessionMetaSummary, out.items, {}, struct {
+    std.sort.heap(SessionMetaSummary, out.items, {}, struct {
         fn gt(_: void, a: SessionMetaSummary, b: SessionMetaSummary) bool {
             if (a.updated_s != b.updated_s) return a.updated_s > b.updated_s;
             return std.mem.order(u8, a.id, b.id) == .gt;
@@ -1397,6 +1556,135 @@ fn copySessionBlobs(
     return copied;
 }
 
+fn copySessionOutputs(
+    allocator: Allocator,
+    io: Io,
+    src_session_dir: []const u8,
+    src_outputs_dir: []const u8,
+    dst_outputs_dir: []const u8,
+) !usize {
+    const real_session = Io.Dir.cwd().realPathFileAlloc(io, src_session_dir, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return 0,
+    };
+    defer allocator.free(real_session);
+    const real_outputs = Io.Dir.cwd().realPathFileAlloc(io, src_outputs_dir, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return 0,
+    };
+    defer allocator.free(real_outputs);
+    if (!isPathWithinDir(real_outputs, real_session)) return 0;
+
+    var src_dir: Io.Dir = if (comptime isPosixFs()) blk: {
+        // Traverse `src_session_dir` -> `log` -> `outputs` with `O_NOFOLLOW` on BOTH components.
+        const sess_fd = std.posix.openat(
+            std.posix.AT.FDCWD,
+            real_session,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+            0,
+        ) catch return 0;
+        defer _ = std.posix.system.close(sess_fd);
+        const log_fd = openSubdirNoFollow(io, sess_fd, "log") catch return 0;
+        defer _ = std.posix.system.close(log_fd);
+        const outputs_fd = openSubdirNoFollow(io, log_fd, "outputs") catch return 0;
+        break :blk .{ .handle = outputs_fd };
+    } else (if (std.fs.path.isAbsolute(src_outputs_dir))
+        Io.Dir.openDirAbsolute(io, src_outputs_dir, .{ .iterate = true })
+    else
+        Io.Dir.cwd().openDir(io, src_outputs_dir, .{ .iterate = true })) catch return 0;
+    defer src_dir.close(io);
+
+    var copied: usize = 0;
+    var chunk: [64 * 1024]u8 = undefined;
+    var it = src_dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        if (ent.kind != .file and ent.kind != .unknown) continue;
+        if (ent.name.len == 0 or std.mem.indexOfAny(u8, ent.name, "/\\") != null) continue;
+
+        const src_f: Io.File = if (comptime isPosixFs()) blk: {
+            const fd = std.posix.openat(
+                src_dir.handle,
+                ent.name,
+                .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true },
+                0,
+            ) catch continue;
+            break :blk .{
+                .handle = fd,
+                .flags = .{ .nonblocking = true },
+            };
+        } else blk: {
+            const src_file_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src_outputs_dir, ent.name });
+            defer allocator.free(src_file_path);
+            break :blk openFileAuto(io, src_file_path, .{ .mode = .read_only }) catch continue;
+        };
+        defer src_f.close(io);
+
+        const st = src_f.stat(io) catch continue;
+        if (st.kind != .file) continue;
+
+        if (copied == 0) {
+            try ensureDir(io, dst_outputs_dir);
+        }
+        const dst_file_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst_outputs_dir, ent.name });
+        defer allocator.free(dst_file_path);
+
+        const dst_f = try createFileAuto(io, dst_file_path, .{ .truncate = true, .read = false });
+        var dst_open = true;
+        errdefer {
+            if (dst_open) dst_f.close(io);
+            deleteFileAuto(io, dst_file_path);
+        }
+        while (true) {
+            const n = try readStreamingChunk(io, src_f, &chunk);
+            if (n == 0) break;
+            try dst_f.writeStreamingAll(io, chunk[0..n]);
+        }
+        dst_f.close(io);
+        dst_open = false;
+        copied += 1;
+    }
+    return copied;
+}
+
+fn collectDirPathPrefixes(
+    aa: Allocator,
+    io: Io,
+    home: []const u8,
+    clean_src: []const u8,
+    rel_subdir: []const u8,
+    src_subdir: []const u8,
+) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.append(aa, src_subdir);
+
+    const src_real: ?[:0]u8 = if (std.mem.indexOfScalar(u8, src_subdir, 0) == null)
+        Io.Dir.cwd().realPathFileAlloc(io, src_subdir, aa) catch null
+    else
+        null;
+    if (src_real) |r| {
+        try list.append(aa, r);
+
+        // Also include `<home>/sessions/<src_name>/<rel_subdir>` if `src_dir` was supplied via its
+        // resolved realpath (e.g. `/private/var/...`) while logs recorded the logical symlinked `home` path (`/var/...`).
+        const src_name = std.fs.path.basename(clean_src);
+        if (src_name.len > 0 and home.len > 0) {
+            const candidate = try std.fmt.allocPrint(aa, "{s}/sessions/{s}/{s}", .{
+                std.mem.trimEnd(u8, home, "/"),
+                src_name,
+                rel_subdir,
+            });
+            if (!std.mem.eql(u8, candidate, src_subdir) and std.mem.indexOfScalar(u8, candidate, 0) == null) {
+                if (Io.Dir.cwd().realPathFileAlloc(io, candidate, aa)) |cand_real| {
+                    if (std.mem.eql(u8, cand_real, r)) {
+                        try list.append(aa, candidate);
+                    }
+                } else |_| {}
+            }
+        }
+    }
+    return list.items;
+}
+
 fn jsonStringInnerAlloc(allocator: Allocator, s: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
@@ -1408,26 +1696,26 @@ fn jsonStringInnerAlloc(allocator: Allocator, s: []const u8) ![]u8 {
     return allocator.dupe(u8, quoted);
 }
 
-fn isBlobPrefixTerminator(bytes: []const u8, end_idx: usize) bool {
+fn isPathPrefixTerminator(bytes: []const u8, end_idx: usize) bool {
     if (end_idx >= bytes.len) return true;
     const ch = bytes[end_idx];
-    return ch == '/' or ch == '"' or ch == '\\' or ch == '\'' or ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+    return ch == '/' or ch == '"' or ch == '\\' or ch == '\'' or ch == ']' or ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
 }
 
-/// Replaces occurrences of source blobs directory prefixes (both logical and resolved realpath,
-/// e.g. `/var` vs `/private/var` on macOS) with `dst_blobs_dir` inside JSON text using a single-pass
+/// Replaces occurrences of source directory prefixes (both logical and resolved realpath,
+/// e.g. `/var` vs `/private/var` on macOS) with `dst_dir` inside JSON/JSONL text using a single-pass
 /// scan. Returns `null` when no replacements are needed.
-fn rewriteBlobPathPrefixes(
+fn rewriteJsonPathPrefixes(
     allocator: Allocator,
     bytes: []const u8,
     src_prefixes: []const []const u8,
-    dst_blobs_dir: []const u8,
+    dst_dir: []const u8,
 ) !?[]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
 
-    const dst_clean = std.mem.trimEnd(u8, dst_blobs_dir, "/");
+    const dst_clean = std.mem.trimEnd(u8, dst_dir, "/");
     const esc_dst = try jsonStringInnerAlloc(aa, dst_clean);
 
     var needles: std.ArrayList([]const u8) = .empty;
@@ -1448,7 +1736,7 @@ fn rewriteBlobPathPrefixes(
 
     // Sort longest first so a realpath prefix (e.g. `/private/var/...`) takes precedence over
     // a shorter logical suffix (`/var/...`).
-    std.mem.sort([]const u8, needles.items, {}, struct {
+    std.sort.insertion([]const u8, needles.items, {}, struct {
         fn gt(_: void, a: []const u8, b: []const u8) bool {
             return a.len > b.len;
         }
@@ -1483,7 +1771,7 @@ fn rewriteBlobPathPrefixes(
             if (changed) try out.appendSlice(allocator, bytes[pos..]);
             break;
         };
-        if (isBlobPrefixTerminator(bytes, idx + best_len)) {
+        if (isPathPrefixTerminator(bytes, idx + best_len)) {
             if (!changed) {
                 try out.ensureTotalCapacity(allocator, bytes.len);
                 try out.appendSlice(allocator, bytes[0..idx]);
@@ -1508,6 +1796,17 @@ fn rewriteBlobPathPrefixes(
 
 pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []const u8) ![]u8 {
     const clean_src = std.mem.trimEnd(u8, src_dir, "/");
+
+    // Verify `clean_src` exists before acquiring `SessionLock` so we never create `.state/` inside a missing path.
+    var src_probe = if (std.fs.path.isAbsolute(clean_src))
+        try Io.Dir.openDirAbsolute(io, clean_src, .{})
+    else
+        try Io.Dir.cwd().openDir(io, clean_src, .{});
+    src_probe.close(io);
+
+    var src_lock = (try SessionLock.tryAcquire(allocator, io, clean_src)) orelse return error.SessionBusy;
+    defer src_lock.release();
+
     const cfg_src = try std.fmt.allocPrint(allocator, "{s}/config.json", .{clean_src});
     defer allocator.free(cfg_src);
     const cfg_raw = try readFileAllocAuto(allocator, io, cfg_src, 1024 * 1024);
@@ -1535,61 +1834,20 @@ pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []co
     }
 
     const clean_dst = std.mem.trimEnd(u8, new_dir, "/");
-    const src_blobs_dir = try std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{clean_src});
-    defer allocator.free(src_blobs_dir);
-    const dst_blobs_dir = try std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{clean_dst});
-    defer allocator.free(dst_blobs_dir);
+    var prefix_arena = std.heap.ArenaAllocator.init(allocator);
+    defer prefix_arena.deinit();
+    const pa = prefix_arena.allocator();
 
-    const src_blobs_real: ?[:0]u8 = if (std.mem.indexOfScalar(u8, src_blobs_dir, 0) == null)
-        Io.Dir.cwd().realPathFileAlloc(io, src_blobs_dir, allocator) catch null
-    else
-        null;
-    defer if (src_blobs_real) |r| allocator.free(r);
+    const src_blobs_dir = try std.fmt.allocPrint(pa, "{s}/.state/blobs", .{clean_src});
+    const dst_blobs_dir = try std.fmt.allocPrint(pa, "{s}/.state/blobs", .{clean_dst});
+    const src_outputs_dir = try std.fmt.allocPrint(pa, "{s}/log/outputs", .{clean_src});
+    const dst_outputs_dir = try std.fmt.allocPrint(pa, "{s}/log/outputs", .{clean_dst});
 
-    // Also include `<home>/sessions/<src_name>/.state/blobs` if `src_dir` was supplied via its
-    // resolved realpath (e.g. `/private/var/...`) while `transcript.json` recorded the logical
-    // symlinked `home` path (`/var/...`).
-    var home_src_blobs: ?[]u8 = null;
-    defer if (home_src_blobs) |p| allocator.free(p);
-    if (src_blobs_real) |real_b| {
-        const src_name = std.fs.path.basename(clean_src);
-        if (src_name.len > 0 and home.len > 0) {
-            const candidate = try std.fmt.allocPrint(allocator, "{s}/sessions/{s}/.state/blobs", .{
-                std.mem.trimEnd(u8, home, "/"),
-                src_name,
-            });
-            if (!std.mem.eql(u8, candidate, src_blobs_dir) and std.mem.indexOfScalar(u8, candidate, 0) == null) {
-                if (Io.Dir.cwd().realPathFileAlloc(io, candidate, allocator)) |cand_real| {
-                    defer allocator.free(cand_real);
-                    if (std.mem.eql(u8, cand_real, real_b)) {
-                        home_src_blobs = candidate;
-                    } else {
-                        allocator.free(candidate);
-                    }
-                } else |_| {
-                    allocator.free(candidate);
-                }
-            } else {
-                allocator.free(candidate);
-            }
-        }
-    }
+    const blob_prefixes = try collectDirPathPrefixes(pa, io, home, clean_src, ".state/blobs", src_blobs_dir);
+    const output_prefixes = try collectDirPathPrefixes(pa, io, home, clean_src, "log/outputs", src_outputs_dir);
 
     const copied_blobs = try copySessionBlobs(allocator, io, src_dir, src_blobs_dir, dst_blobs_dir);
-
-    var prefix_buf: [3][]const u8 = undefined;
-    var prefix_count: usize = 0;
-    prefix_buf[prefix_count] = src_blobs_dir;
-    prefix_count += 1;
-    if (src_blobs_real) |r| {
-        prefix_buf[prefix_count] = r;
-        prefix_count += 1;
-    }
-    if (home_src_blobs) |h| {
-        prefix_buf[prefix_count] = h;
-        prefix_count += 1;
-    }
-    const blob_prefixes = prefix_buf[0..prefix_count];
+    const copied_outputs = try copySessionOutputs(allocator, io, src_dir, src_outputs_dir, dst_outputs_dir);
 
     const copy_files = [_][]const u8{
         "prompt.md",
@@ -1598,6 +1856,8 @@ pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []co
         ".state/transcript.last_good.json",
         "log/journal.jsonl",
     };
+    var orig_transcript_sha: ?[64]u8 = null;
+    var rewritten_transcript_sha: ?[64]u8 = null;
     for (copy_files) |rel| {
         const sp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_src, rel });
         defer allocator.free(sp);
@@ -1605,16 +1865,64 @@ pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []co
         defer allocator.free(dp);
         if (readFileAllocAuto(allocator, io, sp, 64 * 1024 * 1024)) |bytes| {
             defer allocator.free(bytes);
-            const is_transcript = std.mem.eql(u8, rel, "transcript.json") or
-                std.mem.eql(u8, rel, ".state/transcript.last_good.json");
-            if (is_transcript and copied_blobs > 0) {
-                if (try rewriteBlobPathPrefixes(allocator, bytes, blob_prefixes, dst_blobs_dir)) |rewritten| {
-                    defer allocator.free(rewritten);
-                    try writeFileAtomic(allocator, io, dp, rewritten, false);
-                    continue;
+
+            if (std.mem.eql(u8, rel, ".state/meta.json")) {
+                var meta_arena = std.heap.ArenaAllocator.init(allocator);
+                defer meta_arena.deinit();
+                const ma = meta_arena.allocator();
+                if (json_util.parseLeaky(ma, bytes)) |parsed_meta| {
+                    if (parsed_meta == .object) {
+                        var obj = parsed_meta.object;
+                        const fresh_sid = generateUuidHex32(io);
+                        try json_util.putString(ma, &obj, "session_id", &fresh_sid);
+                        if (orig_transcript_sha) |orig_sha| {
+                            if (rewritten_transcript_sha) |new_sha| {
+                                if (json_util.getString(Value{ .object = obj }, "transcript_sha")) |rec_sha| {
+                                    if (std.mem.eql(u8, rec_sha, &orig_sha)) {
+                                        try json_util.putString(ma, &obj, "transcript_sha", &new_sha);
+                                    }
+                                }
+                            }
+                        }
+                        const encoded = try json_util.stringifyPretty(ma, Value{ .object = obj });
+                        const with_nl = try std.fmt.allocPrint(ma, "{s}\n", .{encoded});
+                        try writeFileAtomic(allocator, io, dp, with_nl, false);
+                        continue;
+                    }
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {},
                 }
             }
-            try writeFileAtomic(allocator, io, dp, bytes, false);
+
+            const is_primary_transcript = std.mem.eql(u8, rel, "transcript.json");
+            const is_transcript = is_primary_transcript or
+                std.mem.eql(u8, rel, ".state/transcript.last_good.json");
+            const is_journal = std.mem.eql(u8, rel, "log/journal.jsonl");
+
+            var cur: []const u8 = bytes;
+            var owned_cur: ?[]u8 = null;
+            defer if (owned_cur) |b| allocator.free(b);
+
+            if ((is_transcript or is_journal) and copied_blobs > 0) {
+                if (try rewriteJsonPathPrefixes(allocator, cur, blob_prefixes, dst_blobs_dir)) |rewritten| {
+                    if (owned_cur) |old| allocator.free(old);
+                    owned_cur = rewritten;
+                    cur = rewritten;
+                }
+            }
+            if ((is_transcript or is_journal) and copied_outputs > 0) {
+                if (try rewriteJsonPathPrefixes(allocator, cur, output_prefixes, dst_outputs_dir)) |rewritten| {
+                    if (owned_cur) |old| allocator.free(old);
+                    owned_cur = rewritten;
+                    cur = rewritten;
+                }
+            }
+            if (is_primary_transcript and owned_cur != null) {
+                orig_transcript_sha = json_util.sha256Hex(bytes);
+                rewritten_transcript_sha = json_util.sha256Hex(cur);
+            }
+            try writeFileAtomic(allocator, io, dp, cur, false);
         } else |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
@@ -1624,10 +1932,29 @@ pub fn forkSession(allocator: Allocator, io: Io, home: []const u8, src_dir: []co
 }
 
 pub fn removeSession(allocator: Allocator, io: Io, session_dir: []const u8) !void {
+    const clean_dir = std.mem.trimEnd(u8, session_dir, "/");
+    var lk_opt: ?SessionLock = null;
+    defer if (lk_opt) |*lk| lk.release();
+
+    const dir_exists = blk: {
+        var d = (if (std.fs.path.isAbsolute(clean_dir))
+            Io.Dir.openDirAbsolute(io, clean_dir, .{})
+        else
+            Io.Dir.cwd().openDir(io, clean_dir, .{})) catch |err| switch (err) {
+            error.FileNotFound => break :blk false,
+            else => return err,
+        };
+        d.close(io);
+        break :blk true;
+    };
+    if (dir_exists) {
+        lk_opt = (try SessionLock.tryAcquire(allocator, io, clean_dir)) orelse return error.SessionActive;
+    }
+
     const tdir = try traceDir(allocator, session_dir);
     defer allocator.free(tdir);
-    deleteTreeAuto(io, session_dir);
-    deleteTreeAuto(io, tdir);
+    try deleteTreeStrict(io, session_dir);
+    try deleteTreeStrict(io, tdir);
 }
 
 pub const RegularImage = struct {
@@ -2158,51 +2485,130 @@ pub const PendingAttachment = struct {
     }
 };
 
+fn isOrphanedDrainFilename(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "attachments.drain.") and
+        std.mem.endsWith(u8, name, ".jsonl") and
+        name.len > "attachments.drain..jsonl".len;
+}
+
+fn hasOrphanedDrainFiles(io: Io, state_dir: []const u8) bool {
+    var dir = (if (std.fs.path.isAbsolute(state_dir))
+        Io.Dir.openDirAbsolute(io, state_dir, .{ .iterate = true })
+    else
+        Io.Dir.cwd().openDir(io, state_dir, .{ .iterate = true })) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        if ((ent.kind == .file or ent.kind == .unknown) and isOrphanedDrainFilename(ent.name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn collectOrphanedDrainFiles(allocator: Allocator, io: Io, state_dir: []const u8, out: *std.ArrayList([]u8)) !void {
+    var dir = (if (std.fs.path.isAbsolute(state_dir))
+        Io.Dir.openDirAbsolute(io, state_dir, .{ .iterate = true })
+    else
+        Io.Dir.cwd().openDir(io, state_dir, .{ .iterate = true })) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+
+    var it = dir.iterate();
+    while (try it.next(io)) |ent| {
+        if ((ent.kind == .file or ent.kind == .unknown) and isOrphanedDrainFilename(ent.name)) {
+            const dup = try allocator.dupe(u8, ent.name);
+            errdefer allocator.free(dup);
+            try names.append(allocator, dup);
+        }
+    }
+
+    std.sort.insertion([]u8, names.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    try out.ensureUnusedCapacity(allocator, names.items.len);
+    for (names.items) |name| {
+        const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ state_dir, name });
+        out.appendAssumeCapacity(full);
+    }
+}
+
 pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []const u8) ![]PendingAttachment {
     const clean_dir = std.mem.trimEnd(u8, session_dir, "/");
-    const qpath = try std.fmt.allocPrint(allocator, "{s}/.state/attachments.jsonl", .{clean_dir});
+    const state_dir = try std.fmt.allocPrint(allocator, "{s}/.state", .{clean_dir});
+    defer allocator.free(state_dir);
+    const qpath = try std.fmt.allocPrint(allocator, "{s}/attachments.jsonl", .{state_dir});
     defer allocator.free(qpath);
-    const lock_path = try std.fmt.allocPrint(allocator, "{s}/.state/attachments.lock", .{clean_dir});
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}/attachments.lock", .{state_dir});
     defer allocator.free(lock_path);
 
-    // Avoid creating `.state/attachments.lock` when neither queue nor lock exists (preserves
-    // zero-file `.ephemeral` sessions while remaining race-free with `enqueueAttachment`, which
-    // creates and locks `attachments.lock` before appending to `attachments.jsonl`).
-    if (!fileExists(io, qpath) and !fileExists(io, lock_path)) {
+    // Avoid creating `.state/attachments.lock` when neither queue, lock, nor orphaned drain files exist
+    // (preserves zero-file `.ephemeral` sessions while remaining race-free with `enqueueAttachment`).
+    if (!fileExists(io, qpath) and !fileExists(io, lock_path) and !hasOrphanedDrainFiles(io, state_dir)) {
         return allocator.alloc(PendingAttachment, 0);
     }
 
     var lk = try FileLock.acquire(io, lock_path);
     defer lk.release();
 
+    var drain_files: std.ArrayList([]u8) = .empty;
+    defer {
+        for (drain_files.items) |p| allocator.free(p);
+        drain_files.deinit(allocator);
+    }
+
+    // Sweep any orphaned `attachments.drain.*.jsonl` files left behind by a prior crash FIRST
+    // so older attachments are delivered ahead of newly enqueued ones.
+    try collectOrphanedDrainFiles(allocator, io, state_dir, &drain_files);
+
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
     const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
-    const drain_path = try std.fmt.allocPrint(allocator, "{s}/.state/attachments.drain.{s}.jsonl", .{ clean_dir, &rand_hex });
-    defer allocator.free(drain_path);
+    const fresh_drain_path = try std.fmt.allocPrint(allocator, "{s}/attachments.drain.{s}.jsonl", .{ state_dir, &rand_hex });
+    var owns_fresh_path = true;
+    defer if (owns_fresh_path) allocator.free(fresh_drain_path);
 
-    renameAuto(io, qpath, drain_path) catch |err| switch (err) {
-        error.FileNotFound => return allocator.alloc(PendingAttachment, 0),
-        else => return err,
-    };
-    // Only delete `drain_path` once the queue has been fully read & parsed. On read/OOM error,
-    // restore `drain_path` back to `qpath` (best-effort) so pending attachments are never lost.
+    // Only delete drained files once all queues have been fully read & parsed. On read/OOM/operational
+    // error, restore any newly renamed `fresh_drain_path` back to `qpath` (best-effort) and leave
+    // orphaned drain files intact so pending attachments are never lost.
+    var renamed_fresh = false;
     var drained_ok = false;
-    errdefer if (!drained_ok) {
+    errdefer if (!drained_ok and renamed_fresh) {
         if (!fileExists(io, qpath)) {
-            renameAuto(io, drain_path, qpath) catch {};
+            renameAuto(io, fresh_drain_path, qpath) catch {};
         }
     };
 
-    const raw = readFileAllocAuto(allocator, io, drain_path, 4 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => return allocator.alloc(PendingAttachment, 0),
+    if (renameAuto(io, qpath, fresh_drain_path)) |_| {
+        renamed_fresh = true;
+        try drain_files.append(allocator, fresh_drain_path);
+        owns_fresh_path = false;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    if (drain_files.items.len == 0) {
+        return allocator.alloc(PendingAttachment, 0);
+    }
+
+    const blobs_dir = try std.fmt.allocPrint(allocator, "{s}/blobs", .{state_dir});
+    defer allocator.free(blobs_dir);
+    const blobs_real: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, blobs_dir, allocator) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => null,
         else => return err,
     };
-    defer allocator.free(raw);
-
-    const blobs_dir = try std.fmt.allocPrint(allocator, "{s}/.state/blobs", .{clean_dir});
-    defer allocator.free(blobs_dir);
-    const blobs_real: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, blobs_dir, allocator) catch null;
     defer if (blobs_real) |br| allocator.free(br);
 
     var out: std.ArrayList(PendingAttachment) = .empty;
@@ -2214,47 +2620,74 @@ pub fn drainPendingAttachments(allocator: Allocator, io: Io, session_dir: []cons
     const expected_blobs_root = blobs_real orelse {
         const empty = try out.toOwnedSlice(allocator);
         drained_ok = true;
-        deleteFileAuto(io, drain_path);
+        for (drain_files.items) |dp| deleteFileAuto(io, dp);
         return empty;
     };
 
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0) continue;
-        var parsed = json_util.parse(allocator, line) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
+    const blobs_dir_norm: ?[]u8 = if (std.fs.path.isAbsolute(blobs_dir))
+        try normalizeAbsPathLexical(allocator, blobs_dir)
+    else
+        null;
+    defer if (blobs_dir_norm) |bn| allocator.free(bn);
+
+    for (drain_files.items) |dp| {
+        const raw = readFileAllocAuto(allocator, io, dp, 4 * 1024 * 1024) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
         };
-        defer parsed.deinit();
-        if (parsed.value != .object) continue;
+        defer allocator.free(raw);
 
-        const blob_path = json_util.getString(parsed.value, "blob_path") orelse continue;
-        if (blob_path.len == 0 or std.mem.indexOfScalar(u8, blob_path, 0) != null) continue;
-        const blob_real = Io.Dir.cwd().realPathFileAlloc(io, blob_path, allocator) catch continue;
-        defer allocator.free(blob_real);
-        if (!isPathStrictlyWithinDir(blob_real, expected_blobs_root)) continue;
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            var parsed = json_util.parse(allocator, line) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
 
-        const orig_path = json_util.getString(parsed.value, "orig_path") orelse "";
-        const media_type = json_util.getString(parsed.value, "media_type") orelse "";
+            const blob_path = json_util.getString(parsed.value, "blob_path") orelse continue;
+            if (blob_path.len == 0 or std.mem.indexOfScalar(u8, blob_path, 0) != null) continue;
+            const blob_real = Io.Dir.cwd().realPathFileAlloc(io, blob_path, allocator) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.NameTooLong, error.BadPathName, error.SymLinkLoop => continue,
+                error.AccessDenied => {
+                    if (std.fs.path.isAbsolute(blob_path)) {
+                        const norm = try normalizeAbsPathLexical(allocator, blob_path);
+                        defer allocator.free(norm);
+                        const lex_in_blobs = isPathStrictlyWithinDir(norm, expected_blobs_root) or
+                            (blobs_dir_norm != null and isPathStrictlyWithinDir(norm, blobs_dir_norm.?));
+                        if (!lex_in_blobs) continue;
+                    }
+                    return error.AccessDenied;
+                },
+                else => return err,
+            };
+            defer allocator.free(blob_real);
+            if (!isPathStrictlyWithinDir(blob_real, expected_blobs_root)) continue;
 
-        const bp = try allocator.dupe(u8, blob_path);
-        errdefer allocator.free(bp);
-        const op = try allocator.dupe(u8, orig_path);
-        errdefer allocator.free(op);
-        const mt = try allocator.dupe(u8, media_type);
-        errdefer allocator.free(mt);
+            const orig_path = json_util.getString(parsed.value, "orig_path") orelse "";
+            const media_type = json_util.getString(parsed.value, "media_type") orelse "";
 
-        try out.append(allocator, .{
-            .blob_path = bp,
-            .orig_path = op,
-            .media_type = mt,
-        });
+            const bp = try allocator.dupe(u8, blob_path);
+            errdefer allocator.free(bp);
+            const op = try allocator.dupe(u8, orig_path);
+            errdefer allocator.free(op);
+            const mt = try allocator.dupe(u8, media_type);
+            errdefer allocator.free(mt);
+
+            try out.append(allocator, .{
+                .blob_path = bp,
+                .orig_path = op,
+                .media_type = mt,
+            });
+        }
     }
 
     const result = try out.toOwnedSlice(allocator);
     drained_ok = true;
-    deleteFileAuto(io, drain_path);
+    for (drain_files.items) |dp| deleteFileAuto(io, dp);
     return result;
 }
 
@@ -3178,4 +3611,277 @@ test "store readStreamingBounded enforces exact max_bytes limit and StreamTooLon
         defer gpa.free(empty);
         try std.testing.expectEqualStrings("", empty);
     }
+}
+
+test "store SyncMode.full (F_FULLFSYNC), lazy ensureDir, and AppendHandle.sync" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = generateUuidHex32(io);
+    const tmp = try std.fmt.allocPrint(gpa, "/tmp/hz-test-sync-{s}", .{&tag});
+    defer {
+        deleteTreeAuto(io, tmp);
+        gpa.free(tmp);
+    }
+
+    // Write into a not-yet-existing nested directory to exercise lazy ensureDir on FileNotFound.
+    const nested = try std.fmt.allocPrint(gpa, "{s}/deep/dir/secret.json", .{tmp});
+    defer gpa.free(nested);
+    const sig1 = (try writeFileAtomicWithStatSync(gpa, io, nested, "{\"a\":1}\n", true, .full)).?;
+    try std.testing.expectEqual(@as(u64, 8), sig1.size);
+
+    // Second write into existing directory takes the zero-ensureDir hot path.
+    const sig2 = (try writeFileAtomicWithStatSync(gpa, io, nested, "{\"a\":2,\"b\":3}\n", true, .full)).?;
+    try std.testing.expectEqual(@as(u64, 14), sig2.size);
+    try std.testing.expect(!sig1.eql(sig2));
+
+    const log_path = try std.fmt.allocPrint(gpa, "{s}/logs/journal.jsonl", .{tmp});
+    defer gpa.free(log_path);
+    var ah = try AppendHandle.open(io, log_path);
+    defer ah.close(io);
+    try ah.append(io, "{\"ok\":true}\n");
+    try ah.sync(io);
+}
+
+test "store listSessions is OOM-safe under FailingAllocator" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = generateUuidHex32(io);
+    const tmp = try std.fmt.allocPrint(gpa, "/tmp/hz-test-list-oom-{s}", .{&tag});
+    defer {
+        deleteTreeAuto(io, tmp);
+        gpa.free(tmp);
+    }
+    const home = try std.fmt.allocPrint(gpa, "{s}/home", .{tmp});
+    defer gpa.free(home);
+    const work = try std.fmt.allocPrint(gpa, "{s}/work", .{tmp});
+    defer gpa.free(work);
+    try ensureDir(io, work);
+
+    const s1 = try createSessionDir(gpa, io, home, work, true, "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\"}\n");
+    defer gpa.free(s1);
+    const m1 = try std.fmt.allocPrint(gpa, "{s}/.state/meta.json", .{s1});
+    defer gpa.free(m1);
+    try writeFileAtomicOpts(gpa, io, m1, "{\"turn\":3,\"model_calls\":4,\"input_tokens\":100,\"output_tokens\":50,\"cost_usd\":0.12}\n", false, false);
+
+    const s2 = try createSessionDir(gpa, io, home, work, false, "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.2-sol\"}\n");
+    defer gpa.free(s2);
+
+    const Ctx = struct {
+        io: Io,
+        home: []const u8,
+        work: []const u8,
+
+        fn run(alloc: Allocator, ctx: @This()) !void {
+            const list = try listSessions(alloc, ctx.io, ctx.home, ctx.work);
+            defer {
+                for (list) |*item| item.deinit(alloc);
+                alloc.free(list);
+            }
+            try std.testing.expectEqual(@as(usize, 2), list.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Ctx.run, .{Ctx{ .io = io, .home = home, .work = work }});
+}
+
+test "forkSession locks source, copies/rewrites log/outputs into fork, mints fresh session_id, and survives parent deletion" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = generateUuidHex32(io);
+    const tmp = try std.fmt.allocPrint(gpa, "/tmp/hz-test-fork-out-{s}", .{&tag});
+    defer {
+        deleteTreeAuto(io, tmp);
+        gpa.free(tmp);
+    }
+    const home = try std.fmt.allocPrint(gpa, "{s}/home", .{tmp});
+    defer gpa.free(home);
+    const work = try std.fmt.allocPrint(gpa, "{s}/work", .{tmp});
+    defer gpa.free(work);
+    try ensureDir(io, work);
+
+    const src_sdir = try createSessionDir(gpa, io, home, work, false, "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.2-sol\"}\n");
+    defer gpa.free(src_sdir);
+
+    const src_out_file = try std.fmt.allocPrint(gpa, "{s}/log/outputs/t001_c1.txt", .{src_sdir});
+    defer gpa.free(src_out_file);
+    try writeFileAtomicOpts(gpa, io, src_out_file, "$ echo hello\nhello from parent output\n", false, false);
+
+    const src_journal = try std.fmt.allocPrint(gpa, "{s}/log/journal.jsonl", .{src_sdir});
+    defer gpa.free(src_journal);
+    const journal_line = try std.fmt.allocPrint(
+        gpa,
+        "{{\"kind\":\"tool_result\",\"turn\":1,\"output\":\"{s}\",\"exit_code\":0}}\n",
+        .{src_out_file},
+    );
+    defer gpa.free(journal_line);
+    try writeFileAtomicOpts(gpa, io, src_journal, journal_line, false, false);
+
+    const src_tx = try std.fmt.allocPrint(gpa, "{s}/transcript.json", .{src_sdir});
+    defer gpa.free(src_tx);
+    const tx_body = try std.fmt.allocPrint(
+        gpa,
+        "[{{\"type\":\"function_call_output\",\"output\":\"...full output: {s}]...\"}}\n]",
+        .{src_out_file},
+    );
+    defer gpa.free(tx_body);
+    try writeFileAtomicOpts(gpa, io, src_tx, tx_body, false, false);
+
+    const orig_tx_sha = json_util.sha256Hex(tx_body);
+    const orig_sid = "11111111222243338444555555555555";
+    const src_meta = try std.fmt.allocPrint(gpa, "{s}/.state/meta.json", .{src_sdir});
+    defer gpa.free(src_meta);
+    const meta_body = try std.fmt.allocPrint(
+        gpa,
+        "{{\"turn\":2,\"session_id\":\"{s}\",\"transcript_sha\":\"{s}\"}}\n",
+        .{ orig_sid, &orig_tx_sha },
+    );
+    defer gpa.free(meta_body);
+    try writeFileAtomicOpts(gpa, io, src_meta, meta_body, false, false);
+
+    // Holding SessionLock on source must block forkSession with error.SessionBusy and removeSession with error.SessionActive.
+    {
+        var lk = try SessionLock.acquire(gpa, io, src_sdir);
+        defer lk.release();
+        try std.testing.expectError(error.SessionBusy, forkSession(gpa, io, home, src_sdir));
+        try std.testing.expectError(error.SessionActive, removeSession(gpa, io, src_sdir));
+    }
+
+    const fork_sdir = try forkSession(gpa, io, home, src_sdir);
+    defer gpa.free(fork_sdir);
+
+    // Delete parent session completely!
+    try removeSession(gpa, io, src_sdir);
+    try std.testing.expect(!fileExists(io, src_out_file));
+
+    // Verify fork has a fresh distinct session_id in `.state/meta.json`.
+    const fork_meta_path = try std.fmt.allocPrint(gpa, "{s}/.state/meta.json", .{fork_sdir});
+    defer gpa.free(fork_meta_path);
+    const fork_meta_raw = try readFileAllocAuto(gpa, io, fork_meta_path, 64 * 1024);
+    defer gpa.free(fork_meta_raw);
+    var mp = try json_util.parse(gpa, fork_meta_raw);
+    defer mp.deinit();
+    const fork_sid = json_util.getString(mp.value, "session_id") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 32), fork_sid.len);
+    try std.testing.expect(!std.mem.eql(u8, orig_sid, fork_sid));
+    try std.testing.expectEqual(@as(?i64, 2), json_util.getInt(mp.value, "turn"));
+
+    // Verify fork's journal.jsonl and transcript.json point to the fork's copied log/outputs/ file, which is readable.
+    const fork_out_file = try std.fmt.allocPrint(gpa, "{s}/log/outputs/t001_c1.txt", .{fork_sdir});
+    defer gpa.free(fork_out_file);
+    const fork_out_raw = try readFileAllocAuto(gpa, io, fork_out_file, 64 * 1024);
+    defer gpa.free(fork_out_raw);
+    try std.testing.expectEqualStrings("$ echo hello\nhello from parent output\n", fork_out_raw);
+
+    const fork_journal_path = try std.fmt.allocPrint(gpa, "{s}/log/journal.jsonl", .{fork_sdir});
+    defer gpa.free(fork_journal_path);
+    const fork_journal_raw = try readFileAllocAuto(gpa, io, fork_journal_path, 64 * 1024);
+    defer gpa.free(fork_journal_raw);
+    var jp = try json_util.parse(gpa, std.mem.trimEnd(u8, fork_journal_raw, "\r\n"));
+    defer jp.deinit();
+    try std.testing.expectEqualStrings(fork_out_file, json_util.getString(jp.value, "output").?);
+
+    const fork_tx_path = try std.fmt.allocPrint(gpa, "{s}/transcript.json", .{fork_sdir});
+    defer gpa.free(fork_tx_path);
+    const fork_tx_raw = try readFileAllocAuto(gpa, io, fork_tx_path, 64 * 1024);
+    defer gpa.free(fork_tx_raw);
+    try std.testing.expect(std.mem.indexOf(u8, fork_tx_raw, fork_out_file) != null);
+    try std.testing.expect(std.mem.indexOf(u8, fork_tx_raw, src_out_file) == null);
+    const expected_fork_sha = json_util.sha256Hex(fork_tx_raw);
+    try std.testing.expectEqualStrings(&expected_fork_sha, json_util.getString(mp.value, "transcript_sha").?);
+
+    // Verify removeSession propagates deleteTree errors (e.g. read-only parent dir) instead of swallowing them.
+    if (comptime isPosixFs()) {
+        const is_root = comptime_root: {
+            if (builtin.link_libc) break :comptime_root std.c.geteuid() == 0;
+            break :comptime_root false;
+        };
+        if (!is_root) {
+            const locked_parent = try std.fmt.allocPrint(gpa, "{s}/ro_parent", .{tmp});
+            defer {
+                Io.Dir.cwd().setFilePermissions(io, locked_parent, Io.File.Permissions.fromMode(0o700), .{}) catch {};
+                gpa.free(locked_parent);
+            }
+            const ro_sess = try std.fmt.allocPrint(gpa, "{s}/sess_ro", .{locked_parent});
+            defer gpa.free(ro_sess);
+            const ro_state = try std.fmt.allocPrint(gpa, "{s}/.state", .{ro_sess});
+            defer gpa.free(ro_state);
+            try ensureDir(io, ro_state);
+            const ro_lock_seed = try std.fmt.allocPrint(gpa, "{s}/session.lock", .{ro_state});
+            defer gpa.free(ro_lock_seed);
+            try writeFileAtomicOpts(gpa, io, ro_lock_seed, "", false, false);
+
+            // Lock parent directory read-only so `deleteTree` fails with AccessDenied when unlinking `sess_ro`.
+            try Io.Dir.cwd().setFilePermissions(io, locked_parent, Io.File.Permissions.fromMode(0o500), .{});
+            try std.testing.expectError(error.AccessDenied, removeSession(gpa, io, ro_sess));
+            try Io.Dir.cwd().setFilePermissions(io, locked_parent, Io.File.Permissions.fromMode(0o700), .{});
+            try removeSession(gpa, io, ro_sess);
+        }
+    }
+}
+
+test "drainPendingAttachments recovers orphaned drain files and preserves queue on OOM" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = generateUuidHex32(io);
+    const tmp = try std.fmt.allocPrint(gpa, "/tmp/hz-test-orphan-drain-{s}", .{&tag});
+    defer {
+        deleteTreeAuto(io, tmp);
+        gpa.free(tmp);
+    }
+    const sess_dir = try std.fmt.allocPrint(gpa, "{s}/sess", .{tmp});
+    defer gpa.free(sess_dir);
+    const work_dir = try std.fmt.allocPrint(gpa, "{s}/work", .{tmp});
+    defer gpa.free(work_dir);
+    try ensureDir(io, sess_dir);
+    try ensureDir(io, work_dir);
+
+    const png_bytes = [_]u8{
+        0x89, 'P',  'N',  'G',  0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I',  'H',  'D',  'R',
+        0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04,
+        0x08, 0x02, 0x00, 0x00, 0x00,
+    };
+    const img_path = try std.fmt.allocPrint(gpa, "{s}/a.png", .{work_dir});
+    defer gpa.free(img_path);
+    try writeFileAtomicOpts(gpa, io, img_path, &png_bytes, false, false);
+
+    var blob = try storeAttachmentBlob(gpa, io, sess_dir, "a.png", work_dir, DEFAULT_MAX_ATTACHMENT_BYTES);
+    defer blob.deinit(gpa);
+
+    // 1. Simulate a prior crash that left an orphaned `attachments.drain.<hex>.jsonl` with NO `attachments.jsonl`.
+    const orphan_path = try std.fmt.allocPrint(gpa, "{s}/.state/attachments.drain.0001deadbeef.jsonl", .{sess_dir});
+    defer gpa.free(orphan_path);
+    const orphan_line = try std.fmt.allocPrint(
+        gpa,
+        "{{\"blob_path\":\"{s}\",\"orig_path\":\"orphan.png\",\"media_type\":\"image/png\"}}\n",
+        .{blob.blob_path},
+    );
+    defer gpa.free(orphan_line);
+    try writeFileAtomicOpts(gpa, io, orphan_path, orphan_line, false, false);
+
+    // Also enqueue a fresh attachment in `attachments.jsonl` to confirm FIFO order (orphan first, fresh second).
+    try enqueueAttachment(gpa, io, sess_dir, blob.blob_path, "fresh.png", "image/png");
+
+    // Simulate OOM partway through `drainPendingAttachments`: must return OutOfMemory and NOT lose attachments.
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 6 });
+    try std.testing.expectError(error.OutOfMemory, drainPendingAttachments(failing.allocator(), io, sess_dir));
+
+    // Subsequent normal drain must recover BOTH the orphaned drain entry and the fresh entry, then clean up.
+    const recovered = try drainPendingAttachments(gpa, io, sess_dir);
+    defer {
+        for (recovered) |*item| item.deinit(gpa);
+        gpa.free(recovered);
+    }
+    try std.testing.expectEqual(@as(usize, 2), recovered.len);
+    try std.testing.expectEqualStrings("orphan.png", recovered[0].orig_path);
+    try std.testing.expectEqualStrings("fresh.png", recovered[1].orig_path);
+    try std.testing.expect(!fileExists(io, orphan_path));
+
+    // A second drain must be empty.
+    const empty = try drainPendingAttachments(gpa, io, sess_dir);
+    defer gpa.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
 }

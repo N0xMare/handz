@@ -16,6 +16,37 @@ const runner = native.runner;
 
 pub const Value = json_util.Value;
 
+pub const UsageJson = struct {
+    turns: i64,
+    model_calls: i64,
+    tool_calls: i64,
+    input_tokens: i64,
+    cached_tokens: i64,
+    cache_write_tokens: i64,
+    output_tokens: i64,
+    reasoning_tokens: i64,
+    cost_usd: f64,
+};
+
+fn clampI64(v: u64) i64 {
+    return @intCast(@min(v, @as(u64, std.math.maxInt(i64))));
+}
+
+/// Zero-DOM usage projection matching `core.meter.Meta.toUsageObject` field-for-field.
+pub fn usageJson(meta: core.meter.Meta) UsageJson {
+    return .{
+        .turns = clampI64(meta.turn),
+        .model_calls = clampI64(meta.model_calls),
+        .tool_calls = clampI64(meta.tool_calls),
+        .input_tokens = clampI64(meta.input_tokens),
+        .cached_tokens = clampI64(meta.cached_tokens),
+        .cache_write_tokens = clampI64(meta.cache_write_tokens),
+        .output_tokens = clampI64(meta.output_tokens),
+        .reasoning_tokens = clampI64(meta.reasoning_tokens),
+        .cost_usd = meta.cost_usd,
+    };
+}
+
 pub const HeaderKV = struct {
     name: []const u8,
     value: []const u8,
@@ -277,7 +308,7 @@ pub fn printUsage(w: *Io.Writer) !void {
         \\  -p, --print TASK                Run TASK headless (stderr progress, stdout answer)
         \\  --json                          Emit NDJSON events on stdout
         \\  -c, --continue                  Continue most recent session in current directory
-        \\  --resume [ID]                   Resume session by ID prefix or latest here (cross-provider with --provider)
+        \\  --resume [ID]                   Resume session by ID prefix or latest here
         \\  --fork                          Fork resumed session before continuing
         \\  --session DIR                   Run directly in a session directory
         \\  --model MODEL                   Override model slug
@@ -519,85 +550,65 @@ fn readSecretStdinLine(allocator: Allocator, io: Io) ![]u8 {
 const JsonEventSink = struct {
     allocator: Allocator,
     io: Io,
+    out_w: ?*Io.Writer = null,
 
-    fn emitJsonLine(self: *JsonEventSink, obj: json_util.ObjectMap) void {
-        const line = json_util.stringify(self.allocator, Value{ .object = obj }) catch return;
-        defer self.allocator.free(line);
+    fn emitAny(self: *JsonEventSink, val: anytype) void {
+        if (self.out_w) |w| {
+            json_util.writeAny(w, val) catch return;
+            w.writeByte('\n') catch return;
+            w.flush() catch {};
+            return;
+        }
         var buf: [4096]u8 = undefined;
         var w: Io.File.Writer = .init(.stdout(), self.io, &buf);
-        w.interface.writeAll(line) catch return;
+        json_util.writeAny(&w.interface, val) catch return;
         w.interface.writeByte('\n') catch return;
         w.interface.flush() catch {};
     }
 
     fn onEvent(ctx_ptr: *anyopaque, ev: *const harness.HarnessEvent) void {
         const self: *JsonEventSink = @ptrCast(@alignCast(ctx_ptr));
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var o: json_util.ObjectMap = .empty;
         switch (ev.kind) {
-            .stream_text_delta => {
-                json_util.putString(a, &o, "type", "text") catch return;
-                json_util.putString(a, &o, "delta", ev.text) catch return;
-            },
-            .stream_reasoning_delta => {
-                json_util.putString(a, &o, "type", "reasoning") catch return;
-                json_util.putString(a, &o, "delta", ev.text) catch return;
-            },
-            .model_call => {
-                json_util.putString(a, &o, "type", "model_call") catch return;
-                json_util.putInt(a, &o, "turn", @intCast(ev.turn)) catch return;
-            },
+            .stream_text_delta => self.emitAny(.{ .type = "text", .delta = ev.text }),
+            .stream_reasoning_delta => self.emitAny(.{ .type = "reasoning", .delta = ev.text }),
+            .model_call => self.emitAny(.{ .type = "model_call", .turn = ev.turn }),
             .tool_start => {
-                json_util.putString(a, &o, "type", "tool_start") catch return;
-                json_util.putString(a, &o, "name", ev.tool_name) catch return;
-                if (json_util.parseLeaky(a, ev.tool_args_json)) |av| {
-                    json_util.putValue(a, &o, "args", av) catch return;
+                if (json_util.parse(self.allocator, ev.tool_args_json)) |parsed_val| {
+                    var parsed = parsed_val;
+                    defer parsed.deinit();
+                    self.emitAny(.{ .type = "tool_start", .name = ev.tool_name, .args = parsed.value });
                 } else |_| {
-                    json_util.putString(a, &o, "args", ev.tool_args_json) catch return;
+                    self.emitAny(.{ .type = "tool_start", .name = ev.tool_name, .args = ev.tool_args_json });
                 }
             },
-            .tool_end => {
-                json_util.putString(a, &o, "type", "tool_end") catch return;
-                json_util.putString(a, &o, "name", ev.tool_name) catch return;
-                json_util.putString(a, &o, "result", ev.text) catch return;
-            },
-            .transcript_edit => {
-                json_util.putString(a, &o, "type", "context_edit") catch return;
-                json_util.putString(a, &o, "when", ev.text) catch return;
-                json_util.putInt(a, &o, "before", @intCast(ev.items_before)) catch return;
-                json_util.putInt(a, &o, "after", @intCast(ev.items_after)) catch return;
-            },
-            .retry => {
-                json_util.putString(a, &o, "type", "retry") catch return;
-                json_util.putString(a, &o, "reason", ev.text) catch return;
-                json_util.putInt(a, &o, "attempt", ev.attempt) catch return;
-                json_util.putFloat(a, &o, "wait_s", @as(f64, @floatFromInt(ev.wait_ms)) / 1000.0) catch return;
-                if (ev.layer) |l| json_util.putString(a, &o, "layer", l.toString()) catch return;
-            },
-            .transport_fallback => {
-                json_util.putString(a, &o, "type", "transport_fallback") catch return;
-                json_util.putString(a, &o, "detail", ev.text) catch return;
-            },
-            .compaction_start => {
-                json_util.putString(a, &o, "type", "compaction_start") catch return;
-                if (ev.tokens_before) |tb| json_util.putInt(a, &o, "tokens_before", @intCast(tb)) catch return;
-                json_util.putString(a, &o, "reason", ev.text) catch return;
-            },
-            .compaction => {
-                json_util.putString(a, &o, "type", "compaction") catch return;
-                if (ev.tokens_before) |tb| json_util.putInt(a, &o, "tokens_before", @intCast(tb)) catch return;
-                if (ev.tokens_after_est) |ta| json_util.putInt(a, &o, "estimated_tokens_after", @intCast(ta)) catch return;
-            },
-            .compaction_failed => {
-                json_util.putString(a, &o, "type", "compaction_failed") catch return;
-                json_util.putString(a, &o, "error", ev.text) catch return;
-            },
-            else => return,
+            .tool_end => self.emitAny(.{ .type = "tool_end", .name = ev.tool_name, .result = ev.text }),
+            .transcript_edit => self.emitAny(.{
+                .type = "context_edit",
+                .when = ev.text,
+                .before = ev.items_before,
+                .after = ev.items_after,
+            }),
+            .retry => self.emitAny(.{
+                .type = "retry",
+                .reason = ev.text,
+                .attempt = ev.attempt,
+                .wait_s = @as(f64, @floatFromInt(ev.wait_ms)) / 1000.0,
+                .layer = if (ev.layer) |l| @as(?[]const u8, l.toString()) else null,
+            }),
+            .transport_fallback => self.emitAny(.{ .type = "transport_fallback", .detail = ev.text }),
+            .compaction_start => self.emitAny(.{
+                .type = "compaction_start",
+                .tokens_before = ev.tokens_before,
+                .reason = ev.text,
+            }),
+            .compaction => self.emitAny(.{
+                .type = "compaction",
+                .tokens_before = ev.tokens_before,
+                .estimated_tokens_after = ev.tokens_after_est,
+            }),
+            .compaction_failed => self.emitAny(.{ .type = "compaction_failed", .@"error" = ev.text }),
+            else => {},
         }
-        self.emitJsonLine(o);
     }
 };
 
@@ -1144,7 +1155,7 @@ pub fn checkRecursionDepth(environ_map: ?*const std.process.Environ.Map) Recursi
 const ResumeLookup = union(enum) {
     none,
     found: []u8,
-    not_found_error,
+    error_exit: u8,
 };
 
 fn resolveResumedSessionDir(
@@ -1163,7 +1174,7 @@ fn resolveResumedSessionDir(
             const msg = try std.fmt.allocPrint(allocator, "No unique session matches '{s}' (see `hz sessions --all`).\n", .{prefix});
             defer allocator.free(msg);
             writeStderr(io, msg);
-            return .not_found_error;
+            return .{ .error_exit = 2 };
         }
     } else if (flags.cont or flags.resume_latest) {
         const list = try store.listSessions(allocator, io, home, cwd);
@@ -1180,7 +1191,31 @@ fn resolveResumedSessionDir(
 
     const rdir = resumed_dir orelse return .none;
     if (flags.fork) {
-        const forked = try store.forkSession(allocator, io, home, rdir);
+        const forked = store.forkSession(allocator, io, home, rdir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SessionBusy => {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "hz error: cannot fork session '{s}' while it is active (locked by another process)\n",
+                    .{std.fs.path.basename(std.mem.trimEnd(u8, rdir, "/"))},
+                );
+                defer allocator.free(msg);
+                writeStderr(io, msg);
+                allocator.free(rdir);
+                return .{ .error_exit = 1 };
+            },
+            else => {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "hz error: failed to fork session '{s}' ({s})\n",
+                    .{ std.fs.path.basename(std.mem.trimEnd(u8, rdir, "/")), @errorName(err) },
+                );
+                defer allocator.free(msg);
+                writeStderr(io, msg);
+                allocator.free(rdir);
+                return .{ .error_exit = 1 };
+            },
+        };
         allocator.free(rdir);
         return .{ .found = forked };
     }
@@ -1303,7 +1338,7 @@ pub fn cmdRunTask(
     }
 
     switch (try resolveResumedSessionDir(allocator, io, home, cwd, flags)) {
-        .not_found_error => return 2,
+        .error_exit => |code| return code,
         .found => |rdir| {
             defer allocator.free(rdir);
             return runExistingSessionDir(
@@ -1390,6 +1425,10 @@ pub fn cmdRunTask(
 
 fn describeRunnerError(err: anyerror) []const u8 {
     const ename = @errorName(err);
+    if (std.mem.eql(u8, ename, "ProviderSwitchNotSupported"))
+        return "cannot switch provider on an existing session; start a new session or use the same provider";
+    if (std.mem.eql(u8, ename, "SessionBusy"))
+        return "session is already locked by another active run";
     if (std.mem.eql(u8, ename, "ProviderDisabled"))
         return "selected provider is disabled in this build (run `hz --help` to see enabled providers)";
     if (std.mem.eql(u8, ename, "TlsDisabled"))
@@ -1403,19 +1442,15 @@ fn describeRunnerError(err: anyerror) []const u8 {
     return ename;
 }
 
-fn emitOutcomeJson(allocator: Allocator, json_sink: *JsonEventSink, outcome: *const runner.RunOutcome) !void {
-    var aa = std.heap.ArenaAllocator.init(allocator);
-    defer aa.deinit();
-    const a = aa.allocator();
-
-    var o: json_util.ObjectMap = .empty;
-    try json_util.putString(a, &o, "type", "result");
-    try json_util.putString(a, &o, "status", outcome.status.toString());
-    try json_util.putString(a, &o, "summary", outcome.summary);
-    try json_util.putString(a, &o, "session", outcome.session_dir);
-    try json_util.putString(a, &o, "model", outcome.model);
-    try json_util.putValue(a, &o, "usage", .{ .object = try outcome.meta.toUsageObject(a) });
-    json_sink.emitJsonLine(o);
+fn emitOutcomeJson(json_sink: *JsonEventSink, outcome: *const runner.RunOutcome) void {
+    json_sink.emitAny(.{
+        .type = "result",
+        .status = outcome.status.toString(),
+        .summary = outcome.summary,
+        .session = outcome.session_dir,
+        .model = outcome.model,
+        .usage = usageJson(outcome.meta),
+    });
 }
 
 fn emitOutcomeHuman(allocator: Allocator, io: Io, outcome: *const runner.RunOutcome, in_text: bool, rc: u8) !void {
@@ -1486,16 +1521,14 @@ fn runExistingSessionDir(
         runner.EventSink{ .ctx = @ptrCast(&scroll_sink), .func = ScrollbackSink.onEvent };
 
     if (as_json) {
-        var aa = std.heap.ArenaAllocator.init(allocator);
-        defer aa.deinit();
-        var o: json_util.ObjectMap = .empty;
-        try json_util.putString(aa.allocator(), &o, "type", "session");
-        try json_util.putInt(aa.allocator(), &o, "schema", 1);
-        try json_util.putString(aa.allocator(), &o, "id", std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/")));
-        try json_util.putString(aa.allocator(), &o, "path", sdir);
-        try json_util.putString(aa.allocator(), &o, "version", core.version);
-        try json_util.putBool(aa.allocator(), &o, "resumed", resumed);
-        json_sink.emitJsonLine(o);
+        json_sink.emitAny(.{
+            .type = "session",
+            .schema = @as(u8, 1),
+            .id = std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/")),
+            .path = sdir,
+            .version = core.version,
+            .resumed = resumed,
+        });
     }
 
     var control = runner.RunControl.init(allocator, io);
@@ -1560,7 +1593,7 @@ fn runExistingSessionDir(
         0;
 
     if (as_json) {
-        try emitOutcomeJson(allocator, &json_sink, &outcome);
+        emitOutcomeJson(&json_sink, &outcome);
     } else {
         try emitOutcomeHuman(allocator, io, &outcome, scroll_sink.in_text, rc);
     }
@@ -1817,7 +1850,13 @@ fn cmdLogoutWithWriters(
             writeOptStream(io, err_w, true, "Unknown service.\n");
             return 2;
         };
-        const removed = try astore.setApiKey(env_name, null);
+        const removed = astore.setApiKey(env_name, null) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const msg = try std.fmt.allocPrint(allocator, "hz logout: failed to update auth.json ({s})\n", .{@errorName(err)});
+            defer allocator.free(msg);
+            writeOptStream(io, err_w, true, msg);
+            return 1;
+        };
         const msg = if (removed)
             try std.fmt.allocPrint(allocator, "Removed saved {s} API key.\n", .{env_name})
         else
@@ -1827,7 +1866,13 @@ fn cmdLogoutWithWriters(
         return 0;
     }
 
-    const revoked = try astore.logoutChatGpt();
+    const revoked = astore.logoutChatGpt() catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const msg = try std.fmt.allocPrint(allocator, "hz logout: failed to sign out ({s})\n", .{@errorName(err)});
+        defer allocator.free(msg);
+        writeOptStream(io, err_w, true, msg);
+        return 1;
+    };
     if (revoked) {
         writeOptStream(io, out_w, false, "Signed out; the refresh token was revoked.\n");
     } else {
@@ -1985,7 +2030,29 @@ fn cmdSessionsWithWriters(
             return 1;
         };
         defer allocator.free(found);
-        try store.removeSession(allocator, io, found);
+        store.removeSession(allocator, io, found) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SessionActive => {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "hz sessions rm: session '{s}' is currently active (locked by another process)\n",
+                    .{std.fs.path.basename(found)},
+                );
+                defer allocator.free(msg);
+                writeOptStream(io, err_w, true, msg);
+                return 1;
+            },
+            else => {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "hz sessions rm: failed to remove session '{s}' ({s})\n",
+                    .{ std.fs.path.basename(found), @errorName(err) },
+                );
+                defer allocator.free(msg);
+                writeOptStream(io, err_w, true, msg);
+                return 1;
+            },
+        };
         const msg = try std.fmt.allocPrint(allocator, "Removed {s}\n", .{std.fs.path.basename(found)});
         defer allocator.free(msg);
         writeOptStream(io, out_w, false, msg);
@@ -2890,7 +2957,7 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
     );
 }
 
-test "printUsage documents effort=off, cross-provider resume, and full mcp subcommands" {
+test "printUsage documents effort=off, resume without cross-provider claim, and full mcp subcommands" {
     const gpa = std.testing.allocator;
     var buf: Io.Writer.Allocating = .init(gpa);
     defer buf.deinit();
@@ -2898,9 +2965,118 @@ test "printUsage documents effort=off, cross-provider resume, and full mcp subco
     const help = buf.written();
 
     try std.testing.expect(std.mem.indexOf(u8, help, "low|medium|high|xhigh|max|off") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help, "cross-provider with --provider") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--resume [ID]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "cross-provider with --provider") == null);
     if (comptime build_options.enable_mcp_client) {
         try std.testing.expect(std.mem.indexOf(u8, help, "hz mcp [list|add|remove|tools|call|socket|batch]") != null);
+    }
+}
+
+test "JsonEventSink emits zero-DOM NDJSON events and truthful CLI errors for ProviderSwitch, logout, rm, fork" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Direct zero-DOM JsonEventSink wire format check.
+    var out_buf: Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+    var jsink = JsonEventSink{ .allocator = gpa, .io = io, .out_w = &out_buf.writer };
+
+    const evs = [_]harness.HarnessEvent{
+        .{ .kind = .stream_text_delta, .turn = 1, .text = @constCast("hi\n\"world\"") },
+        .{ .kind = .stream_reasoning_delta, .turn = 1, .text = @constCast("thinking") },
+        .{ .kind = .model_call, .turn = 2 },
+        .{ .kind = .tool_start, .turn = 2, .tool_name = @constCast("bash"), .tool_args_json = @constCast("{\"command\":\"ls\"}") },
+        .{ .kind = .tool_start, .turn = 2, .tool_name = @constCast("bash"), .tool_args_json = @constCast("not-json") },
+        .{ .kind = .tool_end, .turn = 2, .tool_name = @constCast("bash"), .text = @constCast("ok") },
+        .{ .kind = .retry, .turn = 2, .text = @constCast("429"), .attempt = 1, .wait_ms = 500, .layer = .request },
+        .{ .kind = .compaction, .turn = 2, .tokens_before = 1000, .tokens_after_est = 300 },
+    };
+    for (&evs) |*e| JsonEventSink.onEvent(@ptrCast(&jsink), e);
+
+    const outcome = runner.RunOutcome{
+        .status = .done,
+        .summary = @constCast("finished"),
+        .meta = .{ .turn = 2, .model_calls = 2, .tool_calls = 1, .input_tokens = 120, .cached_tokens = 20, .output_tokens = 15, .cost_usd = 0.0025 },
+        .model = @constCast("gpt-6-astra"),
+        .session_dir = @constCast("/tmp/s1"),
+    };
+    emitOutcomeJson(&jsink, &outcome);
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out_buf.written(), "\n"), '\n');
+    try std.testing.expectEqualStrings("{\"type\":\"text\",\"delta\":\"hi\\n\\\"world\\\"\"}", lines.next().?);
+    try std.testing.expectEqualStrings("{\"type\":\"reasoning\",\"delta\":\"thinking\"}", lines.next().?);
+    try std.testing.expectEqualStrings("{\"type\":\"model_call\",\"turn\":2}", lines.next().?);
+    try std.testing.expectEqualStrings("{\"type\":\"tool_start\",\"name\":\"bash\",\"args\":{\"command\":\"ls\"}}", lines.next().?);
+    try std.testing.expectEqualStrings("{\"type\":\"tool_start\",\"name\":\"bash\",\"args\":\"not-json\"}", lines.next().?);
+    try std.testing.expectEqualStrings("{\"type\":\"tool_end\",\"name\":\"bash\",\"result\":\"ok\"}", lines.next().?);
+    try std.testing.expectEqualStrings("{\"type\":\"retry\",\"reason\":\"429\",\"attempt\":1,\"wait_s\":0.5,\"layer\":\"request\"}", lines.next().?);
+    try std.testing.expectEqualStrings("{\"type\":\"compaction\",\"tokens_before\":1000,\"estimated_tokens_after\":300}", lines.next().?);
+    const res_line = lines.next().?;
+    try std.testing.expect(lines.next() == null);
+    var parsed_res = try json_util.parse(gpa, res_line);
+    defer parsed_res.deinit();
+    try std.testing.expectEqualStrings("result", json_util.getString(parsed_res.value, "type").?);
+    try std.testing.expectEqual(@as(i64, 120), json_util.getInt(parsed_res.value.object.get("usage").?, "input_tokens").?);
+    try std.testing.expectEqual(@as(i64, 20), json_util.getInt(parsed_res.value.object.get("usage").?, "cached_tokens").?);
+
+    // 2. ProviderSwitchNotSupported message.
+    try std.testing.expect(std.mem.indexOf(u8, describeRunnerError(error.ProviderSwitchNotSupported), "cannot switch provider") != null);
+
+    // 3. Truthful errors on corrupt auth.json (logout), active session (sessions rm), and busy fork (--fork).
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const hex = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-cli-truthful-{s}", .{&hex});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+    try store.ensureDir(io, home);
+
+    const auth_path = try std.fmt.allocPrint(gpa, "{s}/auth.json", .{home});
+    defer gpa.free(auth_path);
+    try store.writeFileAtomic(gpa, io, auth_path, "{corrupt json", true);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("HANDZ_HOME", home);
+
+    {
+        var lo_out: Io.Writer.Allocating = .init(gpa);
+        defer lo_out.deinit();
+        var lo_err: Io.Writer.Allocating = .init(gpa);
+        defer lo_err.deinit();
+        const rc = try cmdLogoutWithWriters(gpa, io, &env, &.{}, &lo_out.writer, &lo_err.writer);
+        try std.testing.expectEqual(@as(u8, 1), rc);
+        try std.testing.expectEqual(@as(usize, 0), lo_out.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, lo_err.written(), "failed to sign out") != null);
+    }
+
+    const sdir = try store.createSessionDir(gpa, io, home, home, false, "{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\"}\n");
+    defer gpa.free(sdir);
+    const sid = std.fs.path.basename(sdir);
+
+    var lk = try store.SessionLock.acquire(gpa, io, sdir);
+    defer lk.release();
+
+    {
+        var rm_out: Io.Writer.Allocating = .init(gpa);
+        defer rm_out.deinit();
+        var rm_err: Io.Writer.Allocating = .init(gpa);
+        defer rm_err.deinit();
+        const rc = try cmdSessionsWithWriters(gpa, io, &env, &.{ "rm", sid }, &rm_out.writer, &rm_err.writer);
+        try std.testing.expectEqual(@as(u8, 1), rc);
+        try std.testing.expectEqual(@as(usize, 0), rm_out.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, rm_err.written(), "currently active") != null);
+        const cfg_path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{sdir});
+        defer gpa.free(cfg_path);
+        try std.testing.expect(store.fileExists(io, cfg_path));
+    }
+
+    const fork_res = try resolveResumedSessionDir(gpa, io, home, home, .{ .resume_id = sid, .fork = true });
+    switch (fork_res) {
+        .error_exit => |code| try std.testing.expectEqual(@as(u8, 1), code),
+        else => return error.TestUnexpectedResult,
     }
 }
 

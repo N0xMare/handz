@@ -21,6 +21,8 @@ pub const SERVER_NAME = "handz";
 pub const SERVER_VERSION = core.version;
 pub const MAX_RECENT_EVENTS: usize = 64;
 pub const MAX_RETAINED_FINISHED_JOBS: usize = 128;
+pub const MAX_WARM_SESSIONS: usize = 16;
+pub const DEFAULT_WARM_IDLE_TTL_MS: u64 = 10 * 60 * 1000;
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CONCURRENT_CONNS: usize = http_server.MAX_CONCURRENT_CONNS;
 
@@ -94,7 +96,10 @@ pub const JobStatusSnapshot = struct {
     tool_calls: u64,
     model_calls: u64,
     input_tokens: u64,
+    cached_tokens: u64 = 0,
+    cache_write_tokens: u64 = 0,
     output_tokens: u64,
+    reasoning_tokens: u64 = 0,
     cost_usd: f64,
     summary: []u8,
     recent_events: []JobEvent,
@@ -134,6 +139,182 @@ const PreparedSession = struct {
     }
 };
 
+/// Bounded, TTL-evicted exclusive-lease pool of `runner.WarmSession` keyed by `session_id`
+/// so resumed `hz_run` / `hz_start` turns reuse warm `harness.Session`, HTTP/WS connections,
+/// and persistent shells while preventing concurrent turns on the same session from colliding.
+const WarmPool = struct {
+    const Entry = struct {
+        session_id: []u8,
+        warm: *runner.WarmSession,
+        in_use: bool = false,
+        last_used_seq: u64 = 0,
+
+        fn destroy(self: Entry, allocator: Allocator) void {
+            self.warm.deinit();
+            allocator.destroy(self.warm);
+            allocator.free(self.session_id);
+        }
+    };
+
+    allocator: Allocator,
+    io: Io,
+    environ_map: ?*const std.process.Environ.Map,
+    mutex: Io.Mutex = .init,
+    entries: std.ArrayList(Entry) = .empty,
+    max_entries: usize = MAX_WARM_SESSIONS,
+    idle_ttl_ms: u64 = DEFAULT_WARM_IDLE_TTL_MS,
+    use_seq: u64 = 0,
+
+    fn init(allocator: Allocator, io: Io, environ_map: ?*const std.process.Environ.Map) WarmPool {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .environ_map = environ_map,
+        };
+    }
+
+    fn deinit(self: *WarmPool) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.entries.items) |e| {
+            std.debug.assert(!e.in_use);
+            e.destroy(self.allocator);
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    fn count(self: *WarmPool) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.entries.items.len;
+    }
+
+    /// Exclusively leases a `WarmSession` for `session_id` (creating one if absent and capacity
+    /// permits). Returns `null` if that `session_id` is already leased by another active turn,
+    /// all pool slots are currently in use, or allocation fails (caller runs cleanly cold).
+    fn acquire(self: *WarmPool, session_id: []const u8, session_dir: []const u8) ?*runner.WarmSession {
+        if (session_id.len == 0 or self.max_entries == 0) return null;
+
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (self.entries.items) |*e| {
+                if (std.mem.eql(u8, e.session_id, session_id)) {
+                    if (e.in_use) return null;
+                    e.in_use = true;
+                    self.use_seq += 1;
+                    e.last_used_seq = self.use_seq;
+                    return e.warm;
+                }
+            }
+        }
+
+        const sid_dup = self.allocator.dupe(u8, session_id) catch return null;
+        var sid_owned = true;
+        defer if (sid_owned) self.allocator.free(sid_dup);
+
+        const warm_ptr = self.allocator.create(runner.WarmSession) catch return null;
+        var warm_owned = true;
+        var warm_inited = false;
+        defer if (warm_owned) {
+            if (warm_inited) warm_ptr.deinit();
+            self.allocator.destroy(warm_ptr);
+        };
+        warm_ptr.* = runner.WarmSession.init(self.allocator, self.io, self.environ_map, session_dir) catch return null;
+        warm_inited = true;
+
+        var evicted: ?Entry = null;
+        defer if (evicted) |e| e.destroy(self.allocator);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        // Re-check in case another turn inserted the same `session_id` while unlocked.
+        for (self.entries.items) |*e| {
+            if (std.mem.eql(u8, e.session_id, session_id)) {
+                if (e.in_use) return null;
+                e.in_use = true;
+                self.use_seq += 1;
+                e.last_used_seq = self.use_seq;
+                return e.warm;
+            }
+        }
+
+        if (self.entries.items.len >= self.max_entries) {
+            var victim_idx: ?usize = null;
+            var victim_expired = false;
+            var victim_seq: u64 = std.math.maxInt(u64);
+            for (self.entries.items, 0..) |e, idx| {
+                if (e.in_use) continue;
+                const exp = e.warm.isIdleExpired(self.io, self.idle_ttl_ms);
+                if (victim_idx == null or
+                    (exp and !victim_expired) or
+                    (exp == victim_expired and e.last_used_seq < victim_seq))
+                {
+                    victim_idx = idx;
+                    victim_expired = exp;
+                    victim_seq = e.last_used_seq;
+                }
+            }
+            const vidx = victim_idx orelse return null;
+            evicted = self.entries.swapRemove(vidx);
+        }
+
+        self.use_seq += 1;
+        self.entries.append(self.allocator, .{
+            .session_id = sid_dup,
+            .warm = warm_ptr,
+            .in_use = true,
+            .last_used_seq = self.use_seq,
+        }) catch return null;
+
+        sid_owned = false;
+        warm_owned = false;
+        return warm_ptr;
+    }
+
+    fn release(self: *WarmPool, warm: *runner.WarmSession) void {
+        warm.touch(self.io);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.entries.items) |*e| {
+            if (e.warm == warm) {
+                std.debug.assert(e.in_use);
+                e.in_use = false;
+                self.use_seq += 1;
+                e.last_used_seq = self.use_seq;
+                return;
+            }
+        }
+    }
+
+    /// Evicts idle entries exceeding `idle_ttl_ms`, destroying `WarmSession`s outside `self.mutex`.
+    fn evictExpired(self: *WarmPool) void {
+        var pass: usize = 0;
+        while (pass < 64) : (pass += 1) {
+            var expired: [16]Entry = undefined;
+            var expired_len: usize = 0;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                var i: usize = 0;
+                while (i < self.entries.items.len and expired_len < expired.len) {
+                    const e = self.entries.items[i];
+                    if (!e.in_use and e.warm.isIdleExpired(self.io, self.idle_ttl_ms)) {
+                        expired[expired_len] = self.entries.swapRemove(i);
+                        expired_len += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if (expired_len == 0) break;
+            for (expired[0..expired_len]) |e| e.destroy(self.allocator);
+            if (expired_len < expired.len) break;
+        }
+    }
+};
+
 const AsyncJob = struct {
     allocator: Allocator,
     io: Io,
@@ -146,6 +327,7 @@ const AsyncJob = struct {
     interactive: bool,
     turn_overrides: cli.OwnedTurnOverrides = .{},
     steerable: bool,
+    warm_pool: ?*WarmPool = null,
 
     control: runner.RunControl,
     cancel_requested: std.atomic.Value(bool) = .init(false),
@@ -162,7 +344,10 @@ const AsyncJob = struct {
     tool_calls: u64 = 0,
     model_calls: u64 = 0,
     input_tokens: u64 = 0,
+    cached_tokens: u64 = 0,
+    cache_write_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    reasoning_tokens: u64 = 0,
     cost_usd: f64 = 0.0,
     summary: []u8,
     recent_events: std.ArrayList(JobEvent) = .empty,
@@ -285,10 +470,30 @@ const AsyncJob = struct {
         self.allocator.free(self.summary);
         self.summary = dup;
     }
+
+    fn applyMetaLocked(self: *AsyncJob, meta: *const core.meter.Meta) void {
+        if (meta.turn > self.turns) self.turns = meta.turn;
+        if (meta.tool_calls > self.tool_calls) self.tool_calls = meta.tool_calls;
+        self.model_calls = meta.model_calls;
+        self.input_tokens = meta.input_tokens;
+        self.cached_tokens = meta.cached_tokens;
+        self.cache_write_tokens = meta.cache_write_tokens;
+        self.output_tokens = meta.output_tokens;
+        self.reasoning_tokens = meta.reasoning_tokens;
+        self.cost_usd = meta.cost_usd;
+    }
 };
 
 const JobSinkBridge = struct {
     job: *AsyncJob,
+
+    fn onUsage(ctx_ptr: *anyopaque, meta: *const core.meter.Meta) void {
+        const self: *JobSinkBridge = @ptrCast(@alignCast(ctx_ptr));
+        const job = self.job;
+        job.state_mutex.lockUncancelable(job.io);
+        defer job.state_mutex.unlock(job.io);
+        job.applyMetaLocked(meta);
+    }
 
     fn onEvent(ctx_ptr: *anyopaque, ev: *const harness.HarnessEvent) void {
         const self: *JobSinkBridge = @ptrCast(@alignCast(ctx_ptr));
@@ -354,6 +559,16 @@ fn jobWorkerMain(job: *AsyncJob) void {
         .ctx = @ptrCast(&bridge),
         .func = JobSinkBridge.onEvent,
     };
+    const usage_sink = runner.UsageSink{
+        .ctx = @ptrCast(&bridge),
+        .func = JobSinkBridge.onUsage,
+    };
+
+    const leased_warm: ?*runner.WarmSession = if (job.warm_pool) |wp|
+        wp.acquire(job.session_id, job.session_dir)
+    else
+        null;
+    defer if (leased_warm) |w| job.warm_pool.?.release(w);
 
     var run_opts: runner.RunOptions = .{
         .session_dir = job.session_dir,
@@ -363,7 +578,9 @@ fn jobWorkerMain(job: *AsyncJob) void {
         .interactive = job.interactive,
         .steerable = job.steerable,
         .sink = sink,
+        .usage_sink = usage_sink,
         .control = &job.control,
+        .warm = leased_warm,
     };
     job.turn_overrides.applyToRunOptions(&run_opts);
     const res = runner.runSession(job.allocator, job.io, run_opts);
@@ -379,12 +596,7 @@ fn jobWorkerMain(job: *AsyncJob) void {
             out.status.toString();
         job.setStatusLocked(final_status);
         job.setSummaryLocked(out.summary);
-        if (out.meta.turn > job.turns) job.turns = out.meta.turn;
-        if (out.meta.tool_calls > job.tool_calls) job.tool_calls = out.meta.tool_calls;
-        job.model_calls = out.meta.model_calls;
-        job.input_tokens = out.meta.input_tokens;
-        job.output_tokens = out.meta.output_tokens;
-        job.cost_usd = out.meta.cost_usd;
+        job.applyMetaLocked(&out.meta);
         job.appendEventLocked("done", job.turns, final_status);
     } else |err| {
         if (job.cancel_requested.load(.seq_cst)) {
@@ -410,6 +622,7 @@ pub const JobManager = struct {
     default_overrides: cli.CliOverrides,
     mutex: Io.Mutex = .init,
     jobs: std.StringHashMap(*AsyncJob),
+    warm_pool: WarmPool,
     sync_controls: std.ArrayList(*runner.RunControl) = .empty,
     cancelling_all: std.atomic.Value(bool) = .init(false),
     max_retained_finished_jobs: usize = MAX_RETAINED_FINISHED_JOBS,
@@ -429,6 +642,7 @@ pub const JobManager = struct {
             .environ_map = environ_map,
             .default_overrides = default_overrides,
             .jobs = std.StringHashMap(*AsyncJob).init(allocator),
+            .warm_pool = WarmPool.init(allocator, io, environ_map),
         };
     }
 
@@ -470,6 +684,7 @@ pub const JobManager = struct {
                 self.allocator.free(entry.key_ptr.*);
             }
         }
+        self.warm_pool.deinit();
         self.sync_controls.deinit(self.allocator);
         self.jobs.deinit();
         self.allocator.free(self.home);
@@ -621,6 +836,9 @@ pub const JobManager = struct {
             self.mutex.unlock(self.io);
         }
 
+        const leased_warm = self.warm_pool.acquire(prep.session_id, prep.session_dir);
+        defer if (leased_warm) |w| self.warm_pool.release(w);
+
         var run_opts: runner.RunOptions = .{
             .session_dir = prep.session_dir,
             .home_dir = self.home,
@@ -629,6 +847,7 @@ pub const JobManager = struct {
             .interactive = prep.interactive,
             .steerable = prep.steerable,
             .control = &control,
+            .warm = leased_warm,
         };
         prep.turn_overrides.applyToRunOptions(&run_opts);
         var outcome = try runner.runSession(self.allocator, self.io, run_opts);
@@ -693,6 +912,7 @@ pub const JobManager = struct {
             .interactive = prep.interactive,
             .turn_overrides = prep.turn_overrides,
             .steerable = prep.steerable,
+            .warm_pool = &self.warm_pool,
             .control = runner.RunControl.init(self.allocator, self.io),
             .status = init_status,
             .summary = init_summary,
@@ -840,6 +1060,7 @@ pub const JobManager = struct {
             }
             if (victims_len < victims.len) break;
         }
+        self.warm_pool.evictExpired();
     }
 
     pub fn steerJob(self: *JobManager, job_id: []const u8, text: []const u8) !void {
@@ -903,7 +1124,10 @@ pub const JobManager = struct {
             .tool_calls = job.tool_calls,
             .model_calls = job.model_calls,
             .input_tokens = job.input_tokens,
+            .cached_tokens = job.cached_tokens,
+            .cache_write_tokens = job.cache_write_tokens,
             .output_tokens = job.output_tokens,
+            .reasoning_tokens = job.reasoning_tokens,
             .cost_usd = job.cost_usd,
             .summary = sum,
             .recent_events = evs,
@@ -962,30 +1186,52 @@ pub const McpServer = struct {
         self.jobs.deinit();
     }
 
-    /// Processes a single JSON-RPC 2.0 payload (object or batch array).
-    /// Returns an owned minified JSON reply string, or `null` for notifications (no response).
-    pub fn handleJsonRpc(self: *McpServer, raw_json: []const u8) !?[]u8 {
+    pub const JsonRpcOutcome = struct {
+        reply: ?[]u8 = null,
+        is_initialize: bool = false,
+
+        pub fn deinit(self: *JsonRpcOutcome, allocator: Allocator) void {
+            if (self.reply) |r| allocator.free(r);
+            self.reply = null;
+        }
+    };
+
+    /// Processes a single JSON-RPC 2.0 payload (object or batch array) in ONE JSON parse.
+    /// Returns the optional minified JSON reply string alongside whether any request in the
+    /// payload invoked `initialize` (used by Streamable HTTP to assign a fresh `Mcp-Session-Id`).
+    pub fn handleJsonRpcDetailed(self: *McpServer, raw_json: []const u8) !JsonRpcOutcome {
         const trimmed = std.mem.trim(u8, raw_json, " \t\r\n");
-        if (trimmed.len == 0) return null;
+        if (trimmed.len == 0) return .{};
 
         var parsed = json_util.parse(self.allocator, trimmed) catch {
-            return try buildJsonRpcError(self.allocator, null, ERR_PARSE, "Parse error: invalid JSON");
+            return .{
+                .reply = try buildJsonRpcError(self.allocator, null, ERR_PARSE, "Parse error: invalid JSON"),
+                .is_initialize = false,
+            };
         };
         defer parsed.deinit();
 
         switch (parsed.value) {
-            .object => return try self.handleSingleRequest(parsed.value),
+            .object => return .{
+                .reply = try self.handleSingleRequest(parsed.value),
+                .is_initialize = isInitializeObject(parsed.value),
+            },
             .array => |arr| {
                 if (arr.items.len == 0) {
-                    return try buildJsonRpcError(self.allocator, null, ERR_INVALID_REQUEST, "Invalid Request: empty batch");
+                    return .{
+                        .reply = try buildJsonRpcError(self.allocator, null, ERR_INVALID_REQUEST, "Invalid Request: empty batch"),
+                        .is_initialize = false,
+                    };
                 }
                 var out: Io.Writer.Allocating = .init(self.allocator);
                 errdefer out.deinit();
                 const w = &out.writer;
                 try w.writeByte('[');
                 var count: usize = 0;
+                var saw_init = false;
 
                 for (arr.items) |item| {
+                    if (isInitializeObject(item)) saw_init = true;
                     const maybe_rep: ?[]u8 = if (item != .object)
                         try buildJsonRpcError(self.allocator, null, ERR_INVALID_REQUEST, "Invalid Request")
                     else
@@ -999,13 +1245,23 @@ pub const McpServer = struct {
                 }
                 if (count == 0) {
                     out.deinit();
-                    return null;
+                    return .{ .reply = null, .is_initialize = saw_init };
                 }
                 try w.writeByte(']');
-                return try out.toOwnedSlice();
+                return .{ .reply = try out.toOwnedSlice(), .is_initialize = saw_init };
             },
-            else => return try buildJsonRpcError(self.allocator, null, ERR_INVALID_REQUEST, "Invalid Request: expected JSON object"),
+            else => return .{
+                .reply = try buildJsonRpcError(self.allocator, null, ERR_INVALID_REQUEST, "Invalid Request: expected JSON object"),
+                .is_initialize = false,
+            },
         }
+    }
+
+    /// Processes a single JSON-RPC 2.0 payload (object or batch array).
+    /// Returns an owned minified JSON reply string, or `null` for notifications (no response).
+    pub fn handleJsonRpc(self: *McpServer, raw_json: []const u8) !?[]u8 {
+        const out = try self.handleJsonRpcDetailed(raw_json);
+        return out.reply;
     }
 
     fn handleSingleRequest(self: *McpServer, req: Value) !?[]u8 {
@@ -1111,18 +1367,14 @@ pub const McpServer = struct {
         };
         defer res.deinit(self.allocator);
 
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var payload: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &payload, "status", res.status.toString());
-        try json_util.putString(a, &payload, "summary", res.summary);
-        try json_util.putString(a, &payload, "session_id", res.session_id);
-        try json_util.putString(a, &payload, "model", res.model);
-        try json_util.putValue(a, &payload, "usage", .{ .object = try res.meta.toUsageObject(a) });
-
-        const text = try json_util.stringify(a, Value{ .object = payload });
+        const text = try json_util.stringifyAny(self.allocator, .{
+            .status = res.status.toString(),
+            .summary = res.summary,
+            .session_id = res.session_id,
+            .model = res.model,
+            .usage = cli.usageJson(res.meta),
+        });
+        defer self.allocator.free(text);
         return try buildMcpToolResult(self.allocator, id_val, text, res.status.isErrorExit());
     }
 
@@ -1136,16 +1388,12 @@ pub const McpServer = struct {
         };
         defer started.deinit(self.allocator);
 
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var payload: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &payload, "job_id", started.job_id);
-        try json_util.putString(a, &payload, "session_id", started.session_id);
-        try json_util.putString(a, &payload, "status", "running");
-
-        const text = try json_util.stringify(a, Value{ .object = payload });
+        const text = try json_util.stringifyAny(self.allocator, .{
+            .job_id = started.job_id,
+            .session_id = started.session_id,
+            .status = "running",
+        });
+        defer self.allocator.free(text);
         return try buildMcpToolResult(self.allocator, id_val, text, false);
     }
 
@@ -1161,15 +1409,11 @@ pub const McpServer = struct {
             return try buildMcpToolErrorFromErr(self.allocator, id_val, err);
         };
 
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var payload: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &payload, "job_id", job_id);
-        try json_util.putBool(a, &payload, "steered", true);
-
-        const text = try json_util.stringify(a, Value{ .object = payload });
+        const text = try json_util.stringifyAny(self.allocator, .{
+            .job_id = job_id,
+            .steered = true,
+        });
+        defer self.allocator.free(text);
         return try buildMcpToolResult(self.allocator, id_val, text, false);
     }
 
@@ -1183,42 +1427,30 @@ pub const McpServer = struct {
         };
         defer snap.deinit(self.allocator);
 
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var ev_arr = json_util.Array.init(a);
-        try ev_arr.ensureTotalCapacity(snap.recent_events.len);
-        for (snap.recent_events) |ev| {
-            var eo: json_util.ObjectMap = .empty;
-            try json_util.putString(a, &eo, "event", ev.event);
-            try json_util.putInt(a, &eo, "turn", @intCast(ev.turn));
-            try json_util.putString(a, &eo, "detail", ev.detail);
-            try json_util.putInt(a, &eo, "timestamp_ms", ev.timestamp_ms);
-            try ev_arr.append(.{ .object = eo });
-        }
-
         const snap_meta: core.meter.Meta = .{
             .turn = snap.turns,
             .model_calls = snap.model_calls,
             .tool_calls = snap.tool_calls,
             .input_tokens = snap.input_tokens,
+            .cached_tokens = snap.cached_tokens,
+            .cache_write_tokens = snap.cache_write_tokens,
             .output_tokens = snap.output_tokens,
+            .reasoning_tokens = snap.reasoning_tokens,
             .cost_usd = snap.cost_usd,
         };
 
-        var payload: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &payload, "job_id", snap.job_id);
-        try json_util.putString(a, &payload, "session_id", snap.session_id);
-        try json_util.putString(a, &payload, "status", snap.status);
-        try json_util.putInt(a, &payload, "turns", @intCast(snap.turns));
-        try json_util.putInt(a, &payload, "tool_calls", @intCast(snap.tool_calls));
-        try json_util.putString(a, &payload, "summary", snap.summary);
-        try json_util.putValue(a, &payload, "recent_events", .{ .array = ev_arr });
-        try json_util.putBool(a, &payload, "done", snap.done);
-        try json_util.putValue(a, &payload, "usage", .{ .object = try snap_meta.toUsageObject(a) });
-
-        const text = try json_util.stringify(a, Value{ .object = payload });
+        const text = try json_util.stringifyAny(self.allocator, .{
+            .job_id = snap.job_id,
+            .session_id = snap.session_id,
+            .status = snap.status,
+            .turns = snap.turns,
+            .tool_calls = snap.tool_calls,
+            .summary = snap.summary,
+            .recent_events = snap.recent_events,
+            .done = snap.done,
+            .usage = cli.usageJson(snap_meta),
+        });
+        defer self.allocator.free(text);
         return try buildMcpToolResult(self.allocator, id_val, text, false);
     }
 
@@ -1232,16 +1464,12 @@ pub const McpServer = struct {
         };
         defer res.deinit(self.allocator);
 
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var payload: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &payload, "job_id", job_id);
-        try json_util.putBool(a, &payload, "cancelled", res.cancelled);
-        try json_util.putString(a, &payload, "status", res.status);
-
-        const text = try json_util.stringify(a, Value{ .object = payload });
+        const text = try json_util.stringifyAny(self.allocator, .{
+            .job_id = job_id,
+            .cancelled = res.cancelled,
+            .status = res.status,
+        });
+        defer self.allocator.free(text);
         return try buildMcpToolResult(self.allocator, id_val, text, false);
     }
 };
@@ -1300,52 +1528,36 @@ const TOOLS_LIST_RESULT_JSON =
     "]}";
 
 fn buildJsonRpcResultRaw(allocator: Allocator, id_val: Value, raw_result_json: []const u8) ![]u8 {
-    var out: Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const w = &out.writer;
-    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-    try std.json.Stringify.value(id_val, .{}, w);
-    try w.writeAll(",\"result\":");
-    try w.writeAll(raw_result_json);
-    try w.writeByte('}');
-    return out.toOwnedSlice();
+    return json_util.stringifyAny(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id_val,
+        .result = json_util.Raw{ .bytes = raw_result_json },
+    });
 }
 
 fn buildJsonRpcError(allocator: Allocator, id_val: ?Value, code: i64, message: []const u8) ![]u8 {
-    var out: Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const w = &out.writer;
-    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-    if (id_val) |iv| {
-        try std.json.Stringify.value(iv, .{}, w);
-    } else {
-        try w.writeAll("null");
-    }
-    try w.print(",\"error\":{{\"code\":{d},\"message\":", .{code});
-    try std.json.Stringify.value(message, .{}, w);
-    try w.writeAll("}}");
-    return out.toOwnedSlice();
+    return json_util.stringifyAny(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id_val orelse Value.null,
+        .@"error" = .{ .code = code, .message = message },
+    });
 }
 
 fn buildMcpToolResult(allocator: Allocator, id_val: Value, text: []const u8, is_error: bool) ![]u8 {
-    var out: Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const w = &out.writer;
-    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-    try std.json.Stringify.value(id_val, .{}, w);
-    try w.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(text, .{}, w);
-    try w.writeAll(if (is_error) "}],\"isError\":true}}" else "}],\"isError\":false}}");
-    return out.toOwnedSlice();
+    return json_util.stringifyAny(allocator, .{
+        .jsonrpc = "2.0",
+        .id = id_val,
+        .result = .{
+            .content = .{.{ .type = "text", .text = text }},
+            .isError = is_error,
+        },
+    });
 }
 
 fn buildMcpToolError(allocator: Allocator, id_val: Value, message: []const u8) ![]u8 {
-    var inner: Io.Writer.Allocating = .init(allocator);
-    defer inner.deinit();
-    try inner.writer.writeAll("{\"error\":");
-    try std.json.Stringify.value(message, .{}, &inner.writer);
-    try inner.writer.writeByte('}');
-    return buildMcpToolResult(allocator, id_val, inner.written(), true);
+    const inner = try json_util.stringifyAny(allocator, .{ .@"error" = message });
+    defer allocator.free(inner);
+    return buildMcpToolResult(allocator, id_val, inner, true);
 }
 
 fn buildMcpToolErrorFromErr(allocator: Allocator, id_val: Value, err: anyerror) ![]u8 {
@@ -1355,7 +1567,10 @@ fn buildMcpToolErrorFromErr(allocator: Allocator, id_val: Value, err: anyerror) 
         error.SessionBusy => "session is already locked by another active run",
         error.UnknownJob => "unknown job_id",
         error.JobNotRunning => "job is no longer running",
-        else => @errorName(err),
+        else => if (std.mem.eql(u8, @errorName(err), "ProviderSwitchNotSupported"))
+            "cannot switch provider on an existing session; start a new session or use the same provider"
+        else
+            @errorName(err),
     };
     return try buildMcpToolError(allocator, id_val, msg);
 }
@@ -1460,6 +1675,7 @@ pub const HttpMcpServer = struct {
     net_server: Io.net.Server,
     default_session_id: [36]u8,
     token: ?[]u8 = null,
+    enforce_loopback_origin: bool = true,
     stop: std.atomic.Value(bool) = .init(false),
     active_conns: std.atomic.Value(usize) = .init(0),
     max_concurrent_conns: usize = MAX_CONCURRENT_CONNS,
@@ -1656,6 +1872,13 @@ pub const HttpMcpServer = struct {
         const method = head.method;
         const path = head.path;
 
+        if (self.token == null and self.enforce_loopback_origin) {
+            if (!http_server.isLoopbackRequestOriginAllowed(head.header("host"), head.header("origin"))) {
+                try http_server.respondJson(req, .forbidden, false, "{\"error\":\"forbidden_origin\"}");
+                return;
+            }
+        }
+
         const client_sid: ?[]const u8 = if (head.header("mcp-session-id")) |v|
             if (v.len > 0 and v.len <= 128 and http_server.isSafeHeaderValue(v)) v else null
         else
@@ -1718,17 +1941,8 @@ pub const HttpMcpServer = struct {
         };
         defer self.allocator.free(body);
 
-        var fresh_sid_buf: [36]u8 = undefined;
-        const session_id_hdr: []const u8 = if (client_sid) |cs| cs else blk: {
-            if (isInitializeJsonRpcRequest(self.allocator, body)) {
-                const hex32 = store.generateUuidHex32(self.io);
-                fresh_sid_buf = json_util.formatUuid36(&hex32);
-                break :blk &fresh_sid_buf;
-            }
-            break :blk &self.default_session_id;
-        };
-
-        const maybe_reply = self.mcp.handleJsonRpc(body) catch {
+        var outcome = self.mcp.handleJsonRpcDetailed(body) catch {
+            const err_sid: []const u8 = client_sid orelse &self.default_session_id;
             const static_err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}";
             const err_reply_owned = buildJsonRpcError(self.allocator, null, ERR_INTERNAL, "Internal error") catch null;
             defer if (err_reply_owned) |er| self.allocator.free(er);
@@ -1736,14 +1950,21 @@ pub const HttpMcpServer = struct {
                 req,
                 .internal_server_error,
                 false,
-                &.{.{ .name = "Mcp-Session-Id", .value = session_id_hdr }},
+                &.{.{ .name = "Mcp-Session-Id", .value = err_sid }},
                 err_reply_owned orelse static_err,
             );
             return;
         };
+        defer outcome.deinit(self.allocator);
 
-        if (maybe_reply) |reply| {
-            defer self.allocator.free(reply);
+        var fresh_sid_buf: [36]u8 = undefined;
+        const session_id_hdr: []const u8 = if (client_sid) |cs| cs else if (outcome.is_initialize) blk: {
+            const hex32 = store.generateUuidHex32(self.io);
+            fresh_sid_buf = json_util.formatUuid36(&hex32);
+            break :blk &fresh_sid_buf;
+        } else &self.default_session_id;
+
+        if (outcome.reply) |reply| {
             try http_server.respondJsonWithHeaders(
                 req,
                 .ok,
@@ -1770,25 +1991,6 @@ fn isInitializeObject(val: Value) bool {
     if (val != .object) return false;
     const method = json_util.getString(val, "method") orelse return false;
     return std.mem.eql(u8, method, "initialize");
-}
-
-pub fn isInitializeJsonRpcRequest(allocator: Allocator, body: []const u8) bool {
-    const trimmed = std.mem.trim(u8, body, " \t\r\n");
-    if (trimmed.len == 0) return false;
-
-    var parsed = json_util.parse(allocator, trimmed) catch return false;
-    defer parsed.deinit();
-
-    return switch (parsed.value) {
-        .object => isInitializeObject(parsed.value),
-        .array => |arr| blk: {
-            for (arr.items) |item| {
-                if (isInitializeObject(item)) break :blk true;
-            }
-            break :blk false;
-        },
-        else => false,
-    };
 }
 
 pub fn requiresTokenForHttpBind(bind_host: []const u8, token: ?[]const u8, allow_unauthenticated: bool) bool {
@@ -2020,6 +2222,9 @@ fn runHttpMcpServe(
 
     var http_srv = try HttpMcpServer.initWithToken(allocator, io, &mcp, bind_addr, flags.token_opt);
     defer http_srv.deinit();
+    if (flags.allow_unauthenticated and !native.net_util.isLoopbackHost(bind_host)) {
+        http_srv.enforce_loopback_origin = false;
+    }
 
     // Watch for SIGINT/SIGTERM via zero-wakeup self-pipe so the accept loop exits cleanly,
     // cancels running `hz_start` sessions, and shuts down active client sockets.
@@ -2874,33 +3079,41 @@ test "mcp_serve resolveBindHost handles IPv4, localhost, IPv6 brackets, and port
     try std.testing.expectEqualStrings("127.0.0.1", resolveBindHost(null, "localhost"));
 }
 
-test "mcp_serve isInitializeJsonRpcRequest parses JSON cleanly and avoids substring false positives" {
+test "mcp_serve single-parse handleJsonRpcDetailed detects initialize cleanly without substring false positives" {
     const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
-    try std.testing.expect(isInitializeJsonRpcRequest(
-        gpa,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
-    ));
-    try std.testing.expect(isInitializeJsonRpcRequest(
-        gpa,
-        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}]",
-    ));
-    try std.testing.expect(!isInitializeJsonRpcRequest(
-        gpa,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_run\",\"arguments\":{\"task\":\"explain \\\"initialize\\\" handshake\"}}}",
-    ));
-    try std.testing.expect(!isInitializeJsonRpcRequest(
-        gpa,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"method\":\"initialize\"}}",
-    ));
-    try std.testing.expect(!isInitializeJsonRpcRequest(
-        gpa,
-        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"note\":\"initialize\"}}]",
-    ));
-    try std.testing.expect(!isInitializeJsonRpcRequest(gpa, "\"initialize\""));
-    try std.testing.expect(!isInitializeJsonRpcRequest(gpa, "[\"initialize\"]"));
-    try std.testing.expect(!isInitializeJsonRpcRequest(gpa, ""));
-    try std.testing.expect(!isInitializeJsonRpcRequest(gpa, "{not json \"initialize\""));
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-init-det-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{});
+    defer mcp.deinit();
+
+    const cases = [_]struct { body: []const u8, is_init: bool, expect_reply: bool }{
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", .is_init = true, .expect_reply = true },
+        .{ .body = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}]", .is_init = true, .expect_reply = true },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{}}", .is_init = true, .expect_reply = false },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown\",\"arguments\":{\"task\":\"explain \\\"initialize\\\" handshake\"}}}", .is_init = false, .expect_reply = true },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"method\":\"initialize\"}}", .is_init = false, .expect_reply = true },
+        .{ .body = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"note\":\"initialize\"}}]", .is_init = false, .expect_reply = true },
+        .{ .body = "\"initialize\"", .is_init = false, .expect_reply = true },
+        .{ .body = "[\"initialize\"]", .is_init = false, .expect_reply = true },
+        .{ .body = "", .is_init = false, .expect_reply = false },
+        .{ .body = "{not json \"initialize\"", .is_init = false, .expect_reply = true },
+    };
+
+    for (cases) |c| {
+        var out = try mcp.handleJsonRpcDetailed(c.body);
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(c.is_init, out.is_initialize);
+        try std.testing.expectEqual(c.expect_reply, out.reply != null);
+    }
 }
 
 test "mcp_serve Streamable HTTP --token bearer auth enforces 401/200 and allows GET /health" {
@@ -3278,4 +3491,279 @@ test "mcp_serve: tools/list exposes runtime overrides and resumed sessions forwa
     defer prep_fallback.deinit(gpa);
     try std.testing.expectEqualStrings("standard", prep_fallback.turn_overrides.speed.?);
     try std.testing.expectEqual(@as(u8, 2), prep_fallback.turn_overrides.parallel_tools.?);
+}
+
+test "mcp_serve WarmPool enforces exclusive leases, LRU eviction, and TTL expiry" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var pool = WarmPool.init(gpa, io, null);
+    defer pool.deinit();
+    pool.max_entries = 2;
+    pool.idle_ttl_ms = 60_000;
+
+    // Acquire s1: succeeds; concurrent second acquire for s1 returns null (no collision).
+    const w1 = pool.acquire("s1", "/tmp/s1").?;
+    try std.testing.expect(pool.acquire("s1", "/tmp/s1") == null);
+    try std.testing.expectEqual(@as(usize, 1), pool.count());
+
+    // Acquire s2 while s1 is in use: fills pool to max_entries=2; s3 cannot evict in-use entries.
+    const w2 = pool.acquire("s2", "/tmp/s2").?;
+    try std.testing.expect(pool.acquire("s3", "/tmp/s3") == null);
+    try std.testing.expectEqual(@as(usize, 2), pool.count());
+
+    // Release s1 and reacquire s1: returns exact same WarmSession pointer.
+    pool.release(w1);
+    const w1_again = pool.acquire("s1", "/tmp/s1").?;
+    try std.testing.expectEqual(w1, w1_again);
+
+    // Release s2 (making it the only idle entry), then acquire s3 -> evicts idle s2 while preserving in-use s1.
+    pool.release(w2);
+    const w3 = pool.acquire("s3", "/tmp/s3").?;
+    try std.testing.expectEqual(@as(usize, 2), pool.count());
+
+    pool.release(w1_again);
+    pool.release(w3);
+
+    // Expire all idle entries with ttl=0.
+    pool.idle_ttl_ms = 0;
+    pool.evictExpired();
+    try std.testing.expectEqual(@as(usize, 0), pool.count());
+}
+
+test "mcp_serve unauthenticated HTTP rejects non-loopback Host and Origin with 403 forbidden_origin" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-csrf-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{});
+    defer mcp.deinit();
+
+    const bind_addr = try parseBindAddress("127.0.0.1:0");
+    var http_srv = try HttpMcpServer.init(gpa, io, &mcp, bind_addr);
+    defer http_srv.deinit();
+
+    const port_num = http_srv.port();
+    var srv_thread = try std.Thread.spawn(.{}, HttpMcpServer.serve, .{&http_srv});
+    defer {
+        http_srv.shutdown();
+        srv_thread.join();
+    }
+
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(port_num) };
+    const RawHttp = struct {
+        fn send(alloc: Allocator, io_: Io, a: Io.net.IpAddress, raw_req: []const u8) ![]u8 {
+            const conn = try a.connect(io_, .{ .mode = .stream });
+            defer conn.close(io_);
+            var dl = native.net_util.DeadlineIo.init(io_, 5_000);
+            try http_server.writeAllStream(io_, conn, raw_req);
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(alloc);
+            var tmp: [1024]u8 = undefined;
+            while (true) {
+                var slices = [_][]u8{&tmp};
+                const n = conn.read(dl.io(), &slices) catch break;
+                if (n == 0) break;
+                try buf.appendSlice(alloc, tmp[0..n]);
+            }
+            return buf.toOwnedSlice(alloc);
+        }
+    };
+
+    const ping_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+
+    // 1. DNS-rebinding Host: evil.com rejected with 403.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: evil.com:8765\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ ping_body.len, ping_body },
+        );
+        defer gpa.free(req);
+        const resp = try RawHttp.send(gpa, io, addr, req);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 403 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "{\"error\":\"forbidden_origin\"}") != null);
+    }
+
+    // 2. Cross-origin Origin: https://evil.com rejected with 403.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.com\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ port_num, ping_body.len, ping_body },
+        );
+        defer gpa.free(req);
+        const resp = try RawHttp.send(gpa, io, addr, req);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 403 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "{\"error\":\"forbidden_origin\"}") != null);
+    }
+
+    // 3. Normal loopback POST without Origin succeeds with 200.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ port_num, ping_body.len, ping_body },
+        );
+        defer gpa.free(req);
+        const resp = try RawHttp.send(gpa, io, addr, req);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"result\":{}") != null);
+    }
+}
+
+test "mcp_serve hz_status reports live non-zero usage while async job is still running" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const tmp_root = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-live-usage-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, tmp_root);
+        gpa.free(tmp_root);
+    }
+    const home = try std.fmt.allocPrint(gpa, "{s}/home", .{tmp_root});
+    defer gpa.free(home);
+    const workdir = try std.fmt.allocPrint(gpa, "{s}/work", .{tmp_root});
+    defer gpa.free(workdir);
+    try store.ensureDir(io, home);
+    try store.ensureDir(io, workdir);
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var mock_srv = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer mock_srv.deinit(io);
+    const mock_port = mock_srv.socket.address.getPort();
+
+    const TwoTurnMock = struct {
+        alloc: Allocator,
+        srv: *Io.net.Server,
+        io: Io,
+        turn2_started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            // Turn 1: return a bash tool call with concrete token usage (including cached + reasoning tokens).
+            {
+                const conn = ctx.srv.accept(ctx.io) catch return;
+                defer conn.close(ctx.io);
+                testDrainHttpRequest(ctx.alloc, ctx.io, conn);
+
+                const sse1 =
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_live_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo live_ok\\\"}\"}}\n\n" ++
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_live_1\",\"status\":\"completed\",\"model\":\"gpt-6.1-sol\",\"output\":[],\"usage\":{\"input_tokens\":1200,\"input_tokens_details\":{\"cached_tokens\":300},\"output_tokens\":80,\"output_tokens_details\":{\"reasoning_tokens\":25}}}}\n\n";
+                var resp_buf: [4096]u8 = undefined;
+                const http1 = std.fmt.bufPrint(
+                    &resp_buf,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ sse1.len, sse1 },
+                ) catch return;
+                http_server.writeAllStream(ctx.io, conn, http1) catch return;
+            }
+
+            // Turn 2: stream a partial delta and hold open so the job stays `running` while hz_status is polled.
+            {
+                const conn = ctx.srv.accept(ctx.io) catch return;
+                defer conn.close(ctx.io);
+                testDrainHttpRequest(ctx.alloc, ctx.io, conn);
+
+                const chunk =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" ++
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Still working...\"}\n\n";
+                http_server.writeAllStream(ctx.io, conn, chunk) catch return;
+                ctx.turn2_started.store(true, .seq_cst);
+
+                var ticks: usize = 0;
+                while (!ctx.release.load(.seq_cst) and ticks < 250) : (ticks += 1) {
+                    ctx.io.sleep(.fromMilliseconds(20), .awake) catch break;
+                }
+            }
+        }
+    };
+
+    var mctx = TwoTurnMock{ .alloc = gpa, .srv = &mock_srv, .io = io };
+    var mock_thread = try std.Thread.spawn(.{}, TwoTurnMock.run, .{&mctx});
+    defer {
+        mctx.release.store(true, .seq_cst);
+        http_server.pokeTcpListener(io, mock_srv.socket.address);
+        mock_thread.join();
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{});
+    defer mcp.deinit();
+
+    const start_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_start\",\"arguments\":{{\"task\":\"check live usage\",\"cwd\":\"{s}\",\"provider\":\"openai-responses\",\"model\":\"gpt-6.1-sol\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"shell_mode\":\"fast\",\"no_project_instructions\":true}}}}}}",
+        .{ workdir, mock_port },
+    );
+    defer gpa.free(start_req);
+
+    const start_rep = (try mcp.handleJsonRpc(start_req)).?;
+    defer gpa.free(start_rep);
+    var sp = try json_util.parse(gpa, start_rep);
+    defer sp.deinit();
+    const stext = json_util.getString(json_util.getArray(sp.value.object.get("result").?, "content").?[0], "text").?;
+    var sdata = try json_util.parse(gpa, stext);
+    defer sdata.deinit();
+    const job_id = try gpa.dupe(u8, json_util.getString(sdata.value, "job_id").?);
+    defer gpa.free(job_id);
+
+    var waited: usize = 0;
+    while (!mctx.turn2_started.load(.seq_cst) and waited < 400) : (waited += 1) {
+        io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
+    try std.testing.expect(mctx.turn2_started.load(.seq_cst));
+    io.sleep(.fromMilliseconds(20), .awake) catch {};
+
+    const status_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_status\",\"arguments\":{{\"job_id\":\"{s}\"}}}}}}",
+        .{job_id},
+    );
+    defer gpa.free(status_req);
+
+    const status_rep = (try mcp.handleJsonRpc(status_req)).?;
+    defer gpa.free(status_rep);
+    var stp = try json_util.parse(gpa, status_rep);
+    defer stp.deinit();
+    const res = stp.value.object.get("result").?;
+    try std.testing.expectEqual(false, json_util.getBool(res, "isError").?);
+    var inner = try json_util.parse(gpa, json_util.getString(json_util.getArray(res, "content").?[0], "text").?);
+    defer inner.deinit();
+
+    try std.testing.expectEqualStrings("running", json_util.getString(inner.value, "status").?);
+    try std.testing.expectEqual(false, json_util.getBool(inner.value, "done").?);
+
+    const usage = inner.value.object.get("usage").?;
+    try std.testing.expectEqual(@as(i64, 1), json_util.getInt(usage, "model_calls").?);
+    try std.testing.expectEqual(@as(i64, 1200), json_util.getInt(usage, "input_tokens").?);
+    try std.testing.expectEqual(@as(i64, 300), json_util.getInt(usage, "cached_tokens").?);
+    try std.testing.expectEqual(@as(i64, 80), json_util.getInt(usage, "output_tokens").?);
+    try std.testing.expectEqual(@as(i64, 25), json_util.getInt(usage, "reasoning_tokens").?);
+    try std.testing.expect(json_util.getFloat(usage, "cost_usd").? > 0.0);
+
+    // Cleanly cancel the stalled turn 2 before teardown.
+    const cancel_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_cancel\",\"arguments\":{{\"job_id\":\"{s}\"}}}}}}",
+        .{job_id},
+    );
+    defer gpa.free(cancel_req);
+    const cancel_rep = (try mcp.handleJsonRpc(cancel_req)).?;
+    defer gpa.free(cancel_rep);
+    mctx.release.store(true, .seq_cst);
 }

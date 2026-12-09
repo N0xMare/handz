@@ -50,10 +50,8 @@ pub fn parsePromptBlocks(allocator: Allocator, blocks: []const Value) !ParsedPro
     var text_buf: std.ArrayList(u8) = .empty;
     errdefer text_buf.deinit(allocator);
 
-    var img_arena = std.heap.ArenaAllocator.init(allocator);
-    defer img_arena.deinit();
-    const ia = img_arena.allocator();
-    var images = json_util.Array.init(ia);
+    var images_w: ?Io.Writer.Allocating = null;
+    errdefer if (images_w) |*iw| iw.deinit();
 
     var prev_was_resource = false;
 
@@ -104,6 +102,9 @@ pub fn parsePromptBlocks(allocator: Allocator, blocks: []const Value) !ParsedPro
         } else if (std.mem.eql(u8, btype, "image")) {
             const data = json_util.getString(block, "data");
             const uri = json_util.getString(block, "uri");
+            var owned_url: ?[]u8 = null;
+            defer if (owned_url) |ou| allocator.free(ou);
+
             const image_url: []const u8 = blk: {
                 if (data) |d| {
                     if (d.len > 0) {
@@ -111,7 +112,8 @@ pub fn parsePromptBlocks(allocator: Allocator, blocks: []const Value) !ParsedPro
                             break :blk d;
                         }
                         const mime = json_util.getString(block, "mimeType") orelse "image/png";
-                        break :blk try std.fmt.allocPrint(ia, "data:{s};base64,{s}", .{ mime, d });
+                        owned_url = try std.fmt.allocPrint(allocator, "data:{s};base64,{s}", .{ mime, d });
+                        break :blk owned_url.?;
                     }
                 }
                 if (uri) |u| {
@@ -120,18 +122,25 @@ pub fn parsePromptBlocks(allocator: Allocator, blocks: []const Value) !ParsedPro
                 continue;
             };
 
-            var img_obj: json_util.ObjectMap = .empty;
-            try json_util.putString(ia, &img_obj, "type", "input_image");
-            try json_util.putString(ia, &img_obj, "image_url", image_url);
-            try json_util.putString(ia, &img_obj, "detail", "auto");
-            try images.append(.{ .object = img_obj });
+            if (images_w == null) {
+                images_w = .init(allocator);
+                images_w.?.writer.writeByte('[') catch return error.OutOfMemory;
+            } else {
+                images_w.?.writer.writeByte(',') catch return error.OutOfMemory;
+            }
+            json_util.writeAny(&images_w.?.writer, .{
+                .type = "input_image",
+                .image_url = image_url,
+                .detail = "auto",
+            }) catch return error.OutOfMemory;
         }
     }
 
-    const images_json: ?[]u8 = if (images.items.len > 0)
-        try json_util.stringify(allocator, Value{ .array = images })
-    else
-        null;
+    const images_json: ?[]u8 = if (images_w) |*iw| blk: {
+        iw.writer.writeByte(']') catch return error.OutOfMemory;
+        break :blk try iw.toOwnedSlice();
+    } else null;
+    images_w = null;
     errdefer if (images_json) |im| allocator.free(im);
 
     return .{
@@ -412,32 +421,23 @@ pub const AcpServer = struct {
 
     fn handleInitialize(self: *AcpServer, id_val: ?Value) !void {
         const iv = id_val orelse return;
-
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var prompt_caps: json_util.ObjectMap = .empty;
-        try json_util.putBool(a, &prompt_caps, "image", true);
-        try json_util.putBool(a, &prompt_caps, "audio", false);
-        try json_util.putBool(a, &prompt_caps, "embeddedContext", true);
-
-        var agent_caps: json_util.ObjectMap = .empty;
-        try json_util.putBool(a, &agent_caps, "loadSession", true);
-        try json_util.putValue(a, &agent_caps, "promptCapabilities", .{ .object = prompt_caps });
-
-        var agent_info: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &agent_info, "name", "handz");
-        try json_util.putString(a, &agent_info, "title", "Handz (hz)");
-        try json_util.putString(a, &agent_info, "version", core.version);
-
-        var res: json_util.ObjectMap = .empty;
-        try json_util.putInt(a, &res, "protocolVersion", ACP_PROTOCOL_VERSION);
-        try json_util.putValue(a, &res, "agentCapabilities", .{ .object = agent_caps });
-        try json_util.putValue(a, &res, "agentInfo", .{ .object = agent_info });
-        try json_util.putValue(a, &res, "authMethods", .{ .array = json_util.Array.init(a) });
-
-        try self.emitResult(iv, .{ .object = res });
+        try self.emitResultAny(iv, .{
+            .protocolVersion = ACP_PROTOCOL_VERSION,
+            .agentCapabilities = .{
+                .loadSession = true,
+                .promptCapabilities = .{
+                    .image = true,
+                    .audio = false,
+                    .embeddedContext = true,
+                },
+            },
+            .agentInfo = .{
+                .name = "handz",
+                .title = "Handz (hz)",
+                .version = core.version,
+            },
+            .authMethods = json_util.Raw{ .bytes = "[]" },
+        });
     }
 
     fn handleSessionNew(self: *AcpServer, id_val: ?Value, params: ?Value) !void {
@@ -526,11 +526,7 @@ pub const AcpServer = struct {
         self.sessions_mutex.unlock(self.io);
 
         if (id_val) |iv| {
-            var aa = std.heap.ArenaAllocator.init(self.allocator);
-            defer aa.deinit();
-            var res: json_util.ObjectMap = .empty;
-            try json_util.putString(aa.allocator(), &res, "sessionId", sid);
-            try self.emitResult(iv, .{ .object = res });
+            try self.emitResultAny(iv, .{ .sessionId = sid });
         }
     }
 
@@ -598,8 +594,7 @@ pub const AcpServer = struct {
         }
 
         if (id_val) |iv| {
-            const empty_obj: json_util.ObjectMap = .empty;
-            try self.emitResult(iv, .{ .object = empty_obj });
+            try self.emitResultAny(iv, json_util.Raw{ .bytes = "{}" });
         }
     }
 
@@ -616,6 +611,7 @@ pub const AcpServer = struct {
         server: *AcpServer,
         session: *AcpSession,
         session_id: []const u8,
+        buf: Io.Writer.Allocating,
         streamed_any_text: bool = false,
 
         fn onEvent(ctx_ptr: *anyopaque, ev: *const harness.HarnessEvent) void {
@@ -626,64 +622,61 @@ pub const AcpServer = struct {
                 self.session.control.cancel();
             }
 
-            var aa = std.heap.ArenaAllocator.init(self.server.allocator);
-            defer aa.deinit();
-            const a = aa.allocator();
-
-            var upd: json_util.ObjectMap = .empty;
             switch (ev.kind) {
                 .stream_text_delta => {
                     if (ev.text.len == 0) return;
                     self.streamed_any_text = true;
-                    json_util.putString(a, &upd, "sessionUpdate", "agent_message_chunk") catch return;
-                    var content: json_util.ObjectMap = .empty;
-                    json_util.putString(a, &content, "type", "text") catch return;
-                    json_util.putString(a, &content, "text", ev.text) catch return;
-                    json_util.putValue(a, &upd, "content", .{ .object = content }) catch return;
+                    self.server.emitSessionUpdateAny(&self.buf, self.session_id, .{
+                        .sessionUpdate = "agent_message_chunk",
+                        .content = .{ .type = "text", .text = ev.text },
+                    });
                 },
                 .stream_reasoning_delta => {
                     if (ev.text.len == 0) return;
-                    json_util.putString(a, &upd, "sessionUpdate", "agent_thought_chunk") catch return;
-                    var content: json_util.ObjectMap = .empty;
-                    json_util.putString(a, &content, "type", "text") catch return;
-                    json_util.putString(a, &content, "text", ev.text) catch return;
-                    json_util.putValue(a, &upd, "content", .{ .object = content }) catch return;
+                    self.server.emitSessionUpdateAny(&self.buf, self.session_id, .{
+                        .sessionUpdate = "agent_thought_chunk",
+                        .content = .{ .type = "text", .text = ev.text },
+                    });
                 },
                 .tool_start => {
-                    const parsed_tool = extractToolTitleAndInput(a, ev.tool_args_json);
-                    json_util.putString(a, &upd, "sessionUpdate", "tool_call") catch return;
-                    json_util.putString(a, &upd, "toolCallId", ev.tool_call_id) catch return;
-                    json_util.putString(a, &upd, "title", parsed_tool.title) catch return;
-                    json_util.putString(a, &upd, "name", ev.tool_name) catch return;
-                    json_util.putString(a, &upd, "kind", "execute") catch return;
-                    json_util.putString(a, &upd, "status", "in_progress") catch return;
-                    json_util.putValue(a, &upd, "rawInput", parsed_tool.raw_input) catch return;
+                    if (json_util.parse(self.server.allocator, ev.tool_args_json)) |parsed_val| {
+                        var parsed = parsed_val;
+                        defer parsed.deinit();
+                        self.server.emitSessionUpdateAny(&self.buf, self.session_id, .{
+                            .sessionUpdate = "tool_call",
+                            .toolCallId = ev.tool_call_id,
+                            .title = extractToolTitle(parsed.value),
+                            .name = ev.tool_name,
+                            .kind = "execute",
+                            .status = "in_progress",
+                            .rawInput = parsed.value,
+                        });
+                    } else |_| {
+                        self.server.emitSessionUpdateAny(&self.buf, self.session_id, .{
+                            .sessionUpdate = "tool_call",
+                            .toolCallId = ev.tool_call_id,
+                            .title = "Run bash command",
+                            .name = ev.tool_name,
+                            .kind = "execute",
+                            .status = "in_progress",
+                            .rawInput = .{ .raw = ev.tool_args_json },
+                        });
+                    }
                 },
                 .tool_end => {
-                    json_util.putString(a, &upd, "sessionUpdate", "tool_call_update") catch return;
-                    json_util.putString(a, &upd, "toolCallId", ev.tool_call_id) catch return;
-                    json_util.putString(a, &upd, "status", "completed") catch return;
-
-                    var raw_out: json_util.ObjectMap = .empty;
-                    json_util.putString(a, &raw_out, "output", ev.text) catch return;
-                    json_util.putValue(a, &upd, "rawOutput", .{ .object = raw_out }) catch return;
-
-                    var inner_text: json_util.ObjectMap = .empty;
-                    json_util.putString(a, &inner_text, "type", "text") catch return;
-                    json_util.putString(a, &inner_text, "text", ev.text) catch return;
-
-                    var block: json_util.ObjectMap = .empty;
-                    json_util.putString(a, &block, "type", "content") catch return;
-                    json_util.putValue(a, &block, "content", .{ .object = inner_text }) catch return;
-
-                    var content_arr = json_util.Array.init(a);
-                    content_arr.append(.{ .object = block }) catch return;
-                    json_util.putValue(a, &upd, "content", .{ .array = content_arr }) catch return;
+                    self.server.emitSessionUpdateAny(&self.buf, self.session_id, .{
+                        .sessionUpdate = "tool_call_update",
+                        .toolCallId = ev.tool_call_id,
+                        .status = "completed",
+                        .rawOutput = .{ .output = ev.text },
+                        .content = .{.{
+                            .type = "content",
+                            .content = .{ .type = "text", .text = ev.text },
+                        }},
+                    });
                 },
-                else => return,
+                else => {},
             }
-
-            self.server.emitSessionUpdate(self.session_id, upd);
         }
     };
 
@@ -709,7 +702,9 @@ pub const AcpServer = struct {
             .server = srv,
             .session = sess,
             .session_id = wctx.client_session_id,
+            .buf = .init(srv.allocator),
         };
+        defer bridge.buf.deinit();
         const sink = runner.EventSink{ .ctx = @ptrCast(&bridge), .func = SinkBridge.onEvent };
 
         const res = runner.runSession(srv.allocator, srv.io, .{
@@ -740,20 +735,10 @@ pub const AcpServer = struct {
             }
 
             if (!bridge.streamed_any_text and out.summary.len > 0 and (out.status == .done or out.status == .replied)) {
-                var aa = std.heap.ArenaAllocator.init(srv.allocator);
-                defer aa.deinit();
-                const a = aa.allocator();
-                var upd: json_util.ObjectMap = .empty;
-                var content: json_util.ObjectMap = .empty;
-                if (json_util.putString(a, &upd, "sessionUpdate", "agent_message_chunk")) |_| {
-                    if (json_util.putString(a, &content, "type", "text")) |_| {
-                        if (json_util.putString(a, &content, "text", out.summary)) |_| {
-                            if (json_util.putValue(a, &upd, "content", .{ .object = content })) |_| {
-                                srv.emitSessionUpdate(wctx.client_session_id, upd);
-                            } else |_| {}
-                        } else |_| {}
-                    } else |_| {}
-                } else |_| {}
+                srv.emitSessionUpdateAny(&bridge.buf, wctx.client_session_id, .{
+                    .sessionUpdate = "agent_message_chunk",
+                    .content = .{ .type = "text", .text = out.summary },
+                });
             }
 
             srv.emitPromptStopReason(wctx.id_json, statusToStopReason(out.status));
@@ -861,8 +846,7 @@ pub const AcpServer = struct {
 
         // `session/cancel` is normally a notification (no `id`), so no reply is sent.
         if (id_val) |iv| {
-            const empty_obj: json_util.ObjectMap = .empty;
-            try self.emitResult(iv, .{ .object = empty_obj });
+            try self.emitResultAny(iv, json_util.Raw{ .bytes = "{}" });
         }
     }
 
@@ -906,54 +890,47 @@ pub const AcpServer = struct {
         };
     }
 
-    fn emitResult(self: *AcpServer, id_val: Value, result: Value) !void {
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var o: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &o, "jsonrpc", "2.0");
-        try json_util.putValue(a, &o, "id", id_val);
-        try json_util.putValue(a, &o, "result", result);
-
-        const encoded = try json_util.stringify(a, Value{ .object = o });
-        self.emitJsonLine(encoded);
+    fn emitResultAny(self: *AcpServer, id_val: Value, result: anytype) !void {
+        var out: Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        json_util.writeAny(&out.writer, .{
+            .jsonrpc = "2.0",
+            .id = id_val,
+            .result = result,
+        }) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        self.emitJsonLine(out.written());
     }
 
     fn emitError(self: *AcpServer, id_val: Value, code: i64, message: []const u8) !void {
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var err_obj: json_util.ObjectMap = .empty;
-        try json_util.putInt(a, &err_obj, "code", code);
-        try json_util.putString(a, &err_obj, "message", message);
-
-        var o: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &o, "jsonrpc", "2.0");
-        try json_util.putValue(a, &o, "id", id_val);
-        try json_util.putValue(a, &o, "error", .{ .object = err_obj });
-
-        const encoded = try json_util.stringify(a, Value{ .object = o });
-        self.emitJsonLine(encoded);
+        var out: Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        json_util.writeAny(&out.writer, .{
+            .jsonrpc = "2.0",
+            .id = id_val,
+            .@"error" = .{ .code = code, .message = message },
+        }) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        self.emitJsonLine(out.written());
     }
 
-    fn emitSessionUpdate(self: *AcpServer, session_id: []const u8, update_obj: json_util.ObjectMap) void {
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-
-        var params_obj: json_util.ObjectMap = .empty;
-        json_util.putString(a, &params_obj, "sessionId", session_id) catch return;
-        json_util.putValue(a, &params_obj, "update", .{ .object = update_obj }) catch return;
-
-        var msg: json_util.ObjectMap = .empty;
-        json_util.putString(a, &msg, "jsonrpc", "2.0") catch return;
-        json_util.putString(a, &msg, "method", "session/update") catch return;
-        json_util.putValue(a, &msg, "params", .{ .object = params_obj }) catch return;
-
-        const encoded = json_util.stringify(a, Value{ .object = msg }) catch return;
-        self.emitJsonLine(encoded);
+    fn emitSessionUpdateAny(self: *AcpServer, buf: *Io.Writer.Allocating, session_id: []const u8, update: anytype) void {
+        buf.clearRetainingCapacity();
+        json_util.writeAny(&buf.writer, .{
+            .jsonrpc = "2.0",
+            .method = "session/update",
+            .params = .{
+                .sessionId = session_id,
+                .update = update,
+            },
+        }) catch return;
+        self.emitJsonLine(buf.written());
+        if (buf.written().len > 64 * 1024) {
+            buf.deinit();
+            buf.* = .init(self.allocator);
+        }
     }
 
     fn emitPromptStopReason(self: *AcpServer, id_json: ?[]const u8, stop_reason: []const u8) void {
@@ -982,25 +959,15 @@ pub const AcpServer = struct {
 
     fn emitPromptError(self: *AcpServer, id_json: ?[]const u8, code: i64, message: []const u8) void {
         const ij = id_json orelse return;
-        const built: ?[]u8 = blk: {
-            var aa = std.heap.ArenaAllocator.init(self.allocator);
-            defer aa.deinit();
-            const a = aa.allocator();
-            const id_val = json_util.parseLeaky(a, ij) catch break :blk null;
-            var err_obj: json_util.ObjectMap = .empty;
-            json_util.putInt(a, &err_obj, "code", code) catch break :blk null;
-            json_util.putString(a, &err_obj, "message", message) catch break :blk null;
-            var o: json_util.ObjectMap = .empty;
-            json_util.putString(a, &o, "jsonrpc", "2.0") catch break :blk null;
-            json_util.putValue(a, &o, "id", id_val) catch break :blk null;
-            json_util.putValue(a, &o, "error", .{ .object = err_obj }) catch break :blk null;
-            break :blk json_util.stringify(self.allocator, Value{ .object = o }) catch null;
-        };
-        if (built) |line| {
+        if (json_util.stringifyAny(self.allocator, .{
+            .jsonrpc = "2.0",
+            .id = json_util.Raw{ .bytes = ij },
+            .@"error" = .{ .code = code, .message = message },
+        })) |line| {
             defer self.allocator.free(line);
             self.emitJsonLine(line);
             return;
-        }
+        } else |_| {}
         var stack_buf: [512]u8 = undefined;
         if (std.fmt.bufPrint(
             &stack_buf,
@@ -1014,27 +981,12 @@ pub const AcpServer = struct {
     }
 };
 
-const ToolTitleAndInput = struct {
-    title: []const u8,
-    raw_input: Value,
-};
-
-fn extractToolTitleAndInput(a: Allocator, raw_args: []const u8) ToolTitleAndInput {
-    const default_title = "Run bash command";
-    if (json_util.parseLeaky(a, raw_args)) |parsed| {
-        const title = blk: {
-            if (json_util.getString(parsed, "description")) |d| {
-                const trimmed = std.mem.trim(u8, d, " \t\r\n");
-                if (trimmed.len > 0) break :blk trimmed;
-            }
-            break :blk default_title;
-        };
-        return .{ .title = title, .raw_input = parsed };
-    } else |_| {
-        var fallback: json_util.ObjectMap = .empty;
-        json_util.putString(a, &fallback, "raw", raw_args) catch {};
-        return .{ .title = default_title, .raw_input = .{ .object = fallback } };
+fn extractToolTitle(parsed: Value) []const u8 {
+    if (json_util.getString(parsed, "description")) |d| {
+        const trimmed = std.mem.trim(u8, d, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
     }
+    return "Run bash command";
 }
 
 fn resolveSessionDirOnDisk(allocator: Allocator, io: Io, home: []const u8, session_id: []const u8) !?[]u8 {

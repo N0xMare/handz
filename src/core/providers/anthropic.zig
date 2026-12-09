@@ -930,8 +930,9 @@ fn serializeDynamicWireMessage(
 const PreparedMessages = struct {
     wire_message_count: usize,
     points: []usize,
-    unmarked_slices: []const []const u8 = &.{},
-    unmarked_hashes: []const [64]u8 = &.{},
+    unmarked_items: []const []const u8 = &.{},
+    unmarked_digests: []const [32]u8 = &.{},
+    stable_prefix_count: usize = 0,
     wire_slices: []const []const u8 = &.{},
     messages_val: Value,
     dom_messages: json_util.Array,
@@ -1003,8 +1004,7 @@ fn prepareWireMessagesFast(
     const wire_message_count = sent.items.len;
     const points = try cachePointsFromMeta(aa, ctx.request_ends, sent.items, system, ctx.items);
 
-    const unm_slices_buf = try aa.alloc([]const u8, wire_message_count);
-    const unm_hashes_buf = try aa.alloc([64]u8, wire_message_count);
+    var wire = try common.WireItemList.init(aa, wire_message_count);
     const marked_buf: ?[][]const u8 = if (points.len > 0) try aa.alloc([]const u8, wire_message_count) else null;
 
     for (sent.items, 0..) |meta, msg_idx| {
@@ -1023,8 +1023,7 @@ fn prepareWireMessagesFast(
                 null;
 
             if (cached_match) |cached| {
-                unm_slices_buf[msg_idx] = cached.bytes;
-                unm_hashes_buf[msg_idx] = cached.sha256;
+                wire.appendHit(cached.bytes, cached.sha256);
                 if (marked_buf) |mb| {
                     if (is_cp) {
                         if (meta.needs_image_materialization) {
@@ -1041,8 +1040,7 @@ fn prepareWireMessagesFast(
                 const res = try serializeDynamicWireMessage(gpa, wc.gpa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
                 if (res.all_blobs_immutable) {
                     const entry = wc.putVariant(orig_idx, res.unmarked, expected_variant);
-                    unm_slices_buf[msg_idx] = entry.bytes;
-                    unm_hashes_buf[msg_idx] = entry.sha256;
+                    wire.appendMiss(entry.bytes, entry.sha256);
                     if (marked_buf) |mb| {
                         mb[msg_idx] = res.marked orelse entry.bytes;
                     }
@@ -1050,8 +1048,7 @@ fn prepareWireMessagesFast(
                     defer wc.gpa.free(res.unmarked);
                     wc.invalidateItem(orig_idx);
                     const unm_aa = try aa.dupe(u8, res.unmarked);
-                    unm_slices_buf[msg_idx] = unm_aa;
-                    unm_hashes_buf[msg_idx] = json_util.sha256Hex(unm_aa);
+                    wire.appendUncached(unm_aa);
                     if (marked_buf) |mb| {
                         mb[msg_idx] = res.marked orelse unm_aa;
                     }
@@ -1062,8 +1059,7 @@ fn prepareWireMessagesFast(
                 else
                     try stringifySendableMessage(wc.gpa, ctx.items[orig_idx], force_user);
                 const entry = wc.putVariant(orig_idx, raw_bytes, expected_variant);
-                unm_slices_buf[msg_idx] = entry.bytes;
-                unm_hashes_buf[msg_idx] = entry.sha256;
+                wire.appendMiss(entry.bytes, entry.sha256);
                 if (marked_buf) |mb| {
                     if (is_cp) {
                         const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, false, true);
@@ -1075,23 +1071,26 @@ fn prepareWireMessagesFast(
             }
         } else {
             const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
-            unm_slices_buf[msg_idx] = res.unmarked;
-            unm_hashes_buf[msg_idx] = json_util.sha256Hex(res.unmarked);
+            wire.appendUncached(res.unmarked);
             if (marked_buf) |mb| {
                 mb[msg_idx] = res.marked orelse res.unmarked;
             }
         }
     }
 
-    const wire_slices = marked_buf orelse unm_slices_buf;
-    std.debug.assert(unm_slices_buf.len == unm_hashes_buf.len);
-    std.debug.assert(unm_slices_buf.len == wire_message_count);
+    const unmarked_items = wire.itemsSlice();
+    const unmarked_digests = wire.digestsSlice();
+    const wire_slices = marked_buf orelse unmarked_items;
+    std.debug.assert(unmarked_items.len == unmarked_digests.len);
+    std.debug.assert(unmarked_items.len == wire_message_count);
     std.debug.assert(wire_slices.len == wire_message_count);
+    std.debug.assert(wire.stable_prefix_count <= wire_message_count);
     return .{
         .wire_message_count = wire_message_count,
         .points = points,
-        .unmarked_slices = unm_slices_buf,
-        .unmarked_hashes = unm_hashes_buf,
+        .unmarked_items = unmarked_items,
+        .unmarked_digests = unmarked_digests,
+        .stable_prefix_count = wire.stable_prefix_count,
         .wire_slices = wire_slices,
         .messages_val = .{ .string = "<items>" },
         .dom_messages = json_util.Array.init(aa),
@@ -1189,7 +1188,7 @@ fn buildRequestBodyParams(
 
 /// Builds an Anthropic Messages HTTP request (`POST .../v1/messages`).
 /// Applies mid-conversation `system` placement on the wire only, sets explicit cache breakpoints,
-/// and uses `ctx.wire_cache` when available (emitting `trace_frame`/`wire_items_json` instead of `trace_body`).
+/// and uses `ctx.wire_cache` when available (emitting `trace_frame`/`wire_items` instead of `trace_body`).
 pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -1232,8 +1231,11 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     const trace_body: Value = if (use_fast) .null else Value{ .object = params };
     const trace_frame: Value = if (use_fast) Value{ .object = params } else .null;
+    const can_skip_body = ctx.skip_body_json and use_fast;
 
-    const body_json = if (use_fast)
+    const body_json: []const u8 = if (can_skip_body)
+        ""
+    else if (use_fast)
         try json_util.stringifyObjectWithRawArrayAndField(
             aa,
             params,
@@ -1272,10 +1274,10 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         &.{.{ .name = "anthropic-version", .value = ANTHROPIC_VERSION }},
     );
 
-    std.debug.assert(body_json.len > 0);
+    std.debug.assert(can_skip_body or body_json.len > 0);
     if (use_fast) {
-        std.debug.assert(prep.unmarked_slices.len == prep.unmarked_hashes.len);
-        std.debug.assert(prep.unmarked_slices.len == wire_message_count);
+        std.debug.assert(prep.unmarked_items.len == prep.unmarked_digests.len);
+        std.debug.assert(prep.unmarked_items.len == wire_message_count);
     }
 
     return .{
@@ -1285,8 +1287,9 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         .body_json = body_json,
         .trace_body = trace_body,
         .trace_frame = trace_frame,
-        .wire_items_json = prep.unmarked_slices,
-        .wire_item_hashes = prep.unmarked_hashes,
+        .wire_items = prep.unmarked_items,
+        .wire_digests = prep.unmarked_digests,
+        .stable_prefix_count = prep.stable_prefix_count,
         .tools_json = tools_json,
         .system_prompt = effective_system,
         .trace_key = "messages",
@@ -2803,7 +2806,7 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
     defer cached.deinit();
     try std.testing.expect(std.mem.indexOfScalar(usize, cached.cache_points, 3) != null);
     try std.testing.expectEqual(@as(usize, 1), loader.calls);
-    try std.testing.expect(std.mem.indexOf(u8, cached.wire_items_json[3], "cache_control") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cached.wire_items[3], "cache_control") == null);
 
     try std.testing.expectEqualStrings(uncached.body_json, cached.body_json);
     try std.testing.expectEqualSlices(usize, uncached.cache_points, cached.cache_points);
@@ -2901,7 +2904,7 @@ test "anthropic WireCache fast-path byte parity (rolling cache_control, system p
         try std.testing.expectEqualSlices(usize, &.{0}, tail_cached.cache_points);
         try std.testing.expectEqual(@as(usize, 1), loader.calls);
         try std.testing.expectEqualStrings(tail_uncached.body_json, tail_cached.body_json);
-        try std.testing.expect(std.mem.indexOf(u8, tail_cached.wire_items_json[0], "cache_control") == null);
+        try std.testing.expect(std.mem.indexOf(u8, tail_cached.wire_items[0], "cache_control") == null);
         try std.testing.expect(std.mem.indexOf(u8, tail_cached.body_json, "\"cache_control\":{\"type\":\"ephemeral\"}") != null);
     }
 
@@ -3043,7 +3046,9 @@ test "anthropic optional cached_tokens, immutable image WireCache caching, and m
         try std.testing.expect(tr.wire_cache.entries.items[0] != null);
         try std.testing.expectEqualStrings(uncached.body_json, req1.body_json);
         try std.testing.expectEqualStrings(req1.body_json, req2.body_json);
-        try std.testing.expect(std.mem.indexOf(u8, req1.wire_items_json[0], "cache_control") == null);
+        try std.testing.expect(std.mem.indexOf(u8, req1.wire_items[0], "cache_control") == null);
+        try std.testing.expectEqual(@as(usize, 0), req1.stable_prefix_count);
+        try std.testing.expectEqual(@as(usize, 2), req2.stable_prefix_count);
         try std.testing.expect(std.mem.indexOf(u8, req1.body_json, "\"data\":\"QUJD\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, req1.body_json, "\"cache_control\":{\"type\":\"ephemeral\"}") != null);
 

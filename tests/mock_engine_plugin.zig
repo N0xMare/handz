@@ -13,11 +13,21 @@ pub const TokenCallback = *const fn (
     is_reasoning: u8,
 ) callconv(.c) c_int;
 
+pub const WireItem = extern struct {
+    json_ptr: [*]const u8,
+    json_len: usize,
+    sha256: [32]u8,
+};
+
 pub const GenerateParams = extern struct {
+    session_id_ptr: [*]const u8,
+    session_id_len: usize,
     prompt_ptr: [*]const u8,
     prompt_len: usize,
-    messages_json_ptr: [*]const u8,
-    messages_json_len: usize,
+    prompt_sha256: [32]u8,
+    items_ptr: ?[*]const WireItem,
+    item_count: usize,
+    stable_prefix_count: usize,
     tools_json_ptr: [*]const u8,
     tools_json_len: usize,
     max_tokens: u32,
@@ -40,7 +50,18 @@ const EngineState = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
     delay_ms: u32 = 0,
     use_responses_format: bool = false,
+    has_prev_session: bool = false,
+    prev_session_id: [64]u8 = @splat(0),
+    prev_session_len: usize = 0,
+    prev_item0_sha256: [32]u8 = @splat(0),
+    has_prev_item0: bool = false,
 };
+
+fn sha256Bytes(data: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return digest;
+}
 
 fn sleepMs(ms: u32) void {
     if (ms == 0) return;
@@ -148,19 +169,76 @@ export fn hz_engine_generate(
         }
     }
 
-    const messages_json: []const u8 = if (params.messages_json_len > 0)
-        params.messages_json_ptr[0..params.messages_json_len]
-    else
-        "";
+    if (params.session_id_len == 0) {
+        out.status = -1;
+        return -1;
+    }
+    const session_id = params.session_id_ptr[0..params.session_id_len];
 
-    const is_responses = state.use_responses_format or
-        std.mem.indexOf(u8, messages_json, "\"input_text\"") != null or
-        std.mem.indexOf(u8, messages_json, "\"function_call_output\"") != null;
+    const prompt_slice: []const u8 = if (params.prompt_len > 0) params.prompt_ptr[0..params.prompt_len] else "";
+    if (!std.mem.eql(u8, &params.prompt_sha256, &sha256Bytes(prompt_slice))) {
+        out.status = -1;
+        return -1;
+    }
+    if (params.stable_prefix_count > params.item_count) {
+        out.status = -1;
+        return -1;
+    }
+    if (params.item_count > 0 and params.items_ptr == null) {
+        out.status = -1;
+        return -1;
+    }
+
+    const items: []const WireItem = if (params.item_count > 0)
+        params.items_ptr.?[0..params.item_count]
+    else
+        &.{};
+
+    var is_responses = state.use_responses_format;
+    var has_tool_output = false;
+    for (items) |it| {
+        const raw = if (it.json_len > 0) it.json_ptr[0..it.json_len] else "";
+        if (!std.mem.eql(u8, &it.sha256, &sha256Bytes(raw))) {
+            out.status = -1;
+            return -1;
+        }
+        if (std.mem.indexOf(u8, raw, "\"input_text\"") != null or
+            std.mem.indexOf(u8, raw, "\"function_call_output\"") != null)
+        {
+            is_responses = true;
+        }
+        if (std.mem.indexOf(u8, raw, "PLUGIN_OK") != null or
+            std.mem.indexOf(u8, raw, "\"role\":\"tool\"") != null or
+            std.mem.indexOf(u8, raw, "\"function_call_output\"") != null)
+        {
+            has_tool_output = true;
+        }
+    }
+
+    // Verify per-item prefix stability & SHA-256 continuity on turn 2 of the same session.
+    const same_session = state.has_prev_session and
+        session_id.len == state.prev_session_len and
+        std.mem.eql(u8, session_id, state.prev_session_id[0..state.prev_session_len]);
+    if (same_session and has_tool_output and state.has_prev_item0) {
+        if (params.stable_prefix_count == 0 or items.len == 0 or
+            !std.mem.eql(u8, &items[0].sha256, &state.prev_item0_sha256))
+        {
+            out.status = -1;
+            return -1;
+        }
+    }
+    const sid_copy_len = @min(session_id.len, state.prev_session_id.len);
+    @memcpy(state.prev_session_id[0..sid_copy_len], session_id[0..sid_copy_len]);
+    state.prev_session_len = sid_copy_len;
+    state.has_prev_session = (sid_copy_len == session_id.len);
+    if (items.len > 0) {
+        state.prev_item0_sha256 = items[0].sha256;
+        state.has_prev_item0 = true;
+    } else {
+        state.has_prev_item0 = false;
+    }
 
     const prev_calls = state.call_count.fetchAdd(1, .seq_cst);
-    const has_tool_output = std.mem.indexOf(u8, messages_json, "PLUGIN_OK") != null or
-        std.mem.indexOf(u8, messages_json, "\"role\":\"tool\"") != null or
-        std.mem.indexOf(u8, messages_json, "\"function_call_output\"") != null;
     const is_first_turn = (prev_calls == 0) and !has_tool_output;
 
     if (is_first_turn) {

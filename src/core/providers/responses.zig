@@ -405,30 +405,28 @@ fn materializeItemForWire(
 
 const PreparedMessages = struct {
     wire_message_count: usize,
-    wire_slices: []const []const u8 = &.{},
-    wire_hashes: []const [64]u8 = &.{},
+    wire_items: []const []const u8 = &.{},
+    wire_digests: []const [32]u8 = &.{},
+    stable_prefix_count: usize = 0,
     input_val: Value,
 };
 
 fn prepareWireMessagesFast(gpa: Allocator, aa: Allocator, ctx: mod.RequestContext) Allocator.Error!PreparedMessages {
     const wc = ctx.wire_cache.?;
     try wc.prepare(.responses, ctx.items.len);
-    const slices_buf = try aa.alloc([]const u8, ctx.items.len);
-    const hashes_buf = try aa.alloc([64]u8, ctx.items.len);
-    var wire_count: usize = 0;
+    var wire = try common.WireItemList.init(aa, ctx.items.len);
 
     for (ctx.items, 0..) |it, i| {
         if (wc.entries.items[i]) |cached| {
             if (cached.bytes.len > 0) {
-                slices_buf[wire_count] = cached.bytes;
-                hashes_buf[wire_count] = cached.sha256;
-                wire_count += 1;
+                wire.appendHit(cached.bytes, cached.sha256);
             }
             continue;
         }
 
         if (isUnsendableReasoning(it)) {
             _ = wc.putSkipped(i);
+            wire.breakPrefix();
             continue;
         }
 
@@ -441,14 +439,10 @@ fn prepareWireMessagesFast(gpa: Allocator, aa: Allocator, ctx: mod.RequestContex
             if (all_blobs_immutable) {
                 const raw_bytes = try json_util.stringify(wc.gpa, mat_val);
                 const entry = wc.put(i, raw_bytes);
-                slices_buf[wire_count] = entry.bytes;
-                hashes_buf[wire_count] = entry.sha256;
-                wire_count += 1;
+                wire.appendMiss(entry.bytes, entry.sha256);
             } else {
                 const raw_bytes = try json_util.stringify(aa, mat_val);
-                slices_buf[wire_count] = raw_bytes;
-                hashes_buf[wire_count] = json_util.sha256Hex(raw_bytes);
-                wire_count += 1;
+                wire.appendUncached(raw_bytes);
             }
         } else {
             const raw_bytes = if (should_strip_id)
@@ -457,21 +451,22 @@ fn prepareWireMessagesFast(gpa: Allocator, aa: Allocator, ctx: mod.RequestContex
                 try json_util.stringify(wc.gpa, it);
             const entry = wc.put(i, raw_bytes);
             if (entry.bytes.len > 0) {
-                slices_buf[wire_count] = entry.bytes;
-                hashes_buf[wire_count] = entry.sha256;
-                wire_count += 1;
+                wire.appendMiss(entry.bytes, entry.sha256);
+            } else {
+                wire.breakPrefix();
             }
         }
     }
 
-    const wire_slices = slices_buf[0..wire_count];
-    const wire_hashes = hashes_buf[0..wire_count];
-    std.debug.assert(wire_slices.len == wire_hashes.len);
-    std.debug.assert(wire_slices.len == wire_count);
+    const wire_items = wire.itemsSlice();
+    const wire_digests = wire.digestsSlice();
+    std.debug.assert(wire_items.len == wire_digests.len);
+    std.debug.assert(wire.stable_prefix_count <= wire_items.len);
     return .{
-        .wire_message_count = wire_count,
-        .wire_slices = wire_slices,
-        .wire_hashes = wire_hashes,
+        .wire_message_count = wire.len,
+        .wire_items = wire_items,
+        .wire_digests = wire_digests,
+        .stable_prefix_count = wire.stable_prefix_count,
         .input_val = .{ .string = "<items>" },
     };
 }
@@ -596,12 +591,15 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     const wire_sys_prompt = json_util.getString(body_val, "instructions") orelse try aa.dupe(u8, ctx.system_prompt);
     const trace_body: Value = if (use_fast) .null else body_val;
     const trace_frame: Value = if (use_fast) body_val else .null;
-    const body_json = if (use_fast)
+    const can_skip_body = ctx.skip_body_json and use_fast;
+    const body_json: []const u8 = if (can_skip_body)
+        ""
+    else if (use_fast)
         try json_util.stringifyObjectWithRawArrayAndField(
             aa,
             body_obj,
             "input",
-            prep.wire_slices,
+            prep.wire_items,
             if (tools_json != null) "tools" else null,
             tools_json,
         )
@@ -620,10 +618,10 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     const base = std.mem.trimEnd(u8, ctx.api_base, "/");
     const url = try std.fmt.allocPrint(aa, "{s}/responses", .{base});
 
-    std.debug.assert(body_json.len > 0);
+    std.debug.assert(can_skip_body or body_json.len > 0);
     if (use_fast) {
-        std.debug.assert(prep.wire_slices.len == prep.wire_hashes.len);
-        std.debug.assert(prep.wire_slices.len == prep.wire_message_count);
+        std.debug.assert(prep.wire_items.len == prep.wire_digests.len);
+        std.debug.assert(prep.wire_items.len == prep.wire_message_count);
     }
 
     return .{
@@ -633,8 +631,9 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         .body_json = body_json,
         .trace_body = trace_body,
         .trace_frame = trace_frame,
-        .wire_items_json = prep.wire_slices,
-        .wire_item_hashes = prep.wire_hashes,
+        .wire_items = prep.wire_items,
+        .wire_digests = prep.wire_digests,
+        .stable_prefix_count = prep.stable_prefix_count,
         .tools_json = tools_json,
         .system_prompt = wire_sys_prompt,
         .trace_key = "input",
@@ -1378,7 +1377,7 @@ pub const WsChain = struct {
                 allocator,
                 obj,
                 built_req.trace_key,
-                built_req.wire_items_json,
+                built_req.wire_items,
                 raw_tools_key,
                 built_req.tools_json,
             );
@@ -2343,13 +2342,26 @@ test "responses WireCache fast-path byte parity, invalidation, WS create frame, 
     try std.testing.expectEqual(uncached1.wire_message_count, cached1.wire_message_count);
     try std.testing.expect(cached1.trace_body == .null);
     try std.testing.expect(cached1.trace_frame == .object);
-    try std.testing.expectEqual(@as(usize, 4), cached1.wire_items_json.len);
+    try std.testing.expectEqual(@as(usize, 4), cached1.wire_items.len);
+    try std.testing.expectEqual(@as(usize, 4), cached1.wire_digests.len);
+    try std.testing.expectEqual(@as(usize, 0), cached1.stable_prefix_count);
 
     const ws_uncached = try WsChain.buildCreateFrame(gpa, &uncached1);
     defer gpa.free(ws_uncached);
     const ws_cached = try WsChain.buildCreateFrame(gpa, &cached1);
     defer gpa.free(ws_cached);
     try std.testing.expectEqualStrings(ws_uncached, ws_cached);
+
+    // Verify skip_body_json leaves body_json empty while still producing the exact same WS create frame and stable_prefix_count.
+    var skip_ctx = cached_ctx;
+    skip_ctx.skip_body_json = true;
+    var skipped = try buildRequest(gpa, skip_ctx);
+    defer skipped.deinit();
+    try std.testing.expectEqual(@as(usize, 0), skipped.body_json.len);
+    try std.testing.expectEqual(@as(usize, 4), skipped.stable_prefix_count);
+    const ws_skipped = try WsChain.buildCreateFrame(gpa, &skipped);
+    defer gpa.free(ws_skipped);
+    try std.testing.expectEqualStrings(ws_uncached, ws_skipped);
 
     const ptr0_before = tr.wire_cache.entries.items[0].?.bytes.ptr;
     const extra_item = try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"user\",\"id\":\"msg_u2\",\"content\":[{\"type\":\"input_text\",\"text\":\"next\"}]}");
@@ -2364,6 +2376,7 @@ test "responses WireCache fast-path byte parity, invalidation, WS create frame, 
     defer cached2.deinit();
 
     try std.testing.expectEqualStrings(uncached2.body_json, cached2.body_json);
+    try std.testing.expectEqual(@as(usize, 4), cached2.stable_prefix_count);
     try std.testing.expectEqual(ptr0_before, tr.wire_cache.entries.items[0].?.bytes.ptr);
 
     tr.invalidateCache();

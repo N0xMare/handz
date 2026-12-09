@@ -38,24 +38,35 @@ fn containsIdx(points: []const usize, idx: usize) bool {
     return false;
 }
 
-fn hexNibble(c: u8) ?u4 {
-    return switch (c) {
-        '0'...'9' => @intCast(c - '0'),
-        'a'...'f' => @intCast(c - 'a' + 10),
-        'A'...'F' => @intCast(c - 'A' + 10),
-        else => null,
-    };
-}
-
-fn hexToDigest(hex: []const u8) ?[32]u8 {
-    if (hex.len != 64) return null;
-    var out: [32]u8 = undefined;
-    for (0..32) |i| {
-        const hi = hexNibble(hex[i * 2]) orelse return null;
-        const lo = hexNibble(hex[i * 2 + 1]) orelse return null;
-        out[i] = (@as(u8, hi) << 4) | @as(u8, lo);
+fn readEscapedStringRemainder(
+    scanner: *std.json.Scanner,
+    first: std.json.Token,
+    buf: []u8,
+) !?[]const u8 {
+    var len: usize = 0;
+    var overflow = false;
+    var tok = first;
+    while (true) {
+        const piece: []const u8 = switch (tok) {
+            .string => |s| s,
+            .partial_string => |s| s,
+            .partial_string_escaped_1 => |*a| a[0..],
+            .partial_string_escaped_2 => |*a| a[0..],
+            .partial_string_escaped_3 => |*a| a[0..],
+            .partial_string_escaped_4 => |*a| a[0..],
+            else => return error.SyntaxError,
+        };
+        if (!overflow) {
+            if (len + piece.len > buf.len) {
+                overflow = true;
+            } else {
+                @memcpy(buf[len .. len + piece.len], piece);
+                len += piece.len;
+            }
+        }
+        if (tok == .string) return if (overflow) null else buf[0..len];
+        tok = try scanner.next();
     }
-    return out;
 }
 
 /// Sans-IO content-addressed calltrace encoder (`blobs.jsonl` + `requests.jsonl`).
@@ -64,7 +75,7 @@ pub const TraceEncoder = struct {
     enabled: bool = true,
     seen: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     n: u64 = 0,
-    last: std.ArrayList([64]u8) = .empty,
+    last: std.ArrayList([32]u8) = .empty,
     pending_blobs: std.ArrayList([]u8) = .empty,
     pending_requests: std.ArrayList([]u8) = .empty,
 
@@ -89,76 +100,175 @@ pub const TraceEncoder = struct {
         self.pending_requests.clearRetainingCapacity();
     }
 
-    /// Rehydrates `seen`, `n`, and `last` from existing `blobs.jsonl` & `requests.jsonl` on resume.
-    pub fn loadExisting(self: *TraceEncoder, blobs_jsonl: []const u8, requests_jsonl: []const u8) !void {
-        var b_lines = std.mem.splitScalar(u8, blobs_jsonl, '\n');
-        while (b_lines.next()) |line| {
-            if (line.len >= 70 and std.mem.startsWith(u8, line, "{\"h\":\"")) {
-                const h = line[6..70];
-                if (hexToDigest(h)) |digest| {
-                    try self.seen.put(self.gpa, digest, {});
-                }
+    /// Validates a single `blobs.jsonl` line as a complete JSON object containing both a valid
+    /// 64-hex `"h"` digest and a complete JSON `"v"` value before admitting the digest to `seen`.
+    /// Silently ignores blank, torn, or malformed lines; propagates `error.OutOfMemory`.
+    pub fn loadBlobLine(self: *TraceEncoder, raw_line: []const u8) Allocator.Error!void {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) return;
+
+        var scanner = std.json.Scanner.initCompleteInput(self.gpa, line);
+        defer scanner.deinit();
+
+        const first = scanner.next() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if (first != .object_begin) return;
+
+        var digest_opt: ?[32]u8 = null;
+        var has_value = false;
+
+        while (true) {
+            const peek = scanner.peekNextTokenType() catch return;
+            if (peek == .object_end) {
+                _ = scanner.next() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return,
+                };
+                break;
+            }
+
+            var key_buf: [16]u8 = undefined;
+            const key_tok = scanner.next() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return,
+            };
+            const key: ?[]const u8 = switch (key_tok) {
+                .string => |s| s,
+                .partial_string,
+                .partial_string_escaped_1,
+                .partial_string_escaped_2,
+                .partial_string_escaped_3,
+                .partial_string_escaped_4,
+                => readEscapedStringRemainder(&scanner, key_tok, &key_buf) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return,
+                },
+                else => return,
+            };
+
+            if (key != null and std.mem.eql(u8, key.?, "h")) {
+                var hex_buf: [64]u8 = undefined;
+                const val_tok = scanner.next() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return,
+                };
+                const hex_opt: ?[]const u8 = switch (val_tok) {
+                    .string => |s| s,
+                    .partial_string,
+                    .partial_string_escaped_1,
+                    .partial_string_escaped_2,
+                    .partial_string_escaped_3,
+                    .partial_string_escaped_4,
+                    => readEscapedStringRemainder(&scanner, val_tok, &hex_buf) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return,
+                    },
+                    else => return,
+                };
+                const hex = hex_opt orelse return;
+                digest_opt = json_util.digestFromHex(hex) orelse return;
+            } else if (key != null and std.mem.eql(u8, key.?, "v")) {
+                scanner.skipValue() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return,
+                };
+                has_value = true;
+            } else {
+                scanner.skipValue() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return,
+                };
             }
         }
-        var r_lines = std.mem.splitScalar(u8, requests_jsonl, '\n');
-        while (r_lines.next()) |raw_line| {
-            const line = std.mem.trim(u8, raw_line, " \t\r");
-            if (line.len == 0) continue;
-            var parsed = json_util.parse(self.gpa, line) catch continue;
-            defer parsed.deinit();
-            if (parsed.value != .object) continue;
-            const kind = json_util.getString(parsed.value, "kind") orelse continue;
-            if (!std.mem.eql(u8, kind, "request")) continue;
-            const req_n = json_util.getInt(parsed.value, "n") orelse continue;
-            const keep_i = json_util.getInt(parsed.value, "keep") orelse 0;
-            const add_arr = json_util.getArray(parsed.value, "add") orelse continue;
-            const keep: usize = if (keep_i <= 0)
-                0
-            else if (@as(u64, @intCast(keep_i)) >= self.last.items.len)
-                self.last.items.len
-            else
-                @intCast(keep_i);
-            self.last.shrinkRetainingCapacity(keep);
-            for (add_arr) |item| {
-                if (item == .string and item.string.len == 64) {
-                    var h: [64]u8 = undefined;
-                    @memcpy(&h, item.string);
-                    try self.last.append(self.gpa, h);
-                }
+
+        const eof = scanner.next() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if (eof != .end_of_document) return;
+
+        if (digest_opt) |digest| {
+            if (has_value) {
+                try self.seen.put(self.gpa, digest, {});
             }
-            self.n = @intCast(@max(0, req_n));
         }
     }
 
-    fn putRawDigest(self: *TraceEncoder, raw_json: []const u8, h: [64]u8, digest: [32]u8) !void {
+    /// Loads a single `requests.jsonl` line to advance `last` and `n` on resume.
+    /// Silently ignores blank, non-request, or malformed lines; propagates `error.OutOfMemory`.
+    pub fn loadRequestLine(self: *TraceEncoder, raw_line: []const u8) Allocator.Error!void {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) return;
+        var parsed = json_util.parse(self.gpa, line) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const kind = json_util.getString(parsed.value, "kind") orelse return;
+        if (!std.mem.eql(u8, kind, "request")) return;
+        const req_n = json_util.getInt(parsed.value, "n") orelse return;
+        const keep_i = json_util.getInt(parsed.value, "keep") orelse 0;
+        const add_arr = json_util.getArray(parsed.value, "add") orelse return;
+        const keep: usize = if (keep_i <= 0)
+            0
+        else if (@as(u64, @intCast(keep_i)) >= self.last.items.len)
+            self.last.items.len
+        else
+            @intCast(keep_i);
+
+        var add_count: usize = 0;
+        for (add_arr) |item| {
+            if (item == .string and json_util.digestFromHex(item.string) != null) add_count += 1;
+        }
+        try self.last.ensureTotalCapacity(self.gpa, keep + add_count);
+        self.last.shrinkRetainingCapacity(keep);
+        for (add_arr) |item| {
+            if (item == .string) {
+                if (json_util.digestFromHex(item.string)) |digest| {
+                    self.last.appendAssumeCapacity(digest);
+                }
+            }
+        }
+        self.n = @intCast(@max(0, req_n));
+    }
+
+    /// Rehydrates `seen`, `n`, and `last` from existing `blobs.jsonl` & `requests.jsonl` on resume.
+    pub fn loadExisting(self: *TraceEncoder, blobs_jsonl: []const u8, requests_jsonl: []const u8) Allocator.Error!void {
+        var b_lines = std.mem.splitScalar(u8, blobs_jsonl, '\n');
+        while (b_lines.next()) |line| {
+            try self.loadBlobLine(line);
+        }
+        var r_lines = std.mem.splitScalar(u8, requests_jsonl, '\n');
+        while (r_lines.next()) |line| {
+            try self.loadRequestLine(line);
+        }
+    }
+
+    fn putRawDigest(self: *TraceEncoder, raw_json: []const u8, digest: [32]u8) !void {
         if (!self.enabled) return;
         const gop = try self.seen.getOrPut(self.gpa, digest);
         if (!gop.found_existing) {
             errdefer _ = self.seen.remove(digest);
+            const h = json_util.hexFromDigest(digest);
             const line = try std.fmt.allocPrint(self.gpa, "{{\"h\":\"{s}\",\"v\":{s}}}\n", .{ &h, raw_json });
             errdefer self.gpa.free(line);
             try self.pending_blobs.append(self.gpa, line);
         }
     }
 
-    pub fn putRaw(self: *TraceEncoder, raw_json: []const u8, h: [64]u8) !void {
-        if (!self.enabled) return;
-        const digest = hexToDigest(&h) orelse blk: {
-            var d: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(raw_json, &d, .{});
-            break :blk d;
-        };
-        try self.putRawDigest(raw_json, h, digest);
+    pub fn putRaw(self: *TraceEncoder, raw_json: []const u8, digest: [32]u8) !void {
+        try self.putRawDigest(raw_json, digest);
     }
 
-    pub fn put(self: *TraceEncoder, val: Value) ![64]u8 {
+    pub fn put(self: *TraceEncoder, val: Value) ![32]u8 {
         const text = try json_util.stringify(self.gpa, val);
         defer self.gpa.free(text);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
-        const h = std.fmt.bytesToHex(digest, .lower);
-        try self.putRawDigest(text, h, digest);
-        return h;
+        const digest = json_util.sha256Bytes(text);
+        try self.putRawDigest(text, digest);
+        return digest;
     }
 
     pub fn recordRequest(
@@ -179,9 +289,9 @@ pub const TraceEncoder = struct {
         const aa = arena.allocator();
 
         const items_slice: []const Value = if (body == .object) (json_util.getArray(body, key) orelse &.{}) else &.{};
-        const hs = try aa.alloc([64]u8, items_slice.len);
+        const digests = try aa.alloc([32]u8, items_slice.len);
         for (items_slice, 0..) |it, idx| {
-            hs[idx] = try self.put(it);
+            digests[idx] = try self.put(it);
         }
 
         var frame_obj: json_util.ObjectMap = .empty;
@@ -195,19 +305,19 @@ pub const TraceEncoder = struct {
                 }
             }
         }
-        const frame_hash = try self.put(.{ .object = frame_obj });
-        return self.emitRequestRecord(aa, frame_hash, key, turn, ts_s, hs, cache_points, wire_bytes);
+        const frame_digest = try self.put(.{ .object = frame_obj });
+        return self.emitRequestRecord(aa, frame_digest, key, turn, ts_s, digests, cache_points, wire_bytes);
     }
 
-    /// Records a request using pre-serialized wire item JSON slices and cached SHA-256 hashes
+    /// Records a request using pre-serialized wire item JSON slices and cached binary SHA-256 digests
     /// (bit-for-bit identical to `recordRequest`, avoiding O(N) re-stringification, re-hashing,
     /// and redundant hashmap lookups on the unchanged prefix).
     pub fn recordRequestFast(
         self: *TraceEncoder,
         trace_frame: Value,
         key: []const u8,
-        wire_items_json: []const []const u8,
-        wire_item_hashes: []const [64]u8,
+        wire_items: []const []const u8,
+        wire_digests: []const [32]u8,
         turn: u64,
         ts_s: f64,
         cache_points: []const usize,
@@ -216,8 +326,8 @@ pub const TraceEncoder = struct {
         return self.recordRequestFastWithRawTools(
             trace_frame,
             key,
-            wire_items_json,
-            wire_item_hashes,
+            wire_items,
+            wire_digests,
             null,
             turn,
             ts_s,
@@ -232,8 +342,8 @@ pub const TraceEncoder = struct {
         self: *TraceEncoder,
         trace_frame: Value,
         key: []const u8,
-        wire_items_json: []const []const u8,
-        wire_item_hashes: []const [64]u8,
+        wire_items: []const []const u8,
+        wire_digests: []const [32]u8,
         raw_tools_json: ?[]const u8,
         turn: u64,
         ts_s: f64,
@@ -244,77 +354,79 @@ pub const TraceEncoder = struct {
             self.n +|= 1;
             return self.n;
         }
-        std.debug.assert(wire_items_json.len == wire_item_hashes.len);
+        std.debug.assert(wire_items.len == wire_digests.len);
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const aa = arena.allocator();
 
         // Compute shared prefix FIRST so unchanged items [0..keep) skip hashmap lookups.
         var keep: usize = 0;
-        const max_keep = @min(wire_item_hashes.len, self.last.items.len);
-        while (keep < max_keep and std.mem.eql(u8, &wire_item_hashes[keep], &self.last.items[keep])) : (keep += 1) {}
+        const max_keep = @min(wire_digests.len, self.last.items.len);
+        while (keep < max_keep and std.mem.eql(u8, &wire_digests[keep], &self.last.items[keep])) : (keep += 1) {}
 
         const put_start: usize = if (self.seen.count() == 0) 0 else keep;
-        for (wire_items_json[put_start..], wire_item_hashes[put_start..]) |raw_item, h| {
-            try self.putRaw(raw_item, h);
+        for (wire_items[put_start..], wire_digests[put_start..]) |raw_item, digest| {
+            try self.putRawDigest(raw_item, digest);
         }
 
-        const frame_hash: [64]u8 = if (raw_tools_json != null and
+        const frame_digest: [32]u8 = if (raw_tools_json != null and
             trace_frame == .object and
             trace_frame.object.get("tools") != null)
         blk: {
             const text = try json_util.stringifyObjectWithRawField(self.gpa, trace_frame.object, "tools", raw_tools_json.?);
             defer self.gpa.free(text);
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
-            const fh = std.fmt.bytesToHex(digest, .lower);
-            try self.putRawDigest(text, fh, digest);
-            break :blk fh;
+            const digest = json_util.sha256Bytes(text);
+            try self.putRawDigest(text, digest);
+            break :blk digest;
         } else try self.put(trace_frame);
 
-        return self.emitRequestRecordWithKeep(aa, frame_hash, key, turn, ts_s, wire_item_hashes, keep, cache_points, wire_bytes);
+        return self.emitRequestRecordWithKeep(aa, frame_digest, key, turn, ts_s, wire_digests, keep, cache_points, wire_bytes);
     }
 
     fn emitRequestRecord(
         self: *TraceEncoder,
         aa: Allocator,
-        frame_hash: [64]u8,
+        frame_digest: [32]u8,
         key: []const u8,
         turn: u64,
         ts_s: f64,
-        hs: []const [64]u8,
+        digests: []const [32]u8,
         cache_points: []const usize,
         wire_bytes: []const u8,
     ) !u64 {
         var keep: usize = 0;
-        const max_keep = @min(hs.len, self.last.items.len);
-        while (keep < max_keep and std.mem.eql(u8, &hs[keep], &self.last.items[keep])) : (keep += 1) {}
-        return self.emitRequestRecordWithKeep(aa, frame_hash, key, turn, ts_s, hs, keep, cache_points, wire_bytes);
+        const max_keep = @min(digests.len, self.last.items.len);
+        while (keep < max_keep and std.mem.eql(u8, &digests[keep], &self.last.items[keep])) : (keep += 1) {}
+        return self.emitRequestRecordWithKeep(aa, frame_digest, key, turn, ts_s, digests, keep, cache_points, wire_bytes);
     }
 
     fn emitRequestRecordWithKeep(
         self: *TraceEncoder,
         aa: Allocator,
-        frame_hash: [64]u8,
+        frame_digest: [32]u8,
         key: []const u8,
         turn: u64,
         ts_s: f64,
-        hs: []const [64]u8,
+        digests: []const [32]u8,
         keep: usize,
         cache_points: []const usize,
         wire_bytes: []const u8,
     ) !u64 {
+        try self.last.ensureTotalCapacity(self.gpa, digests.len);
+
+        const next_n = self.n +| 1;
+        const frame_hash = json_util.hexFromDigest(frame_digest);
         const wire_sha = json_util.sha256Hex(wire_bytes);
-        self.n +|= 1;
 
         var add_arr = json_util.Array.init(aa);
-        try add_arr.ensureTotalCapacity(hs.len - keep);
-        for (hs[keep..]) |h| {
+        try add_arr.ensureTotalCapacity(digests.len - keep);
+        for (digests[keep..]) |d| {
+            const h = json_util.hexFromDigest(d);
             try add_arr.append(.{ .string = try aa.dupe(u8, &h) });
         }
 
         var rec: json_util.ObjectMap = .empty;
-        try json_util.putInt(aa, &rec, "n", @intCast(@min(self.n, @as(u64, std.math.maxInt(i64)))));
+        try json_util.putInt(aa, &rec, "n", @intCast(@min(next_n, @as(u64, std.math.maxInt(i64)))));
         try json_util.putString(aa, &rec, "kind", "request");
         try json_util.putFloat(aa, &rec, "ts", @round(ts_s * 1000.0) / 1000.0);
         try json_util.putInt(aa, &rec, "turn", @intCast(@min(turn, @as(u64, std.math.maxInt(i64)))));
@@ -322,7 +434,7 @@ pub const TraceEncoder = struct {
         try json_util.putString(aa, &rec, "key", key);
         try json_util.putInt(aa, &rec, "keep", @intCast(keep));
         try json_util.putValue(aa, &rec, "add", .{ .array = add_arr });
-        try json_util.putInt(aa, &rec, "items", @intCast(hs.len));
+        try json_util.putInt(aa, &rec, "items", @intCast(digests.len));
         try json_util.putString(aa, &rec, "sha", &wire_sha);
         try json_util.putInt(aa, &rec, "bytes", @intCast(wire_bytes.len));
         if (cache_points.len > 0) {
@@ -334,8 +446,10 @@ pub const TraceEncoder = struct {
 
         try self.emitRecord(.{ .object = rec });
 
-        self.last.clearRetainingCapacity();
-        try self.last.appendSlice(self.gpa, hs);
+        // Retain unchanged prefix [0..keep) in place and append only the new suffix.
+        self.n = next_n;
+        self.last.shrinkRetainingCapacity(keep);
+        self.last.appendSliceAssumeCapacity(digests[keep..]);
         return self.n;
     }
 
@@ -367,12 +481,12 @@ pub const TraceEncoder = struct {
         if (output == .array) {
             var out_hashes = json_util.Array.init(aa);
             for (output.array.items) |it| {
-                const h = try self.put(it);
+                const h = json_util.hexFromDigest(try self.put(it));
                 try out_hashes.append(.{ .string = try aa.dupe(u8, &h) });
             }
             try json_util.putValue(aa, &rec, "output", .{ .array = out_hashes });
         } else {
-            const h = try self.put(output);
+            const h = json_util.hexFromDigest(try self.put(output));
             var out_hashes = json_util.Array.init(aa);
             try out_hashes.append(.{ .string = try aa.dupe(u8, &h) });
             try json_util.putValue(aa, &rec, "output", .{ .array = out_hashes });
@@ -444,26 +558,35 @@ pub const TraceEncoder = struct {
         defer arena.deinit();
         const aa = arena.allocator();
 
-        const before = try aa.alloc([64]u8, old_items.len);
+        const before = try aa.alloc([32]u8, old_items.len);
         for (old_items, 0..) |it, idx| before[idx] = try self.put(it);
-        const after = try aa.alloc([64]u8, new_items.len);
+        const after = try aa.alloc([32]u8, new_items.len);
         for (new_items, 0..) |it, idx| after[idx] = try self.put(it);
 
-        var in_before = std.StringHashMap(void).init(aa);
-        for (before) |*h| try in_before.put(h[0..], {});
-        var in_after = std.StringHashMap(void).init(aa);
-        for (after) |*h| try in_after.put(h[0..], {});
+        var in_before = std.AutoHashMap([32]u8, void).init(aa);
+        for (before) |d| try in_before.put(d, {});
+        var in_after = std.AutoHashMap([32]u8, void).init(aa);
+        for (after) |d| try in_after.put(d, {});
 
         var removed_arr = json_util.Array.init(aa);
-        for (before) |*h| {
-            if (!in_after.contains(h[0..])) try removed_arr.append(.{ .string = try aa.dupe(u8, h) });
+        for (before) |d| {
+            if (!in_after.contains(d)) {
+                const h = json_util.hexFromDigest(d);
+                try removed_arr.append(.{ .string = try aa.dupe(u8, &h) });
+            }
         }
         var added_arr = json_util.Array.init(aa);
-        for (after) |*h| {
-            if (!in_before.contains(h[0..])) try added_arr.append(.{ .string = try aa.dupe(u8, h) });
+        for (after) |d| {
+            if (!in_before.contains(d)) {
+                const h = json_util.hexFromDigest(d);
+                try added_arr.append(.{ .string = try aa.dupe(u8, &h) });
+            }
         }
         var after_arr = json_util.Array.init(aa);
-        for (after) |*h| try after_arr.append(.{ .string = try aa.dupe(u8, h) });
+        for (after) |d| {
+            const h = json_util.hexFromDigest(d);
+            try after_arr.append(.{ .string = try aa.dupe(u8, &h) });
+        }
 
         var rec: json_util.ObjectMap = .empty;
         try json_util.putString(aa, &rec, "kind", "edit");
@@ -694,8 +817,8 @@ test "calltrace encodes prefix deltas, transient cache_points, and verifies exac
     defer enc_fast.deinit();
     const frame1 = try json_util.parseLeaky(aa, "{\"model\":\"claude-opus-5-5\",\"messages\":\"<items>\"}");
     const item0 = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}";
-    const h0 = json_util.sha256Hex(item0);
-    const fn1 = try enc_fast.recordRequestFast(frame1, "messages", &.{item0}, &.{h0}, 1, 100.0, &.{}, wire1);
+    const d0 = json_util.sha256Bytes(item0);
+    const fn1 = try enc_fast.recordRequestFast(frame1, "messages", &.{item0}, &.{d0}, 1, 100.0, &.{}, wire1);
     try std.testing.expectEqual(@as(u64, 1), fn1);
     try std.testing.expectEqualStrings(enc.pending_requests.items[0], enc_fast.pending_requests.items[0]);
 }
@@ -747,9 +870,9 @@ test "calltrace prefix-first recordRequestFastWithRawTools and loadExisting [32]
     const item0 = "{\"role\":\"user\",\"content\":\"turn1\"}";
     const item1 = "{\"role\":\"assistant\",\"content\":\"reply1\"}";
     const item2 = "{\"role\":\"user\",\"content\":\"turn2\"}";
-    const h0 = json_util.sha256Hex(item0);
-    const h1 = json_util.sha256Hex(item1);
-    const h2 = json_util.sha256Hex(item2);
+    const h0 = json_util.sha256Bytes(item0);
+    const h1 = json_util.sha256Bytes(item1);
+    const h2 = json_util.sha256Bytes(item2);
 
     const wire1 = try json_util.stringifyObjectWithRawArrayAndField(aa, frame.object, "input", &.{item0}, "tools", tools_raw);
     const wire2 = try json_util.stringifyObjectWithRawArrayAndField(aa, frame.object, "input", &.{ item0, item1 }, "tools", tools_raw);
@@ -784,4 +907,66 @@ test "calltrace prefix-first recordRequestFastWithRawTools and loadExisting [32]
     try std.testing.expect(try reader.verify(gpa, 1));
     try std.testing.expect(try reader.verify(gpa, 2));
     try std.testing.expect(try reader.verify(gpa, 3));
+}
+
+test "calltrace loadBlobLine rejects torn hash prefixes and supports streaming load" {
+    const gpa = std.testing.allocator;
+    const item = "{\"role\":\"user\",\"content\":\"hello\"}";
+    const digest = json_util.sha256Bytes(item);
+    const hex = json_util.hexFromDigest(digest);
+
+    var enc = TraceEncoder.init(gpa);
+    defer enc.deinit();
+
+    // 70-byte torn prefix (missing value & closing brace) MUST NOT be admitted to seen.
+    const torn_prefix = try std.fmt.allocPrint(gpa, "{{\"h\":\"{s}\"", .{&hex});
+    defer gpa.free(torn_prefix);
+    try enc.loadBlobLine(torn_prefix);
+    try std.testing.expectEqual(@as(usize, 0), enc.seen.count());
+
+    // Valid JSON object missing "v" field MUST NOT be admitted.
+    const missing_v = try std.fmt.allocPrint(gpa, "{{\"h\":\"{s}\"}}", .{&hex});
+    defer gpa.free(missing_v);
+    try enc.loadBlobLine(missing_v);
+    try std.testing.expectEqual(@as(usize, 0), enc.seen.count());
+
+    // Truncated "v" object MUST NOT be admitted.
+    const torn_v = try std.fmt.allocPrint(gpa, "{{\"h\":\"{s}\",\"v\":{{\"role\":\"user\"", .{&hex});
+    defer gpa.free(torn_v);
+    try enc.loadBlobLine(torn_v);
+    try std.testing.expectEqual(@as(usize, 0), enc.seen.count());
+
+    // Trailing garbage after closing brace MUST NOT be admitted.
+    const trailing = try std.fmt.allocPrint(gpa, "{{\"h\":\"{s}\",\"v\":{s}}}junk", .{ &hex, item });
+    defer gpa.free(trailing);
+    try enc.loadBlobLine(trailing);
+    try std.testing.expectEqual(@as(usize, 0), enc.seen.count());
+
+    // Complete valid blob line IS admitted (both canonical and reversed key order).
+    const valid = try std.fmt.allocPrint(gpa, "{{\"h\":\"{s}\",\"v\":{s}}}", .{ &hex, item });
+    defer gpa.free(valid);
+    try enc.loadBlobLine(valid);
+    try std.testing.expectEqual(@as(usize, 1), enc.seen.count());
+    try std.testing.expect(enc.seen.contains(digest));
+
+    const item2 = "{\"role\":\"assistant\",\"content\":\"world\"}";
+    const d2 = json_util.sha256Bytes(item2);
+    const h2 = json_util.hexFromDigest(d2);
+    const reversed = try std.fmt.allocPrint(gpa, "{{\"v\":{s},\"h\":\"{s}\"}}", .{ item2, &h2 });
+    defer gpa.free(reversed);
+    try enc.loadBlobLine(reversed);
+    try std.testing.expectEqual(@as(usize, 2), enc.seen.count());
+    try std.testing.expect(enc.seen.contains(d2));
+
+    // Streaming request line load updates last and n accurately.
+    const req1 = try std.fmt.allocPrint(gpa, "{{\"n\":1,\"kind\":\"request\",\"keep\":0,\"add\":[\"{s}\"]}}", .{&hex});
+    defer gpa.free(req1);
+    const req2 = try std.fmt.allocPrint(gpa, "{{\"n\":2,\"kind\":\"request\",\"keep\":1,\"add\":[\"{s}\"]}}", .{&h2});
+    defer gpa.free(req2);
+    try enc.loadRequestLine(req1);
+    try enc.loadRequestLine(req2);
+    try std.testing.expectEqual(@as(u64, 2), enc.n);
+    try std.testing.expectEqual(@as(usize, 2), enc.last.items.len);
+    try std.testing.expectEqualSlices(u8, &digest, &enc.last.items[0]);
+    try std.testing.expectEqualSlices(u8, &d2, &enc.last.items[1]);
 }

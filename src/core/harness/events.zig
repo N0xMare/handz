@@ -132,6 +132,36 @@ pub const Action = union(enum) {
     },
 };
 
+fn clampI64(v: u64) i64 {
+    return @intCast(@min(v, @as(u64, std.math.maxInt(i64))));
+}
+
+/// Writes a single `HarnessEvent` as minified JSON directly to `w` using `json_util.writeAny`
+/// (zero Arena/ObjectMap DOM round-trip). Omits empty strings, zero counters, and null optionals;
+/// emits `"steered"` whenever `ev.steered` is true or `ev.kind == .delivered`.
+pub fn writeEventJson(w: *std.Io.Writer, ev: *const HarnessEvent) std.Io.Writer.Error!void {
+    const has_item_counts = ev.items_before > 0 or ev.items_after > 0;
+    return json_util.writeAny(w, .{
+        .kind = ev.kind,
+        .turn = clampI64(ev.turn),
+        .text = if (ev.text.len > 0) @as(?[]const u8, ev.text) else null,
+        .tool_name = if (ev.tool_name.len > 0) @as(?[]const u8, ev.tool_name) else null,
+        .tool_args_json = if (ev.tool_args_json.len > 0) @as(?[]const u8, ev.tool_args_json) else null,
+        .call_id = if (ev.tool_call_id.len > 0) @as(?[]const u8, ev.tool_call_id) else null,
+        .tool_index = if (ev.tool_index > 0) @as(?u32, ev.tool_index) else null,
+        .wait_ms = if (ev.wait_ms > 0) @as(?i64, clampI64(ev.wait_ms)) else null,
+        .attempt = if (ev.attempt > 0) @as(?u32, ev.attempt) else null,
+        .max_retries = ev.max_retries,
+        .status_code = ev.status_code,
+        .layer = ev.layer,
+        .items_before = if (has_item_counts) @as(?i64, clampI64(@intCast(ev.items_before))) else null,
+        .items_after = if (has_item_counts) @as(?i64, clampI64(@intCast(ev.items_after))) else null,
+        .tokens_before = if (ev.tokens_before) |tb| @as(?i64, clampI64(tb)) else null,
+        .tokens_after_est = if (ev.tokens_after_est) |ta| @as(?i64, clampI64(ta)) else null,
+        .steered = if (ev.steered or ev.kind == .delivered) @as(?bool, ev.steered) else null,
+    });
+}
+
 /// Formats one JSONL journal entry with millisecond timestamp, turn number, kind, and optional JSON object fields.
 pub fn formatJournalLine(
     allocator: Allocator,
@@ -168,16 +198,65 @@ pub fn formatJournalErrorLine(
     kind: []const u8,
     err_text: []const u8,
 ) Allocator.Error![]u8 {
-    var aa = std.heap.ArenaAllocator.init(allocator);
-    defer aa.deinit();
-    var jo: json_util.ObjectMap = .empty;
-    try json_util.putString(aa.allocator(), &jo, "error", err_text);
-    const js = try json_util.stringify(aa.allocator(), json_util.Value{ .object = jo });
+    const js = try json_util.stringifyAny(allocator, .{ .@"error" = err_text });
+    defer allocator.free(js);
     return formatJournalLine(allocator, now_ms, turn, kind, js);
 }
 
-test "harness/events: formatJournalLine and formatJournalErrorLine" {
+test "harness/events: writeEventJson, formatJournalLine, and formatJournalErrorLine" {
     const gpa = std.testing.allocator;
+
+    {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        const ev = HarnessEvent{
+            .kind = .tool_start,
+            .turn = 2,
+            .tool_name = @constCast("bash"),
+            .tool_args_json = @constCast("{\"command\":\"ls\"}"),
+            .tool_call_id = @constCast("call_1"),
+            .tool_index = 1,
+        };
+        try writeEventJson(&out.writer, &ev);
+        try std.testing.expectEqualStrings(
+            "{\"kind\":\"tool_start\",\"turn\":2,\"tool_name\":\"bash\",\"tool_args_json\":\"{\\\"command\\\":\\\"ls\\\"}\",\"call_id\":\"call_1\",\"tool_index\":1}",
+            out.written(),
+        );
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        const ev = HarnessEvent{
+            .kind = .retry,
+            .turn = 3,
+            .text = @constCast("HTTP 429"),
+            .wait_ms = 500,
+            .attempt = 2,
+            .max_retries = 5,
+            .status_code = 429,
+            .layer = .stream,
+        };
+        try writeEventJson(&out.writer, &ev);
+        try std.testing.expectEqualStrings(
+            "{\"kind\":\"retry\",\"turn\":3,\"text\":\"HTTP 429\",\"wait_ms\":500,\"attempt\":2,\"max_retries\":5,\"status_code\":429,\"layer\":\"stream\"}",
+            out.written(),
+        );
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        const ev = HarnessEvent{
+            .kind = .delivered,
+            .turn = 4,
+            .text = @constCast("hi"),
+            .steered = false,
+        };
+        try writeEventJson(&out.writer, &ev);
+        try std.testing.expectEqualStrings(
+            "{\"kind\":\"delivered\",\"turn\":4,\"text\":\"hi\",\"steered\":false}",
+            out.written(),
+        );
+    }
 
     const l1 = try formatJournalLine(gpa, 12345, 3, "user", "{\"text\":\"hi\"}");
     defer gpa.free(l1);

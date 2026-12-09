@@ -10,7 +10,6 @@ const pmod = @import("providers/mod.zig");
 const responses = @import("providers/responses.zig");
 const anthropic = @import("providers/anthropic.zig");
 const chat = @import("providers/chat.zig");
-const convert = @import("providers/convert.zig");
 
 pub const Value = json_util.Value;
 
@@ -605,68 +604,132 @@ fn assertNoOrphanedResultsInKept(items: []const Value, cut: usize) void {
     }
 }
 
-/// Serializes items into a neutral human-readable conversation transcript for the summary model call.
+fn appendSummaryRoleText(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    role: []const u8,
+    txt: []const u8,
+) Allocator.Error!void {
+    if (txt.len == 0) return;
+    if (!first.*) try out.appendSlice(allocator, "\n\n");
+    first.* = false;
+    var title_buf: [32]u8 = undefined;
+    const rlen = @min(role.len, title_buf.len);
+    for (0..rlen) |j| {
+        title_buf[j] = if (j == 0) std.ascii.toUpper(role[j]) else std.ascii.toLower(role[j]);
+    }
+    try out.print(allocator, "[{s}]: {s}", .{ title_buf[0..rlen], txt });
+}
+
+fn appendSummaryToolCall(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    name: []const u8,
+    args_json: []const u8,
+) Allocator.Error!void {
+    if (!first.*) try out.appendSlice(allocator, "\n\n");
+    first.* = false;
+    try out.print(allocator, "[Assistant tool call]: {s}({s})", .{ name, args_json });
+}
+
+fn appendSummaryToolResult(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    txt: []const u8,
+) Allocator.Error!void {
+    if (!first.*) try out.appendSlice(allocator, "\n\n");
+    first.* = false;
+    try out.appendSlice(allocator, "[Tool result]: ");
+    if (txt.len > 2000) {
+        const cut = output_mod.utf8FloorBoundary(txt, 2000);
+        try out.appendSlice(allocator, txt[0..cut]);
+        try out.print(allocator, "\n[... {d} more characters truncated]", .{txt.len - cut});
+    } else {
+        try out.appendSlice(allocator, txt);
+    }
+}
+
+/// Serializes items into a neutral human-readable conversation transcript for the summary model call
+/// directly from provider-native items (zero intermediate JSON DOM conversion).
 pub fn serializeForSummary(allocator: Allocator, items: []const Value, provider: pmod.ProviderKind) ![]u8 {
+    if (!provider.isEnabled()) return error.ProviderDisabled;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
 
-    const resp_items_slice: []const Value = switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses)
-            items
-        else
-            return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic)
-            (try convert.anthropicToResponses(aa, items)).items
-        else
-            return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat)
-            (try convert.chatToResponses(aa, items)).items
-        else
-            return error.ProviderDisabled,
-    };
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-
     var first = true;
-    for (resp_items_slice) |it| {
-        if (it != .object) continue;
-        const kind = json_util.getString(it, "type") orelse "";
-        if (std.mem.eql(u8, kind, "reasoning")) continue;
 
-        if (std.mem.eql(u8, kind, "function_call")) {
-            if (!first) try out.appendSlice(allocator, "\n\n");
-            first = false;
-            try out.print(allocator, "[Assistant tool call]: {s}({s})", .{
-                json_util.getString(it, "name") orelse "",
-                json_util.getString(it, "arguments") orelse "{}",
-            });
-        } else if (std.mem.eql(u8, kind, "function_call_output")) {
-            const o = it.object.get("output") orelse .null;
-            const txt = if (o == .string) o.string else try json_util.extractPlainText(aa, o);
-            if (!first) try out.appendSlice(allocator, "\n\n");
-            first = false;
-            try out.appendSlice(allocator, "[Tool result]: ");
-            if (txt.len > 2000) {
-                const cut = output_mod.utf8FloorBoundary(txt, 2000);
-                try out.appendSlice(allocator, txt[0..cut]);
-                try out.print(allocator, "\n[... {d} more characters truncated]", .{txt.len - cut});
-            } else {
-                try out.appendSlice(allocator, txt);
-            }
-        } else {
-            const txt = try json_util.extractPlainText(aa, it.object.get("content") orelse .null);
-            if (txt.len > 0) {
-                if (!first) try out.appendSlice(allocator, "\n\n");
-                first = false;
-                const role = json_util.getString(it, "role") orelse "user";
-                var title_buf: [32]u8 = undefined;
-                const rlen = @min(role.len, title_buf.len);
-                for (0..rlen) |j| {
-                    title_buf[j] = if (j == 0) std.ascii.toUpper(role[j]) else std.ascii.toLower(role[j]);
+    for (items) |it| {
+        if (it != .object) continue;
+        switch (provider) {
+            .openai_responses => {
+                const kind = json_util.getString(it, "type") orelse "";
+                if (std.mem.eql(u8, kind, "reasoning")) continue;
+                if (std.mem.eql(u8, kind, "function_call")) {
+                    try appendSummaryToolCall(allocator, &out, &first, json_util.getString(it, "name") orelse "", json_util.getString(it, "arguments") orelse "{}");
+                } else if (std.mem.eql(u8, kind, "function_call_output")) {
+                    const o = it.object.get("output") orelse .null;
+                    const txt = if (o == .string) o.string else try json_util.extractPlainText(aa, o);
+                    try appendSummaryToolResult(allocator, &out, &first, txt);
+                } else {
+                    const txt = try json_util.extractPlainText(aa, it.object.get("content") orelse .null);
+                    try appendSummaryRoleText(allocator, &out, &first, json_util.getString(it, "role") orelse "user", txt);
                 }
-                try out.print(allocator, "[{s}]: {s}", .{ title_buf[0..rlen], txt });
-            }
+            },
+            .anthropic => {
+                const role = json_util.getString(it, "role") orelse "user";
+                const content = it.object.get("content") orelse .null;
+                switch (content) {
+                    .string => |s| try appendSummaryRoleText(allocator, &out, &first, role, s),
+                    .array => |blocks| {
+                        var text_buf: std.ArrayList(u8) = .empty;
+                        for (blocks.items) |blk| {
+                            if (blk != .object) continue;
+                            const bt = json_util.getString(blk, "type") orelse "";
+                            if (std.mem.eql(u8, bt, "thinking") or std.mem.eql(u8, bt, "redacted_thinking")) continue;
+                            if (std.mem.eql(u8, bt, "text")) {
+                                if (json_util.getString(blk, "text")) |t| try text_buf.appendSlice(aa, t);
+                            } else if (std.mem.eql(u8, bt, "tool_use")) {
+                                try appendSummaryRoleText(allocator, &out, &first, role, text_buf.items);
+                                text_buf.clearRetainingCapacity();
+                                const args = if (blk.object.get("input")) |inp| try json_util.stringify(aa, inp) else "{}";
+                                try appendSummaryToolCall(allocator, &out, &first, json_util.getString(blk, "name") orelse "", args);
+                            } else if (std.mem.eql(u8, bt, "tool_result")) {
+                                try appendSummaryRoleText(allocator, &out, &first, role, text_buf.items);
+                                text_buf.clearRetainingCapacity();
+                                const c = blk.object.get("content") orelse .null;
+                                const txt = if (c == .string) c.string else try json_util.extractPlainText(aa, c);
+                                try appendSummaryToolResult(allocator, &out, &first, txt);
+                            }
+                        }
+                        try appendSummaryRoleText(allocator, &out, &first, role, text_buf.items);
+                    },
+                    else => {},
+                }
+            },
+            .openai_chat => {
+                const role = json_util.getString(it, "role") orelse "user";
+                const c = it.object.get("content") orelse .null;
+                const txt = if (c == .string) c.string else try json_util.extractPlainText(aa, c);
+                if (std.mem.eql(u8, role, "tool")) {
+                    try appendSummaryToolResult(allocator, &out, &first, txt);
+                } else {
+                    try appendSummaryRoleText(allocator, &out, &first, role, txt);
+                    if (json_util.getArray(it, "tool_calls")) |tcs| {
+                        for (tcs) |tc| {
+                            const fn_val = if (tc == .object) (tc.object.get("function") orelse .null) else .null;
+                            const name = json_util.getString(fn_val, "name") orelse json_util.getString(tc, "name") orelse "";
+                            const args = json_util.getString(fn_val, "arguments") orelse json_util.getString(tc, "arguments") orelse "{}";
+                            try appendSummaryToolCall(allocator, &out, &first, name, args);
+                        }
+                    }
+                }
+            },
         }
     }
     return out.toOwnedSlice(allocator);
@@ -930,5 +993,47 @@ test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, build
 
         try std.testing.expect(std.unicode.utf8ValidateSlice(summary_conv));
         try std.testing.expect(std.mem.indexOf(u8, summary_conv, "[... 104 more characters truncated]") != null);
+    }
+
+    // Direct serializeForSummary across all three provider formats (zero intermediate DOM).
+    const expected_conv =
+        "[User]: run ls\n\n" ++
+        "[Assistant]: Checking now\n\n" ++
+        "[Assistant tool call]: bash({\"command\":\"ls\"})\n\n" ++
+        "[Tool result]: file.zig";
+
+    if (comptime build_options.enable_responses) {
+        const resp_items = try json_util.parseLeaky(aa,
+            \\[{"type":"message","role":"user","content":[{"type":"input_text","text":"run ls"}]},
+            \\ {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"secret"}]},
+            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking now"}]},
+            \\ {"type":"function_call","call_id":"c1","name":"bash","arguments":"{\"command\":\"ls\"}"},
+            \\ {"type":"function_call_output","call_id":"c1","output":"file.zig"}]
+        );
+        const s = try serializeForSummary(gpa, resp_items.array.items, .openai_responses);
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings(expected_conv, s);
+    }
+
+    if (comptime build_options.enable_anthropic) {
+        const ant_items = try json_util.parseLeaky(aa,
+            \\[{"role":"user","content":[{"type":"text","text":"run ls"}]},
+            \\ {"role":"assistant","content":[{"type":"thinking","thinking":"secret","signature":"sig"},{"type":"text","text":"Checking now"},{"type":"tool_use","id":"c1","name":"bash","input":{"command":"ls"}}]},
+            \\ {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"file.zig"}]}]
+        );
+        const s = try serializeForSummary(gpa, ant_items.array.items, .anthropic);
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings(expected_conv, s);
+    }
+
+    if (comptime build_options.enable_chat) {
+        const chat_items = try json_util.parseLeaky(aa,
+            \\[{"role":"user","content":"run ls"},
+            \\ {"role":"assistant","content":"Checking now","reasoning_content":"secret","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},
+            \\ {"role":"tool","tool_call_id":"c1","content":"file.zig"}]
+        );
+        const s = try serializeForSummary(gpa, chat_items.array.items, .openai_chat);
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings(expected_conv, s);
     }
 }

@@ -24,6 +24,53 @@ pub const PathImagePolicy = enum {
     responses,
 };
 
+/// Shared builder for per-item wire JSON slices, binary `[32]u8` SHA-256 digests,
+/// and contiguous `WireCache` hit prefix tracking (`stable_prefix_count`).
+pub const WireItemList = struct {
+    items: [][]const u8,
+    digests: [][32]u8,
+    len: usize = 0,
+    stable_prefix_count: usize = 0,
+    prefix_stable: bool = true,
+
+    pub fn init(aa: Allocator, capacity: usize) Allocator.Error!WireItemList {
+        return .{
+            .items = try aa.alloc([]const u8, capacity),
+            .digests = try aa.alloc([32]u8, capacity),
+        };
+    }
+
+    pub fn appendHit(self: *WireItemList, bytes: []const u8, digest: [32]u8) void {
+        self.items[self.len] = bytes;
+        self.digests[self.len] = digest;
+        self.len += 1;
+        if (self.prefix_stable) self.stable_prefix_count = self.len;
+    }
+
+    pub fn appendMiss(self: *WireItemList, bytes: []const u8, digest: [32]u8) void {
+        self.prefix_stable = false;
+        self.items[self.len] = bytes;
+        self.digests[self.len] = digest;
+        self.len += 1;
+    }
+
+    pub fn appendUncached(self: *WireItemList, bytes: []const u8) void {
+        self.appendMiss(bytes, json_util.sha256Bytes(bytes));
+    }
+
+    pub fn breakPrefix(self: *WireItemList) void {
+        self.prefix_stable = false;
+    }
+
+    pub fn itemsSlice(self: *const WireItemList) []const []const u8 {
+        return self.items[0..self.len];
+    }
+
+    pub fn digestsSlice(self: *const WireItemList) []const [32]u8 {
+        return self.digests[0..self.len];
+    }
+};
+
 pub const startsWithIgnoreCase = json_util.startsWithIgnoreCase;
 pub const endsWithIgnoreCase = json_util.endsWithIgnoreCase;
 pub const indexOfIgnoreCase = json_util.indexOfIgnoreCase;
@@ -376,4 +423,13 @@ test "providers/common: upsertHeader, isTruthy, getU64/getOptU64, validImageSour
     const bad_nul = loadLocalImageFromPart(aa, try json_util.parseLeaky(aa, "{\"path\":\"a\\u0000b\"}"), &dummy, Loader.load, &nul);
     try std.testing.expect(bad_nul == .unavailable);
     try std.testing.expect(!nul);
+
+    var wl = try WireItemList.init(aa, 4);
+    wl.appendHit("{\"a\":1}", json_util.sha256Bytes("{\"a\":1}"));
+    wl.appendHit("{\"b\":2}", json_util.sha256Bytes("{\"b\":2}"));
+    wl.appendUncached("{\"c\":3}");
+    wl.appendHit("{\"d\":4}", json_util.sha256Bytes("{\"d\":4}"));
+    try std.testing.expectEqual(@as(usize, 4), wl.itemsSlice().len);
+    try std.testing.expectEqual(@as(usize, 4), wl.digestsSlice().len);
+    try std.testing.expectEqual(@as(usize, 2), wl.stable_prefix_count);
 }

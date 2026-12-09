@@ -39,7 +39,7 @@ const SimStats = struct {
     edits: u64 = 0,
     steers: u64 = 0,
     cancels: u64 = 0,
-    api_switches: u64 = 0,
+    model_switches: u64 = 0,
     wire_checks: u64 = 0,
     trace_verified: u64 = 0,
     ladder_recoveries: u64 = 0,
@@ -54,7 +54,7 @@ const SimStats = struct {
         self.edits += other.edits;
         self.steers += other.steers;
         self.cancels += other.cancels;
-        self.api_switches += other.api_switches;
+        self.model_switches += other.model_switches;
         self.wire_checks += other.wire_checks;
         self.trace_verified += other.trace_verified;
         self.ladder_recoveries += other.ladder_recoveries;
@@ -193,7 +193,7 @@ pub fn main(init: std.process.Init) !u8 {
             total_stats.edits,
             total_stats.steers,
             total_stats.cancels,
-            total_stats.api_switches,
+            total_stats.model_switches,
             total_stats.wire_checks,
             total_stats.trace_verified,
             total_stats.ladder_recoveries,
@@ -435,7 +435,7 @@ fn runSeedWithAllocator(
     var injected_orphan = false;
     var injected_image_400 = false;
     var injected_reasoning_400 = false;
-    var switched_api = false;
+    var switched_model = false;
     var exercised_overrides = false;
     var exercised_proactive_compact = false;
     var just_finished_compaction_req = false;
@@ -454,26 +454,19 @@ fn runSeedWithAllocator(
                 break;
             },
             .done => {
-                // Exercise cross-provider switchApi() + follow-up turn on interactive `.replied` sessions!
-                if (comptime pmod.enabled_provider_count >= 2) {
-                    if (sess.status == .replied and !switched_api and steps < MAX_SIM_STEPS / 2 and rng.uintLessThan(u8, 100) < 42) {
-                        const next_target = pickAlternateProviderTarget(sess.cfg.provider, rng);
-                        sess.cfg.api_base = next_target.api_base;
-                        try sess.switchApi(next_target.model, next_target.provider, now_ms);
-                        const conv_raw = try sess.transcript.serialize(gpa);
-                        if (disk_bytes) |old| gpa.free(old);
-                        disk_bytes = conv_raw;
-                        try sess.transcript.markSaved(conv_raw, false);
-                        if (sim_last_good) |old| {
-                            gpa.free(old);
-                            sim_last_good = null;
-                        }
-                        try sess.submit("Continue verifying after API switch.", null, now_ms);
-                        switched_api = true;
-                        stats.api_switches += 1;
-                        try drainSessionOutputs(gpa, &sess, &stats, &trace_blobs_buf, &trace_reqs_buf);
-                        continue;
-                    }
+                // Exercise same-provider model switching via applyTurnOverrides() + follow-up turn on interactive `.replied` sessions!
+                if (sess.status == .replied and !switched_model and steps < MAX_SIM_STEPS / 2 and rng.uintLessThan(u8, 100) < 42) {
+                    const next_model = pickAlternateSameProviderModel(sess.cfg.provider, sess.cfg.model, rng);
+                    try sess.applyTurnOverrides(next_model, null, null, null);
+                    const conv_raw = try sess.transcript.serialize(gpa);
+                    if (disk_bytes) |old| gpa.free(old);
+                    disk_bytes = conv_raw;
+                    try sess.transcript.markSaved(conv_raw, false);
+                    try sess.submit("Continue verifying after model switch.", null, now_ms);
+                    switched_model = true;
+                    stats.model_switches += 1;
+                    try drainSessionOutputs(gpa, &sess, &stats, &trace_blobs_buf, &trace_reqs_buf);
+                    continue;
                 }
                 reached_terminal = true;
                 break;
@@ -952,46 +945,17 @@ fn pickChatHostAndModel(rng: std.Random) HostModel {
     return hosts[rng.uintLessThan(usize, hosts.len)];
 }
 
-const ProviderTarget = struct {
-    provider: pmod.ProviderKind,
-    api_base: []const u8,
-    model: []const u8,
-};
-
-fn pickAlternateProviderTarget(cur: pmod.ProviderKind, rng: std.Random) ProviderTarget {
-    var candidates: [3]pmod.ProviderKind = undefined;
-    var n: usize = 0;
-    if (build_options.enable_responses and cur != .openai_responses) {
-        candidates[n] = .openai_responses;
-        n += 1;
-    }
-    if (build_options.enable_anthropic and cur != .anthropic) {
-        candidates[n] = .anthropic;
-        n += 1;
-    }
-    if (build_options.enable_chat and cur != .openai_chat) {
-        candidates[n] = .openai_chat;
-        n += 1;
-    }
-    const chosen = candidates[rng.uintLessThan(usize, n)];
-    return switch (chosen) {
-        .openai_responses => .{
-            .provider = .openai_responses,
-            .api_base = "https://api.openai.com/v1",
-            .model = "gpt-6.1-sol",
-        },
-        .anthropic => .{
-            .provider = .anthropic,
-            .api_base = "https://api.anthropic.com",
-            .model = "claude-opus-5-5",
-        },
+fn pickAlternateSameProviderModel(provider: pmod.ProviderKind, cur_model: []const u8, rng: std.Random) []const u8 {
+    return switch (provider) {
+        .openai_responses => if (std.mem.eql(u8, cur_model, "gpt-6.1-sol")) "gpt-6-astra" else "gpt-6.1-sol",
+        .anthropic => if (std.mem.eql(u8, cur_model, "claude-opus-5-5")) "claude-haiku-4-5" else "claude-opus-5-5",
         .openai_chat => blk: {
-            const ch = pickChatHostAndModel(rng);
-            break :blk .{
-                .provider = .openai_chat,
-                .api_base = ch.api_base,
-                .model = ch.model,
-            };
+            const choices = [_][]const u8{ "qwen3.8-max", "anthropic/claude-opus-5-5", "deepseek-v4-pro" };
+            var idx = rng.uintLessThan(usize, choices.len);
+            if (std.mem.eql(u8, choices[idx], cur_model)) {
+                idx = (idx + 1) % choices.len;
+            }
+            break :blk choices[idx];
         },
     };
 }

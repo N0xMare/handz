@@ -26,6 +26,7 @@ pub const DEFAULT_MAX_IDLE_SESSIONS: usize = 256;
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SSE_WAIT_TIMEOUT_MS: i64 = 100;
 const SSE_KEEPALIVE_INTERVAL_MS: i64 = 15_000;
+const SSE_BATCH_MAX_BYTES: usize = 32 * 1024;
 const SWEEP_INTERVAL_MS: i64 = 1_000;
 
 pub const ServeFlags = struct {
@@ -114,13 +115,26 @@ pub fn printServeUsage(w: *Io.Writer) !void {
 pub const RecordedEvent = struct {
     seq: u64,
     turn_gen: u64,
-    kind: []u8,
-    data_json: []u8,
+    /// Static comptime event-kind string literal (never heap-allocated per event).
+    kind: []const u8,
+    /// Pre-formatted JSON object suffix starting with `,"type":...}` (everything after `{"seq":<N>`).
+    fields_json: []u8,
     is_terminal: bool = false,
 
     pub fn deinit(self: *RecordedEvent, allocator: Allocator) void {
-        allocator.free(self.kind);
-        allocator.free(self.data_json);
+        allocator.free(self.fields_json);
+    }
+
+    pub fn writeDataJson(self: *const RecordedEvent, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("{{\"seq\":{d}", .{self.seq});
+        try w.writeAll(self.fields_json);
+    }
+
+    pub fn formatDataJsonAlloc(self: *const RecordedEvent, allocator: Allocator) Allocator.Error![]u8 {
+        var out: Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        self.writeDataJson(&out.writer) catch return error.OutOfMemory;
+        return out.toOwnedSlice();
     }
 };
 
@@ -140,7 +154,6 @@ pub const ManagedSession = struct {
     max_events: usize = MAX_SESSION_EVENTS,
     dropped_through_seq: u64 = 0,
     next_seq: u64 = 1,
-    next_seq_hint: std.atomic.Value(u64) = .init(1),
     turn_gen: u64 = 0,
     cancel_requested_gen: std.atomic.Value(u64) = .init(0),
     last_status: harness.SessionStatus = .idle,
@@ -286,43 +299,25 @@ pub const ManagedSession = struct {
         return null;
     }
 
-    fn formatEventJson(
+    fn formatEventSuffix(
         allocator: Allocator,
-        seq: u64,
         kind: []const u8,
         write_fields_fn: anytype,
         ctx: anytype,
-        suffix_offset_out: *usize,
     ) ![]u8 {
         var out: Io.Writer.Allocating = .init(allocator);
         errdefer out.deinit();
         const w = &out.writer;
 
-        try w.print("{{\"seq\":{d}", .{seq});
-        suffix_offset_out.* = out.written().len;
         try w.writeAll(",\"type\":");
-        try std.json.Stringify.value(kind, .{}, w);
+        try json_util.writeJsonString(w, kind);
         try write_fields_fn(allocator, w, ctx);
         try w.writeByte('}');
         return out.toOwnedSlice();
     }
 
-    fn rewriteEventSeq(
-        allocator: Allocator,
-        seq: u64,
-        suffix: []const u8,
-        suffix_offset_out: *usize,
-    ) ![]u8 {
-        var out: Io.Writer.Allocating = .init(allocator);
-        errdefer out.deinit();
-        const w = &out.writer;
-
-        try w.print("{{\"seq\":{d}", .{seq});
-        suffix_offset_out.* = out.written().len;
-        try w.writeAll(suffix);
-        return out.toOwnedSlice();
-    }
-
+    /// Formats event payload fields ONCE outside `self.mutex`, assigns `seq` once under lock,
+    /// and stores a static `kind` literal (zero per-event `kind` allocation, zero seq retries).
     pub fn pushEvent(
         self: *ManagedSession,
         turn_gen: u64,
@@ -331,53 +326,22 @@ pub const ManagedSession = struct {
         ctx: anytype,
         is_terminal: bool,
     ) void {
-        // Format JSON directly via `Io.Writer.Allocating` + `std.json.Stringify.value`
-        // completely OUTSIDE `self.mutex` (zero DOM / ArenaAllocator, zero mutex contention
-        // during serialization), acquiring `self.mutex` only for O(1) ring append + broadcast.
-        var expected_seq = self.next_seq_hint.load(.acquire);
-        var suffix_offset: usize = 0;
-        var data_json = formatEventJson(self.allocator, expected_seq, kind, write_fields_fn, ctx, &suffix_offset) catch return;
-        var data_owned = true;
-        defer if (data_owned) self.allocator.free(data_json);
-
-        const kind_dup = self.allocator.dupe(u8, kind) catch return;
-        var kind_owned = true;
-        defer if (kind_owned) self.allocator.free(kind_dup);
+        const fields_json = formatEventSuffix(self.allocator, kind, write_fields_fn, ctx) catch return;
+        var fields_owned = true;
+        defer if (fields_owned) self.allocator.free(fields_json);
 
         var evicted: ?RecordedEvent = null;
         defer if (evicted) |*ev| ev.deinit(self.allocator);
 
         self.mutex.lockUncancelable(self.io);
-        var retries: u8 = 0;
-        while (self.next_seq != expected_seq and retries < 8) : (retries += 1) {
-            const actual_seq = self.next_seq;
-            self.mutex.unlock(self.io);
-
-            var new_offset: usize = 0;
-            const rebuilt = rewriteEventSeq(self.allocator, actual_seq, data_json[suffix_offset..], &new_offset) catch return;
-            self.allocator.free(data_json);
-            data_json = rebuilt;
-            suffix_offset = new_offset;
-            expected_seq = actual_seq;
-
-            self.mutex.lockUncancelable(self.io);
-        }
         defer self.mutex.unlock(self.io);
-
-        if (self.next_seq != expected_seq) {
-            var new_offset: usize = 0;
-            const rebuilt = rewriteEventSeq(self.allocator, self.next_seq, data_json[suffix_offset..], &new_offset) catch return;
-            self.allocator.free(data_json);
-            data_json = rebuilt;
-            expected_seq = self.next_seq;
-        }
 
         const seq = self.next_seq;
         const new_ev: RecordedEvent = .{
             .seq = seq,
             .turn_gen = turn_gen,
-            .kind = kind_dup,
-            .data_json = data_json,
+            .kind = kind,
+            .fields_json = fields_json,
             .is_terminal = is_terminal,
         };
         const cap = @max(@as(usize, 1), self.max_events);
@@ -404,10 +368,8 @@ pub const ManagedSession = struct {
             }
             self.events.append(self.allocator, new_ev) catch return;
         }
-        data_owned = false;
-        kind_owned = false;
+        fields_owned = false;
         self.next_seq = seq + 1;
-        self.next_seq_hint.store(self.next_seq, .release);
         self.cond.broadcast(self.io);
     }
 
@@ -436,15 +398,15 @@ pub const ManagedSession = struct {
                 switch (e.kind) {
                     .stream_text_delta, .stream_reasoning_delta => {
                         try w.writeAll(",\"delta\":");
-                        try std.json.Stringify.value(e.text, .{}, w);
+                        try json_util.writeJsonString(w, e.text);
                     },
                     .stream_reasoning_added, .stream_reasoning_done, .model_call => {},
                     .tool_start => {
                         try w.writeAll(",\"name\":");
-                        try std.json.Stringify.value(e.tool_name, .{}, w);
+                        try json_util.writeJsonString(w, e.tool_name);
                         if (e.tool_call_id.len > 0) {
                             try w.writeAll(",\"call_id\":");
-                            try std.json.Stringify.value(e.tool_call_id, .{}, w);
+                            try json_util.writeJsonString(w, e.tool_call_id);
                         }
                         try w.writeAll(",\"args\":");
                         if (json_util.parse(alloc, e.tool_args_json)) |parsed_val| {
@@ -452,41 +414,41 @@ pub const ManagedSession = struct {
                             defer p.deinit();
                             try json_util.writeJsonValue(w, p.value, false, 0, 0);
                         } else |_| {
-                            try std.json.Stringify.value(e.tool_args_json, .{}, w);
+                            try json_util.writeJsonString(w, e.tool_args_json);
                         }
                     },
                     .tool_end => {
                         try w.writeAll(",\"name\":");
-                        try std.json.Stringify.value(e.tool_name, .{}, w);
+                        try json_util.writeJsonString(w, e.tool_name);
                         if (e.tool_call_id.len > 0) {
                             try w.writeAll(",\"call_id\":");
-                            try std.json.Stringify.value(e.tool_call_id, .{}, w);
+                            try json_util.writeJsonString(w, e.tool_call_id);
                         }
                         try w.writeAll(",\"result\":");
-                        try std.json.Stringify.value(e.text, .{}, w);
+                        try json_util.writeJsonString(w, e.text);
                     },
                     .transcript_edit => {
                         try w.writeAll(",\"when\":");
-                        try std.json.Stringify.value(e.text, .{}, w);
+                        try json_util.writeJsonString(w, e.text);
                         try w.print(",\"before\":{d},\"after\":{d}", .{ e.items_before, e.items_after });
                     },
                     .retry => {
                         try w.writeAll(",\"reason\":");
-                        try std.json.Stringify.value(e.text, .{}, w);
+                        try json_util.writeJsonString(w, e.text);
                         try w.print(",\"attempt\":{d},\"wait_ms\":{d}", .{ e.attempt, e.wait_ms });
                         if (e.layer) |l| {
                             try w.writeAll(",\"layer\":");
-                            try std.json.Stringify.value(l.toString(), .{}, w);
+                            try json_util.writeJsonString(w, l.toString());
                         }
                     },
                     .transport_fallback => {
                         try w.writeAll(",\"detail\":");
-                        try std.json.Stringify.value(e.text, .{}, w);
+                        try json_util.writeJsonString(w, e.text);
                     },
                     .compaction_start => {
                         if (e.tokens_before) |tb| try w.print(",\"tokens_before\":{d}", .{tb});
                         try w.writeAll(",\"reason\":");
-                        try std.json.Stringify.value(e.text, .{}, w);
+                        try json_util.writeJsonString(w, e.text);
                     },
                     .compaction => {
                         if (e.tokens_before) |tb| try w.print(",\"tokens_before\":{d}", .{tb});
@@ -494,16 +456,16 @@ pub const ManagedSession = struct {
                     },
                     .compaction_failed => {
                         try w.writeAll(",\"error\":");
-                        try std.json.Stringify.value(e.text, .{}, w);
+                        try json_util.writeJsonString(w, e.text);
                     },
                     .delivered => {
                         try w.writeAll(",\"text\":");
-                        try std.json.Stringify.value(e.text, .{}, w);
+                        try json_util.writeJsonString(w, e.text);
                         try w.writeAll(if (e.steered) ",\"steered\":true" else ",\"steered\":false");
                     },
                     .log => {
                         try w.writeAll(",\"text\":");
-                        try std.json.Stringify.value(e.text, .{}, w);
+                        try json_util.writeJsonString(w, e.text);
                     },
                 }
             }
@@ -539,26 +501,23 @@ pub const ManagedSession = struct {
             err_name: ?[]const u8,
         };
         const Fill = struct {
-            fn write(alloc: Allocator, w: *Io.Writer, c: EndCtx) !void {
+            fn write(_: Allocator, w: *Io.Writer, c: EndCtx) !void {
                 try w.writeAll(",\"session_id\":");
-                try std.json.Stringify.value(c.session_id, .{}, w);
+                try json_util.writeJsonString(w, c.session_id);
                 try w.writeAll(",\"status\":");
-                try std.json.Stringify.value(c.status.toString(), .{}, w);
+                try json_util.writeJsonString(w, c.status.toString());
                 try w.writeAll(",\"summary\":");
-                try std.json.Stringify.value(c.summary, .{}, w);
+                try json_util.writeJsonString(w, c.summary);
                 if (c.model.len > 0) {
                     try w.writeAll(",\"model\":");
-                    try std.json.Stringify.value(c.model, .{}, w);
+                    try json_util.writeJsonString(w, c.model);
                 }
                 if (c.err_name) |en| {
                     try w.writeAll(",\"error\":");
-                    try std.json.Stringify.value(en, .{}, w);
+                    try json_util.writeJsonString(w, en);
                 }
-                var aa = std.heap.ArenaAllocator.init(alloc);
-                defer aa.deinit();
-                const usage_obj = try c.meta.toUsageObject(aa.allocator());
                 try w.writeAll(",\"usage\":");
-                try json_util.writeJsonValue(w, .{ .object = usage_obj }, false, 0, 0);
+                try json_util.writeAny(w, cli.usageJson(c.meta));
             }
         };
 
@@ -579,6 +538,7 @@ pub const DaemonHub = struct {
     home: []u8,
     environ_map: ?*const std.process.Environ.Map = null,
     token: ?[]u8 = null,
+    enforce_loopback_origin: bool = true,
     shared_engine: ?*native.engine_plugin.SharedEngine = null,
 
     mutex: Io.Mutex = .init,
@@ -1166,13 +1126,22 @@ pub const DaemonHub = struct {
 
     /// Handles a single HTTP request over `std.http.Server.Request` (works over both TCP and `AF_UNIX`).
     pub fn handleHttpRequest(self: *DaemonHub, req: *std.http.Server.Request) void {
-        self.handleHttpRequestWithFd(req, null);
+        self.handleHttpRequestWithContext(req, null, false);
     }
 
     pub fn handleHttpRequestWithFd(
         self: *DaemonHub,
         req: *std.http.Server.Request,
         client_fd: ?std.posix.fd_t,
+    ) void {
+        self.handleHttpRequestWithContext(req, client_fd, false);
+    }
+
+    pub fn handleHttpRequestWithContext(
+        self: *DaemonHub,
+        req: *std.http.Server.Request,
+        client_fd: ?std.posix.fd_t,
+        is_unix: bool,
     ) void {
         self.maybePeriodicSweep();
 
@@ -1186,6 +1155,13 @@ pub const DaemonHub = struct {
             http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"out of memory\"}");
             return;
         };
+
+        if (!is_unix and self.token == null and self.enforce_loopback_origin) {
+            if (!http_server.isLoopbackRequestOriginAllowed(head.header("host"), head.header("origin"))) {
+                http_server.respondJsonBestEffort(req, .forbidden, false, "{\"error\":\"forbidden_origin\"}");
+                return;
+            }
+        }
 
         const method = head.method;
         const keep_alive = head.keep_alive;
@@ -1316,25 +1292,24 @@ pub const DaemonHub = struct {
         http_server.respondJsonBestEffort(req, .internal_server_error, false, "{\"error\":\"out of memory\"}");
     }
 
+    fn respondJsonAny(aa: Allocator, req: *std.http.Server.Request, status: std.http.Status, keep_alive: bool, val: anytype) void {
+        const encoded = json_util.stringifyAny(aa, val) catch {
+            respondOom(req);
+            return;
+        };
+        http_server.respondJsonBestEffort(req, status, keep_alive, encoded);
+    }
+
+    fn respondErrorName(aa: Allocator, req: *std.http.Server.Request, keep_alive: bool, err: anyerror) void {
+        respondJsonAny(aa, req, .internal_server_error, keep_alive, .{ .@"error" = @errorName(err) });
+    }
+
     fn routeHealth(self: *DaemonHub, aa: Allocator, req: *std.http.Server.Request, keep_alive: bool) void {
-        var o: json_util.ObjectMap = .empty;
-        json_util.putBool(aa, &o, "ok", true) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putString(aa, &o, "version", core.version) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putInt(aa, &o, "sessions", @intCast(self.sessionCount())) catch {
-            respondOom(req);
-            return;
-        };
-        const encoded = json_util.stringify(aa, Value{ .object = o }) catch {
-            respondOom(req);
-            return;
-        };
-        http_server.respondJsonBestEffort(req, .ok, keep_alive, encoded);
+        respondJsonAny(aa, req, .ok, keep_alive, .{
+            .ok = true,
+            .version = core.version,
+            .sessions = self.sessionCount(),
+        });
     }
 
     fn routeCreateSession(
@@ -1401,34 +1376,15 @@ pub const DaemonHub = struct {
                 http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"unknown provider\"}");
                 return;
             }
-            var eo: json_util.ObjectMap = .empty;
-            json_util.putString(aa, &eo, "error", @errorName(err)) catch {
-                respondOom(req);
-                return;
-            };
-            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
-                respondOom(req);
-                return;
-            };
-            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+            respondErrorName(aa, req, keep_alive, err);
             return;
         };
         defer self.releaseSession(created.session);
 
-        var o: json_util.ObjectMap = .empty;
-        json_util.putString(aa, &o, "id", created.id) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putString(aa, &o, "path", created.path) catch {
-            respondOom(req);
-            return;
-        };
-        const encoded = json_util.stringify(aa, Value{ .object = o }) catch {
-            respondOom(req);
-            return;
-        };
-        http_server.respondJsonBestEffort(req, .created, keep_alive, encoded);
+        respondJsonAny(aa, req, .created, keep_alive, .{
+            .id = created.id,
+            .path = created.path,
+        });
     }
 
     fn buildListSessionsJson(
@@ -1438,25 +1394,13 @@ pub const DaemonHub = struct {
         filter_cwd: ?[]const u8,
     ) ![]u8 {
         var seen = std.StringHashMap(void).init(aa);
-        var arr = json_util.Array.init(aa);
+        var out: Io.Writer.Allocating = .init(aa);
+        const w = &out.writer;
+        w.writeAll("{\"sessions\":[") catch return error.OutOfMemory;
+        var count: usize = 0;
 
         for (disk_list) |ds| {
             try seen.put(ds.id, {});
-            var item: json_util.ObjectMap = .empty;
-            try json_util.putString(aa, &item, "id", ds.id);
-            try json_util.putString(aa, &item, "path", ds.path);
-            try json_util.putString(aa, &item, "cwd", ds.cwd);
-            try json_util.putString(aa, &item, "created", ds.created);
-            try json_util.putString(aa, &item, "title", ds.title);
-            try json_util.putString(aa, &item, "model", ds.model);
-            try json_util.putString(aa, &item, "provider", ds.provider);
-            try json_util.putInt(aa, &item, "turns", @intCast(ds.turns));
-            try json_util.putInt(aa, &item, "model_calls", @intCast(ds.model_calls));
-            try json_util.putInt(aa, &item, "input_tokens", @intCast(ds.input_tokens));
-            try json_util.putInt(aa, &item, "output_tokens", @intCast(ds.output_tokens));
-            try json_util.putFloat(aa, &item, "cost_usd", ds.cost_usd);
-            try json_util.putInt(aa, &item, "updated_s", ds.updated_s);
-
             var is_run = false;
             var st_str: []const u8 = "idle";
             {
@@ -1469,9 +1413,25 @@ pub const DaemonHub = struct {
                     ms.mutex.unlock(self.io);
                 }
             }
-            try json_util.putBool(aa, &item, "running", is_run);
-            try json_util.putString(aa, &item, "status", st_str);
-            try arr.append(.{ .object = item });
+            if (count > 0) w.writeByte(',') catch return error.OutOfMemory;
+            json_util.writeAny(w, .{
+                .id = ds.id,
+                .path = ds.path,
+                .cwd = ds.cwd,
+                .created = ds.created,
+                .title = ds.title,
+                .model = ds.model,
+                .provider = ds.provider,
+                .turns = ds.turns,
+                .model_calls = ds.model_calls,
+                .input_tokens = ds.input_tokens,
+                .output_tokens = ds.output_tokens,
+                .cost_usd = ds.cost_usd,
+                .updated_s = ds.updated_s,
+                .running = is_run,
+                .status = st_str,
+            }) catch return error.OutOfMemory;
+            count += 1;
         }
 
         // Also include any in-memory managed sessions not returned by disk scan,
@@ -1486,23 +1446,24 @@ pub const DaemonHub = struct {
                 if (filter_cwd) |fc| {
                     if (!std.mem.eql(u8, ms.cwd, fc)) continue;
                 }
-                var item: json_util.ObjectMap = .empty;
-                try json_util.putString(aa, &item, "id", ms.id);
-                try json_util.putString(aa, &item, "path", ms.dir);
-                if (ms.cwd.len > 0) try json_util.putString(aa, &item, "cwd", ms.cwd);
                 ms.mutex.lockUncancelable(self.io);
                 const is_run = ms.running.load(.seq_cst);
                 const st_str = if (is_run) "running" else ms.last_status.toString();
                 ms.mutex.unlock(self.io);
-                try json_util.putBool(aa, &item, "running", is_run);
-                try json_util.putString(aa, &item, "status", st_str);
-                try arr.append(.{ .object = item });
+                if (count > 0) w.writeByte(',') catch return error.OutOfMemory;
+                json_util.writeAny(w, .{
+                    .id = ms.id,
+                    .path = ms.dir,
+                    .cwd = if (ms.cwd.len > 0) @as(?[]const u8, ms.cwd) else null,
+                    .running = is_run,
+                    .status = st_str,
+                }) catch return error.OutOfMemory;
+                count += 1;
             }
         }
 
-        var o: json_util.ObjectMap = .empty;
-        try json_util.putValue(aa, &o, "sessions", .{ .array = arr });
-        return json_util.stringify(aa, Value{ .object = o });
+        w.writeAll("]}") catch return error.OutOfMemory;
+        return out.toOwnedSlice();
     }
 
     fn routeListSessions(
@@ -1518,16 +1479,7 @@ pub const DaemonHub = struct {
         };
 
         const disk_list = store.listSessions(self.allocator, self.io, self.home, filter_cwd) catch |err| {
-            var eo: json_util.ObjectMap = .empty;
-            json_util.putString(aa, &eo, "error", @errorName(err)) catch {
-                respondOom(req);
-                return;
-            };
-            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
-                respondOom(req);
-                return;
-            };
-            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+            respondErrorName(aa, req, keep_alive, err);
             return;
         };
         defer {
@@ -1586,36 +1538,14 @@ pub const DaemonHub = struct {
             else => logServeWarning(self.io, "failed to read session meta '{s}' ({s})\n", .{ meta_path, @errorName(err) }),
         }
 
-        var o: json_util.ObjectMap = .empty;
-        json_util.putString(aa, &o, "id", sess.id) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putString(aa, &o, "path", sess.dir) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putBool(aa, &o, "running", is_run) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putString(aa, &o, "status", status_str) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putString(aa, &o, "summary", summary_dup) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putValue(aa, &o, "meta", meta_val) catch {
-            respondOom(req);
-            return;
-        };
-        const encoded = json_util.stringify(aa, Value{ .object = o }) catch {
-            respondOom(req);
-            return;
-        };
-        http_server.respondJsonBestEffort(req, .ok, keep_alive, encoded);
+        respondJsonAny(aa, req, .ok, keep_alive, .{
+            .id = sess.id,
+            .path = sess.dir,
+            .running = is_run,
+            .status = status_str,
+            .summary = summary_dup,
+            .meta = meta_val,
+        });
     }
 
     fn routeSubmitTurn(
@@ -1669,38 +1599,16 @@ pub const DaemonHub = struct {
                 return;
             },
             else => {
-                var eo: json_util.ObjectMap = .empty;
-                json_util.putString(aa, &eo, "error", @errorName(err)) catch {
-                    respondOom(req);
-                    return;
-                };
-                const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
-                    respondOom(req);
-                    return;
-                };
-                http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+                respondErrorName(aa, req, keep_alive, err);
                 return;
             },
         };
 
-        var o: json_util.ObjectMap = .empty;
-        json_util.putBool(aa, &o, "ok", true) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putString(aa, &o, "session_id", sess.id) catch {
-            respondOom(req);
-            return;
-        };
-        json_util.putString(aa, &o, "status", "running") catch {
-            respondOom(req);
-            return;
-        };
-        const encoded = json_util.stringify(aa, Value{ .object = o }) catch {
-            respondOom(req);
-            return;
-        };
-        http_server.respondJsonBestEffort(req, .accepted, keep_alive, encoded);
+        respondJsonAny(aa, req, .accepted, keep_alive, .{
+            .ok = true,
+            .session_id = sess.id,
+            .status = "running",
+        });
     }
 
     fn routeSteer(
@@ -1739,16 +1647,7 @@ pub const DaemonHub = struct {
         }
 
         sess.control.steer(text) catch |err| {
-            var eo: json_util.ObjectMap = .empty;
-            json_util.putString(aa, &eo, "error", @errorName(err)) catch {
-                respondOom(req);
-                return;
-            };
-            const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
-                respondOom(req);
-                return;
-            };
-            http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+            respondErrorName(aa, req, keep_alive, err);
             return;
         };
 
@@ -1853,42 +1752,59 @@ pub const DaemonHub = struct {
         var write_failed = false;
         var last_activity = Io.Clock.awake.now(self.io);
         while (true) {
-            var next_turn_gen: u64 = 0;
-            var next_is_terminal = false;
+            var saw_terminal = false;
             var frame_oom = false;
             var idle_wait = false;
+            var drained_any = false;
             frame_buf.clearRetainingCapacity();
 
             {
                 sess.mutex.lockUncancelable(self.io);
                 defer sess.mutex.unlock(self.io);
 
-                if (sess.dropped_through_seq > 0 and last_sent_seq < sess.dropped_through_seq) {
-                    const dropped = sess.dropped_through_seq;
-                    last_sent_seq = dropped;
-                    if (!eliding) {
-                        frame_buf.print(
-                            self.allocator,
-                            "id: {d}\nevent: history_truncated\ndata: {{\"dropped_through\":{d},\"next_seq\":{d}}}\n\n",
-                            .{ dropped, dropped, dropped + 1 },
-                        ) catch {
-                            frame_oom = true;
-                        };
+                // Batch-drain already-available complete frames up to SSE_BATCH_MAX_BYTES without waiting.
+                while (true) {
+                    if (sess.dropped_through_seq > 0 and last_sent_seq < sess.dropped_through_seq) {
+                        const dropped = sess.dropped_through_seq;
+                        last_sent_seq = dropped;
+                        drained_any = true;
+                        if (!eliding) {
+                            frame_buf.print(
+                                self.allocator,
+                                "id: {d}\nevent: history_truncated\ndata: {{\"dropped_through\":{d},\"next_seq\":{d}}}\n\n",
+                                .{ dropped, dropped, dropped + 1 },
+                            ) catch {
+                                frame_oom = true;
+                                break;
+                            };
+                        }
+                    } else if (sess.nextEventAfter(last_sent_seq)) |ev| {
+                        last_sent_seq = ev.seq;
+                        drained_any = true;
+                        if (!eliding) {
+                            frame_buf.print(
+                                self.allocator,
+                                "id: {d}\nevent: {s}\ndata: {{\"seq\":{d}{s}\n\n",
+                                .{ ev.seq, ev.kind, ev.seq, ev.fields_json },
+                            ) catch {
+                                frame_oom = true;
+                                break;
+                            };
+                        }
+                        if (ev.is_terminal and ev.turn_gen >= min_terminal_gen) {
+                            saw_terminal = true;
+                            break;
+                        }
+                    } else {
+                        break;
                     }
-                } else if (sess.nextEventAfter(last_sent_seq)) |ev| {
-                    last_sent_seq = ev.seq;
-                    next_turn_gen = ev.turn_gen;
-                    next_is_terminal = ev.is_terminal;
-                    if (!eliding) {
-                        frame_buf.print(
-                            self.allocator,
-                            "id: {d}\nevent: {s}\ndata: {s}\n\n",
-                            .{ ev.seq, ev.kind, ev.data_json },
-                        ) catch {
-                            frame_oom = true;
-                        };
+
+                    if (!eliding and frame_buf.items.len >= SSE_BATCH_MAX_BYTES) {
+                        break;
                     }
-                } else {
+                }
+
+                if (!drained_any) {
                     if (self.shutting_down.load(.seq_cst)) break;
                     if (!follow and !sess.running.load(.seq_cst)) break;
 
@@ -1923,7 +1839,7 @@ pub const DaemonHub = struct {
                 break;
             }
 
-            if (!eliding) {
+            if (!eliding and frame_buf.items.len > 0) {
                 http_server.writeSseChunk(&sse, frame_buf.items) catch {
                     write_failed = true;
                     break;
@@ -1935,7 +1851,7 @@ pub const DaemonHub = struct {
                 }
             }
 
-            if (next_is_terminal and next_turn_gen >= min_terminal_gen) {
+            if (saw_terminal) {
                 break;
             }
         }
@@ -2025,16 +1941,7 @@ pub const DaemonHub = struct {
                 return;
             },
             else => {
-                var eo: json_util.ObjectMap = .empty;
-                json_util.putString(aa, &eo, "error", @errorName(err)) catch {
-                    respondOom(req);
-                    return;
-                };
-                const ejson = json_util.stringify(aa, Value{ .object = eo }) catch {
-                    respondOom(req);
-                    return;
-                };
-                http_server.respondJsonBestEffort(req, .internal_server_error, keep_alive, ejson);
+                respondErrorName(aa, req, keep_alive, err);
                 return;
             },
         };
@@ -2053,14 +1960,32 @@ pub const ListenBind = union(enum) {
     },
 };
 
+const ServerListener = union(enum) {
+    tcp: Io.net.Server,
+    unix: http_server.BoundUnixListener,
+
+    fn server(self: *ServerListener) *Io.net.Server {
+        return switch (self.*) {
+            .tcp => |*s| s,
+            .unix => |*u| &u.server,
+        };
+    }
+
+    fn socketPath(self: *const ServerListener) ?[]const u8 {
+        return switch (self.*) {
+            .tcp => null,
+            .unix => |*u| u.socket_path,
+        };
+    }
+};
+
 pub const DaemonServer = struct {
     allocator: Allocator,
     io: Io,
     hub: *DaemonHub,
-    listener: Io.net.Server,
+    listener: ServerListener,
     is_unix: bool,
     bound_ip: ?Io.net.IpAddress = null,
-    socket_path: ?[]u8 = null,
     url: []u8,
     shared_engine: ?native.engine_plugin.SharedEngine = null,
 
@@ -2101,23 +2026,17 @@ pub const DaemonServer = struct {
                     .allocator = allocator,
                     .io = io,
                     .hub = hub,
-                    .listener = net_srv,
+                    .listener = .{ .tcp = net_srv },
                     .is_unix = false,
                     .bound_ip = actual_addr,
-                    .socket_path = null,
                     .url = url,
                 };
                 return self;
             },
             .unix => |u| {
-                var net_srv = try http_server.bindUnixSocket0600(io, u.path, 128);
-                errdefer {
-                    net_srv.deinit(io);
-                    store.deleteFileAuto(io, u.path);
-                }
+                var bound = try http_server.BoundUnixListener.bind(allocator, io, u.path, 128);
+                errdefer bound.cleanup(allocator, io);
 
-                const spath = try allocator.dupe(u8, u.path);
-                errdefer allocator.free(spath);
                 const url = try std.fmt.allocPrint(allocator, "unix://{s}", .{u.path});
                 errdefer allocator.free(url);
 
@@ -2125,15 +2044,18 @@ pub const DaemonServer = struct {
                     .allocator = allocator,
                     .io = io,
                     .hub = hub,
-                    .listener = net_srv,
+                    .listener = .{ .unix = bound },
                     .is_unix = true,
                     .bound_ip = null,
-                    .socket_path = spath,
                     .url = url,
                 };
                 return self;
             },
         }
+    }
+
+    pub fn socketPath(self: *const DaemonServer) ?[]const u8 {
+        return self.listener.socketPath();
     }
 
     pub fn port(self: *const DaemonServer) u16 {
@@ -2150,8 +2072,9 @@ pub const DaemonServer = struct {
     }
 
     pub fn serveLoop(self: *DaemonServer) void {
+        const net_srv = self.listener.server();
         while (!self.stopping.load(.seq_cst)) {
-            switch (http_server.pollListenerReadable(self.listener.socket.handle, 1_000)) {
+            switch (http_server.pollListenerReadable(net_srv.socket.handle, 1_000)) {
                 .timeout => {
                     if (self.stopping.load(.seq_cst)) break;
                     self.hub.maybePeriodicSweep();
@@ -2166,7 +2089,7 @@ pub const DaemonServer = struct {
                     if (self.stopping.load(.seq_cst)) break;
                 },
             }
-            const stream = self.listener.accept(self.io) catch |err| switch (err) {
+            const stream = net_srv.accept(self.io) catch |err| switch (err) {
                 error.ConnectionAborted => continue,
                 else => {
                     if (self.stopping.load(.seq_cst)) break;
@@ -2233,8 +2156,8 @@ pub const DaemonServer = struct {
     }
 
     fn pokeListener(self: *DaemonServer) void {
-        if (self.is_unix) {
-            if (self.socket_path) |p| http_server.pokeUnixListener(self.io, p);
+        if (self.socketPath()) |p| {
+            http_server.pokeUnixListener(self.io, p);
         } else if (self.bound_ip) |ip| {
             http_server.pokeTcpListener(self.io, ip);
         }
@@ -2265,10 +2188,9 @@ pub const DaemonServer = struct {
             self.shared_engine = null;
         }
 
-        self.listener.deinit(self.io);
-        if (self.socket_path) |p| {
-            store.deleteFileAuto(self.io, p);
-            self.allocator.free(p);
+        switch (self.listener) {
+            .tcp => |*s| s.deinit(self.io),
+            .unix => |*u| u.cleanup(self.allocator, self.io),
         }
         self.allocator.free(self.url);
         self.allocator.destroy(self);
@@ -2315,7 +2237,7 @@ pub const DaemonServer = struct {
         while (!srv.stopping.load(.seq_cst)) {
             read_deadline.reset(http_server.SOCKET_RECV_TIMEOUT_MS);
             var req = http_srv.receiveHead() catch break;
-            srv.hub.handleHttpRequestWithFd(&req, fd);
+            srv.hub.handleHttpRequestWithContext(&req, fd, srv.is_unix);
             if (http_srv.reader.state != .ready) break;
         }
     }
@@ -2354,6 +2276,9 @@ pub fn cmdServe(
 
     var hub = try DaemonHub.init(allocator, io, home, environ_map, flags.token);
     defer hub.deinit();
+    if (flags.allow_unauthenticated and !native.net_util.isLoopbackHost(flags.host)) {
+        hub.enforce_loopback_origin = false;
+    }
 
     const bind: ListenBind = if (flags.socket) |spath|
         .{ .unix = .{ .path = spath } }
@@ -2397,18 +2322,13 @@ pub fn cmdServe(
     defer sig_guard.deinit();
 
     if (flags.as_json) {
-        var aa = std.heap.ArenaAllocator.init(allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-        var o: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &o, "url", srv.url);
-        try json_util.putString(a, &o, "socket", srv.socket_path orelse "");
-        try json_util.putString(a, &o, "version", core.version);
-        const line = try json_util.stringify(a, Value{ .object = o });
-
         var buf: [1024]u8 = undefined;
         var w: Io.File.Writer = .init(.stdout(), io, &buf);
-        try w.interface.writeAll(line);
+        try json_util.writeAny(&w.interface, .{
+            .url = srv.url,
+            .socket = srv.socketPath() orelse "",
+            .version = core.version,
+        });
         try w.interface.writeByte('\n');
         try w.interface.flush();
     } else {
@@ -2649,14 +2569,8 @@ test "AF_UNIX daemon: stale unlink, 0600 permissions, CRUD routes, and socket re
         gpa.free(home);
     }
 
-    var r: [6]u8 = undefined;
-    io.random(&r);
-    const hex = std.fmt.bytesToHex(r, .lower);
-    const sock_path = try std.fmt.allocPrint(gpa, "/tmp/hz-daemon-{s}.sock", .{&hex});
-    defer {
-        store.deleteFileAuto(io, sock_path);
-        gpa.free(sock_path);
-    }
+    const sock_path = try std.fmt.allocPrint(gpa, "{s}/daemon.sock", .{home});
+    defer gpa.free(sock_path);
 
     try store.writeFileAtomic(gpa, io, sock_path, "stale", false);
 
@@ -2667,6 +2581,10 @@ test "AF_UNIX daemon: stale unlink, 0600 permissions, CRUD routes, and socket re
         const srv = try DaemonServer.init(gpa, io, &hub, .{ .unix = .{ .path = sock_path } });
         defer srv.deinit();
         try srv.startBackground();
+
+        // A second concurrent listener on the same live Unix socket MUST fail closed with AddressInUse
+        // and MUST NOT clobber the active first daemon's socket.
+        try std.testing.expectError(error.AddressInUse, DaemonServer.init(gpa, io, &hub, .{ .unix = .{ .path = sock_path } }));
 
         const st = try Io.Dir.cwd().statFile(io, sock_path, .{});
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
@@ -3704,20 +3622,30 @@ test "ManagedSession direct SSE event formatting emits valid single-line JSON an
 
     try std.testing.expectEqual(@as(usize, 5), sess.retainedCount());
     for (sess.events.items) |ev| {
-        try std.testing.expect(std.mem.indexOfScalar(u8, ev.data_json, '\n') == null);
-        var parsed = try json_util.parse(gpa, ev.data_json);
+        try std.testing.expect(std.mem.indexOfScalar(u8, ev.fields_json, '\n') == null);
+        const data_json = try ev.formatDataJsonAlloc(gpa);
+        defer gpa.free(data_json);
+        var parsed = try json_util.parse(gpa, data_json);
         defer parsed.deinit();
         try std.testing.expectEqual(@as(i64, @intCast(ev.seq)), json_util.getInt(parsed.value, "seq").?);
         try std.testing.expectEqualStrings(ev.kind, json_util.getString(parsed.value, "type").?);
     }
     {
-        var p0 = try json_util.parse(gpa, sess.events.items[0].data_json);
+        const d0 = try sess.events.items[0].formatDataJsonAlloc(gpa);
+        defer gpa.free(d0);
+        var p0 = try json_util.parse(gpa, d0);
         defer p0.deinit();
         try std.testing.expectEqualStrings("echo hi", json_util.getString(p0.value.object.get("args").?, "command").?);
-        var p1 = try json_util.parse(gpa, sess.events.items[1].data_json);
+
+        const d1 = try sess.events.items[1].formatDataJsonAlloc(gpa);
+        defer gpa.free(d1);
+        var p1 = try json_util.parse(gpa, d1);
         defer p1.deinit();
         try std.testing.expectEqualStrings("not-json\nline2", json_util.getString(p1.value, "args").?);
-        var p4 = try json_util.parse(gpa, sess.events.items[4].data_json);
+
+        const d4 = try sess.events.items[4].formatDataJsonAlloc(gpa);
+        defer gpa.free(d4);
+        var p4 = try json_util.parse(gpa, d4);
         defer p4.deinit();
         try std.testing.expectEqualStrings("All done", json_util.getString(p4.value, "summary").?);
         try std.testing.expectEqual(@as(i64, 100), json_util.getInt(p4.value.object.get("usage").?, "input_tokens").?);
@@ -3751,4 +3679,91 @@ test "ManagedSession direct SSE event formatting emits valid single-line JSON an
     try std.testing.expect(hub.getManagedSession(s1_id) != null);
     try std.testing.expect(hub.getManagedSession(s3_id) == null);
     try std.testing.expect(hub.getManagedSession(s4_id) != null);
+}
+
+test "unauthenticated loopback TCP daemon rejects non-loopback Host and Origin with 403 forbidden_origin" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const home = try makeTempRoot(gpa, io, "hz-srv-csrf");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+
+    const srv = try DaemonServer.init(gpa, io, &hub, .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } });
+    defer srv.deinit();
+    try srv.startBackground();
+
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(srv.port()) };
+
+    const RawHttp = struct {
+        fn send(alloc: Allocator, io_: Io, a: Io.net.IpAddress, raw_req: []const u8) ![]u8 {
+            const conn = try a.connect(io_, .{ .mode = .stream });
+            defer conn.close(io_);
+            var dl = native.net_util.DeadlineIo.init(io_, 5_000);
+            try http_server.writeAllStream(io_, conn, raw_req);
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(alloc);
+            var tmp: [1024]u8 = undefined;
+            while (true) {
+                var slices = [_][]u8{&tmp};
+                const n = conn.read(dl.io(), &slices) catch break;
+                if (n == 0) break;
+                try buf.appendSlice(alloc, tmp[0..n]);
+            }
+            return buf.toOwnedSlice(alloc);
+        }
+    };
+
+    // 1. DNS-rebinding Host: evil.com rejected with 403 forbidden_origin.
+    {
+        const resp = try RawHttp.send(gpa, io, addr, "GET /sessions HTTP/1.1\r\nHost: evil.com:7842\r\nConnection: close\r\n\r\n");
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 403 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "{\"error\":\"forbidden_origin\"}") != null);
+    }
+
+    // 2. Cross-origin Origin: https://evil.com rejected with 403 forbidden_origin.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.com\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            .{srv.port()},
+        );
+        defer gpa.free(req);
+        const resp = try RawHttp.send(gpa, io, addr, req);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 403 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "{\"error\":\"forbidden_origin\"}") != null);
+    }
+
+    // 3. Normal request with loopback Host and no Origin succeeds with 200.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "GET /sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n",
+            .{srv.port()},
+        );
+        defer gpa.free(req);
+        const resp = try RawHttp.send(gpa, io, addr, req);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    }
+
+    // 4. Loopback Origin (http://127.0.0.1:3000) succeeds with 200.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "GET /sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:3000\r\nConnection: close\r\n\r\n",
+            .{srv.port()},
+        );
+        defer gpa.free(req);
+        const resp = try RawHttp.send(gpa, io, addr, req);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    }
 }

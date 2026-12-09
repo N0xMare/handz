@@ -13,11 +13,21 @@ pub const TokenCallback = *const fn (
     is_reasoning: u8,
 ) callconv(.c) c_int;
 
+pub const WireItem = extern struct {
+    json_ptr: [*]const u8,
+    json_len: usize,
+    sha256: [32]u8,
+};
+
 pub const GenerateParams = extern struct {
+    session_id_ptr: [*]const u8,
+    session_id_len: usize,
     prompt_ptr: [*]const u8,
     prompt_len: usize,
-    messages_json_ptr: [*]const u8,
-    messages_json_len: usize,
+    prompt_sha256: [32]u8,
+    items_ptr: ?[*]const WireItem,
+    item_count: usize,
+    stable_prefix_count: usize,
     tools_json_ptr: [*]const u8,
     tools_json_len: usize,
     max_tokens: u32,

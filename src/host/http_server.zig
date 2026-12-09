@@ -400,6 +400,102 @@ pub fn verifyBearerToken(expected_token: ?[]const u8, auth_header: ?[]const u8) 
     return std.crypto.timing_safe.eql([32]u8, h_expected, h_provided);
 }
 
+fn isValidHttpPort(port_str: []const u8) bool {
+    if (port_str.len == 0 or port_str.len > 5) return false;
+    if (port_str[0] == '0') return false;
+    for (port_str) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    const port = std.fmt.parseInt(u16, port_str, 10) catch return false;
+    return port > 0;
+}
+
+fn isLoopbackIpv6Literal(addr: []const u8) bool {
+    return std.mem.eql(u8, addr, "::1") or std.mem.eql(u8, addr, "0:0:0:0:0:0:0:1");
+}
+
+fn isLoopbackIpv4Literal(addr: []const u8) bool {
+    if (!std.mem.startsWith(u8, addr, "127.")) return false;
+    var octets: usize = 0;
+    var it = std.mem.splitScalar(u8, addr, '.');
+    while (it.next()) |part| {
+        if (part.len == 0 or part.len > 3) return false;
+        if (part.len > 1 and part[0] == '0') return false;
+        for (part) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+        }
+        _ = std.fmt.parseInt(u8, part, 10) catch return false;
+        octets += 1;
+    }
+    return octets == 4;
+}
+
+fn isLoopbackHostnameOrIpv4(host: []const u8) bool {
+    if (host.len == 0) return false;
+    const no_dot = if (host[host.len - 1] == '.') host[0 .. host.len - 1] else host;
+    if (std.ascii.eqlIgnoreCase(no_dot, "localhost")) return true;
+    return isLoopbackIpv4Literal(host);
+}
+
+/// Returns `true` when an HTTP `Host` header value (or origin authority) names a loopback
+/// address: `localhost` (case-insensitive, optional single trailing `.`), `127.0.0.0/8`,
+/// `[::1]`, `::1`, or `[0:0:0:0:0:0:0:1]` / `0:0:0:0:0:0:0:1`, with optional `:port`.
+pub fn isLoopbackHostValue(host: []const u8) bool {
+    const trimmed = std.mem.trim(u8, host, " \t");
+    if (trimmed.len == 0) return false;
+
+    if (trimmed[0] == '[') {
+        const close_idx = std.mem.indexOfScalar(u8, trimmed, ']') orelse return false;
+        const inner = trimmed[1..close_idx];
+        if (!isLoopbackIpv6Literal(inner)) return false;
+        if (close_idx + 1 == trimmed.len) return true;
+        if (trimmed[close_idx + 1] != ':') return false;
+        return isValidHttpPort(trimmed[close_idx + 2 ..]);
+    }
+
+    if (std.mem.indexOfScalar(u8, trimmed, ':')) |first_colon| {
+        if (std.mem.lastIndexOfScalar(u8, trimmed, ':').? != first_colon) {
+            return isLoopbackIpv6Literal(trimmed);
+        }
+        return isLoopbackHostnameOrIpv4(trimmed[0..first_colon]) and isValidHttpPort(trimmed[first_colon + 1 ..]);
+    }
+
+    return isLoopbackHostnameOrIpv4(trimmed);
+}
+
+/// Loopback CSRF and DNS-rebinding guard for unauthenticated local HTTP servers:
+/// - When `host_header` is present, it MUST be a loopback host (`localhost`, `127.0.0.1`,
+///   `[::1]`, `::1`, optional `:port`) — rejecting DNS-rebinding `Host: evil.com:8765`.
+/// - When `origin_header` is absent or empty, allows non-browser CLI/curl/SDK/MCP clients.
+/// - When `origin_header` is present, it MUST parse as `http://` or `https://` with a
+///   loopback authority (`localhost`, `127.0.0.1`, `[::1]`, optional `:port`) — rejecting
+///   cross-origin browser requests (`Origin: https://evil.com`) and opaque `Origin: null`.
+pub fn isLoopbackRequestOriginAllowed(host_header: ?[]const u8, origin_header: ?[]const u8) bool {
+    if (host_header) |h| {
+        if (!isLoopbackHostValue(h)) return false;
+    }
+
+    const raw_origin = origin_header orelse return true;
+    const origin = std.mem.trim(u8, raw_origin, " \t");
+    if (origin.len == 0) return true;
+
+    const authority: []const u8 = if (origin.len >= 7 and std.ascii.eqlIgnoreCase(origin[0..7], "http://"))
+        origin[7..]
+    else if (origin.len >= 8 and std.ascii.eqlIgnoreCase(origin[0..8], "https://"))
+        origin[8..]
+    else
+        return false;
+
+    if (authority.len == 0 or authority[0] == ' ' or authority[0] == '\t') return false;
+    // RFC 3986 / RFC 6454: IPv6 literals inside URL origins must be bracketed (`[::1]`).
+    if (authority[0] != '[') {
+        if (std.mem.indexOfScalar(u8, authority, ':')) |first_colon| {
+            if (std.mem.lastIndexOfScalar(u8, authority, ':').? != first_colon) return false;
+        }
+    }
+    return isLoopbackHostValue(authority);
+}
+
 /// Thread-safe registry of live accepted client socket fds so HTTP daemon shutdown
 /// can `shutdown(.both)` in-flight sockets without touching closed/reused fds.
 pub const OpenFdTracker = struct {
@@ -528,6 +624,172 @@ pub fn bindUnixSocket0600(io: Io, socket_path: []const u8, kernel_backlog: u31) 
     }
     return net_srv;
 }
+
+/// Filesystem `(dev, ino)` identity of a bound Unix socket path (used for race-safe cleanup).
+pub const SocketIdentity = struct {
+    dev: u64,
+    ino: u64,
+
+    pub fn eql(a: SocketIdentity, b: SocketIdentity) bool {
+        return a.dev == b.dev and a.ino == b.ino;
+    }
+};
+
+/// Returns the `(dev, ino)` filesystem identity of `path` without following symlinks (`lstat`),
+/// or `null` if `path` does not exist or cannot be stat'd.
+pub fn statPathIdentity(io: Io, path: []const u8) ?SocketIdentity {
+    if (path.len == 0) return null;
+    if (comptime builtin.os.tag == .linux) {
+        if (path.len >= std.posix.PATH_MAX) return null;
+        var zbuf: [std.posix.PATH_MAX]u8 = undefined;
+        @memcpy(zbuf[0..path.len], path);
+        zbuf[path.len] = 0;
+        const path_z: [:0]const u8 = zbuf[0..path.len :0];
+
+        const linux = std.os.linux;
+        const flags: u32 = linux.AT.NO_AUTOMOUNT | linux.AT.SYMLINK_NOFOLLOW;
+        while (true) {
+            var stx = std.mem.zeroes(linux.Statx);
+            switch (linux.errno(linux.statx(linux.AT.FDCWD, path_z.ptr, flags, .{ .INO = true }, &stx))) {
+                .SUCCESS => return .{
+                    .dev = (@as(u64, stx.dev_major) << 32) | @as(u64, stx.dev_minor),
+                    .ino = stx.ino,
+                },
+                .INTR => continue,
+                else => return null,
+            }
+        }
+    } else if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
+        if (path.len >= std.posix.PATH_MAX) return null;
+        var zbuf: [std.posix.PATH_MAX]u8 = undefined;
+        @memcpy(zbuf[0..path.len], path);
+        zbuf[path.len] = 0;
+        const path_z: [:0]const u8 = zbuf[0..path.len :0];
+
+        while (true) {
+            var st = std.mem.zeroes(std.posix.Stat);
+            switch (std.posix.errno(std.posix.system.fstatat(std.posix.AT.FDCWD, path_z.ptr, &st, std.posix.AT.SYMLINK_NOFOLLOW))) {
+                .SUCCESS => {
+                    const dev_u64: u64 = if (@typeInfo(@TypeOf(st.dev)).int.signedness == .signed)
+                        @bitCast(@as(i64, st.dev))
+                    else
+                        @intCast(st.dev);
+                    const ino_u64: u64 = if (@typeInfo(@TypeOf(st.ino)).int.signedness == .signed)
+                        @bitCast(@as(i64, st.ino))
+                    else
+                        @intCast(st.ino);
+                    return .{
+                        .dev = dev_u64,
+                        .ino = ino_u64,
+                    };
+                },
+                .INTR => continue,
+                else => return null,
+            }
+        }
+    } else {
+        const st = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+        return .{ .dev = 0, .ino = @intCast(st.inode) };
+    }
+}
+
+/// Exclusive non-blocking lifetime lock on `<socket_path>.lock` paired with `(dev, ino)`
+/// ownership tracking so live Unix listeners can never be clobbered or unlinked by another process.
+pub const UnixSocketLock = struct {
+    lock_file: ?Io.File = null,
+    bound_id: ?SocketIdentity = null,
+
+    /// Acquires an exclusive non-blocking `flock` on `<socket_path>.lock` (mode `0600`).
+    /// Fails closed with `error.AddressInUse` when another live listener holds the lock,
+    /// and propagates filesystem/permission errors instead of proceeding unlocked.
+    pub fn acquire(io: Io, socket_path: []const u8) !UnixSocketLock {
+        if (std.fs.path.dirname(socket_path)) |parent| {
+            if (parent.len > 0) try store.ensureDir(io, parent);
+        }
+        var lock_buf: [4096]u8 = undefined;
+        const lock_path = std.fmt.bufPrint(&lock_buf, "{s}.lock", .{socket_path}) catch return error.NameTooLong;
+        const f = try store.createFileAuto(io, lock_path, .{
+            .truncate = false,
+            .read = true,
+            .permissions = Io.File.Permissions.fromMode(0o600),
+        });
+        errdefer f.close(io);
+
+        const locked = try f.tryLock(io, .exclusive);
+        if (!locked) return error.AddressInUse;
+
+        return .{
+            .lock_file = f,
+            .bound_id = null,
+        };
+    }
+
+    /// Records the filesystem `(dev, ino)` identity of the bound socket at `socket_path`.
+    pub fn recordBoundPath(self: *UnixSocketLock, io: Io, socket_path: []const u8) void {
+        self.bound_id = statPathIdentity(io, socket_path);
+    }
+
+    /// Unlinks `socket_path` ONLY if its current `(dev, ino)` still matches the bound socket
+    /// identity recorded via `recordBoundPath`, then releases `<socket_path>.lock`.
+    pub fn cleanup(self: *UnixSocketLock, io: Io, socket_path: []const u8) void {
+        if (self.bound_id) |want| {
+            if (statPathIdentity(io, socket_path)) |cur| {
+                if (cur.eql(want)) {
+                    store.deleteFileAuto(io, socket_path);
+                }
+            }
+            self.bound_id = null;
+        }
+        self.release(io);
+    }
+
+    /// Releases `<socket_path>.lock` without unlinking `socket_path` (idempotent).
+    pub fn release(self: *UnixSocketLock, io: Io) void {
+        if (self.lock_file) |f| {
+            f.unlock(io);
+            f.close(io);
+            self.lock_file = null;
+        }
+    }
+};
+
+/// Owned `0600` `AF_UNIX` listening socket guarded by `UnixSocketLock`:
+/// - Acquires exclusive non-blocking `<socket_path>.lock` BEFORE unlinking stale sockets.
+/// - Fails closed with `error.AddressInUse` if another live listener owns the path.
+/// - Records bound `(dev, ino)` and `cleanup()` unlinks `<socket_path>` ONLY on inode match.
+pub const BoundUnixListener = struct {
+    server: Io.net.Server,
+    lock: UnixSocketLock,
+    socket_path: []u8,
+
+    pub fn bind(allocator: Allocator, io: Io, socket_path: []const u8, kernel_backlog: u31) !BoundUnixListener {
+        const owned_path = try allocator.dupe(u8, socket_path);
+        errdefer allocator.free(owned_path);
+
+        var lock = try UnixSocketLock.acquire(io, owned_path);
+        errdefer lock.release(io);
+
+        const server = try bindUnixSocket0600(io, owned_path, kernel_backlog);
+        lock.recordBoundPath(io, owned_path);
+
+        return .{
+            .server = server,
+            .lock = lock,
+            .socket_path = owned_path,
+        };
+    }
+
+    pub fn boundIdentity(self: *const BoundUnixListener) ?SocketIdentity {
+        return self.lock.bound_id;
+    }
+
+    pub fn cleanup(self: *BoundUnixListener, allocator: Allocator, io: Io) void {
+        self.server.deinit(io);
+        self.lock.cleanup(io, self.socket_path);
+        allocator.free(self.socket_path);
+        self.* = undefined;
+    }
+};
 
 pub fn pokeTcpListener(io: Io, ip: Io.net.IpAddress) void {
     const connect_addr: Io.net.IpAddress = switch (ip) {
@@ -696,4 +958,136 @@ test "http_server: verifyBearerToken and OpenFdTracker invariants" {
         stop.store(true, .seq_cst);
         try std.testing.expect(!tracker.register(gpa, io, 43, &stop, "test"));
     }
+}
+
+test "http_server: isLoopbackHostValue and isLoopbackRequestOriginAllowed guard CSRF & DNS rebinding" {
+    // Valid loopback Host values (with & without ports).
+    try std.testing.expect(isLoopbackHostValue("localhost"));
+    try std.testing.expect(isLoopbackHostValue("LOCALHOST"));
+    try std.testing.expect(isLoopbackHostValue("localhost."));
+    try std.testing.expect(isLoopbackHostValue("localhost:8765"));
+    try std.testing.expect(isLoopbackHostValue("localhost.:7842"));
+    try std.testing.expect(isLoopbackHostValue("127.0.0.1"));
+    try std.testing.expect(isLoopbackHostValue("127.0.0.1:8765"));
+    try std.testing.expect(isLoopbackHostValue("127.255.0.2:65535"));
+    try std.testing.expect(isLoopbackHostValue("[::1]"));
+    try std.testing.expect(isLoopbackHostValue("[::1]:8765"));
+    try std.testing.expect(isLoopbackHostValue("::1"));
+    try std.testing.expect(isLoopbackHostValue("[0:0:0:0:0:0:0:1]:8765"));
+    try std.testing.expect(isLoopbackHostValue("0:0:0:0:0:0:0:1"));
+    try std.testing.expect(isLoopbackHostValue("  localhost:8080  "));
+
+    // Invalid / non-loopback / malformed Host values.
+    try std.testing.expect(!isLoopbackHostValue(""));
+    try std.testing.expect(!isLoopbackHostValue("   "));
+    try std.testing.expect(!isLoopbackHostValue("evil.com"));
+    try std.testing.expect(!isLoopbackHostValue("evil.com:8765"));
+    try std.testing.expect(!isLoopbackHostValue("127.0.0.1.evil.com"));
+    try std.testing.expect(!isLoopbackHostValue("127.0.0.1.evil.com:8765"));
+    try std.testing.expect(!isLoopbackHostValue("localhost.evil.com"));
+    try std.testing.expect(!isLoopbackHostValue("localhost.evil.com:8765"));
+    try std.testing.expect(!isLoopbackHostValue("localhost.."));
+    try std.testing.expect(!isLoopbackHostValue("sub.localhost"));
+    try std.testing.expect(!isLoopbackHostValue("127.0.0.256"));
+    try std.testing.expect(!isLoopbackHostValue("127.0.0.01"));
+    try std.testing.expect(!isLoopbackHostValue("128.0.0.1"));
+    try std.testing.expect(!isLoopbackHostValue("localhost:"));
+    try std.testing.expect(!isLoopbackHostValue("localhost:0"));
+    try std.testing.expect(!isLoopbackHostValue("localhost:99999"));
+    try std.testing.expect(!isLoopbackHostValue("localhost:abc"));
+    try std.testing.expect(!isLoopbackHostValue("localhost:8765/path"));
+    try std.testing.expect(!isLoopbackHostValue("localhost@evil.com"));
+    try std.testing.expect(!isLoopbackHostValue("[::1]:"));
+    try std.testing.expect(!isLoopbackHostValue("[::1]:99999"));
+    try std.testing.expect(!isLoopbackHostValue("[::2]:8765"));
+    try std.testing.expect(!isLoopbackHostValue("[localhost]"));
+    try std.testing.expect(!isLoopbackHostValue("[127.0.0.1]"));
+    try std.testing.expect(!isLoopbackHostValue("::1:8765"));
+
+    // Allowed request Host + Origin combinations.
+    try std.testing.expect(isLoopbackRequestOriginAllowed(null, null));
+    try std.testing.expect(isLoopbackRequestOriginAllowed("127.0.0.1:7842", null));
+    try std.testing.expect(isLoopbackRequestOriginAllowed("localhost:8765", ""));
+    try std.testing.expect(isLoopbackRequestOriginAllowed("localhost:8765", "   "));
+    try std.testing.expect(isLoopbackRequestOriginAllowed("localhost:8765", "http://localhost:3000"));
+    try std.testing.expect(isLoopbackRequestOriginAllowed("127.0.0.1:8765", "https://127.0.0.1"));
+    try std.testing.expect(isLoopbackRequestOriginAllowed("127.0.0.1:8765", "http://127.0.0.1:5173"));
+    try std.testing.expect(isLoopbackRequestOriginAllowed("[::1]:8765", "http://[::1]:3000"));
+    try std.testing.expect(isLoopbackRequestOriginAllowed("[::1]:8765", "https://[::1]"));
+    try std.testing.expect(isLoopbackRequestOriginAllowed("localhost", "HTTP://LOCALHOST:8080"));
+    try std.testing.expect(isLoopbackRequestOriginAllowed(null, "http://localhost:8080"));
+
+    // Rejected DNS-rebinding Host headers (even when Origin is absent).
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("evil.com:8765", null));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("127.0.0.1.evil.com:8765", null));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("", null));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("evil.com:8765", "http://localhost:3000"));
+
+    // Rejected cross-origin / opaque / malformed Origin headers.
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("127.0.0.1:8765", "https://evil.com"));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("127.0.0.1:8765", "http://127.0.0.1.evil.com:8765"));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("localhost:8765", "https://localhost.evil.com"));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("localhost:8765", "null"));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("localhost:8765", "file://localhost"));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("localhost:8765", "ws://localhost:8765"));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("localhost:8765", "http://localhost:8765/path"));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("localhost:8765", "http://localhost@evil.com"));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("localhost:8765", "http://::1"));
+    try std.testing.expect(!isLoopbackRequestOriginAllowed("localhost:8765", "http:// localhost"));
+}
+
+test "http_server: BoundUnixListener refuses live-lock clobber and verifies inode before unlink" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const dir = try std.fmt.allocPrint(gpa, "/tmp/hz-ulock-{s}", .{&hex});
+    defer {
+        store.deleteTreeAuto(io, dir);
+        gpa.free(dir);
+    }
+    const sock_path = try std.fmt.allocPrint(gpa, "{s}/srv.sock", .{dir});
+    defer gpa.free(sock_path);
+
+    // 1. Bind first listener; verify 0600 permissions and recorded (dev, ino).
+    var first = try BoundUnixListener.bind(gpa, io, sock_path, 16);
+    const first_id = first.boundIdentity().?;
+    try std.testing.expect(first_id.ino != 0);
+    const st = try Io.Dir.cwd().statFile(io, sock_path, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+
+    // 2. Second concurrent bind on the same path MUST fail closed with AddressInUse
+    //    and MUST NOT unlink or alter the live first listener's socket inode.
+    try std.testing.expectError(error.AddressInUse, BoundUnixListener.bind(gpa, io, sock_path, 16));
+    const after_refusal_id = statPathIdentity(io, sock_path).?;
+    try std.testing.expect(first_id.eql(after_refusal_id));
+
+    // 3. Normal cleanup unlinks socket_path when inode matches and releases the lock.
+    first.cleanup(gpa, io);
+    try std.testing.expect(statPathIdentity(io, sock_path) == null);
+
+    // 4. Rebinding after cleanup succeeds (lock was released), and if an external actor
+    //    replaces socket_path with a different inode, cleanup MUST NOT unlink the replacement.
+    var second = try BoundUnixListener.bind(gpa, io, sock_path, 16);
+    const second_id = second.boundIdentity().?;
+    try std.testing.expect(second_id.ino != 0);
+
+    // Simulate external replacement at sock_path with a distinct inode.
+    store.deleteFileAuto(io, sock_path);
+    const replacement = try store.createFileAuto(io, sock_path, .{
+        .truncate = true,
+        .permissions = Io.File.Permissions.fromMode(0o600),
+    });
+    replacement.close(io);
+    const replacement_id = statPathIdentity(io, sock_path).?;
+    try std.testing.expect(!second_id.eql(replacement_id));
+
+    second.cleanup(gpa, io);
+    // Replacement file MUST still exist with its own inode intact!
+    const preserved_id = statPathIdentity(io, sock_path).?;
+    try std.testing.expect(replacement_id.eql(preserved_id));
 }

@@ -353,8 +353,8 @@ pub const WireEntry = struct {
     /// Empty slice `""` is the sentinel for an item omitted/skipped on the wire.
     /// Owned by `WireCache.gpa` whenever `bytes.len > 0`.
     bytes: []u8 = &.{},
-    /// Lowercase hex SHA-256 of `bytes` (valid whenever `bytes.len > 0`).
-    sha256: [64]u8 = @splat(0),
+    /// Binary SHA-256 digest of `bytes` (valid whenever `bytes.len > 0`).
+    sha256: [32]u8 = @splat(0),
     /// Provider-specific variant tag (e.g. Anthropic mid-conversation `system` wire role:
     /// `0` = kept as `"system"` / default, `1` = rewritten to `"user"`).
     variant: u8 = 0,
@@ -366,6 +366,10 @@ pub const WireCache = struct {
     gpa: Allocator,
     tag: WireCacheTag = .none,
     entries: std.ArrayListUnmanaged(?WireEntry) = .empty,
+    /// Optional provider header wire digest (e.g. Chat's prepended synthetic `system` message)
+    /// used to verify whether wire item 0 remained byte-identical across consecutive turns.
+    header_digest: [32]u8 = @splat(0),
+    has_header_digest: bool = false,
 
     pub fn init(gpa: Allocator) WireCache {
         return .{ .gpa = gpa };
@@ -384,6 +388,8 @@ pub const WireCache = struct {
         }
         self.entries.clearRetainingCapacity();
         self.tag = .none;
+        self.header_digest = @splat(0);
+        self.has_header_digest = false;
     }
 
     pub fn invalidateFrom(self: *WireCache, start_idx: usize) void {
@@ -429,7 +435,7 @@ pub const WireCache = struct {
         }
         const entry = WireEntry{
             .bytes = owned_bytes,
-            .sha256 = if (owned_bytes.len > 0) json_util.sha256Hex(owned_bytes) else @splat(0),
+            .sha256 = if (owned_bytes.len > 0) json_util.sha256Bytes(owned_bytes) else @splat(0),
             .variant = variant,
         };
         self.entries.items[idx] = entry;
@@ -495,7 +501,21 @@ pub const Transcript = struct {
     wire_cache: WireCache,
     generation: u64 = 0,
     prefix_generation: u64 = 0,
+    /// Monotonic counter bumped ONLY on full/bulk transcript mutations (`replaceItemsClone`,
+    /// `adoptDiskBytes`, `revertToLastGood`, `markCompacted`, `clear`, `truncate` shrink,
+    /// `invalidateCache`), NOT on ordinary single-item appends or per-turn note merges.
+    bulk_edit_generation: u64 = 0,
     append_only_count: usize = 0,
+    /// Incremental SHA-256 midstate covering `prefix ++ raw_items[0 .. sha_prefix_count)`.
+    /// Stops one item before the tail so single last-item updates (`invalidateItem(n - 1)`)
+    /// preserve the cached prefix midstate.
+    sha_prefix_hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    sha_prefix_count: usize = 0,
+    sha_serialized_valid: bool = false,
+    sha_serialized_gen: u64 = 0,
+    sha_serialized_len: usize = 0,
+    sha_serialized_bytes: usize = 0,
+    sha_serialized_digest: [32]u8 = @splat(0),
     saved_sha: [64]u8 = @splat(0),
     has_saved_sha: bool = false,
     saved_len: usize = 0,
@@ -535,6 +555,8 @@ pub const Transcript = struct {
         }
         self.raw_items.clearRetainingCapacity();
         self.item_chars.clearRetainingCapacity();
+        self.sha_prefix_count = 0;
+        self.sha_serialized_valid = false;
     }
 
     fn syncRawCache(self: *Transcript) Allocator.Error!void {
@@ -544,6 +566,8 @@ pub const Transcript = struct {
                 if (slot) |buf| self.gpa.free(buf);
             }
             self.raw_items.shrinkRetainingCapacity(n);
+            if (self.sha_prefix_count > n) self.sha_prefix_count = 0;
+            self.sha_serialized_valid = false;
         } else if (self.raw_items.items.len < n) {
             const old_len = self.raw_items.items.len;
             try self.raw_items.resize(self.gpa, n);
@@ -569,6 +593,7 @@ pub const Transcript = struct {
         self.append_only_count = 0;
         self.generation +%= 1;
         self.prefix_generation +%= 1;
+        self.bulk_edit_generation +%= 1;
     }
 
     pub fn invalidateFrom(self: *Transcript, start_idx: usize) void {
@@ -578,6 +603,10 @@ pub const Transcript = struct {
             }
             self.raw_items.shrinkRetainingCapacity(start_idx);
         }
+        if (start_idx < self.sha_prefix_count) {
+            self.sha_prefix_count = 0;
+        }
+        self.sha_serialized_valid = false;
         if (start_idx < self.item_chars.items.len) {
             self.item_chars.shrinkRetainingCapacity(start_idx);
         }
@@ -593,6 +622,10 @@ pub const Transcript = struct {
                 self.raw_items.items[idx] = null;
             }
         }
+        if (idx < self.sha_prefix_count) {
+            self.sha_prefix_count = 0;
+        }
+        self.sha_serialized_valid = false;
         if (idx < self.item_chars.items.len) {
             self.item_chars.items[idx] = null;
         }
@@ -644,6 +677,10 @@ pub const Transcript = struct {
             std.debug.assert(self.item_chars.items.len <= self.items.items.len);
             std.debug.assert(self.wire_cache.entries.items.len <= self.items.items.len);
             std.debug.assert(self.append_only_count <= self.items.items.len);
+            std.debug.assert(self.sha_prefix_count <= self.raw_items.items.len);
+            for (self.raw_items.items[0..self.sha_prefix_count]) |slot| {
+                std.debug.assert(slot != null);
+            }
             if (!self.has_saved_sha) {
                 std.debug.assert(self.saved_len == 0 and self.saved_bytes == 0);
             } else {
@@ -673,6 +710,7 @@ pub const Transcript = struct {
         if (self.append_only_count == old_len) {
             self.append_only_count = self.items.items.len;
         }
+        self.sha_serialized_valid = false;
         self.generation +%= 1;
         if (comptime std.debug.runtime_safety) {
             self.assertHeaderInvariants();
@@ -688,6 +726,7 @@ pub const Transcript = struct {
         if (self.append_only_count == old_len) {
             self.append_only_count = self.items.items.len;
         }
+        self.sha_serialized_valid = false;
         self.generation +%= 1;
         if (comptime std.debug.runtime_safety) {
             self.assertHeaderInvariants();
@@ -700,10 +739,12 @@ pub const Transcript = struct {
             self.clear();
             return;
         }
-        const clamped = @min(new_len, self.items.items.len);
+        const old_len = self.items.items.len;
+        const clamped = @min(new_len, old_len);
         self.items.shrinkRetainingCapacity(clamped);
         self.invalidateFrom(clamped);
         self.prefix_generation +%= 1;
+        if (clamped < old_len) self.bulk_edit_generation +%= 1;
         self.assertValidItems();
     }
 
@@ -763,12 +804,20 @@ pub const Transcript = struct {
     }
 
     /// Serializes `{"items": [...]}\n` matching `json_util.stringifyPretty` byte-for-byte via
-    /// linear memcpy of per-item cached slices (serializing only cache-miss items).
+    /// linear memcpy of per-item cached slices (serializing only cache-miss items) and updates
+    /// the O(delta) incremental SHA-256 midstate for subsequent `markSaved` / `markSavedOwned`.
     pub fn serialize(self: *Transcript, alloc: Allocator) ![]u8 {
         self.assertValidItems();
         const n = self.items.items.len;
         if (n == 0) {
-            return alloc.dupe(u8, "{\n \"items\": []\n}\n");
+            const empty_doc = "{\n \"items\": []\n}\n";
+            const out = try alloc.dupe(u8, empty_doc);
+            self.sha_serialized_digest = json_util.sha256Bytes(empty_doc);
+            self.sha_serialized_gen = self.generation;
+            self.sha_serialized_len = 0;
+            self.sha_serialized_bytes = empty_doc.len;
+            self.sha_serialized_valid = true;
+            return out;
         }
 
         try self.syncRawCache();
@@ -801,17 +850,85 @@ pub const Transcript = struct {
         @memcpy(out[pos .. pos + suffix.len], suffix);
         pos += suffix.len;
         std.debug.assert(pos == total);
+
+        const target_prefix = n - 1;
+        if (self.sha_prefix_count > target_prefix) {
+            self.sha_prefix_count = 0;
+        }
+        if (self.sha_prefix_count == 0 and target_prefix > 0) {
+            self.sha_prefix_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            self.sha_prefix_hasher.update(prefix);
+        }
+        while (self.sha_prefix_count < target_prefix) : (self.sha_prefix_count += 1) {
+            const idx = self.sha_prefix_count;
+            if (idx > 0) self.sha_prefix_hasher.update(sep);
+            self.sha_prefix_hasher.update(self.raw_items.items[idx].?);
+        }
+        var final_hasher = if (target_prefix > 0) self.sha_prefix_hasher else blk: {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(prefix);
+            break :blk h;
+        };
+        if (target_prefix > 0) final_hasher.update(sep);
+        final_hasher.update(self.raw_items.items[n - 1].?);
+        final_hasher.update(suffix);
+        var digest: [32]u8 = undefined;
+        final_hasher.final(&digest);
+        if (comptime std.debug.runtime_safety) {
+            std.debug.assert(std.mem.eql(u8, &digest, &json_util.sha256Bytes(out)));
+        }
+        self.sha_serialized_digest = digest;
+        self.sha_serialized_gen = self.generation;
+        self.sha_serialized_len = n;
+        self.sha_serialized_bytes = out.len;
+        self.sha_serialized_valid = true;
+
         return out;
     }
 
-    pub fn markSaved(self: *Transcript, raw_bytes: []const u8, good: bool) !void {
-        self.saved_sha = json_util.sha256Hex(raw_bytes);
+    fn savedShaFor(self: *const Transcript, raw_bytes: []const u8) [64]u8 {
+        if (self.sha_serialized_valid and
+            self.sha_serialized_gen == self.generation and
+            self.sha_serialized_len == self.items.items.len and
+            self.sha_serialized_bytes == raw_bytes.len)
+        {
+            if (comptime std.debug.runtime_safety) {
+                std.debug.assert(std.mem.eql(u8, &self.sha_serialized_digest, &json_util.sha256Bytes(raw_bytes)));
+            }
+            return json_util.hexFromDigest(self.sha_serialized_digest);
+        }
+        return json_util.sha256Hex(raw_bytes);
+    }
+
+    pub fn markSaved(self: *Transcript, raw_bytes: []const u8, good: bool) Allocator.Error!void {
+        const new_good: ?[]u8 = if (good and !self.hasPendingEdit() and raw_bytes.len > 0)
+            try self.gpa.dupe(u8, raw_bytes)
+        else
+            null;
+        self.saved_sha = self.savedShaFor(raw_bytes);
+        self.has_saved_sha = true;
+        self.saved_len = self.items.items.len;
+        self.saved_bytes = raw_bytes.len;
+        if (new_good) |ng| {
+            if (self.last_good_json) |old| self.gpa.free(old);
+            self.last_good_json = ng;
+        }
+        self.assertValidItems();
+    }
+
+    /// Takes ownership of `raw_bytes` (must have been allocated with `self.gpa`).
+    /// Infallible: stores `raw_bytes` directly as `last_good_json` without copying when
+    /// recording a clean snapshot, otherwise frees `raw_bytes`.
+    pub fn markSavedOwned(self: *Transcript, raw_bytes: []u8, good: bool) void {
+        self.saved_sha = self.savedShaFor(raw_bytes);
         self.has_saved_sha = true;
         self.saved_len = self.items.items.len;
         self.saved_bytes = raw_bytes.len;
         if (good and !self.hasPendingEdit() and raw_bytes.len > 0) {
             if (self.last_good_json) |old| self.gpa.free(old);
-            self.last_good_json = try self.gpa.dupe(u8, raw_bytes);
+            self.last_good_json = raw_bytes;
+        } else {
+            self.gpa.free(raw_bytes);
         }
         self.assertValidItems();
     }
@@ -824,53 +941,48 @@ pub const Transcript = struct {
         }
 
         const parsed_res = json_util.parse(scratch, raw) catch |err| {
-            self.saved_sha = disk_sha;
-            self.has_saved_sha = true;
-            return .{ .parse_error = try std.fmt.allocPrint(
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const msg = try std.fmt.allocPrint(
                 scratch,
                 "[harness] transcript.json was edited but could not be loaded ({s}); the previous transcript is used.",
                 .{@errorName(err)},
-            ) };
+            );
+            self.saved_sha = disk_sha;
+            self.has_saved_sha = true;
+            return .{ .parse_error = msg };
         };
         var parsed = parsed_res;
         defer parsed.deinit();
 
+        const bad_shape_msg = "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ... ]}); the previous transcript is used.";
         const items_val: Value = switch (parsed.value) {
             .object => |o| o.get("items") orelse {
+                const msg = try scratch.dupe(u8, bad_shape_msg);
                 self.saved_sha = disk_sha;
                 self.has_saved_sha = true;
-                return .{ .parse_error = try scratch.dupe(
-                    u8,
-                    "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ... ]}); the previous transcript is used.",
-                ) };
+                return .{ .parse_error = msg };
             },
             .array => parsed.value,
             else => {
+                const msg = try scratch.dupe(u8, bad_shape_msg);
                 self.saved_sha = disk_sha;
                 self.has_saved_sha = true;
-                return .{ .parse_error = try scratch.dupe(
-                    u8,
-                    "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ... ]}); the previous transcript is used.",
-                ) };
+                return .{ .parse_error = msg };
             },
         };
 
         if (items_val != .array) {
+            const msg = try scratch.dupe(u8, bad_shape_msg);
             self.saved_sha = disk_sha;
             self.has_saved_sha = true;
-            return .{ .parse_error = try scratch.dupe(
-                u8,
-                "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ... ]}); the previous transcript is used.",
-            ) };
+            return .{ .parse_error = msg };
         }
         for (items_val.array.items) |entry| {
             if (entry != .object) {
+                const msg = try scratch.dupe(u8, bad_shape_msg);
                 self.saved_sha = disk_sha;
                 self.has_saved_sha = true;
-                return .{ .parse_error = try scratch.dupe(
-                    u8,
-                    "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ... ]}); the previous transcript is used.",
-                ) };
+                return .{ .parse_error = msg };
             }
         }
 
@@ -886,6 +998,18 @@ pub const Transcript = struct {
         for (items_val.array.items, 0..) |it, idx| {
             new_snap[idx] = try json_util.clone(scratch, it);
         }
+        const note = if (tail.len > 0)
+            try std.fmt.allocPrint(
+                scratch,
+                "[harness] loaded your edited transcript.json ({d} -> {d} items; the {d} items of the current turn were appended after them).",
+                .{ before_len, items_val.array.items.len, tail.len },
+            )
+        else
+            try std.fmt.allocPrint(
+                scratch,
+                "[harness] loaded your edited transcript.json ({d} -> {d} items).",
+                .{ before_len, items_val.array.items.len },
+            );
 
         var next_arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer next_arena.deinit();
@@ -898,6 +1022,8 @@ pub const Transcript = struct {
         for (tail) |it| {
             try next_arr.append(aa, try json_util.clone(aa, it));
         }
+
+        // Everything below is infallible — commit atomically.
         self.invalidateCache();
         self.arena.deinit();
         self.arena = next_arena;
@@ -911,19 +1037,6 @@ pub const Transcript = struct {
         std.debug.assert(self.has_saved_sha and self.edited_pending);
         std.debug.assert(self.items.items.len == items_val.array.items.len + tail.len);
         self.assertValidItems();
-
-        const note = if (tail.len > 0)
-            try std.fmt.allocPrint(
-                scratch,
-                "[harness] loaded your edited transcript.json ({d} -> {d} items; the {d} items of the current turn were appended after them).",
-                .{ before_len, items_val.array.items.len, tail.len },
-            )
-        else
-            try std.fmt.allocPrint(
-                scratch,
-                "[harness] loaded your edited transcript.json ({d} -> {d} items).",
-                .{ before_len, items_val.array.items.len },
-            );
 
         return .{ .adopted = .{
             .items_before = before_len,
@@ -1379,4 +1492,195 @@ test "Transcript.compactArena and clear release pinned arena RSS while preservin
     tr.clear();
     try std.testing.expectEqual(@as(usize, 0), tr.items.items.len);
     try std.testing.expectEqual(@as(usize, 0), tr.arena.queryCapacity());
+}
+
+test "Transcript bulk_edit_generation, incremental SHA-256 midstate, and markSavedOwned" {
+    const gpa = std.testing.allocator;
+    var tr = Transcript.init(gpa);
+    defer tr.deinit();
+
+    try std.testing.expectEqual(@as(u64, 0), tr.bulk_edit_generation);
+
+    var p1 = try json_util.parse(gpa, "{\"role\":\"user\",\"content\":\"one\"}");
+    defer p1.deinit();
+    var p2 = try json_util.parse(gpa, "{\"role\":\"assistant\",\"content\":\"two\"}");
+    defer p2.deinit();
+    var p3 = try json_util.parse(gpa, "{\"role\":\"user\",\"content\":\"three\"}");
+    defer p3.deinit();
+
+    // Ordinary appends, last-item updates, and stampPrefix must NOT bump bulk_edit_generation.
+    try tr.appendClone(p1.value);
+    try tr.appendClone(p2.value);
+    _ = tr.stampPrefix();
+    try std.testing.expectEqual(@as(u64, 0), tr.bulk_edit_generation);
+
+    const s1 = try tr.serialize(gpa);
+    const expected_sha1 = json_util.sha256Hex(s1);
+    try std.testing.expectEqual(@as(usize, 1), tr.sha_prefix_count);
+    const s1_ptr = s1.ptr;
+    tr.markSavedOwned(s1, true);
+    try std.testing.expectEqualStrings(&expected_sha1, &tr.saved_sha);
+    try std.testing.expectEqual(s1_ptr, tr.last_good_json.?.ptr);
+
+    // Mutating the tail item preserves sha_prefix_count (O(delta) midstate).
+    tr.items.items[1].object.getPtr("content").?.* = .{ .string = "two-edited" };
+    tr.invalidateItem(1);
+    try std.testing.expectEqual(@as(u64, 0), tr.bulk_edit_generation);
+    try std.testing.expectEqual(@as(usize, 1), tr.sha_prefix_count);
+    const s2 = try tr.serialize(gpa);
+    const expected_sha2 = json_util.sha256Hex(s2);
+    tr.markSavedOwned(s2, false);
+    try std.testing.expectEqualStrings(&expected_sha2, &tr.saved_sha);
+    // good=false kept previous last_good_json and freed s2 cleanly.
+    try std.testing.expectEqual(s1_ptr, tr.last_good_json.?.ptr);
+
+    // Appending a third item advances midstate from 1 -> 2.
+    try tr.appendClone(p3.value);
+    try std.testing.expectEqual(@as(u64, 0), tr.bulk_edit_generation);
+    const s3 = try tr.serialize(gpa);
+    defer gpa.free(s3);
+    try std.testing.expectEqual(@as(usize, 2), tr.sha_prefix_count);
+    try tr.markSaved(s3, true);
+    try std.testing.expectEqualStrings(&json_util.sha256Hex(s3), &tr.saved_sha);
+
+    // Invalidating an earlier item resets sha_prefix_count cleanly and still matches full SHA-256.
+    tr.items.items[0].object.getPtr("content").?.* = .{ .string = "one-edited" };
+    tr.invalidateItem(0);
+    try std.testing.expectEqual(@as(usize, 0), tr.sha_prefix_count);
+    const s4 = try tr.serialize(gpa);
+    defer gpa.free(s4);
+    try std.testing.expectEqual(@as(usize, 2), tr.sha_prefix_count);
+    try tr.markSaved(s4, true);
+    try std.testing.expectEqualStrings(&json_util.sha256Hex(s4), &tr.saved_sha);
+
+    // Bulk mutations bump bulk_edit_generation.
+    const bulk0 = tr.bulk_edit_generation;
+    tr.truncate(2);
+    try std.testing.expect(tr.bulk_edit_generation > bulk0);
+    const bulk1 = tr.bulk_edit_generation;
+    try tr.replaceItemsClone(tr.items.items);
+    try std.testing.expect(tr.bulk_edit_generation > bulk1);
+    const bulk2 = tr.bulk_edit_generation;
+    try tr.markCompacted(tr.items.items[0..1]);
+    try std.testing.expect(tr.bulk_edit_generation > bulk2);
+    const bulk3 = tr.bulk_edit_generation;
+    try std.testing.expect(try tr.revertToLastGood());
+    try std.testing.expect(tr.bulk_edit_generation > bulk3);
+
+    // WireCache stores [32]u8 binary digests.
+    try tr.wire_cache.prepare(.responses, 1);
+    const we = tr.wire_cache.put(0, try gpa.dupe(u8, "{\"k\":1}"));
+    try std.testing.expectEqualSlices(u8, &json_util.sha256Bytes("{\"k\":1}"), &we.sha256);
+}
+
+test "Transcript markSaved, markSavedOwned, and adoptDiskBytes are OOM-safe (zero UAF/double-free)" {
+    const gpa = std.testing.allocator;
+
+    // 1. markSaved OOM preserves previous last_good_json without freeing it first.
+    {
+        var failing = std.testing.FailingAllocator.init(gpa, .{});
+        var tr = Transcript.init(failing.allocator());
+        defer tr.deinit();
+
+        var p1 = try json_util.parse(gpa, "{\"role\":\"user\",\"content\":\"v1\"}");
+        defer p1.deinit();
+        try tr.appendClone(p1.value);
+        const s1 = try tr.serialize(gpa);
+        defer gpa.free(s1);
+        try tr.markSaved(s1, true);
+        const orig_sha = tr.saved_sha;
+        const orig_good = try gpa.dupe(u8, tr.last_good_json.?);
+        defer gpa.free(orig_good);
+
+        var p2 = try json_util.parse(gpa, "{\"role\":\"assistant\",\"content\":\"v2\"}");
+        defer p2.deinit();
+        try tr.appendClone(p2.value);
+        const s2 = try tr.serialize(gpa);
+        defer gpa.free(s2);
+
+        // Fail the next allocation inside markSaved.
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, tr.markSaved(s2, true));
+        // Previous last_good_json and saved_sha must remain live and intact!
+        try std.testing.expectEqualStrings(orig_good, tr.last_good_json.?);
+        try std.testing.expectEqualStrings(&orig_sha, &tr.saved_sha);
+
+        // Re-enable allocations and verify revertToLastGood still works cleanly.
+        failing.fail_index = std.math.maxInt(usize);
+        try std.testing.expect(try tr.revertToLastGood());
+        try std.testing.expectEqual(@as(usize, 1), tr.items.items.len);
+
+        // markSavedOwned succeeds with zero allocations even when failing allocator rejects all allocs.
+        const owned = try failing.allocator().dupe(u8, s1);
+        failing.fail_index = failing.alloc_index;
+        tr.markSavedOwned(owned, true);
+        try std.testing.expectEqualStrings(s1, tr.last_good_json.?);
+    }
+
+    // 2. adoptDiskBytes OOM on scratch allocator (note/snap) or self.gpa (next_arena) never UAFs or double-frees.
+    const edited = "{\"items\":[{\"role\":\"user\",\"content\":\"edited-1\"},{\"role\":\"assistant\",\"content\":\"edited-2\"}]}\n";
+    for (0..32) |fail_at| {
+        var scratch_fail = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
+        var scratch_arena = std.heap.ArenaAllocator.init(scratch_fail.allocator());
+        defer scratch_arena.deinit();
+
+        var tr = Transcript.init(gpa);
+        defer tr.deinit();
+        var p0 = try json_util.parse(gpa, "{\"role\":\"user\",\"content\":\"orig\"}");
+        defer p0.deinit();
+        var p_tail = try json_util.parse(gpa, "{\"role\":\"assistant\",\"content\":\"tail\"}");
+        defer p_tail.deinit();
+        try tr.appendClone(p0.value);
+        const s0 = try tr.serialize(gpa);
+        defer gpa.free(s0);
+        try tr.markSaved(s0, true);
+        try tr.appendClone(p_tail.value);
+
+        const res = tr.adoptDiskBytes(scratch_arena.allocator(), edited);
+        if (res) |outcome| {
+            try std.testing.expect(outcome == .adopted);
+            try std.testing.expectEqual(@as(usize, 3), tr.items.items.len);
+            try std.testing.expectEqualStrings("edited-1", json_util.getString(tr.items.items[0], "content").?);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            // Original transcript arena and items must still be completely live and intact.
+            try std.testing.expectEqual(@as(usize, 2), tr.items.items.len);
+            try std.testing.expectEqualStrings("orig", json_util.getString(tr.items.items[0], "content").?);
+            try std.testing.expectEqualStrings("tail", json_util.getString(tr.items.items[1], "content").?);
+            try std.testing.expect(!tr.edited_pending);
+        }
+    }
+
+    for (0..32) |fail_at| {
+        var tr_fail = std.testing.FailingAllocator.init(gpa, .{});
+        var tr = Transcript.init(tr_fail.allocator());
+        defer tr.deinit();
+
+        var p0 = try json_util.parse(gpa, "{\"role\":\"user\",\"content\":\"orig\"}");
+        defer p0.deinit();
+        var p_tail = try json_util.parse(gpa, "{\"role\":\"assistant\",\"content\":\"tail\"}");
+        defer p_tail.deinit();
+        try tr.appendClone(p0.value);
+        const s0 = try tr.serialize(gpa);
+        defer gpa.free(s0);
+        try tr.markSaved(s0, true);
+        try tr.appendClone(p_tail.value);
+
+        var scratch_arena = std.heap.ArenaAllocator.init(gpa);
+        defer scratch_arena.deinit();
+
+        tr_fail.fail_index = tr_fail.alloc_index + fail_at;
+        const res = tr.adoptDiskBytes(scratch_arena.allocator(), edited);
+        if (res) |outcome| {
+            try std.testing.expect(outcome == .adopted);
+            try std.testing.expectEqual(@as(usize, 3), tr.items.items.len);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 2), tr.items.items.len);
+            try std.testing.expectEqualStrings("orig", json_util.getString(tr.items.items[0], "content").?);
+            try std.testing.expect(!tr.edited_pending);
+        }
+    }
 }

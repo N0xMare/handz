@@ -25,9 +25,37 @@ pub const NetWsClientPtr = if (build_options.enable_net) ?*ws.WsClient else ?*an
 
 pub const TransportContext = struct {
     session_dir: []const u8,
+    trace_dir: []const u8 = "",
     environ_map: ?*const std.process.Environ.Map = null,
     sink: ?config.EventSink = null,
     control: ?*runner.RunControl = null,
+    persist_mode: store.PersistMode = .durable,
+    log_handles: ?*config.SessionLogHandles = null,
+
+    pub fn toFlushOptions(self: TransportContext) config.FlushOptions {
+        return .{
+            .session_dir = self.session_dir,
+            .trace_dir = self.trace_dir,
+            .sink = self.sink,
+            .persist_mode = self.persist_mode,
+            .log_handles = self.log_handles,
+        };
+    }
+};
+
+pub const HttpRequestParams = struct {
+    url: []const u8,
+    headers: []const pmod.Header,
+    body_json: []const u8,
+    is_stream: bool,
+    idle_timeout_ms: u32,
+};
+
+pub const WsRequestParams = struct {
+    url: []const u8,
+    headers: []const pmod.Header,
+    create_frame: []const u8,
+    idle_timeout_ms: u32,
 };
 
 pub const PersistentWs = if (build_options.enable_net) struct {
@@ -84,17 +112,12 @@ pub fn hashHeaders(headers: []const pmod.Header) [32]u8 {
 const SseStreamBridge = struct {
     allocator: Allocator,
     io: Io,
-    session_dir: []const u8,
-    trace_dir: []const u8,
+    tctx: TransportContext,
     sess: *harness.Session,
-    sink: ?config.EventSink,
-    control: ?*runner.RunControl,
-    persist_mode: store.PersistMode,
-    log_handles: ?*config.SessionLogHandles,
 
     fn onChunk(ctx_ptr: *anyopaque, chunk: []const u8) anyerror!void {
         const self: *SseStreamBridge = @ptrCast(@alignCast(ctx_ptr));
-        if (self.control) |c| {
+        if (self.tctx.control) |c| {
             if (c.isCancelled()) {
                 self.sess.cancel();
                 return error.Cancelled;
@@ -107,16 +130,7 @@ const SseStreamBridge = struct {
             self.sess.trace.pending_blobs.items.len > 0 or
             self.sess.trace.pending_requests.items.len > 0)
         {
-            try config.flushEventsAndLogs(
-                self.allocator,
-                self.io,
-                self.session_dir,
-                self.trace_dir,
-                self.sess,
-                self.sink,
-                self.persist_mode,
-                self.log_handles,
-            );
+            try config.flushEventsAndLogs(self.allocator, self.io, self.sess, self.tctx.toFlushOptions());
         }
     }
 };
@@ -128,14 +142,7 @@ pub fn executeHttpRequest(
     tctx: TransportContext,
     sess: *harness.Session,
     guard: *http.SocketGuard,
-    url: []const u8,
-    headers: []const pmod.Header,
-    body_json: []const u8,
-    is_stream: bool,
-    idle_timeout_ms: u32,
-    trace_dir: []const u8,
-    persist_mode: store.PersistMode,
-    log_handles: ?*config.SessionLogHandles,
+    req: HttpRequestParams,
 ) !void {
     if (tctx.control) |c| {
         if (c.isCancelled()) {
@@ -156,13 +163,8 @@ pub fn executeHttpRequest(
     var bridge = SseStreamBridge{
         .allocator = allocator,
         .io = io,
-        .session_dir = tctx.session_dir,
-        .trace_dir = trace_dir,
+        .tctx = tctx,
         .sess = sess,
-        .sink = tctx.sink,
-        .control = tctx.control,
-        .persist_mode = persist_mode,
-        .log_handles = log_handles,
     };
     const cb = http.ChunkCallback{
         .ctx = @ptrCast(&bridge),
@@ -170,13 +172,13 @@ pub fn executeHttpRequest(
     };
 
     const res = transport.postWithTimeout(
-        url,
-        headers,
-        body_json,
-        is_stream,
+        req.url,
+        req.headers,
+        req.body_json,
+        req.is_stream,
         guard,
-        if (is_stream) cb else null,
-        idle_timeout_ms,
+        if (req.is_stream) cb else null,
+        req.idle_timeout_ms,
     );
     if (res) |resp_val| {
         var resp = resp_val;
@@ -201,8 +203,11 @@ pub fn executeHttpRequest(
 }
 
 pub const ExtractedEngineParams = struct {
+    session_id: []const u8,
     prompt: []const u8,
-    messages_json: []const u8,
+    prompt_sha256: [32]u8,
+    items: []const engine_plugin.WireItem,
+    stable_prefix_count: usize,
     tools_json: []const u8,
     max_tokens: u32,
     temperature: f32,
@@ -225,29 +230,24 @@ fn applyMaxTokensAndTempFromObj(obj: Value, max_tokens: *u32, temperature: *f32)
     }
 }
 
-fn joinWireItemsJsonArray(aa: Allocator, items: []const []const u8) Allocator.Error![]const u8 {
-    if (items.len == 0) return "[]";
-    var total: usize = 2 + (items.len - 1);
-    for (items) |it| total += it.len;
-    const buf = try aa.alloc(u8, total);
-    var pos: usize = 0;
-    buf[pos] = '[';
-    pos += 1;
-    for (items, 0..) |it, idx| {
-        if (idx > 0) {
-            buf[pos] = ',';
-            pos += 1;
-        }
-        @memcpy(buf[pos .. pos + it.len], it);
-        pos += it.len;
+fn wireItemsFromArray(aa: Allocator, arr: []const Value) Allocator.Error![]const engine_plugin.WireItem {
+    if (arr.len == 0) return &.{};
+    const out = try aa.alloc(engine_plugin.WireItem, arr.len);
+    for (arr, 0..) |elem, i| {
+        const raw = try json_util.stringify(aa, elem);
+        out[i] = .{
+            .json_ptr = raw.ptr,
+            .json_len = raw.len,
+            .sha256 = json_util.sha256Bytes(raw),
+        };
     }
-    buf[pos] = ']';
-    return buf;
+    return out;
 }
 
-/// Extracts `EnginePlugin` `GenerateParams` inputs directly from `BuiltRequest.{system_prompt,
-/// wire_items_json, tools_json}` with zero JSON re-parsing on the hot path, falling back to
-/// parsing `body_json` only when `wire_items_json` is empty and `body_json` is non-empty.
+/// Extracts per-item `EnginePlugin` `GenerateParams` directly from `BuiltRequest.{wire_items,
+/// wire_digests, stable_prefix_count, system_prompt, tools_json}` with zero JSON re-parsing or
+/// array concatenation on the hot path, falling back to `body_json` only when `wire_items` is
+/// empty (e.g. uncached compaction requests).
 pub fn extractEngineParams(
     aa: Allocator,
     sess: *const harness.Session,
@@ -255,7 +255,8 @@ pub fn extractEngineParams(
     body_json: []const u8,
 ) !ExtractedEngineParams {
     var prompt: []const u8 = sess.rendered_prompt;
-    var messages_json: []const u8 = "[]";
+    var items: []const engine_plugin.WireItem = &.{};
+    var stable_prefix_count: usize = 0;
     var tools_json: []const u8 = "[]";
     var max_tokens: u32 = if (sess.cfg.max_output_tokens) |mt|
         @intCast(@min(mt, std.math.maxInt(u32)))
@@ -271,11 +272,21 @@ pub fn extractEngineParams(
         } else if (br.trace_body == .object) {
             applyMaxTokensAndTempFromObj(br.trace_body, &max_tokens, &temperature);
         }
-        if (br.wire_items_json.len > 0) {
-            messages_json = try joinWireItemsJsonArray(aa, br.wire_items_json);
+        if (br.wire_items.len > 0) {
+            const out = try aa.alloc(engine_plugin.WireItem, br.wire_items.len);
+            for (br.wire_items, 0..) |raw, i| {
+                out[i] = .{
+                    .json_ptr = raw.ptr,
+                    .json_len = raw.len,
+                    .sha256 = if (i < br.wire_digests.len) br.wire_digests[i] else json_util.sha256Bytes(raw),
+                };
+            }
             return .{
+                .session_id = sess.cfg.session_id,
                 .prompt = prompt,
-                .messages_json = messages_json,
+                .prompt_sha256 = json_util.sha256Bytes(prompt),
+                .items = out,
+                .stable_prefix_count = @min(br.stable_prefix_count, out.len),
                 .tools_json = tools_json,
                 .max_tokens = max_tokens,
                 .temperature = temperature,
@@ -287,61 +298,52 @@ pub fn extractEngineParams(
         (if (br.body_json.len > 0) br.body_json else body_json)
     else
         body_json;
-    if (raw_body.len == 0) {
-        return .{
-            .prompt = prompt,
-            .messages_json = messages_json,
-            .tools_json = tools_json,
-            .max_tokens = max_tokens,
-            .temperature = temperature,
-        };
-    }
-    messages_json = raw_body;
-
-    if (json_util.parseLeaky(aa, raw_body)) |root| {
-        if (root == .object) {
-            if (root.object.get("instructions")) |iv| {
-                if (iv == .string) prompt = iv.string;
-            } else if (root.object.get("system")) |sv| {
-                switch (sv) {
-                    .string => |s| prompt = s,
-                    .array => |arr| {
-                        var joined: std.ArrayList(u8) = .empty;
-                        for (arr.items) |part| {
-                            if (json_util.getString(part, "text")) |t| {
-                                if (joined.items.len > 0) try joined.append(aa, '\n');
-                                try joined.appendSlice(aa, t);
+    if (raw_body.len > 0) {
+        if (json_util.parseLeaky(aa, raw_body)) |root| {
+            if (root == .object) {
+                if (root.object.get("instructions")) |iv| {
+                    if (iv == .string) prompt = iv.string;
+                } else if (root.object.get("system")) |sv| {
+                    switch (sv) {
+                        .string => |s| prompt = s,
+                        .array => |arr| {
+                            var joined: std.ArrayList(u8) = .empty;
+                            for (arr.items) |part| {
+                                if (json_util.getString(part, "text")) |t| {
+                                    if (joined.items.len > 0) try joined.append(aa, '\n');
+                                    try joined.appendSlice(aa, t);
+                                }
                             }
-                        }
-                        if (joined.items.len > 0) prompt = joined.items;
-                    },
-                    else => {},
+                            if (joined.items.len > 0) prompt = joined.items;
+                        },
+                        else => {},
+                    }
                 }
+
+                if (root.object.get("input")) |inp| {
+                    if (inp == .array) items = try wireItemsFromArray(aa, inp.array.items);
+                } else if (root.object.get("messages")) |msgs| {
+                    if (msgs == .array) items = try wireItemsFromArray(aa, msgs.array.items);
+                }
+
+                if (root.object.get("tools")) |tv| {
+                    if (json_util.stringify(aa, tv)) |s| {
+                        tools_json = s;
+                    } else |_| {}
+                }
+
+                applyMaxTokensAndTempFromObj(root, &max_tokens, &temperature);
             }
+        } else |_| {}
+    }
 
-            if (root.object.get("input")) |inp| {
-                if (json_util.stringify(aa, inp)) |s| {
-                    messages_json = s;
-                } else |_| {}
-            } else if (root.object.get("messages")) |msgs| {
-                if (json_util.stringify(aa, msgs)) |s| {
-                    messages_json = s;
-                } else |_| {}
-            }
-
-            if (root.object.get("tools")) |tv| {
-                if (json_util.stringify(aa, tv)) |s| {
-                    tools_json = s;
-                } else |_| {}
-            }
-
-            applyMaxTokensAndTempFromObj(root, &max_tokens, &temperature);
-        }
-    } else |_| {}
-
+    stable_prefix_count = 0;
     return .{
+        .session_id = sess.cfg.session_id,
         .prompt = prompt,
-        .messages_json = messages_json,
+        .prompt_sha256 = json_util.sha256Bytes(prompt),
+        .items = items,
+        .stable_prefix_count = stable_prefix_count,
         .tools_json = tools_json,
         .max_tokens = max_tokens,
         .temperature = temperature,
@@ -481,13 +483,8 @@ pub fn patchEngineResponseUsage(
 const EngineTokenCtx = struct {
     allocator: Allocator,
     io: Io,
-    session_dir: []const u8,
-    trace_dir: []const u8,
+    tctx: TransportContext,
     sess: *harness.Session,
-    sink: ?config.EventSink,
-    control: ?*runner.RunControl,
-    persist_mode: store.PersistMode,
-    log_handles: ?*config.SessionLogHandles,
     cancelled: bool = false,
 
     fn onToken(
@@ -497,7 +494,7 @@ const EngineTokenCtx = struct {
         is_reasoning: u8,
     ) callconv(.c) c_int {
         const ctx: *EngineTokenCtx = @ptrCast(@alignCast(user_data orelse return 0));
-        if (ctx.control) |ctrl| {
+        if (ctx.tctx.control) |ctrl| {
             if (ctrl.isCancelled()) {
                 ctx.cancelled = true;
                 return 1;
@@ -509,20 +506,11 @@ const EngineTokenCtx = struct {
             config.warnRunner(ctx.io, "failed to emit engine stream delta", err);
         };
         if (ctx.sess.pending_events.items.len > 0 or ctx.sess.pending_journal.items.len > 0) {
-            config.flushEventsAndLogs(
-                ctx.allocator,
-                ctx.io,
-                ctx.session_dir,
-                ctx.trace_dir,
-                ctx.sess,
-                ctx.sink,
-                ctx.persist_mode,
-                ctx.log_handles,
-            ) catch |err| {
+            config.flushEventsAndLogs(ctx.allocator, ctx.io, ctx.sess, ctx.tctx.toFlushOptions()) catch |err| {
                 config.warnRunner(ctx.io, "failed to flush events/logs during engine streaming", err);
             };
         }
-        if (ctx.control) |ctrl| {
+        if (ctx.tctx.control) |ctrl| {
             if (ctrl.isCancelled()) {
                 ctx.cancelled = true;
                 return 1;
@@ -540,9 +528,6 @@ pub fn executeEnginePluginRequest(
     sess: *harness.Session,
     built_req_opt: ?*const pmod.BuiltRequest,
     body_json: []const u8,
-    trace_dir: []const u8,
-    persist_mode: store.PersistMode,
-    log_handles: ?*config.SessionLogHandles,
 ) !void {
     if (tctx_in.control) |ctrl| {
         if (ctrl.isCancelled()) {
@@ -558,20 +543,19 @@ pub fn executeEnginePluginRequest(
     var tctx = EngineTokenCtx{
         .allocator = allocator,
         .io = io,
-        .session_dir = tctx_in.session_dir,
-        .trace_dir = trace_dir,
+        .tctx = tctx_in,
         .sess = sess,
-        .sink = tctx_in.sink,
-        .control = tctx_in.control,
-        .persist_mode = persist_mode,
-        .log_handles = log_handles,
     };
 
     const params = engine_plugin.GenerateParams{
+        .session_id_ptr = extracted.session_id.ptr,
+        .session_id_len = extracted.session_id.len,
         .prompt_ptr = extracted.prompt.ptr,
         .prompt_len = extracted.prompt.len,
-        .messages_json_ptr = extracted.messages_json.ptr,
-        .messages_json_len = extracted.messages_json.len,
+        .prompt_sha256 = extracted.prompt_sha256,
+        .items_ptr = if (extracted.items.len > 0) extracted.items.ptr else null,
+        .item_count = extracted.items.len,
+        .stable_prefix_count = extracted.stable_prefix_count,
         .tools_json_ptr = extracted.tools_json.ptr,
         .tools_json_len = extracted.tools_json.len,
         .max_tokens = extracted.max_tokens,
@@ -829,13 +813,7 @@ pub fn executeWsRequest(
     tctx: TransportContext,
     sess: *harness.Session,
     guard: *http.SocketGuard,
-    url: []const u8,
-    headers: []const pmod.Header,
-    create_frame: []const u8,
-    idle_timeout_ms: u32,
-    trace_dir: []const u8,
-    persist_mode: store.PersistMode,
-    log_handles: ?*config.SessionLogHandles,
+    req: WsRequestParams,
 ) !void {
     if (tctx.control) |ctrl| {
         if (ctrl.isCancelled()) {
@@ -862,16 +840,16 @@ pub fn executeWsRequest(
     }
 
     const send_target: WsSendTarget = .{
-        .url = url,
-        .headers = headers,
-        .hhash = hashHeaders(headers),
-        .connect_timeout_ms = if (idle_timeout_ms > 0) @min(idle_timeout_ms, 30_000) else 0,
-        .create_frame = create_frame,
-        .idle_timeout_ms = idle_timeout_ms,
+        .url = req.url,
+        .headers = req.headers,
+        .hhash = hashHeaders(req.headers),
+        .connect_timeout_ms = if (req.idle_timeout_ms > 0) @min(req.idle_timeout_ms, 30_000) else 0,
+        .create_frame = req.create_frame,
+        .idle_timeout_ms = req.idle_timeout_ms,
     };
 
     var reused = false;
-    if (pws.matches(url, send_target.hhash)) {
+    if (pws.matches(req.url, send_target.hhash)) {
         reused = true;
         guard.track(io, pws.client.?.socketHandle()) catch {
             sess.cancel();
@@ -891,10 +869,10 @@ pub fn executeWsRequest(
         }
     } else {
         pws.close(allocator);
-        if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, send_target.hhash, send_target.connect_timeout_ms)) return;
+        if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, req.url, req.headers, send_target.hhash, send_target.connect_timeout_ms)) return;
     }
 
-    if (pws.client.?.sendTextWithTimeout(create_frame, idle_timeout_ms)) |_| {} else |err| {
+    if (pws.client.?.sendTextWithTimeout(req.create_frame, req.idle_timeout_ms)) |_| {} else |err| {
         if (isWsCancelled(tctx.control, guard)) {
             sess.cancel();
             return;
@@ -947,7 +925,7 @@ pub fn executeWsRequest(
             }
             try ctrl.drainSteers(sess, &pws.client.?);
         }
-        const frame = pws.client.?.recvTextWakeableInto(allocator, &frame_buf, wakeup_fd, idle_timeout_ms, wake_cb) catch |err| {
+        const frame = pws.client.?.recvTextWakeableInto(allocator, &frame_buf, wakeup_fd, req.idle_timeout_ms, wake_cb) catch |err| {
             if (err == error.Cancelled or isWsCancelled(tctx.control, guard)) {
                 sess.cancel();
                 return;
@@ -980,7 +958,7 @@ pub fn executeWsRequest(
                     sess.cancelLastPendingSteer();
                     continue;
                 }
-                pws.client.?.sendTextWithTimeout(f, idle_timeout_ms) catch {
+                pws.client.?.sendTextWithTimeout(f, req.idle_timeout_ms) catch {
                     send_failed = true;
                     sess.cancelLastPendingSteer();
                 };
@@ -991,7 +969,7 @@ pub fn executeWsRequest(
             sess.trace.pending_blobs.items.len > 0 or
             sess.trace.pending_requests.items.len > 0)
         {
-            try config.flushEventsAndLogs(allocator, io, tctx.session_dir, trace_dir, sess, tctx.sink, persist_mode, log_handles);
+            try config.flushEventsAndLogs(allocator, io, sess, tctx.toFlushOptions());
         }
     }
 

@@ -18,6 +18,7 @@ pub const RACY_CLEAN_WINDOW_NS: u96 = 10 * std.time.ns_per_ms;
 
 pub const REHYDRATE_CHUNK_BYTES: usize = 16 * 1024;
 pub const REHYDRATE_MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const CALLTRACE_MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn warnRunner(io: Io, context: []const u8, err: anyerror) void {
     var buf: [256]u8 = undefined;
@@ -38,23 +39,37 @@ pub const EventSink = struct {
 pub const PersistState = struct {
     last_good_sha: [64]u8 = @splat(0),
     has_last_good_sha: bool = false,
+    /// True only when `.state/transcript.last_good.json` on disk has been synced with
+    /// `SyncMode.full` (or loaded from pre-existing durable storage).
+    last_good_synced: bool = false,
     /// Set when an external edit, compaction, or rollback occurred since the last on-disk
     /// `.state/transcript.last_good.json` write so the next clean persist flushes it promptly.
     needs_last_good_flush: bool = false,
     last_seen_transcript_edits: u64 = 0,
-    last_seen_prefix_gen: u64 = 0,
+    last_seen_bulk_edit_gen: u64 = 0,
 
     pub fn initFromTranscript(tr: *const core.transcript.Transcript) PersistState {
         var ps: PersistState = .{
-            .last_seen_prefix_gen = tr.prefix_generation,
+            .last_seen_bulk_edit_gen = tr.bulk_edit_generation,
         };
         if (tr.last_good_json) |lg| {
             ps.last_good_sha = json_util.sha256Hex(lg);
             ps.has_last_good_sha = true;
+            ps.last_good_synced = true;
         }
         return ps;
     }
 };
+
+pub fn statSigIsRacyClean(io: Io, cur: store.FileStatSig) bool {
+    const coarse_ts = (@rem(cur.mtime_ns, std.time.ns_per_s) == 0) or
+        (@rem(cur.ctime_ns, std.time.ns_per_s) == 0);
+    const window_ns: u96 = if (coarse_ts) std.time.ns_per_s else RACY_CLEAN_WINDOW_NS;
+    const now_ns: i96 = Io.Clock.real.now(io).nanoseconds;
+    if (@abs(now_ns - cur.mtime_ns) < window_ns) return false;
+    if (@abs(now_ns - cur.ctime_ns) < window_ns) return false;
+    return true;
+}
 
 /// O(1) stat-signature cache avoiding redundant full reads & SHA-256 hashes of `transcript.json`
 /// when unchanged since our last write or read (guarded by `ctime_ns` + racy-clean window; uses
@@ -81,13 +96,7 @@ pub const TranscriptStatCache = struct {
     pub fn sigIsUnchanged(self: *const TranscriptStatCache, io: Io, cur: store.FileStatSig) bool {
         const prev = self.last_stat orelse return false;
         if (!prev.eql(cur)) return false;
-        const coarse_ts = (@rem(cur.mtime_ns, std.time.ns_per_s) == 0) or
-            (@rem(cur.ctime_ns, std.time.ns_per_s) == 0);
-        const window_ns: u96 = if (coarse_ts) std.time.ns_per_s else RACY_CLEAN_WINDOW_NS;
-        const now_ns: i96 = Io.Clock.real.now(io).nanoseconds;
-        if (@abs(now_ns - cur.mtime_ns) < window_ns) return false;
-        if (@abs(now_ns - cur.ctime_ns) < window_ns) return false;
-        return true;
+        return statSigIsRacyClean(io, cur);
     }
 
     pub fn isUnchanged(self: *const TranscriptStatCache, io: Io, tr_path: []const u8) bool {
@@ -96,8 +105,31 @@ pub const TranscriptStatCache = struct {
     }
 };
 
+fn fileNeedsLeadingNewline(io: Io, path: []const u8) bool {
+    const f = store.openFileAuto(io, path, .{ .mode = .read_only }) catch return false;
+    defer f.close(io);
+    const st = f.stat(io) catch return false;
+    if (st.size == 0) return false;
+    var last_byte: [1]u8 = undefined;
+    const n = f.readPositionalAll(io, &last_byte, st.size - 1) catch return false;
+    return n == 1 and last_byte[0] != '\n';
+}
+
+fn appendJsonlDirect(io: Io, path: []const u8, data: []const u8) !void {
+    if (data.len == 0) return;
+    const need_nl = fileNeedsLeadingNewline(io, path);
+    var ah = try store.AppendHandle.open(io, path);
+    defer ah.close(io);
+    if (need_nl and data[0] != '\n') {
+        try ah.append(io, "\n");
+    }
+    try ah.append(io, data);
+}
+
 /// Lazily opened persistent append handles for `journal.jsonl`, `blobs.jsonl`, and `requests.jsonl`
 /// (zero open/stat/close syscalls per flush; completely unused in `.ephemeral` mode).
+/// Guards against torn previous tails by inserting a leading `\n` when an existing non-empty
+/// JSONL file does not end with `\n` on open.
 pub const SessionLogHandles = struct {
     journal: store.AppendHandle = .{},
     blobs: store.AppendHandle = .{},
@@ -105,11 +137,23 @@ pub const SessionLogHandles = struct {
     warned_journal: bool = false,
     warned_blobs: bool = false,
     warned_requests: bool = false,
+    needs_nl_journal: bool = false,
+    needs_nl_blobs: bool = false,
+    needs_nl_requests: bool = false,
 
     pub fn close(self: *SessionLogHandles, io: Io) void {
         self.journal.close(io);
         self.blobs.close(io);
         self.requests.close(io);
+        self.needs_nl_journal = false;
+        self.needs_nl_blobs = false;
+        self.needs_nl_requests = false;
+    }
+
+    pub fn sync(self: *SessionLogHandles, io: Io) !void {
+        try self.journal.sync(io);
+        try self.blobs.sync(io);
+        try self.requests.sync(io);
     }
 
     fn warnOnce(io: Io, warned: *bool, comptime action: []const u8, label: []const u8, err: anyerror) void {
@@ -123,40 +167,59 @@ pub const SessionLogHandles = struct {
     fn appendLineToHandle(
         handle: *store.AppendHandle,
         warned: *bool,
+        needs_nl: *bool,
         allocator: Allocator,
         io: Io,
         base_dir: []const u8,
         rel_path: []const u8,
         label: []const u8,
         data: []const u8,
-    ) void {
-        if (data.len == 0 or base_dir.len == 0) return;
+    ) bool {
+        if (data.len == 0 or base_dir.len == 0) return true;
         if (handle.file == null) {
             const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, rel_path }) catch |err| {
                 warnOnce(io, warned, "failed to allocate", label, err);
-                return;
+                return false;
             };
             defer allocator.free(path);
+            const need_nl = fileNeedsLeadingNewline(io, path);
             handle.* = store.AppendHandle.open(io, path) catch |err| {
                 warnOnce(io, warned, "failed to open", label, err);
-                return;
+                return false;
             };
+            needs_nl.* = need_nl;
+        }
+        if (needs_nl.*) {
+            if (data[0] != '\n') {
+                handle.append(io, "\n") catch |err| {
+                    handle.close(io);
+                    warnOnce(io, warned, "failed to append", label, err);
+                    return false;
+                };
+            }
+            needs_nl.* = false;
         }
         handle.append(io, data) catch |err| {
+            // Close on failure so a subsequent retry reopens and checks for a torn partial line.
+            handle.close(io);
+            needs_nl.* = false;
             warnOnce(io, warned, "failed to append", label, err);
+            return false;
         };
+        warned.* = false;
+        return true;
     }
 
-    pub fn appendJournal(self: *SessionLogHandles, allocator: Allocator, io: Io, session_dir: []const u8, data: []const u8) void {
-        appendLineToHandle(&self.journal, &self.warned_journal, allocator, io, session_dir, "log/journal.jsonl", "log/journal.jsonl", data);
+    pub fn appendJournal(self: *SessionLogHandles, allocator: Allocator, io: Io, session_dir: []const u8, data: []const u8) bool {
+        return appendLineToHandle(&self.journal, &self.warned_journal, &self.needs_nl_journal, allocator, io, session_dir, "log/journal.jsonl", "log/journal.jsonl", data);
     }
 
-    pub fn appendBlobs(self: *SessionLogHandles, allocator: Allocator, io: Io, trace_dir: []const u8, data: []const u8) void {
-        appendLineToHandle(&self.blobs, &self.warned_blobs, allocator, io, trace_dir, "blobs.jsonl", "trace/blobs.jsonl", data);
+    pub fn appendBlobs(self: *SessionLogHandles, allocator: Allocator, io: Io, trace_dir: []const u8, data: []const u8) bool {
+        return appendLineToHandle(&self.blobs, &self.warned_blobs, &self.needs_nl_blobs, allocator, io, trace_dir, "blobs.jsonl", "trace/blobs.jsonl", data);
     }
 
-    pub fn appendRequests(self: *SessionLogHandles, allocator: Allocator, io: Io, trace_dir: []const u8, data: []const u8) void {
-        appendLineToHandle(&self.requests, &self.warned_requests, allocator, io, trace_dir, "requests.jsonl", "trace/requests.jsonl", data);
+    pub fn appendRequests(self: *SessionLogHandles, allocator: Allocator, io: Io, trace_dir: []const u8, data: []const u8) bool {
+        return appendLineToHandle(&self.requests, &self.warned_requests, &self.needs_nl_requests, allocator, io, trace_dir, "requests.jsonl", "trace/requests.jsonl", data);
     }
 };
 
@@ -204,8 +267,19 @@ pub const RunnerConfigExtra = struct {
 
 pub const LoadedSessionConfig = struct {
     scfg: harness.SessionConfig,
+    /// Unmodified `config.json` baseline (before per-turn CLI overrides), used by `WarmSession`
+    /// to restore defaults cleanly when a subsequent turn omits an override.
+    base_scfg: harness.SessionConfig = .{},
+    base_parallel_tools: u8 = 1,
+    base_persist_mode: store.PersistMode = .durable,
     env_policy: ?core.prompt.EnvPolicy,
     extra: RunnerConfigExtra,
+    has_config_file: bool = false,
+    config_stat: ?store.FileStatSig = null,
+    config_sha: [32]u8 = @splat(0),
+    has_prompt_file: bool = false,
+    prompt_stat: ?store.FileStatSig = null,
+    prompt_sha: [32]u8 = @splat(0),
 };
 
 pub const ConfigLoadOptions = struct {
@@ -266,6 +340,23 @@ pub fn resolveCurrentDepth(environ_map: ?*const std.process.Environ.Map) u32 {
     return std.fmt.parseInt(u32, trimmed, 10) catch std.math.maxInt(u32);
 }
 
+/// Non-authoritative pre-lock peek used solely to decide whether to skip `SessionLock` for
+/// explicitly `.ephemeral` sessions. Always returns `false` on missing, unreadable, or corrupt
+/// `config.json` so the authoritative `loadSessionConfig` under `SessionLock` fails closed.
+pub fn peekConfigIsEphemeral(allocator: Allocator, io: Io, session_dir: []const u8) bool {
+    const cfg_path = std.fmt.allocPrint(allocator, "{s}/config.json", .{session_dir}) catch return false;
+    defer allocator.free(cfg_path);
+    const raw = store.readFileAllocAuto(allocator, io, cfg_path, 4 * 1024 * 1024) catch return false;
+    defer allocator.free(raw);
+    var parsed = json_util.parse(allocator, raw) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    if (json_util.getString(parsed.value, "persist_mode")) |s| {
+        return store.PersistMode.fromString(s) == .ephemeral;
+    }
+    return json_util.getBool(parsed.value, "ephemeral") orelse false;
+}
+
 /// Applies session `config.json` onto `cfg`, delegating ALL core `SessionConfig` fields
 /// to `core.harness.applySessionConfigJson` and handling only native-runner-specific keys.
 pub fn applyConfigFile(
@@ -275,7 +366,7 @@ pub fn applyConfigFile(
     extra: *RunnerConfigExtra,
     v: Value,
 ) !void {
-    if (v != .object) return;
+    if (v != .object) return error.InvalidSessionConfig;
 
     try harness.applySessionConfigJson(aa, cfg, v);
 
@@ -300,7 +391,7 @@ pub fn applyConfigFile(
         }
     }
     if (v.object.get("compaction")) |cv| {
-        // Defer final `model_overrides` resolution until after CLI model/provider overrides are applied.
+        // Defer final `model_overrides` resolution until after CLI model overrides are applied.
         extra.raw_compaction = try json_util.clone(aa, cv);
     }
 
@@ -414,21 +505,30 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
         .interactive = opts.interactive,
         .steerable = opts.steerable,
         .transcript_path = tr_path,
-        .user_name = resolveUserName(opts.environ_map),
+        .user_name = try ca.dupe(u8, resolveUserName(opts.environ_map)),
     };
 
     var env_policy: ?core.prompt.EnvPolicy = null;
     var extra: RunnerConfigExtra = .{};
+    var has_config_file = false;
+    var config_stat: ?store.FileStatSig = null;
+    var config_sha: [32]u8 = @splat(0);
+
     const cfg_path = try std.fmt.allocPrint(ca, "{s}/config.json", .{opts.session_dir});
-    if (store.readFileAllocAuto(ca, io, cfg_path, 4 * 1024 * 1024)) |cfg_raw| {
-        if (json_util.parseLeaky(ca, cfg_raw)) |v| {
-            try applyConfigFile(ca, &scfg, &env_policy, &extra, v);
-        } else |err| {
-            warnRunner(io, "failed to parse session config.json", err);
-        }
+    if (store.readFileWithStatSig(ca, io, cfg_path, 4 * 1024 * 1024)) |cfg_res| {
+        has_config_file = true;
+        config_stat = cfg_res.stat;
+        config_sha = json_util.sha256Bytes(cfg_res.bytes);
+        const v = json_util.parseLeaky(ca, cfg_res.bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSessionConfig,
+        };
+        if (v != .object) return error.InvalidSessionConfig;
+        try applyConfigFile(ca, &scfg, &env_policy, &extra, v);
     } else |err| switch (err) {
         error.FileNotFound => {},
-        else => warnRunner(io, "failed to read session config.json", err),
+        error.StreamTooLong => return error.InvalidSessionConfig,
+        else => return err,
     }
 
     // Runtime execution options always own interactive/steerable/transcript_path.
@@ -436,8 +536,36 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
     scfg.steerable = opts.steerable;
     scfg.transcript_path = tr_path;
 
-    const provider_switching = opts.provider_override != null and opts.provider_override.? != scfg.provider;
+    // Cross-provider resume is unsupported; fail closed if resuming an existing session with a different provider.
+    if (has_config_file) {
+        if (opts.provider_override) |po| {
+            if (po != scfg.provider) return error.ProviderSwitchNotSupported;
+        }
+    } else if (opts.provider_override) |po| {
+        scfg.provider = po;
+    }
 
+    // Snapshot unmodified config.json baseline before per-turn CLI overrides.
+    const base_scfg = scfg;
+    const base_parallel_tools = extra.parallel_tools;
+    const base_persist_mode = extra.persist_mode;
+
+    if (has_config_file and opts.provider_override != null) {
+        if (opts.api_base_override) |ab| {
+            const old_clean = std.mem.trimEnd(u8, scfg.effectiveApiBase(), "/");
+            const new_clean = std.mem.trimEnd(u8, ab, "/");
+            if (!std.ascii.eqlIgnoreCase(old_clean, new_clean)) {
+                extra.endpoint_switched = true;
+            }
+        }
+    }
+
+    if (opts.model_override) |m| scfg.model = try ca.dupe(u8, m);
+    if (opts.api_base_override) |ab| scfg.api_base = try ca.dupe(u8, ab);
+    if (opts.api_key_env_override) |ake| {
+        scfg.api_key_env = if (ake.len > 0) try ca.dupe(u8, ake) else null;
+    }
+    if (opts.auth_mode_override) |am| scfg.auth_mode = am;
     if (opts.effort_override) |e| scfg.reasoning_effort = try ca.dupe(u8, e);
     if (opts.ws_mode_override) |wm| scfg.ws_mode = wm;
     if (opts.shell_mode_override) |sm| scfg.shell_mode = sm;
@@ -475,28 +603,7 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
         scfg.extra_headers = try mergeExtraHeaders(ca, scfg.extra_headers, hdrs);
     }
 
-    // When staying on the same provider, apply model/endpoint/auth overrides immediately.
-    // When switching providers, defer them to `Session.switchApi` in `runSession` so the
-    // prior transcript is loaded in its original provider format before conversion.
-    if (!provider_switching) {
-        if (opts.provider_override != null) {
-            if (opts.api_base_override) |ab| {
-                const old_clean = std.mem.trimEnd(u8, scfg.effectiveApiBase(), "/");
-                const new_clean = std.mem.trimEnd(u8, ab, "/");
-                if (!std.ascii.eqlIgnoreCase(old_clean, new_clean)) {
-                    extra.endpoint_switched = true;
-                }
-            }
-        }
-        if (opts.model_override) |m| scfg.model = try ca.dupe(u8, m);
-        if (opts.api_base_override) |ab| scfg.api_base = try ca.dupe(u8, ab);
-        if (opts.api_key_env_override) |ake| {
-            scfg.api_key_env = if (ake.len > 0) try ca.dupe(u8, ake) else null;
-        }
-        if (opts.auth_mode_override) |am| scfg.auth_mode = am;
-    }
-
-    // Resolve `compaction` AFTER model/provider overrides so `model_overrides` matches the effective model.
+    // Resolve `compaction` AFTER model overrides so `model_overrides` matches the effective model.
     resolveCompactionSettings(
         io,
         &scfg,
@@ -515,21 +622,38 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
         scfg.context_window = core.meter.lookupContextWindowForHost(scfg.effectiveApiBase(), scfg.model);
     }
 
+    var has_prompt_file = false;
+    var prompt_stat: ?store.FileStatSig = null;
+    var prompt_sha: [32]u8 = @splat(0);
     const prompt_path = try std.fmt.allocPrint(ca, "{s}/prompt.md", .{opts.session_dir});
-    if (store.readFileAllocAuto(ca, io, prompt_path, 1024 * 1024)) |p_raw| {
-        scfg.prompt_template = p_raw;
-    } else |_| {}
+    if (store.readFileWithStatSig(ca, io, prompt_path, 1024 * 1024)) |p_res| {
+        scfg.prompt_template = p_res.bytes;
+        has_prompt_file = true;
+        prompt_stat = p_res.stat;
+        prompt_sha = json_util.sha256Bytes(p_res.bytes);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
 
     return .{
         .scfg = scfg,
+        .base_scfg = base_scfg,
+        .base_parallel_tools = base_parallel_tools,
+        .base_persist_mode = base_persist_mode,
         .env_policy = env_policy,
         .extra = extra,
+        .has_config_file = has_config_file,
+        .config_stat = config_stat,
+        .config_sha = config_sha,
+        .has_prompt_file = has_prompt_file,
+        .prompt_stat = prompt_stat,
+        .prompt_sha = prompt_sha,
     };
 }
 
-/// Updates `provider`, `model`, `api_base`, `api_key_env`, `auth` (plus `auth_mode` if already
-/// present), `speed`, and `service_tier` (removing the latter two when null) inside
-/// `<session_dir>/config.json` atomically while preserving unrelated keys.
+/// Updates same-provider endpoint/model fields inside `<session_dir>/config.json` atomically
+/// using `SyncMode.full` on `.durable` sessions while preserving unrelated keys.
 pub fn persistSwitchedSessionConfig(
     allocator: Allocator,
     io: Io,
@@ -546,14 +670,16 @@ pub fn persistSwitchedSessionConfig(
     const cfg_path = try std.fmt.allocPrint(aa, "{s}/config.json", .{session_dir});
     var obj: json_util.ObjectMap = .empty;
     if (store.readFileAllocAuto(aa, io, cfg_path, 4 * 1024 * 1024)) |raw| {
-        if (json_util.parseLeaky(aa, raw)) |v| {
-            if (v == .object) obj = v.object;
-        } else |err| {
-            warnRunner(io, "failed to parse existing config.json during provider switch", err);
-        }
+        const v = json_util.parseLeaky(aa, raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSessionConfig,
+        };
+        if (v != .object) return error.InvalidSessionConfig;
+        obj = v.object;
     } else |err| switch (err) {
         error.FileNotFound => {},
-        else => warnRunner(io, "failed to read existing config.json during provider switch", err),
+        error.StreamTooLong => return error.InvalidSessionConfig,
+        else => return err,
     }
 
     try json_util.putString(aa, &obj, "provider", scfg.provider.toString());
@@ -581,28 +707,8 @@ pub fn persistSwitchedSessionConfig(
 
     const pretty = try json_util.stringifyPretty(aa, Value{ .object = obj });
     const content = try std.fmt.allocPrint(aa, "{s}\n", .{pretty});
-    try store.writeFileAtomicOpts(allocator, io, cfg_path, content, false, persist_mode == .durable);
-}
-
-pub fn persistPromptFile(
-    allocator: Allocator,
-    io: Io,
-    session_dir: []const u8,
-    rendered_prompt: []const u8,
-    progress_updates: bool,
-    persist_mode: store.PersistMode,
-) !void {
-    if (persist_mode == .ephemeral) return;
-
-    const prompt_path = try std.fmt.allocPrint(allocator, "{s}/prompt.md", .{session_dir});
-    defer allocator.free(prompt_path);
-
-    // Avoid duplicating `PROGRESS_PROMPT` when the updated `prompt.md` is reloaded on subsequent resumes.
-    const to_write = if (progress_updates and std.mem.endsWith(u8, rendered_prompt, core.prompt.PROGRESS_PROMPT))
-        rendered_prompt[0 .. rendered_prompt.len - core.prompt.PROGRESS_PROMPT.len]
-    else
-        rendered_prompt;
-    try store.writeFileAtomicOpts(allocator, io, prompt_path, to_write, false, persist_mode == .durable);
+    const sync_mode: store.SyncMode = if (persist_mode == .durable) .full else .none;
+    try store.writeFileAtomicSync(allocator, io, cfg_path, content, false, sync_mode);
 }
 
 pub fn drainPendingAttachmentsToSession(
@@ -624,6 +730,74 @@ pub fn drainPendingAttachmentsToSession(
     }
 }
 
+fn streamJsonlFile(
+    allocator: Allocator,
+    io: Io,
+    f: Io.File,
+    start_offset: u64,
+    end_offset_opt: ?u64,
+    max_line_bytes: usize,
+    ctx: anytype,
+    comptime on_line: fn (@TypeOf(ctx), []const u8) anyerror!void,
+) !u64 {
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(allocator);
+    var skip_oversized = false;
+    var offset: u64 = start_offset;
+    var chunk: [REHYDRATE_CHUNK_BYTES]u8 = undefined;
+
+    while (true) {
+        const n: usize = if (start_offset == 0)
+            try store.readStreamingChunk(io, f, &chunk)
+        else blk: {
+            const end_off = end_offset_opt orelse break;
+            if (offset >= end_off) break;
+            const want: usize = @intCast(@min(@as(u64, chunk.len), end_off - offset));
+            break :blk try f.readPositionalAll(io, chunk[0..want], offset);
+        };
+        if (n == 0) break;
+        offset += n;
+
+        var pos: usize = 0;
+        while (pos < n) {
+            if (std.mem.indexOfScalarPos(u8, chunk[0..n], pos, '\n')) |nl| {
+                const seg = chunk[pos..nl];
+                if (skip_oversized) {
+                    skip_oversized = false;
+                    line_buf.clearRetainingCapacity();
+                } else if (line_buf.items.len == 0) {
+                    if (seg.len <= max_line_bytes) {
+                        try on_line(ctx, seg);
+                    }
+                } else if (seg.len <= max_line_bytes - line_buf.items.len) {
+                    try line_buf.appendSlice(allocator, seg);
+                    try on_line(ctx, line_buf.items);
+                    line_buf.clearRetainingCapacity();
+                } else {
+                    line_buf.clearRetainingCapacity();
+                }
+                pos = nl + 1;
+            } else {
+                const seg = chunk[pos..n];
+                if (!skip_oversized) {
+                    if (seg.len <= max_line_bytes - line_buf.items.len) {
+                        try line_buf.appendSlice(allocator, seg);
+                    } else {
+                        line_buf.clearRetainingCapacity();
+                        skip_oversized = true;
+                    }
+                }
+                pos = n;
+            }
+        }
+    }
+
+    if (!skip_oversized and line_buf.items.len > 0) {
+        try on_line(ctx, line_buf.items);
+    }
+    return offset;
+}
+
 fn processJournalLineForRehydrate(
     allocator: Allocator,
     raw_line: []const u8,
@@ -633,7 +807,10 @@ fn processJournalLineForRehydrate(
     if (line.len == 0) return;
     if (std.mem.indexOf(u8, line, "\"tool_result\"") == null) return;
 
-    var parsed = json_util.parse(allocator, line) catch return;
+    var parsed = json_util.parse(allocator, line) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return;
 
@@ -647,65 +824,66 @@ fn processJournalLineForRehydrate(
     try sess.registerToolOutputPath(call_id, out_path);
 }
 
+/// Incrementally rehydrates `tool_output_paths` from `log/journal.jsonl` starting at `offset_io.*`.
+/// Returns `false` if `journal.jsonl` shrank below `offset_io.*` (indicating external truncation).
+pub fn rehydrateToolOutputPathsFromOffset(
+    allocator: Allocator,
+    io: Io,
+    session_dir: []const u8,
+    sess: *harness.Session,
+    offset_io: *u64,
+) !bool {
+    const jpath = try std.fmt.allocPrint(allocator, "{s}/log/journal.jsonl", .{session_dir});
+    defer allocator.free(jpath);
+
+    const f = store.openFileAuto(io, jpath, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.FileNotFound => return offset_io.* == 0,
+        else => return true,
+    };
+    defer f.close(io);
+
+    const st = f.stat(io) catch return true;
+    if (st.size < offset_io.*) return false;
+    if (st.size == offset_io.*) return true;
+
+    const Ctx = struct { allocator: Allocator, sess: *harness.Session };
+    const ctx = Ctx{ .allocator = allocator, .sess = sess };
+    const end_off = streamJsonlFile(
+        allocator,
+        io,
+        f,
+        offset_io.*,
+        st.size,
+        REHYDRATE_MAX_LINE_BYTES,
+        ctx,
+        struct {
+            fn handle(c: Ctx, line: []const u8) !void {
+                try processJournalLineForRehydrate(c.allocator, line, c.sess);
+            }
+        }.handle,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    offset_io.* = end_off;
+    return true;
+}
+
 pub fn rehydrateToolOutputPaths(
     allocator: Allocator,
     io: Io,
     session_dir: []const u8,
     sess: *harness.Session,
 ) !void {
-    const jpath = try std.fmt.allocPrint(allocator, "{s}/log/journal.jsonl", .{session_dir});
-    defer allocator.free(jpath);
-
-    const f = store.openFileAuto(io, jpath, .{ .mode = .read_only }) catch return;
-    defer f.close(io);
-
-    var line_buf: std.ArrayList(u8) = .empty;
-    defer line_buf.deinit(allocator);
-    var skip_oversized = false;
-
-    var chunk: [REHYDRATE_CHUNK_BYTES]u8 = undefined;
-    while (true) {
-        const n = store.readStreamingChunk(io, f, &chunk) catch return;
-        if (n == 0) break;
-
-        var pos: usize = 0;
-        while (pos < n) {
-            if (std.mem.indexOfScalarPos(u8, chunk[0..n], pos, '\n')) |nl| {
-                const seg = chunk[pos..nl];
-                if (skip_oversized) {
-                    skip_oversized = false;
-                    line_buf.clearRetainingCapacity();
-                } else if (line_buf.items.len == 0) {
-                    if (seg.len <= REHYDRATE_MAX_LINE_BYTES) {
-                        try processJournalLineForRehydrate(allocator, seg, sess);
-                    }
-                } else if (seg.len <= REHYDRATE_MAX_LINE_BYTES - line_buf.items.len) {
-                    try line_buf.appendSlice(allocator, seg);
-                    try processJournalLineForRehydrate(allocator, line_buf.items, sess);
-                    line_buf.clearRetainingCapacity();
-                } else {
-                    line_buf.clearRetainingCapacity();
-                }
-                pos = nl + 1;
-            } else {
-                const seg = chunk[pos..n];
-                if (!skip_oversized) {
-                    if (seg.len <= REHYDRATE_MAX_LINE_BYTES - line_buf.items.len) {
-                        try line_buf.appendSlice(allocator, seg);
-                    } else {
-                        line_buf.clearRetainingCapacity();
-                        skip_oversized = true;
-                    }
-                }
-                pos = n;
-            }
-        }
-    }
-
-    if (!skip_oversized and line_buf.items.len > 0) {
-        try processJournalLineForRehydrate(allocator, line_buf.items, sess);
-    }
+    var off: u64 = 0;
+    _ = try rehydrateToolOutputPathsFromOffset(allocator, io, session_dir, sess, &off);
 }
+
+pub const PriorMetaLoad = struct {
+    value: ?Value = null,
+    stat: ?store.FileStatSig = null,
+    sha: [32]u8 = @splat(0),
+};
 
 pub fn loadPriorMetaAndSessionId(
     ca: Allocator,
@@ -713,46 +891,87 @@ pub fn loadPriorMetaAndSessionId(
     session_dir: []const u8,
     persist_mode: store.PersistMode,
     scfg: *harness.SessionConfig,
-) !?Value {
-    var prior_meta: ?Value = null;
+) !PriorMetaLoad {
+    var out: PriorMetaLoad = .{};
     if (persist_mode != .ephemeral) {
         const meta_path = try std.fmt.allocPrint(ca, "{s}/.state/meta.json", .{session_dir});
-        if (store.readFileAllocAuto(ca, io, meta_path, 1024 * 1024)) |m_raw| {
-            if (json_util.parseLeaky(ca, m_raw)) |mv| {
-                if (mv == .object) prior_meta = mv;
-            } else |err| {
-                warnRunner(io, "failed to parse .state/meta.json", err);
+        if (store.readFileWithStatSig(ca, io, meta_path, 1024 * 1024)) |m_res| {
+            out.stat = m_res.stat;
+            out.sha = json_util.sha256Bytes(m_res.bytes);
+            if (json_util.parseLeaky(ca, m_res.bytes)) |mv| {
+                if (mv == .object) out.value = mv;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => warnRunner(io, "failed to parse .state/meta.json", err),
             }
         } else |err| switch (err) {
             error.FileNotFound => {},
+            error.OutOfMemory => return error.OutOfMemory,
             else => warnRunner(io, "failed to read .state/meta.json", err),
         }
     }
 
-    if (prior_meta) |pm| {
+    if (out.value) |pm| {
         if (json_util.getString(pm, "session_id")) |sid| {
             if (sid.len > 0) {
                 scfg.session_id = sid;
-                return prior_meta;
+                return out;
             }
         }
     }
     const fresh = store.generateUuidHex32(io);
     scfg.session_id = try ca.dupe(u8, &fresh);
-    return prior_meta;
+    return out;
 }
 
+/// Streams `blobs.jsonl` and `requests.jsonl` line-by-line into `sess.trace` with an unlimited
+/// total file size and a per-record cap (`CALLTRACE_MAX_LINE_BYTES`). Ignores `FileNotFound` and
+/// propagates real I/O or OOM errors.
 pub fn loadExistingCalltrace(allocator: Allocator, io: Io, trace_dir: []const u8, sess: *harness.Session) !void {
     const blobs_path = try std.fmt.allocPrint(allocator, "{s}/blobs.jsonl", .{trace_dir});
     defer allocator.free(blobs_path);
+    if (store.openFileAuto(io, blobs_path, .{ .mode = .read_only })) |bf| {
+        defer bf.close(io);
+        _ = try streamJsonlFile(
+            allocator,
+            io,
+            bf,
+            0,
+            null,
+            CALLTRACE_MAX_LINE_BYTES,
+            sess,
+            struct {
+                fn handle(s: *harness.Session, line: []const u8) !void {
+                    try s.trace.loadBlobLine(line);
+                }
+            }.handle,
+        );
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
     const reqs_path = try std.fmt.allocPrint(allocator, "{s}/requests.jsonl", .{trace_dir});
     defer allocator.free(reqs_path);
-    const b_raw = store.readFileAllocAuto(allocator, io, blobs_path, 64 * 1024 * 1024) catch null;
-    defer if (b_raw) |b| allocator.free(b);
-    const r_raw = store.readFileAllocAuto(allocator, io, reqs_path, 64 * 1024 * 1024) catch null;
-    defer if (r_raw) |r| allocator.free(r);
-    if (b_raw != null or r_raw != null) {
-        try sess.trace.loadExisting(b_raw orelse "", r_raw orelse "");
+    if (store.openFileAuto(io, reqs_path, .{ .mode = .read_only })) |rf| {
+        defer rf.close(io);
+        _ = try streamJsonlFile(
+            allocator,
+            io,
+            rf,
+            0,
+            null,
+            CALLTRACE_MAX_LINE_BYTES,
+            sess,
+            struct {
+                fn handle(s: *harness.Session, line: []const u8) !void {
+                    try s.trace.loadRequestLine(line);
+                }
+            }.handle,
+        );
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
     }
 }
 
@@ -808,84 +1027,115 @@ pub fn checkTranscriptEditWithTrust(
     return false;
 }
 
+pub const PersistOptions = struct {
+    session_dir: []const u8,
+    persist_state: *PersistState,
+    save_transcript: bool = true,
+    save_last_good: bool = true,
+    save_meta: bool = true,
+    persist_mode: store.PersistMode = .durable,
+    is_final: bool = false,
+    stat_cache: ?*TranscriptStatCache = null,
+    log_handles: ?*SessionLogHandles = null,
+};
+
 pub fn persistSessionFiles(
     allocator: Allocator,
     io: Io,
-    session_dir: []const u8,
     sess: *harness.Session,
-    persist_state: *PersistState,
-    save_transcript: bool,
-    save_last_good: bool,
-    save_meta: bool,
-    persist_mode: store.PersistMode,
-    is_final: bool,
-    stat_cache: ?*TranscriptStatCache,
+    opts: PersistOptions,
 ) !void {
-    if (persist_mode == .ephemeral) return;
-    const do_fsync = (persist_mode == .durable) and is_final;
+    const sync_mode: store.SyncMode = switch (opts.persist_mode) {
+        .ephemeral => return,
+        .fast => .none,
+        .durable => if (opts.is_final) .full else .fsync,
+    };
 
-    if (save_transcript) {
-        const raw = try sess.transcript.serialize(allocator);
-        defer allocator.free(raw);
-        const tr_path = try std.fmt.allocPrint(allocator, "{s}/transcript.json", .{session_dir});
+    if (opts.save_transcript) {
+        const raw = try sess.transcript.serialize(sess.gpa);
+        var raw_owned = true;
+        errdefer if (raw_owned) sess.gpa.free(raw);
+
+        const tr_path = try std.fmt.allocPrint(allocator, "{s}/transcript.json", .{opts.session_dir});
         defer allocator.free(tr_path);
-        const written_sig = try store.writeFileAtomicWithStat(allocator, io, tr_path, raw, false, do_fsync);
-        if (stat_cache) |sc| sc.updateSig(written_sig);
-        try sess.transcript.markSaved(raw, save_last_good);
+        const written_sig = try store.writeFileAtomicWithStatSync(allocator, io, tr_path, raw, false, sync_mode);
+        if (opts.stat_cache) |sc| sc.updateSig(written_sig);
 
-        if (sess.meta.transcript_edits != persist_state.last_seen_transcript_edits or
+        // Transfer ownership zero-copy into `sess.transcript` (infallible; eliminates extra copy + OOM UAF).
+        sess.transcript.markSavedOwned(raw, opts.save_last_good);
+        raw_owned = false;
+
+        // Key lazy `last_good` flushes on `bulk_edit_generation` (NOT `prefix_generation`) so clean
+        // mid-turn appends never rewrite `.state/transcript.last_good.json` every turn.
+        if (sess.meta.transcript_edits != opts.persist_state.last_seen_transcript_edits or
             sess.transcript.hasPendingEdit() or
-            sess.transcript.prefix_generation != persist_state.last_seen_prefix_gen)
+            sess.transcript.bulk_edit_generation != opts.persist_state.last_seen_bulk_edit_gen)
         {
-            persist_state.needs_last_good_flush = true;
-            persist_state.last_seen_transcript_edits = sess.meta.transcript_edits;
-            persist_state.last_seen_prefix_gen = sess.transcript.prefix_generation;
+            opts.persist_state.needs_last_good_flush = true;
+            opts.persist_state.last_seen_transcript_edits = sess.meta.transcript_edits;
+            opts.persist_state.last_seen_bulk_edit_gen = sess.transcript.bulk_edit_generation;
         }
 
-        // Reuse `sess.transcript.saved_sha` (zero redundant SHA-256) and write
-        // `.state/transcript.last_good.json` lazily (initial persist, after edit/compaction/rollback,
-        // or final persist) to eliminate the 2nd atomic disk write on clean mid-turn persists.
-        if (save_last_good and !sess.transcript.hasPendingEdit()) {
-            const sha = sess.transcript.saved_sha;
-            const sha_changed = !persist_state.has_last_good_sha or !std.mem.eql(u8, &persist_state.last_good_sha, &sha);
-            if (!sha_changed) {
-                persist_state.needs_last_good_flush = false;
-            } else if (!persist_state.has_last_good_sha or is_final or persist_state.needs_last_good_flush) {
-                const lg_path = try std.fmt.allocPrint(allocator, "{s}/.state/transcript.last_good.json", .{session_dir});
-                defer allocator.free(lg_path);
-                try store.writeFileAtomicOpts(allocator, io, lg_path, raw, false, do_fsync);
-                persist_state.last_good_sha = sha;
-                persist_state.has_last_good_sha = true;
-                persist_state.needs_last_good_flush = false;
+        if (opts.save_last_good and !sess.transcript.hasPendingEdit()) {
+            if (sess.transcript.last_good_json) |lg_bytes| {
+                const sha = sess.transcript.saved_sha;
+                const sha_changed = !opts.persist_state.has_last_good_sha or
+                    !std.mem.eql(u8, &opts.persist_state.last_good_sha, &sha);
+                const needs_final_sync = opts.is_final and opts.persist_mode == .durable and !opts.persist_state.last_good_synced;
+                if (!sha_changed and !needs_final_sync) {
+                    opts.persist_state.needs_last_good_flush = false;
+                } else if (!opts.persist_state.has_last_good_sha or opts.is_final or opts.persist_state.needs_last_good_flush) {
+                    const lg_path = try std.fmt.allocPrint(allocator, "{s}/.state/transcript.last_good.json", .{opts.session_dir});
+                    defer allocator.free(lg_path);
+                    try store.writeFileAtomicSync(allocator, io, lg_path, lg_bytes, false, sync_mode);
+                    opts.persist_state.last_good_sha = sha;
+                    opts.persist_state.has_last_good_sha = true;
+                    opts.persist_state.last_good_synced = (sync_mode == .full);
+                    opts.persist_state.needs_last_good_flush = false;
+                }
             }
         }
     }
-    if (save_meta) {
+    if (opts.save_meta) {
         const meta_json = try sess.serializeMetaJson(allocator, store.nowMs(io));
         defer allocator.free(meta_json);
-        const meta_path = try std.fmt.allocPrint(allocator, "{s}/.state/meta.json", .{session_dir});
+        const meta_path = try std.fmt.allocPrint(allocator, "{s}/.state/meta.json", .{opts.session_dir});
         defer allocator.free(meta_path);
-        try store.writeFileAtomicOpts(allocator, io, meta_path, meta_json, false, do_fsync);
+        try store.writeFileAtomicSync(allocator, io, meta_path, meta_json, false, sync_mode);
     }
+    if (opts.persist_mode == .durable and opts.is_final) {
+        if (opts.log_handles) |lh| {
+            try lh.sync(io);
+        }
+    }
+}
+
+pub const FlushOptions = struct {
+    session_dir: []const u8,
+    trace_dir: []const u8,
+    sink: ?EventSink = null,
+    persist_mode: store.PersistMode = .durable,
+    log_handles: ?*SessionLogHandles = null,
+};
+
+fn clearOwnedLines(gpa: Allocator, list: *std.ArrayList([]u8)) void {
+    for (list.items) |l| gpa.free(l);
+    list.clearRetainingCapacity();
 }
 
 pub fn flushEventsAndLogs(
     allocator: Allocator,
     io: Io,
-    session_dir: []const u8,
-    trace_dir: []const u8,
     sess: *harness.Session,
-    sink: ?EventSink,
-    persist_mode: store.PersistMode,
-    log_handles: ?*SessionLogHandles,
+    opts: FlushOptions,
 ) !void {
     if (sess.pending_events.items.len > 0) {
         for (sess.pending_events.items) |*ev| {
-            if (sink) |s| s.emit(ev);
+            if (opts.sink) |s| s.emit(ev);
         }
         sess.clearEvents();
     }
-    if (persist_mode == .ephemeral) {
+    if (opts.persist_mode == .ephemeral) {
         sess.clearJournal();
         sess.trace.clearPending();
         return;
@@ -894,48 +1144,77 @@ pub fn flushEventsAndLogs(
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
         for (sess.pending_journal.items) |line| try buf.appendSlice(allocator, line);
-        if (log_handles) |lh| {
-            lh.appendJournal(allocator, io, session_dir, buf.items);
-        } else {
-            const jpath = try std.fmt.allocPrint(allocator, "{s}/log/journal.jsonl", .{session_dir});
+        const ok = if (opts.log_handles) |lh|
+            lh.appendJournal(allocator, io, opts.session_dir, buf.items)
+        else blk: {
+            const jpath = try std.fmt.allocPrint(allocator, "{s}/log/journal.jsonl", .{opts.session_dir});
             defer allocator.free(jpath);
-            store.appendFile(io, jpath, buf.items) catch |err| {
+            if (appendJsonlDirect(io, jpath, buf.items)) |_| {
+                break :blk true;
+            } else |err| {
                 warnRunner(io, "failed to append log/journal.jsonl", err);
-            };
-        }
-        sess.clearJournal();
+                break :blk false;
+            }
+        };
+        if (ok) sess.clearJournal();
     }
     if (sess.trace.pending_blobs.items.len > 0) {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
         for (sess.trace.pending_blobs.items) |line| try buf.appendSlice(allocator, line);
-        if (log_handles) |lh| {
-            lh.appendBlobs(allocator, io, trace_dir, buf.items);
-        } else if (trace_dir.len > 0) {
-            const bpath = try std.fmt.allocPrint(allocator, "{s}/blobs.jsonl", .{trace_dir});
+        const ok = if (opts.log_handles) |lh|
+            lh.appendBlobs(allocator, io, opts.trace_dir, buf.items)
+        else if (opts.trace_dir.len > 0) blk: {
+            const bpath = try std.fmt.allocPrint(allocator, "{s}/blobs.jsonl", .{opts.trace_dir});
             defer allocator.free(bpath);
-            store.appendFile(io, bpath, buf.items) catch |err| {
+            if (appendJsonlDirect(io, bpath, buf.items)) |_| {
+                break :blk true;
+            } else |err| {
                 warnRunner(io, "failed to append trace/blobs.jsonl", err);
-            };
-        }
+                break :blk false;
+            }
+        } else true;
+        if (ok) clearOwnedLines(sess.trace.gpa, &sess.trace.pending_blobs);
     }
-    if (sess.trace.pending_requests.items.len > 0) {
+    if (sess.trace.pending_blobs.items.len == 0 and sess.trace.pending_requests.items.len > 0) {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
         for (sess.trace.pending_requests.items) |line| try buf.appendSlice(allocator, line);
-        if (log_handles) |lh| {
-            lh.appendRequests(allocator, io, trace_dir, buf.items);
-        } else if (trace_dir.len > 0) {
-            const rpath = try std.fmt.allocPrint(allocator, "{s}/requests.jsonl", .{trace_dir});
+        const ok = if (opts.log_handles) |lh|
+            lh.appendRequests(allocator, io, opts.trace_dir, buf.items)
+        else if (opts.trace_dir.len > 0) blk: {
+            const rpath = try std.fmt.allocPrint(allocator, "{s}/requests.jsonl", .{opts.trace_dir});
             defer allocator.free(rpath);
-            store.appendFile(io, rpath, buf.items) catch |err| {
+            if (appendJsonlDirect(io, rpath, buf.items)) |_| {
+                break :blk true;
+            } else |err| {
                 warnRunner(io, "failed to append trace/requests.jsonl", err);
-            };
-        }
+                break :blk false;
+            }
+        } else true;
+        if (ok) clearOwnedLines(sess.trace.gpa, &sess.trace.pending_requests);
     }
-    sess.trace.clearPending();
 }
 
+fn extractTranscriptItems(val: Value, allow_top_array: bool) ?[]const Value {
+    const items_val: Value = switch (val) {
+        .object => |o| o.get("items") orelse return null,
+        .array => if (allow_top_array) val else return null,
+        else => return null,
+    };
+    if (items_val != .array) return null;
+    for (items_val.array.items) |entry| {
+        if (entry != .object) return null;
+    }
+    return items_val.array.items;
+}
+
+/// Restores prior `meta.json`, `.state/transcript.last_good.json`, and `transcript.json` independently:
+/// - Missing/corrupt `meta.json` never blocks transcript recovery.
+/// - Invalid/wrong-shaped primary `transcript.json` falls back to validated `transcript.last_good.json`
+///   or fails closed (`error.CorruptTranscript`) without overwriting disk files.
+/// - Offline edits mismatching `meta.json`'s `transcript_sha` are adopted with `edited_pending = true`
+///   while preserving `.state/transcript.last_good.json` as the rollback baseline.
 pub fn loadPriorState(
     allocator: Allocator,
     io: Io,
@@ -944,67 +1223,144 @@ pub fn loadPriorState(
     sess: *harness.Session,
     stat_cache: ?*TranscriptStatCache,
 ) !bool {
-    const pm = prior_meta orelse return false;
-    if (json_util.getInt(pm, "turn")) |v| sess.meta.turn = @intCast(@max(0, v));
-    if (json_util.getFloat(pm, "t0")) |v| {
-        const ms = v * 1000.0;
-        if (std.math.isFinite(ms) and
-            ms >= @as(f64, @floatFromInt(std.math.minInt(i64))) and
-            ms < @as(f64, @floatFromInt(std.math.maxInt(i64))))
-        {
-            sess.meta.t0_ms = @intFromFloat(ms);
+    var recorded_sha: ?[64]u8 = null;
+    if (prior_meta) |pm| {
+        sess.restoreMetaJson(pm);
+        if (json_util.getString(pm, "transcript_sha")) |sha| {
+            if (json_util.digestFromHex(sha)) |digest| {
+                recorded_sha = json_util.hexFromDigest(digest);
+            }
         }
     }
-    if (json_util.getInt(pm, "model_calls")) |v| sess.meta.model_calls = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "input_tokens")) |v| sess.meta.input_tokens = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "cached_tokens")) |v| sess.meta.cached_tokens = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "cache_write_tokens")) |v| sess.meta.cache_write_tokens = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "output_tokens")) |v| sess.meta.output_tokens = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "reasoning_tokens")) |v| sess.meta.reasoning_tokens = @intCast(@max(0, v));
-    if (json_util.getFloat(pm, "cost_usd")) |v| sess.meta.cost_usd = v;
-    if (json_util.getBool(pm, "cost_known")) |v| sess.meta.cost_known = v;
-    if (json_util.getInt(pm, "last_context_tokens")) |v| sess.meta.last_context_tokens = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "last_cached_tokens")) |v| {
-        if (v >= 0) sess.meta.last_cached_tokens = @intCast(v);
-    }
-    if (json_util.getFloat(pm, "model_latency_s")) |v| sess.meta.model_latency_s = v;
-    if (json_util.getInt(pm, "throttle_waits")) |v| sess.meta.throttle_waits = @intCast(@max(0, v));
-    if (json_util.getFloat(pm, "throttle_wait_s")) |v| sess.meta.throttle_wait_s = v;
-    if (json_util.getInt(pm, "tool_calls")) |v| sess.meta.tool_calls = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "bash_calls")) |v| sess.meta.bash_calls = @intCast(@max(0, v));
-    if (json_util.getInt(pm, "transcript_edits")) |v| sess.meta.transcript_edits = @intCast(@max(0, v));
-    if (json_util.getBool(pm, "transcript_edit_pending")) |v| sess.transcript.edited_pending = v;
 
-    const tr_path = try std.fmt.allocPrint(allocator, "{s}/transcript.json", .{session_dir});
-    defer allocator.free(tr_path);
     const lg_path = try std.fmt.allocPrint(allocator, "{s}/.state/transcript.last_good.json", .{session_dir});
     defer allocator.free(lg_path);
+    const tr_path = try std.fmt.allocPrint(allocator, "{s}/transcript.json", .{session_dir});
+    defer allocator.free(tr_path);
 
-    if (store.readFileAllocAuto(allocator, io, lg_path, 64 * 1024 * 1024)) |lg_raw| {
-        if (lg_raw.len > 0) {
-            sess.transcript.last_good_json = lg_raw;
+    // Read & validate `.state/transcript.last_good.json` (allocated on `sess.gpa` for zero-copy transfer).
+    var lg_raw: ?[]u8 = null;
+    var lg_existed_nonempty = false;
+    defer if (lg_raw) |b| sess.gpa.free(b);
+    if (store.readFileAllocAuto(sess.gpa, io, lg_path, 64 * 1024 * 1024)) |raw| {
+        if (raw.len > 0) {
+            lg_existed_nonempty = true;
+            lg_raw = raw;
         } else {
-            allocator.free(lg_raw);
+            sess.gpa.free(raw);
         }
-    } else |_| {}
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
 
-    if (store.readFileWithStatSig(allocator, io, tr_path, 64 * 1024 * 1024)) |read_res| {
-        defer allocator.free(read_res.bytes);
-        if (json_util.parse(allocator, read_res.bytes)) |p_val| {
-            var p = p_val;
-            defer p.deinit();
-            if (p.value == .object) {
-                if (json_util.getArray(p.value, "items")) |arr| {
-                    try sess.transcript.replaceItemsClone(arr);
-                    try sess.transcript.markSaved(read_res.bytes, false);
-                    if (stat_cache) |sc| sc.updateSig(read_res.stat);
-                    return true;
-                }
+    var lg_parsed: ?std.json.Parsed(Value) = null;
+    defer if (lg_parsed) |*p| p.deinit();
+    var lg_items: ?[]const Value = null;
+    if (lg_raw) |raw| {
+        if (json_util.parse(allocator, raw)) |p| {
+            if (extractTranscriptItems(p.value, false)) |items| {
+                lg_parsed = p;
+                lg_items = items;
+            } else {
+                var p_mut = p;
+                p_mut.deinit();
+                warnRunner(io, "ignoring wrong-shaped .state/transcript.last_good.json", error.CorruptTranscript);
             }
-        } else |_| {
-            _ = try sess.transcript.revertToLastGood();
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => warnRunner(io, "ignoring corrupt .state/transcript.last_good.json", err),
         }
-    } else |_| {}
+    }
+
+    const tr_res: ?store.FileBytesWithStat = store.readFileWithStatSig(allocator, io, tr_path, 64 * 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (tr_res) |r| allocator.free(r.bytes);
+
+    if (tr_res == null) {
+        if (lg_items) |items| {
+            try sess.transcript.replaceItemsClone(items);
+            if (sess.transcript.last_good_json) |old| sess.gpa.free(old);
+            sess.transcript.last_good_json = lg_raw;
+            lg_raw = null;
+            sess.transcript.edited_pending = false;
+            sess.transcript.compacted_pending = false;
+            try sess.transcript.markSaved(sess.transcript.last_good_json.?, false);
+            return true;
+        }
+        if (lg_existed_nonempty) return error.CorruptTranscript;
+        return prior_meta != null;
+    }
+
+    const tr = tr_res.?;
+    var tr_parsed: ?std.json.Parsed(Value) = null;
+    defer if (tr_parsed) |*p| p.deinit();
+    var tr_items: ?[]const Value = null;
+    if (json_util.parse(allocator, tr.bytes)) |p| {
+        if (extractTranscriptItems(p.value, true)) |items| {
+            tr_parsed = p;
+            tr_items = items;
+        } else {
+            var p_mut = p;
+            p_mut.deinit();
+        }
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+
+    if (tr_items == null) {
+        // Primary `transcript.json` is corrupt or wrong-shaped: restore validated `last_good` or fail closed.
+        const items = lg_items orelse return error.CorruptTranscript;
+        try sess.transcript.replaceItemsClone(items);
+        if (sess.transcript.last_good_json) |old| sess.gpa.free(old);
+        sess.transcript.last_good_json = lg_raw;
+        lg_raw = null;
+        sess.transcript.edited_pending = false;
+        sess.transcript.compacted_pending = false;
+        try sess.transcript.markSaved(sess.transcript.last_good_json.?, false);
+        return true;
+    }
+
+    // Install validated `last_good` rollback baseline before checking `transcript_sha`.
+    if (lg_items != null) {
+        if (sess.transcript.last_good_json) |old| sess.gpa.free(old);
+        sess.transcript.last_good_json = lg_raw;
+        lg_raw = null;
+    }
+
+    const loaded_sha = json_util.sha256Hex(tr.bytes);
+    if (recorded_sha != null and !std.mem.eql(u8, &recorded_sha.?, &loaded_sha)) {
+        // Offline edit detected: adopt candidate bytes with `edited_pending = true` while keeping
+        // `.state/transcript.last_good.json` intact as the rollback baseline.
+        if (lg_items) |baseline_items| {
+            try sess.transcript.replaceItemsClone(baseline_items);
+        }
+        sess.transcript.saved_sha = recorded_sha.?;
+        sess.transcript.has_saved_sha = true;
+        sess.transcript.saved_len = sess.transcript.items.items.len;
+        sess.transcript.saved_bytes = if (sess.transcript.last_good_json) |lg| lg.len else 0;
+
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const outcome = try sess.transcript.adoptDiskBytes(scratch.allocator(), tr.bytes);
+        switch (outcome) {
+            .adopted => |ad| {
+                sess.meta.transcript_edits +|= 1;
+                try sess.injectHarnessNote(ad.note);
+            },
+            .unchanged => {},
+            .parse_error => return error.CorruptTranscript,
+        }
+        if (stat_cache) |sc| sc.updateSig(tr.stat);
+        return true;
+    }
+
+    try sess.transcript.replaceItemsClone(tr_items.?);
+    try sess.transcript.markSaved(tr.bytes, sess.transcript.last_good_json == null);
+    if (stat_cache) |sc| sc.updateSig(tr.stat);
     return true;
 }
 
@@ -1027,7 +1383,8 @@ pub fn writeResultMarkdown(
         return;
     };
     defer allocator.free(res_md);
-    store.writeFileAtomicOpts(allocator, io, res_path, res_md, false, persist_mode == .durable) catch |err| {
+    const sync_mode: store.SyncMode = if (persist_mode == .durable) .full else .none;
+    store.writeFileAtomicSync(allocator, io, res_path, res_md, false, sync_mode) catch |err| {
         warnRunner(io, "failed to write log/result.md", err);
     };
 }

@@ -23,7 +23,6 @@ pub const providers = struct {
     pub const responses = @import("providers/responses.zig");
     pub const anthropic = @import("providers/anthropic.zig");
     pub const chat = @import("providers/chat.zig");
-    pub const convert = @import("providers/convert.zig");
 };
 
 test {
@@ -43,5 +42,4 @@ test {
     if (comptime build_options.enable_responses) _ = providers.responses;
     if (comptime build_options.enable_anthropic) _ = providers.anthropic;
     if (comptime build_options.enable_chat) _ = providers.chat;
-    if (comptime providers.mod.enabled_provider_count >= 2) _ = providers.convert;
 }

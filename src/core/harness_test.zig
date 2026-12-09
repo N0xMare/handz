@@ -240,7 +240,7 @@ test "harness recovery ladder: edited transcript rollback, 3x empty reply guard,
     }
 }
 
-test "harness WS mid-turn steering, Anthropic rolling cache points, compaction, repair/strip, and switchApi" {
+test "harness WS mid-turn steering, Anthropic rolling cache points, compaction, repair/strip, and prompt invariance" {
     if (comptime !(build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat)) return;
     const gpa = std.testing.allocator;
 
@@ -448,27 +448,23 @@ test "harness WS mid-turn steering, Anthropic rolling cache points, compaction, 
     }
 
     {
-        var sess = try Session.init(gpa, .{ .provider = .openai_responses, .model = "gpt-6-astra" }, 0);
-        defer sess.deinit();
-        const u = try json_util.parse(gpa, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}");
-        defer u.deinit();
-        try sess.transcript.appendClone(u.value);
-        try sess.switchApi("claude-opus-5-5", .anthropic, 200);
-        try std.testing.expectEqual(pmod.ProviderKind.anthropic, sess.cfg.provider);
-        try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "hz attach <path>") != null);
-        const anth_content = json_util.getArray(sess.transcript.items.items[0], "content").?;
-        try std.testing.expectEqualStrings("text", json_util.getString(anth_content[0], "type").?);
-
-        var custom = try Session.init(gpa, .{
+        var headless = try Session.init(gpa, .{
             .provider = .openai_responses,
             .model = "gpt-6-astra",
-            .prompt_template = "Edit transcript at {transcript_path}",
-            .transcript_path = "/tmp/custom_tr.json",
+            .interactive = false,
+            .transcript_path = "/tmp/tr.json",
         }, 0);
-        defer custom.deinit();
-        try std.testing.expect(std.mem.indexOf(u8, custom.rendered_prompt, "/tmp/custom_tr.json") != null);
-        try custom.switchApi("claude-opus-5-5", .anthropic, 200);
-        try std.testing.expect(std.mem.indexOf(u8, custom.rendered_prompt, "/tmp/custom_tr.json") != null);
+        defer headless.deinit();
+        var interactive = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6-astra",
+            .interactive = true,
+            .transcript_path = "/tmp/tr.json",
+        }, 0);
+        defer interactive.deinit();
+        try std.testing.expectEqualStrings(headless.rendered_prompt, interactive.rendered_prompt);
+        try std.testing.expect(std.mem.indexOf(u8, headless.rendered_prompt, "hz attach <path>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, headless.rendered_prompt, "a follow-up message may continue the session.") != null);
     }
 
     {
@@ -2069,7 +2065,7 @@ test "harness status line opts, ephemeral prompt, Turn 0 context stripping, and 
         try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "transcript") == null);
         try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "hz attach <path>") != null);
 
-        try sess.switchApi("claude-opus-5-5", .anthropic, 100);
+        try sess.rerenderPrompt();
         try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "transcript") == null);
         try std.testing.expect(std.mem.indexOf(u8, sess.rendered_prompt, "hz attach <path>") != null);
     }
@@ -2526,7 +2522,7 @@ test "harness caches tools_spec, request_sha, and prompt_tools_tokens per turn a
     try std.testing.expectEqual(rebuilds_before_rerender + 1, sess.tools_stats_rebuilds);
 }
 
-test "harness P0/P1 fixes: compaction vs 400 ladder no-loop, transient OAuth retry, flushNotes OOM, provider default api_base, inbox drain, switchApi, refusal steer, call_id mismatch, cancelLastPendingSteer" {
+test "harness P0/P1 fixes: compaction vs 400 ladder no-loop, transient OAuth retry, flushNotes OOM, provider default api_base, inbox drain, model override ownership, refusal steer, call_id mismatch, cancelLastPendingSteer" {
     const gpa = std.testing.allocator;
 
     if (comptime build_options.enable_responses) {
@@ -3015,26 +3011,17 @@ test "harness P0/P1 fixes: compaction vs 400 ladder no-loop, transient OAuth ret
             try std.testing.expectEqualStrings("keep-me-in-inbox", sess.inbox.items[0].text);
         }
 
-        if (comptime build_options.enable_anthropic) {
+        {
             var sess = try Session.init(gpa, .{
                 .provider = .openai_responses,
                 .model = "gpt-6-astra",
             }, 1000);
             defer sess.deinit();
-            const raw0 = try sess.transcript.serialize(gpa);
-            defer gpa.free(raw0);
-            try sess.transcript.markSaved(raw0, true);
-            try std.testing.expect(sess.transcript.last_good_json != null);
-            sess.ws_off = true;
-            sess.no_stream_options = true;
 
-            var model_buf: [15]u8 = "claude-opus-5-5".*;
-            try sess.switchApi(&model_buf, .anthropic, 1050);
+            var model_buf: [11]u8 = "gpt-6.1-sol".*;
+            try sess.applyTurnOverrides(&model_buf, null, null, null);
             @memset(&model_buf, 'X');
-            try std.testing.expectEqualStrings("claude-opus-5-5", sess.cfg.model);
-            try std.testing.expect(sess.transcript.last_good_json == null);
-            try std.testing.expect(!sess.ws_off);
-            try std.testing.expect(!sess.no_stream_options);
+            try std.testing.expectEqualStrings("gpt-6.1-sol", sess.cfg.model);
         }
     }
 }
@@ -3164,11 +3151,6 @@ test "harness StreamDeltaCallback zero-alloc borrowed deltas, CachedModelSpec, a
     try sess.applyTurnOverrides("gpt-5.4", null, null, null);
     try std.testing.expectEqualStrings("gpt-5.4", sess.cached_model_spec.?.model);
     try std.testing.expectEqual(@as(?u64, 1_050_000), sess.cfg.context_window);
-    if (comptime build_options.enable_anthropic) {
-        try sess.switchApi("claude-opus-5-5", .anthropic, 1300);
-        try std.testing.expectEqualStrings("claude-opus-5-5", sess.cached_model_spec.?.model);
-        try std.testing.expectEqual(@as(?u64, 1_000_000), sess.cfg.context_window);
-    }
 }
 
 test "Phase 4 custom tool seam: default bash parity, zero-tool mode across all 3 providers, and invalid tool rejection" {
@@ -3412,7 +3394,7 @@ test "Phase 4 custom tool seam: default bash parity, zero-tool mode across all 3
     }
 }
 
-test "Phase 4 custom multi-tool parallel execution, is_error, Anthropic coalescing, WireCache coherence, markInterrupted, and switchApi" {
+test "Phase 4 custom multi-tool parallel execution, is_error, Anthropic coalescing, WireCache coherence, and markInterrupted" {
     const gpa = std.testing.allocator;
 
     const custom_tools = [_]prompt_mod.ToolSpec{
@@ -3619,69 +3601,6 @@ test "Phase 4 custom multi-tool parallel execution, is_error, Anthropic coalesci
         try std.testing.expectEqual(@as(?bool, true), json_util.getBool(tr_blocks[1], "is_error"));
     }
 
-    if (comptime build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat) {
-        var sess = try Session.init(gpa, .{
-            .provider = .openai_responses,
-            .model = "gpt-6.2-sol",
-            .stream = false,
-            .ws_mode = .off,
-            .tools = &custom_tools,
-        }, 3000);
-        defer sess.deinit();
-
-        try sess.submit("parallel custom switch", null, 3000);
-        var req_n: usize = 0;
-        for (0..32) |_| {
-            const act = try sess.step(3100);
-            switch (act) {
-                .check_transcript_edit => try sess.feedTranscriptUnchanged(3100),
-                .persist => {},
-                .http_request => {
-                    req_n += 1;
-                    if (req_n == 1) {
-                        const resp1 =
-                            \\{"id":"r1","status":"completed","model":"gpt-6.2-sol","output":[
-                            \\ {"type":"function_call","id":"fc1","call_id":"call_sw_1","name":"get_weather","arguments":"{\"city\":\"Tokyo\"}"},
-                            \\ {"type":"function_call","id":"fc2","call_id":"call_sw_2","name":"lookup_db","arguments":"{\"id\":9}"}
-                            \\],"usage":{"input_tokens":50,"output_tokens":20}}
-                        ;
-                        try sess.feedHttpResponse(200, null, resp1, 3150);
-                    } else {
-                        const resp2 =
-                            \\{"id":"r2","status":"completed","model":"gpt-6.2-sol","output":[
-                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"switched ok"}]}
-                            \\],"usage":{"input_tokens":90,"output_tokens":10}}
-                        ;
-                        try sess.feedHttpResponse(200, null, resp2, 3250);
-                    }
-                },
-                .tool_exec => |t| {
-                    try sess.feedToolOutput(t.call_id, if (std.mem.eql(u8, t.name, "get_weather")) "18C clear" else "row9", false, null, 3200);
-                },
-                .done => break,
-                else => return error.UnexpectedAction,
-            }
-        }
-
-        try sess.switchApi("claude-opus-5-5", .anthropic, 3300);
-        var ant_tr_msgs: usize = 0;
-        var ant_tr_blocks: usize = 0;
-        for (sess.transcript.items.items) |it| {
-            if (anthropic.isToolResultOnlyUserMessage(it)) {
-                ant_tr_msgs += 1;
-                ant_tr_blocks = json_util.getArray(it, "content").?.len;
-            }
-        }
-        try std.testing.expectEqual(@as(usize, 1), ant_tr_msgs);
-        try std.testing.expectEqual(@as(usize, 2), ant_tr_blocks);
-
-        try sess.switchApi("qwen4", .openai_chat, 3400);
-        const chat_raw = try sess.transcript.serialize(gpa);
-        defer gpa.free(chat_raw);
-        try std.testing.expect(std.mem.indexOf(u8, chat_raw, "\"get_weather\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, chat_raw, "\"lookup_db\"") != null);
-    }
-
     if (comptime build_options.enable_responses) {
         {
             const custom_bash = [_]prompt_mod.ToolSpec{.{
@@ -3795,5 +3714,258 @@ test "Phase 4 custom multi-tool parallel execution, is_error, Anthropic coalesci
         defer gpa.free(no_bash_footer);
         try std.testing.expect(std.mem.indexOf(u8, no_bash_footer, "bash") == null);
         try std.testing.expect(std.mem.indexOf(u8, no_bash_footer, "Full tool outputs") != null);
+    }
+}
+
+test "harness policy rejection fast-fail, same-provider model_changed strip, OOM-atomic tool results, compacted_pending meta, and skip_body_json" {
+    const gpa = std.testing.allocator;
+
+    // 1. Policy rejections fail immediately (0 retries, 0 sleeps, no WS->HTTP fallback).
+    if (comptime build_options.enable_responses) {
+        // 1a. HTTP 500 with cybersecurity risk body.
+        {
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6-astra",
+                .stream = false,
+                .ws_mode = .off,
+                .request_max_retries = 4,
+                .stream_max_retries = 5,
+            }, 100);
+            defer sess.deinit();
+            try sess.submit("test policy", null, 100);
+
+            var http_calls: usize = 0;
+            var saw_done = false;
+            for (0..16) |_| {
+                const act = try sess.step(200);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(200),
+                    .persist => {},
+                    .http_request => {
+                        http_calls += 1;
+                        try sess.feedHttpResponse(500, null, "{\"error\":{\"code\":\"server_error\",\"message\":\"Blocked due to cybersecurity risk\"}}", 250);
+                    },
+                    .sleep => return error.UnexpectedSleep,
+                    .done => |d| {
+                        try std.testing.expectEqual(SessionStatus.@"error", d.status);
+                        saw_done = true;
+                        break;
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+            try std.testing.expect(saw_done);
+            try std.testing.expectEqual(@as(usize, 1), http_calls);
+        }
+
+        // 1b. WS response.failed with policy message -> 0 retries and no WS->HTTP fallback.
+        {
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6.1-sol",
+                .api_base = "https://api.openai.com/v1",
+                .stream = true,
+                .ws_mode = .on,
+                .request_max_retries = 4,
+                .stream_max_retries = 5,
+            }, 100);
+            defer sess.deinit();
+            sess.trace.enabled = false;
+            try sess.submit("ws policy", null, 100);
+
+            var calls: usize = 0;
+            var saw_done = false;
+            for (0..16) |_| {
+                const act = try sess.step(200);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(200),
+                    .persist => {},
+                    .http_request => |req| {
+                        calls += 1;
+                        try std.testing.expect(req.use_ws);
+                        // With trace disabled on WS, body_json is skipped while ws_create_frame is built.
+                        try std.testing.expectEqual(@as(usize, 0), req.body_json.len);
+                        try std.testing.expect(req.ws_create_frame != null and req.ws_create_frame.?.len > 0);
+                        _ = try sess.feedWsTextFrame(
+                            "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"Request flagged for possible safety abuse\"}}}",
+                            250,
+                        );
+                    },
+                    .sleep => return error.UnexpectedSleep,
+                    .done => |d| {
+                        try std.testing.expectEqual(SessionStatus.@"error", d.status);
+                        saw_done = true;
+                        break;
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+            try std.testing.expect(saw_done);
+            try std.testing.expectEqual(@as(usize, 1), calls);
+            try std.testing.expect(!sess.ws_off);
+        }
+    }
+
+    // 2. Same-provider model_changed strips reasoning and resets overflow flags; same-model no-op keeps reasoning.
+    if (comptime build_options.enable_anthropic) {
+        var sess = try Session.init(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-5",
+        }, 0);
+        defer sess.deinit();
+
+        var p = try json_util.parse(gpa, "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"deep\",\"signature\":\"sig1\"},{\"type\":\"text\",\"text\":\"hi\"}]}");
+        defer p.deinit();
+        try sess.transcript.appendClone(p.value);
+        sess.overflow_compacted = true;
+        sess.overflow_masked = true;
+
+        // Same model keeps reasoning and overflow flags untouched.
+        try sess.applyTurnOverrides("claude-opus-5-5", null, null, null);
+        try std.testing.expectEqual(@as(usize, 2), json_util.getArray(sess.transcript.items.items[0], "content").?.len);
+        try std.testing.expect(sess.overflow_compacted and sess.overflow_masked);
+
+        // Switching to Haiku strips thinking blocks and resets overflow flags.
+        try sess.applyTurnOverrides("claude-haiku-4-5", null, null, null);
+        const blocks_after = json_util.getArray(sess.transcript.items.items[0], "content").?;
+        try std.testing.expectEqual(@as(usize, 1), blocks_after.len);
+        try std.testing.expectEqualStrings("text", json_util.getString(blocks_after[0], "type").?);
+        try std.testing.expect(!sess.overflow_compacted);
+        try std.testing.expect(!sess.overflow_masked);
+    }
+
+    // 3. P2 OOM atomicity on feedToolOutput and feedToolResultWithCwd: retrying after OOM never duplicates results.
+    if (comptime build_options.enable_responses) {
+        for (0..32) |fail_at| {
+            var fail_alloc = std.testing.FailingAllocator.init(gpa, .{});
+            var sess = try Session.init(fail_alloc.allocator(), .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .stream = false,
+                .ws_mode = .off,
+            }, 1000);
+            defer sess.deinit();
+
+            try sess.submit("run tool", null, 1000);
+            var reached_tool = false;
+            for (0..12) |_| {
+                const act = try sess.step(1100);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                    .persist => {},
+                    .http_request => {
+                        const resp =
+                            \\{"id":"r1","status":"completed","model":"gpt-6.2-sol","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"call_oom_1","name":"bash","arguments":"{\"command\":\"echo ok\"}"}
+                            \\],"usage":{"input_tokens":10,"output_tokens":5}}
+                        ;
+                        try sess.feedHttpResponse(200, null, resp, 1150);
+                    },
+                    .tool_exec => {
+                        reached_tool = true;
+                        break;
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+            try std.testing.expect(reached_tool);
+            sess.clearEvents();
+            sess.clearJournal();
+            const items_before = sess.transcript.items.items.len;
+
+            // Arm OOM at offset `fail_at` inside feedToolOutput.
+            fail_alloc.fail_index = fail_alloc.alloc_index + fail_at;
+            const res = sess.feedToolOutput("call_oom_1", "tool output body", false, null, 1200);
+            fail_alloc.fail_index = std.math.maxInt(usize);
+            if (res) |_| {
+                // Succeeded on first attempt — verify exact 1-result semantics and stop sweeping.
+                try std.testing.expectEqual(items_before + 1, sess.transcript.items.items.len);
+                try std.testing.expectEqual(@as(usize, 1), sess.next_call_idx);
+                try std.testing.expectEqual(@as(u64, 1), sess.meta.bash_calls);
+                try std.testing.expectEqual(@as(usize, 1), sess.pending_events.items.len);
+                try std.testing.expectEqual(@as(usize, 1), sess.pending_journal.items.len);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                // Must have zero partial mutations on OOM!
+                try std.testing.expectEqual(items_before, sess.transcript.items.items.len);
+                try std.testing.expectEqual(@as(usize, 0), sess.next_call_idx);
+                try std.testing.expectEqual(@as(u64, 0), sess.meta.bash_calls);
+                try std.testing.expectEqual(@as(usize, 0), sess.pending_events.items.len);
+                try std.testing.expectEqual(@as(usize, 0), sess.pending_journal.items.len);
+
+                // Retrying after OOM produces exact 1-result semantics (zero duplicates).
+                try sess.feedToolOutput("call_oom_1", "tool output body", false, null, 1200);
+                try std.testing.expectEqual(items_before + 1, sess.transcript.items.items.len);
+                try std.testing.expectEqual(@as(usize, 1), sess.next_call_idx);
+                try std.testing.expectEqual(@as(u64, 1), sess.meta.bash_calls);
+                try std.testing.expectEqual(@as(usize, 1), sess.pending_events.items.len);
+                try std.testing.expectEqual(@as(usize, 1), sess.pending_journal.items.len);
+            }
+        }
+    }
+
+    // 4. serializeMetaJson / restoreMetaJson persists compacted_pending alongside transcript_edit_pending.
+    if (comptime build_options.enable_responses) {
+        var s1 = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6.2-sol",
+        }, 1000);
+        defer s1.deinit();
+        s1.meta.turn = 7;
+        s1.meta.bash_calls = 3;
+        s1.transcript.edited_pending = false;
+        s1.transcript.compacted_pending = true;
+
+        const meta_raw = try s1.serializeMetaJson(gpa, 2500);
+        defer gpa.free(meta_raw);
+        var parsed = try json_util.parse(gpa, meta_raw);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(?bool, false), json_util.getBool(parsed.value, "transcript_edit_pending"));
+        try std.testing.expectEqual(@as(?bool, true), json_util.getBool(parsed.value, "compacted_pending"));
+
+        var s2 = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6.2-sol",
+        }, 0);
+        defer s2.deinit();
+        s2.restoreMetaJson(parsed.value);
+        try std.testing.expectEqual(@as(u64, 7), s2.meta.turn);
+        try std.testing.expectEqual(@as(u64, 3), s2.meta.bash_calls);
+        try std.testing.expect(!s2.transcript.edited_pending);
+        try std.testing.expect(s2.transcript.compacted_pending);
+        try std.testing.expect(s2.transcript.hasPendingEdit());
+    }
+
+    // 5. cfg.skip_body_json skips HTTP body_json when trace is disabled while populating wire_items/digests/stable_prefix_count.
+    if (comptime build_options.enable_chat) {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_chat,
+            .model = "deepseek-v4-pro",
+            .api_base = "https://api.deepseek.com/v1",
+            .stream = false,
+            .skip_body_json = true,
+        }, 1000);
+        defer sess.deinit();
+        sess.trace.enabled = false;
+        try sess.submit("hello engine", null, 1000);
+
+        for (0..8) |_| {
+            const act = try sess.step(1100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                .persist => {},
+                .http_request => |req| {
+                    try std.testing.expectEqual(@as(usize, 0), req.body_json.len);
+                    const br = &sess.built_req.?;
+                    try std.testing.expectEqual(@as(usize, 2), br.wire_items.len);
+                    try std.testing.expectEqual(@as(usize, 2), br.wire_digests.len);
+                    try std.testing.expectEqual(@as(usize, 0), br.stable_prefix_count);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
     }
 }

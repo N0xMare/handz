@@ -1278,116 +1278,91 @@ def test_virtual_memory_pager_anthropic_chat_resume_and_modes() -> None:
         assert not any(e.get("kind") == "model_call" and e.get("purpose") == "compaction" for e in off_journal)
 
 
-def test_cross_provider_resume_responses_to_anthropic_to_chat() -> None:
-    print("  [11/17] Cross-provider `--resume` E2E: openai-responses -> anthropic -> openai-chat ...")
-    with tempfile.TemporaryDirectory(prefix="hz-wire-xprov-") as td:
+def test_provider_bound_resume_and_same_provider_model_switch() -> None:
+    print("  [11/17] Provider-bound `--resume` rejection + same-provider `--model` switch E2E ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-pbound-") as td:
         root = Path(td)
         home = root / "home"
         work = root / "work"
         work.mkdir()
-        env = base_env(home, {"HZ_TEST_ANT_KEY": "sk-ant-xprov"})
+        env = base_env(home, {"HZ_TEST_ANT_KEY": "sk-ant-pbound"})
 
-        # 1. Start durable session on openai-responses (tool call + turn)
+        # 1. Start durable session on openai-responses (tool call + reply)
         resp_srv = mp.FakeResponses([
-            [mp.call("bash", 1, command="echo step1-resp > cross.txt")],
+            [mp.call("bash", 1, command="echo step1-resp > bound.txt")],
             [mp.say("Responses step 1 done.")],
+            [mp.call("bash", 2, command="echo step2-same >> bound.txt")],
+            [mp.say("Same-provider model switch done.")],
+        ])
+        ant_srv = mp.FakeAnthropic([
+            [mp.text("Anthropic should never be called.")],
         ])
         try:
             r1 = run_hz(
-                ["-p", "Start cross-provider task", "--json", "--provider", "openai-responses",
-                 "--model", "gpt-6-astra", "--speed", "ultrafast", "--service-tier", "priority",
-                 "--api-base", resp_srv.url + "/v1", "--auth", "none"],
+                ["-p", "Start provider-bound task", "--json", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", resp_srv.url + "/v1", "--auth", "none"],
                 env=env,
                 cwd=work,
             )
-            assert r1.returncode == 0, f"cross-provider step 1 failed: {r1.stderr}\n{r1.stdout}"
-        finally:
-            resp_srv.close()
+            assert r1.returncode == 0, f"step 1 failed: {r1.stderr}\n{r1.stdout}"
 
-        ev1 = json.loads(r1.stdout.splitlines()[0])
-        sid = ev1["id"]
-        sdir = Path(ev1["path"])
-        assert (work / "cross.txt").read_text().strip() == "step1-resp"
-        cfg_resp = json.loads((sdir / "config.json").read_text())
-        assert cfg_resp["provider"] == "openai-responses"
-        assert cfg_resp.get("speed") == "ultrafast"
-        assert cfg_resp.get("service_tier") == "priority"
+            ev1 = json.loads(r1.stdout.splitlines()[0])
+            sid = ev1["id"]
+            sdir = Path(ev1["path"])
+            assert (work / "bound.txt").read_text(encoding="utf-8").strip() == "step1-resp"
+            assert len(resp_srv.requests) == 2
+            assert resp_srv.requests[0]["model"] == "gpt-6-astra"
 
-        # 2. Resume on anthropic -> verify transcript converted to Anthropic Messages & config.json updated
-        ant_srv = mp.FakeAnthropic([
-            [mp.tool_use("bash", 2, command="echo step2-ant >> cross.txt")],
-            [mp.text("Anthropic step 2 done.")],
-        ])
-        try:
-            r2 = run_hz(
+            cfg_path = sdir / "config.json"
+            tr_path = sdir / "transcript.json"
+            orig_cfg_bytes = cfg_path.read_bytes()
+            orig_tr_bytes = tr_path.read_bytes()
+            orig_cfg = json.loads(orig_cfg_bytes.decode("utf-8"))
+            assert orig_cfg["provider"] == "openai-responses"
+
+            # 2. Cross-provider --resume to anthropic must fail closed without mutating session files or hitting network
+            r_bad = run_hz(
                 ["--resume", sid, "--provider", "anthropic", "--api-base", ant_srv.url,
-                 "--api-key-env", "HZ_TEST_ANT_KEY", "--auth", "api_key", "-p", "continue"],
+                 "--api-key-env", "HZ_TEST_ANT_KEY", "--auth", "api_key", "-p", "try switch"],
                 env=env,
                 cwd=work,
             )
-            assert r2.returncode == 0, f"cross-provider step 2 (anthropic) failed: {r2.stderr}\n{r2.stdout}"
+            assert r_bad.returncode != 0, (
+                f"expected non-zero exit for cross-provider --resume, got 0\nstdout: {r_bad.stdout}\nstderr: {r_bad.stderr}"
+            )
+            assert "cannot switch provider" in r_bad.stderr.lower(), (
+                f"expected 'cannot switch provider' in stderr, got: {r_bad.stderr!r}"
+            )
+            assert len(ant_srv.requests) == 0, f"cross-provider resume hit anthropic server: {len(ant_srv.requests)}"
+            assert len(resp_srv.requests) == 2, f"unexpected responses requests during rejected resume: {len(resp_srv.requests)}"
+            assert cfg_path.read_bytes() == orig_cfg_bytes, "config.json was modified on rejected cross-provider resume"
+            assert tr_path.read_bytes() == orig_tr_bytes, "transcript.json was modified on rejected cross-provider resume"
+
+            # 3. Same-provider --resume with --model override succeeds and sends new model on the wire
+            r_same = run_hz(
+                ["--resume", sid, "--model", "gpt-6.2-astra", "-p", "continue on gpt-6.2-astra"],
+                env=env,
+                cwd=work,
+            )
+            assert r_same.returncode == 0, f"same-provider model switch failed: {r_same.stderr}\n{r_same.stdout}"
         finally:
             ant_srv.close()
+            resp_srv.close()
 
-        assert r2.stdout.strip() == "Anthropic step 2 done."
-        assert ant_srv.paths[0] == "/v1/messages"
-        assert ant_srv.headers[0]["x-api-key"] == "sk-ant-xprov"
-        assert "speed" not in ant_srv.requests[0], f"stale OpenAI speed leaked to Anthropic: {ant_srv.requests[0]}"
-        assert "service_tier" not in ant_srv.requests[0], f"stale OpenAI service_tier leaked to Anthropic: {ant_srv.requests[0]}"
-        ant_req0_json = json.dumps(ant_srv.requests[0]["messages"])
-        assert '"type": "tool_use"' in ant_req0_json and '"type": "tool_result"' in ant_req0_json
-        assert "continue" in ant_req0_json
-        assert "[harness] the person switched the model" in ant_req0_json
-
-        cfg_ant = json.loads((sdir / "config.json").read_text())
-        assert cfg_ant["provider"] == "anthropic"
-        assert cfg_ant["api_base"] == ant_srv.url
-        assert cfg_ant["api_key_env"] == "HZ_TEST_ANT_KEY"
-        assert cfg_ant["auth"] == "api_key"
-        assert "speed" not in cfg_ant and "service_tier" not in cfg_ant, f"stale speed/service_tier persisted: {cfg_ant}"
-
-        tr_ant = json.loads((sdir / "transcript.json").read_text())
-        tr_ant_json = json.dumps(tr_ant["items"])
-        assert '"type": "tool_use"' in tr_ant_json and '"type": "tool_result"' in tr_ant_json
-        assert '"type": "function_call"' not in tr_ant_json
-        assert '"type": "function_call_output"' not in tr_ant_json
-
-        # 3. Resume AGAIN on openai-chat -> verify conversion to Chat Completions & successful completion
-        chat_srv = mp.FakeChat([
-            {"tool_calls": [("bash", {"command": "echo step3-chat >> cross.txt"})]},
-            {"content": "Chat step 3 done."},
-        ])
-        try:
-            r3 = run_hz(
-                ["--resume", sid, "--provider", "openai-chat", "--model", "gpt-6-sol",
-                 "--api-base", chat_srv.url + "/v1", "--auth", "none", "-p", "finish on chat"],
-                env=env,
-                cwd=work,
-            )
-            assert r3.returncode == 0, f"cross-provider step 3 (chat) failed: {r3.stderr}\n{r3.stdout}"
-        finally:
-            chat_srv.close()
-
-        assert r3.stdout.strip() == "Chat step 3 done."
-        assert chat_srv.paths[0] == "/v1/chat/completions"
-        chat_msgs0 = chat_srv.requests[0]["messages"]
-        assert any(m.get("role") == "tool" for m in chat_msgs0)
-        assert any(m.get("role") == "assistant" and m.get("tool_calls") for m in chat_msgs0)
-        assert "finish on chat" in json.dumps(chat_msgs0)
-
-        cfg_chat = json.loads((sdir / "config.json").read_text())
-        assert cfg_chat["provider"] == "openai-chat"
-        assert cfg_chat["model"] == "gpt-6-sol"
-        assert cfg_chat["api_base"] == chat_srv.url + "/v1"
-        assert cfg_chat["auth"] == "none"
-
-        tr_chat = json.loads((sdir / "transcript.json").read_text())
-        tr_chat_items = tr_chat["items"]
-        assert any(it.get("role") == "tool" for it in tr_chat_items)
-        assert any(it.get("role") == "assistant" and it.get("tool_calls") for it in tr_chat_items)
-        tr_chat_json = json.dumps(tr_chat_items)
-        assert '"type": "tool_use"' not in tr_chat_json and '"type": "tool_result"' not in tr_chat_json
-        assert (work / "cross.txt").read_text().splitlines() == ["step1-resp", "step2-ant", "step3-chat"]
+        assert r_same.stdout.strip() == "Same-provider model switch done."
+        assert len(resp_srv.requests) == 4, f"expected 4 total responses requests, got {len(resp_srv.requests)}"
+        assert resp_srv.requests[2]["model"] == "gpt-6.2-astra", (
+            f"model override did not hit wire on turn 3: {resp_srv.requests[2].get('model')!r}"
+        )
+        assert resp_srv.requests[3]["model"] == "gpt-6.2-astra", (
+            f"model override did not hit wire on turn 4: {resp_srv.requests[3].get('model')!r}"
+        )
+        req2_json = json.dumps(resp_srv.requests[2]["input"])
+        assert "Responses step 1 done." in req2_json, "prior assistant reply missing after same-provider resume"
+        assert "continue on gpt-6.2-astra" in req2_json, "follow-up prompt missing after same-provider resume"
+        assert (work / "bound.txt").read_text(encoding="utf-8").splitlines() == ["step1-resp", "step2-same"]
+        cfg_after = json.loads((sdir / "config.json").read_text(encoding="utf-8"))
+        assert cfg_after["provider"] == "openai-responses"
 
 
 def test_on_session_start_lifecycle_hook() -> None:
@@ -2213,7 +2188,7 @@ if __name__ == "__main__":
     test_virtual_memory_pager_sigint_depth_and_sqlite_hook()
     test_attach_anthropic_chat_and_resume_fork_confinement()
     test_virtual_memory_pager_anthropic_chat_resume_and_modes()
-    test_cross_provider_resume_responses_to_anthropic_to_chat()
+    test_provider_bound_resume_and_same_provider_model_switch()
     test_on_session_start_lifecycle_hook()
     test_cli_budget_hygiene_timeout_and_sigterm()
     test_ws_live_steer_and_reactive_401_oauth_refresh()

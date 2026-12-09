@@ -226,6 +226,11 @@ pub const RequestContext = struct {
     /// Optional pre-serialized provider-native `tools` JSON array (e.g. from `Session`'s `CachedToolsStats`),
     /// avoiding per-turn `convertTools` and double JSON stringification when `request_extra` does not override `tools`.
     cached_tools_json: ?[]const u8 = null,
+    /// When true (and the `wire_cache` fast path is active), skips assembling the HTTP `body_json`
+    /// string (leaving `BuiltRequest.body_json` empty) while still populating `trace_frame`,
+    /// `wire_items`, `wire_digests`, `stable_prefix_count`, `tools_json`, and `system_prompt`
+    /// for WebSocket and `EnginePlugin` paths.
+    skip_body_json: bool = false,
 };
 
 pub const ImageLoadResult = union(enum) {
@@ -244,11 +249,14 @@ pub const BuiltRequest = struct {
     body_json: []const u8,
     /// Unmarked body value for calltrace (`cache_points` recorded separately for Anthropic).
     /// May be `.null` when the zero-DOM `wire_cache` fast path is used, in which case `trace_frame`,
-    /// `wire_items_json`, and `wire_item_hashes` carry the equivalent pre-serialized trace data.
+    /// `wire_items`, and `wire_digests` carry the equivalent pre-serialized trace data.
     trace_body: Value,
     trace_frame: Value = .null,
-    wire_items_json: []const []const u8 = &.{},
-    wire_item_hashes: []const [64]u8 = &.{},
+    wire_items: []const []const u8 = &.{},
+    wire_digests: []const [32]u8 = &.{},
+    /// Number of leading entries in `wire_items` satisfied directly from `WireCache` without
+    /// recomputation (O(1) prefix-stability signal for `EnginePlugin` and WebSocket hosts).
+    stable_prefix_count: usize = 0,
     /// Pre-serialized provider-native `tools` JSON array and final wire system prompt
     /// (owned by `arena`), allowing zero-reparse extraction by local `EnginePlugin` hosts.
     tools_json: ?[]const u8 = null,

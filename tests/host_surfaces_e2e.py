@@ -1211,8 +1211,9 @@ def test_rpc_stdio_ndjson() -> None:
 
 def test_phase1_host_resilience_regressions() -> None:
     print(
-        "  [6/6] Host resilience regressions (`hz serve` SSE disconnect slot-reclaim + cwd filter + idle steer + "
-        "`yes | head -n 1`, `hz mcp-serve` SIGINT/SIGTERM during `hz_run`, `hz mcp` daemon SIGPIPE & concurrent start) ..."
+        "  [6/6] Host resilience regressions (`hz serve` loopback Origin/Host 403 + SSE disconnect slot-reclaim + "
+        "cwd filter + idle steer + `yes | head -n 1`, `hz mcp-serve` Origin/Host 403 + `hz_status` live/final usage + "
+        "SIGINT/SIGTERM during `hz_run`, `hz mcp` daemon SIGPIPE & concurrent start) ..."
     )
     with tempfile.TemporaryDirectory(prefix="hz-e2e-p1-") as td:
         root = Path(td)
@@ -1241,6 +1242,50 @@ def test_phase1_host_resilience_regressions() -> None:
         base = f"http://127.0.0.1:{port}"
         try:
             wait_for_health(f"{base}/health")
+
+            # Unauthenticated loopback CSRF & DNS-rebinding guard:
+            # reject non-loopback Origin and non-loopback Host with 403 forbidden_origin,
+            # while allowing normal requests with Host: 127.0.0.1:<port> and no Origin.
+            st_bad_origin, bad_origin_body = http_json(
+                "GET",
+                f"{base}/sessions",
+                headers={"Origin": "https://evil.com"},
+            )
+            assert st_bad_origin == 403 and bad_origin_body == {"error": "forbidden_origin"}, (
+                f"expected 403 forbidden_origin for Origin: https://evil.com on hz serve, got {st_bad_origin} {bad_origin_body}"
+            )
+            st_bad_origin_post, bad_origin_post_body = http_json(
+                "POST",
+                f"{base}/sessions",
+                body={"cwd": str(work_a)},
+                headers={"Origin": "https://evil.com"},
+            )
+            assert st_bad_origin_post == 403 and bad_origin_post_body == {"error": "forbidden_origin"}, (
+                f"expected 403 forbidden_origin for POST with Origin: https://evil.com, got {st_bad_origin_post} {bad_origin_post_body}"
+            )
+
+            hconn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                hconn.putrequest("GET", "/sessions", skip_host=True)
+                hconn.putheader("Host", "evil.com:8765")
+                hconn.putheader("Connection", "close")
+                hconn.endheaders()
+                hresp = hconn.getresponse()
+                hbody_raw = hresp.read().decode("utf-8", errors="replace")
+                assert hresp.status == 403 and json.loads(hbody_raw) == {"error": "forbidden_origin"}, (
+                    f"expected 403 forbidden_origin for Host: evil.com:8765 on hz serve, got {hresp.status} {hbody_raw!r}"
+                )
+            finally:
+                hconn.close()
+
+            st_norm, norm_body = http_json(
+                "GET",
+                f"{base}/sessions",
+                headers={"Host": f"127.0.0.1:{port}"},
+            )
+            assert st_norm == 200 and isinstance(norm_body, dict), (
+                f"expected 200 for normal loopback request without Origin, got {st_norm} {norm_body}"
+            )
 
             st_a, sa = http_json(
                 "POST",
@@ -1518,6 +1563,183 @@ def test_phase1_host_resilience_regressions() -> None:
                     pass
                 finally:
                     cs.close()
+
+        # (d) Unauthenticated loopback `hz mcp-serve --http`: reject Origin: https://evil.com (and Host: evil.com:8765)
+        #     with 403 forbidden_origin, and verify `hz_status` reports populated live & final `usage` fields
+        #     (input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd).
+        uport = pick_free_port()
+        turn2_entered = threading.Event()
+        release_turn2 = threading.Event()
+        turn1_usage = {
+            "input_tokens": 1200,
+            "input_tokens_details": {"cached_tokens": 300},
+            "output_tokens": 80,
+            "output_tokens_details": {"reasoning_tokens": 25},
+        }
+        turn2_usage = {
+            "input_tokens": 1500,
+            "input_tokens_details": {"cached_tokens": 900},
+            "output_tokens": 40,
+            "output_tokens_details": {"reasoning_tokens": 10},
+        }
+
+        def hold_turn2(_body: dict) -> dict:
+            turn2_entered.set()
+            release_turn2.wait(timeout=10.0)
+            return {"output": [mp.say("Usage tracking complete.")], "usage": turn2_usage}
+
+        usage_llm = mp.FakeResponses([
+            {"output": [mp.call("bash", 1, command="echo usage_ok")], "usage": turn1_usage},
+            hold_turn2,
+        ])
+        uproc = subprocess.Popen(
+            [str(HZ), "mcp-serve", "--http", f"127.0.0.1:{uport}"],
+            cwd=str(work_a),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ubase = f"http://127.0.0.1:{uport}"
+        try:
+            wait_for_health(f"{ubase}/health")
+
+            ping_req = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            st_mcp_origin, mcp_origin_body = http_json(
+                "POST",
+                f"{ubase}/mcp",
+                body=ping_req,
+                headers={"Origin": "https://evil.com"},
+            )
+            assert st_mcp_origin == 403 and mcp_origin_body == {"error": "forbidden_origin"}, (
+                f"expected 403 forbidden_origin for Origin: https://evil.com on hz mcp-serve --http, "
+                f"got {st_mcp_origin} {mcp_origin_body}"
+            )
+
+            mconn = http.client.HTTPConnection("127.0.0.1", uport, timeout=5.0)
+            try:
+                ping_bytes = json.dumps(ping_req).encode("utf-8")
+                mconn.putrequest("POST", "/mcp", skip_host=True)
+                mconn.putheader("Host", "evil.com:8765")
+                mconn.putheader("Content-Type", "application/json")
+                mconn.putheader("Content-Length", str(len(ping_bytes)))
+                mconn.putheader("Connection", "close")
+                mconn.endheaders(ping_bytes)
+                mresp = mconn.getresponse()
+                mbody_raw = mresp.read().decode("utf-8", errors="replace")
+                assert mresp.status == 403 and json.loads(mbody_raw) == {"error": "forbidden_origin"}, (
+                    f"expected 403 forbidden_origin for Host: evil.com:8765 on hz mcp-serve --http, "
+                    f"got {mresp.status} {mbody_raw!r}"
+                )
+            finally:
+                mconn.close()
+
+            st_ping, r_ping = http_json("POST", f"{ubase}/mcp", body=ping_req)
+            assert st_ping == 200 and isinstance(r_ping, dict) and r_ping.get("result") == {}, (
+                f"expected 200 ping on loopback hz mcp-serve without Origin, got {st_ping} {r_ping}"
+            )
+
+            # Start async job and inspect `hz_status` both while running (after Turn 1) and after completion.
+            st_start, r_start = http_json(
+                "POST",
+                f"{ubase}/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hz_start",
+                        "arguments": {
+                            "task": "check mcp status usage",
+                            "cwd": str(work_a),
+                            "provider": "openai-responses",
+                            "model": "gpt-6-astra",
+                            "api_base": usage_llm.url + "/v1",
+                            "auth": "none",
+                            "shell_mode": "fast",
+                            "no_project_instructions": True,
+                        },
+                    },
+                },
+            )
+            assert st_start == 200 and isinstance(r_start, dict) and r_start["result"].get("isError") is False, (
+                f"hz_start failed: {st_start} {r_start}"
+            )
+            ujob_id = json.loads(r_start["result"]["content"][0]["text"])["job_id"]
+
+            assert turn2_entered.wait(timeout=10.0), "usage_llm never reached Turn 2"
+
+            # Live `hz_status` while Turn 2 is still in flight must already report Turn 1 usage!
+            st_live, r_live = http_json(
+                "POST",
+                f"{ubase}/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "hz_status", "arguments": {"job_id": ujob_id}},
+                },
+            )
+            assert st_live == 200 and isinstance(r_live, dict) and r_live["result"].get("isError") is False
+            live_stat = json.loads(r_live["result"]["content"][0]["text"])
+            assert live_stat["status"] == "running" and live_stat["done"] is False, (
+                f"expected running status during Turn 2 hold: {live_stat}"
+            )
+            live_usage = live_stat.get("usage")
+            assert isinstance(live_usage, dict), f"missing usage object in live hz_status: {live_stat}"
+            assert live_usage["model_calls"] == 1, f"unexpected live model_calls: {live_usage}"
+            assert live_usage["input_tokens"] == 1200, f"unexpected live input_tokens: {live_usage}"
+            assert live_usage["cached_tokens"] == 300, f"unexpected live cached_tokens: {live_usage}"
+            assert live_usage["output_tokens"] == 80, f"unexpected live output_tokens: {live_usage}"
+            assert live_usage["reasoning_tokens"] == 25, f"unexpected live reasoning_tokens: {live_usage}"
+            # gpt-6-astra: 900*10/1e6 + 300*1/1e6 + 80*50/1e6 = 0.0133
+            assert live_usage["cost_usd"] > 0.0 and abs(live_usage["cost_usd"] - 0.0133) < 1e-6, (
+                f"unexpected live cost_usd: {live_usage}"
+            )
+
+            release_turn2.set()
+
+            final_stat: dict = {}
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                st_fin, r_fin = http_json(
+                    "POST",
+                    f"{ubase}/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "hz_status", "arguments": {"job_id": ujob_id}},
+                    },
+                )
+                assert st_fin == 200 and isinstance(r_fin, dict)
+                final_stat = json.loads(r_fin["result"]["content"][0]["text"])
+                if final_stat.get("done"):
+                    break
+                time.sleep(0.02)
+            assert final_stat.get("done") is True and final_stat.get("status") == "done", (
+                f"usage job did not complete cleanly: {final_stat}"
+            )
+            final_usage = final_stat.get("usage")
+            assert isinstance(final_usage, dict), f"missing usage object in final hz_status: {final_stat}"
+            assert final_usage["model_calls"] == 2, f"unexpected final model_calls: {final_usage}"
+            assert final_usage["input_tokens"] == 2700, f"unexpected final input_tokens: {final_usage}"
+            assert final_usage["cached_tokens"] == 1200, f"unexpected final cached_tokens: {final_usage}"
+            assert final_usage["output_tokens"] == 120, f"unexpected final output_tokens: {final_usage}"
+            assert final_usage["reasoning_tokens"] == 35, f"unexpected final reasoning_tokens: {final_usage}"
+            # Turn 2: 600*10/1e6 + 900*1/1e6 + 40*50/1e6 = 0.0089; cumulative = 0.0222
+            assert final_usage["cost_usd"] > 0.0 and abs(final_usage["cost_usd"] - 0.0222) < 1e-6, (
+                f"unexpected final cost_usd: {final_usage}"
+            )
+        finally:
+            release_turn2.set()
+            usage_llm.close()
+            uproc.send_signal(signal.SIGTERM)
+            try:
+                uproc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                uproc.kill()
+                uproc.wait()
 
 
 def main() -> None:

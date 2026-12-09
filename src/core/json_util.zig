@@ -368,6 +368,94 @@ pub fn writeJsonValue(
     }
 }
 
+/// Wrapper for pre-encoded valid JSON bytes spliced verbatim by `writeAny`.
+pub const Raw = struct {
+    bytes: []const u8,
+};
+
+/// Direct zero-DOM JSON serializer for structs, slices, tuples, strings, ints, floats,
+/// bools, enums (`@tagName`), `Raw`, and `Value`.
+///
+/// Struct convention: optional fields (`?T`) whose value is `null` are omitted; explicit
+/// `.null` values (and `null` elements inside slices/tuples or top-level optionals) emit `null`.
+pub fn writeAny(w: *std.Io.Writer, val: anytype) std.Io.Writer.Error!void {
+    const T = @TypeOf(val);
+    if (T == Raw) return w.writeAll(val.bytes);
+    if (T == Value) return writeJsonValue(w, val, false, 0, 0);
+    switch (@typeInfo(T)) {
+        .null => try w.writeAll("null"),
+        .bool => try w.writeAll(if (val) "true" else "false"),
+        .int, .comptime_int => try w.print("{d}", .{val}),
+        .comptime_float => try writeCompactFloat(w, @as(f64, val)),
+        .float => try writeCompactFloat(w, if (T == f64) val else @floatCast(val)),
+        .@"enum", .enum_literal => try writeJsonString(w, @tagName(val)),
+        .optional => if (val) |v| try writeAny(w, v) else try w.writeAll("null"),
+        .array => |a| if (a.child == u8) try writeJsonString(w, &val) else {
+            try w.writeByte('[');
+            for (val, 0..) |item, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeAny(w, item);
+            }
+            try w.writeByte(']');
+        },
+        .pointer => |p| switch (p.size) {
+            .one => switch (@typeInfo(p.child)) {
+                .array => |a| if (a.child == u8) try writeJsonString(w, val) else try writeAny(w, val.*),
+                else => try writeAny(w, val.*),
+            },
+            .slice => if (p.child == u8) try writeJsonString(w, val) else {
+                try w.writeByte('[');
+                for (val, 0..) |item, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try writeAny(w, item);
+                }
+                try w.writeByte(']');
+            },
+            else => @compileError("writeAny unsupported pointer type: " ++ @typeName(T)),
+        },
+        .@"struct" => |st| if (st.is_tuple) {
+            try w.writeByte('[');
+            inline for (st.field_names, 0..) |fname, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeAny(w, @field(val, fname));
+            }
+            try w.writeByte(']');
+        } else {
+            try w.writeByte('{');
+            var first = true;
+            inline for (st.field_names, st.field_types) |fname, FType| {
+                const fv = @field(val, fname);
+                if (@typeInfo(FType) == .optional) {
+                    if (fv) |unwrapped| {
+                        if (!first) try w.writeByte(',');
+                        first = false;
+                        try writeJsonString(w, fname);
+                        try w.writeByte(':');
+                        try writeAny(w, unwrapped);
+                    }
+                } else {
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try writeJsonString(w, fname);
+                    try w.writeByte(':');
+                    try writeAny(w, fv);
+                }
+            }
+            try w.writeByte('}');
+        },
+        else => @compileError("writeAny unsupported type: " ++ @typeName(T)),
+    }
+}
+
+pub fn stringifyAny(allocator: Allocator, val: anytype) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    writeAny(&out.writer, val) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
 fn stringifyValue(allocator: Allocator, val: Value, pretty: bool) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -771,10 +859,25 @@ pub fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
     return null;
 }
 
-pub fn sha256Hex(data: []const u8) [64]u8 {
+pub fn sha256Bytes(data: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return digest;
+}
+
+pub fn hexFromDigest(digest: [32]u8) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
+}
+
+pub fn digestFromHex(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch return null;
+    return out;
+}
+
+pub fn sha256Hex(data: []const u8) [64]u8 {
+    return hexFromDigest(sha256Bytes(data));
 }
 
 pub fn sha256HexAlloc(allocator: Allocator, data: []const u8) ![]u8 {
@@ -1049,6 +1152,72 @@ test "getInt bounds non-finite and out-of-range floats and case-insensitive help
     try std.testing.expectEqual(@as(?usize, 3), indexOfIgnoreCase("gw-Claude-5", "claude-"));
     try std.testing.expectEqual(@as(?usize, 0), indexOfIgnoreCase("abc", ""));
     try std.testing.expectEqual(@as(?usize, null), indexOfIgnoreCase("abc", "abcd"));
+}
+
+test "writeAny, stringifyAny, and binary sha256 digest helpers" {
+    const gpa = std.testing.allocator;
+
+    const Kind = enum { alpha, beta_two };
+    const Inner = struct {
+        ok: bool,
+        opt_present: ?i32 = null,
+        opt_missing: ?[]const u8 = null,
+        raw: ?Raw = null,
+    };
+    const Outer = struct {
+        kind: Kind,
+        name: []const u8,
+        count: i64,
+        ratio: f64,
+        nan_val: f64,
+        nums: []const u32,
+        inner: Inner,
+        skipped: ?u64 = null,
+        val: Value,
+    };
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const parsed_val = try parseLeaky(arena.allocator(), "{\"k\":[1,true]}");
+
+    const encoded = try stringifyAny(gpa, Outer{
+        .kind = .beta_two,
+        .name = "a\"b\nc",
+        .count = -7,
+        .ratio = 1.25,
+        .nan_val = std.math.nan(f64),
+        .nums = &.{ 10, 20 },
+        .inner = .{
+            .ok = true,
+            .opt_present = 42,
+            .opt_missing = null,
+            .raw = .{ .bytes = "[1,2]" },
+        },
+        .val = parsed_val,
+    });
+    defer gpa.free(encoded);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"beta_two\",\"name\":\"a\\\"b\\nc\",\"count\":-7,\"ratio\":1.25,\"nan_val\":null,\"nums\":[10,20],\"inner\":{\"ok\":true,\"opt_present\":42,\"raw\":[1,2]},\"val\":{\"k\":[1,true]}}",
+        encoded,
+    );
+
+    const opt_slice: []const ?i32 = &.{ 1, null, 3 };
+    const tuple_json = try stringifyAny(gpa, .{ opt_slice, null, @as(?i32, null), [3]u8{ 'x', 'y', 'z' }, [2]u16{ 7, 8 }, .gamma });
+    defer gpa.free(tuple_json);
+    try std.testing.expectEqualStrings("[[1,null,3],null,null,\"xyz\",[7,8],\"gamma\"]", tuple_json);
+
+    const explicit_null_obj = try stringifyAny(gpa, .{ .a = 1, .b = null, .c = @as(?i32, null) });
+    defer gpa.free(explicit_null_obj);
+    try std.testing.expectEqualStrings("{\"a\":1,\"b\":null}", explicit_null_obj);
+
+    const digest = sha256Bytes("hello");
+    const hex = hexFromDigest(digest);
+    try std.testing.expectEqualStrings(&sha256Hex("hello"), &hex);
+    try std.testing.expectEqualSlices(u8, &digest, &digestFromHex(&hex).?);
+    try std.testing.expect(digestFromHex("short") == null);
+    var bad_hex = hex;
+    bad_hex[0] = 'g';
+    try std.testing.expect(digestFromHex(&bad_hex) == null);
 }
 
 test "fuzz json_util parse, stringify, depth cap, and scanStringInto on arbitrary bytes" {

@@ -864,29 +864,9 @@ pub export fn hz_feed_tool_output(
 
 fn writeEventsJson(w: *std.Io.Writer, pending: []const harness.HarnessEvent) std.Io.Writer.Error!void {
     try w.writeByte('[');
-    for (pending, 0..) |ev, i| {
+    for (pending, 0..) |*ev, i| {
         if (i > 0) try w.writeByte(',');
-        try w.writeAll("{\"kind\":");
-        try json_util.writeJsonString(w, @tagName(ev.kind));
-        try writeIntField(w, "turn", clampI64(ev.turn));
-        if (ev.text.len > 0) try writeStrField(w, "text", ev.text);
-        if (ev.tool_name.len > 0) try writeStrField(w, "tool_name", ev.tool_name);
-        if (ev.tool_args_json.len > 0) try writeStrField(w, "tool_args_json", ev.tool_args_json);
-        if (ev.tool_call_id.len > 0) try writeStrField(w, "call_id", ev.tool_call_id);
-        if (ev.tool_index > 0) try writeIntField(w, "tool_index", ev.tool_index);
-        if (ev.wait_ms > 0) try writeIntField(w, "wait_ms", clampI64(ev.wait_ms));
-        if (ev.attempt > 0) try writeIntField(w, "attempt", ev.attempt);
-        if (ev.max_retries) |mr| try writeIntField(w, "max_retries", mr);
-        if (ev.status_code) |sc| try writeIntField(w, "status_code", sc);
-        if (ev.layer) |l| try writeStrField(w, "layer", l.toString());
-        if (ev.items_before > 0 or ev.items_after > 0) {
-            try writeIntField(w, "items_before", clampI64(@intCast(ev.items_before)));
-            try writeIntField(w, "items_after", clampI64(@intCast(ev.items_after)));
-        }
-        if (ev.tokens_before) |tb| try writeIntField(w, "tokens_before", clampI64(tb));
-        if (ev.tokens_after_est) |ta| try writeIntField(w, "tokens_after_est", clampI64(ta));
-        if (ev.steered or ev.kind == .delivered) try writeBoolField(w, "steered", ev.steered);
-        try w.writeByte('}');
+        try harness.writeEventJson(w, ev);
     }
     try w.writeByte(']');
 }

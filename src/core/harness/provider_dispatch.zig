@@ -10,6 +10,22 @@ const chat = @import("../providers/chat.zig");
 
 pub const Value = json_util.Value;
 
+fn isProviderCompiled(comptime p: pmod.ProviderKind) bool {
+    return switch (p) {
+        .openai_responses => build_options.enable_responses,
+        .anthropic => build_options.enable_anthropic,
+        .openai_chat => build_options.enable_chat,
+    };
+}
+
+fn providerModule(comptime p: pmod.ProviderKind) type {
+    return switch (p) {
+        .openai_responses => responses,
+        .anthropic => anthropic,
+        .openai_chat => chat,
+    };
+}
+
 pub const DisabledStream = struct {
     pub fn deinit(_: *@This()) void {}
 };
@@ -24,10 +40,7 @@ pub const StreamUnion = union(enum) {
     pub fn deinit(self: *StreamUnion) void {
         switch (self.*) {
             .none => {},
-            .responses => |*s| if (comptime build_options.enable_responses) s.deinit(),
-            .anthropic => |*s| if (comptime build_options.enable_anthropic) s.deinit(),
-            .chat => |*s| if (comptime build_options.enable_chat) s.deinit(),
-            .ws => |*w| if (comptime build_options.enable_responses) w.deinit(),
+            inline else => |*s| s.deinit(),
         }
         self.* = .none;
     }
@@ -93,17 +106,19 @@ pub const StreamUnion = union(enum) {
 
 pub fn user(provider: pmod.ProviderKind, allocator: Allocator, parts: []const Value) !Value {
     return switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses) try responses.user(allocator, parts) else return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic) try anthropic.user(allocator, parts) else return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat) try chat.user(allocator, parts) else return error.ProviderDisabled,
+        inline else => |p| if (comptime isProviderCompiled(p))
+            try providerModule(p).user(allocator, parts)
+        else
+            error.ProviderDisabled,
     };
 }
 
 pub fn toolResult(provider: pmod.ProviderKind, allocator: Allocator, call_id: []const u8, output: []const u8) !Value {
     return switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses) try responses.toolResult(allocator, call_id, output) else return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic) try anthropic.toolResult(allocator, call_id, output) else return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat) try chat.toolResult(allocator, call_id, output) else return error.ProviderDisabled,
+        inline else => |p| if (comptime isProviderCompiled(p))
+            try providerModule(p).toolResult(allocator, call_id, output)
+        else
+            error.ProviderDisabled,
     };
 }
 
@@ -120,24 +135,21 @@ pub fn appendToolResult(
     const aa = tr.allocator();
     const prev_len = tr.items.items.len;
     switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses)
-            try tr.appendOwned(try responses.toolResult(aa, call_id, output))
-        else
-            return error.ProviderDisabled,
         .anthropic => if (comptime build_options.enable_anthropic) {
             try anthropic.appendToolResult(aa, &tr.items, call_id, output, is_error);
             if (tr.items.items.len > prev_len) {
                 if (tr.append_only_count == prev_len) {
                     tr.append_only_count = tr.items.items.len;
                 }
+                tr.sha_serialized_valid = false;
                 tr.generation +%= 1;
             } else if (prev_len > 0) {
                 tr.invalidateItem(prev_len - 1);
             }
             tr.assertValidItems();
         } else return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat)
-            try tr.appendOwned(try chat.toolResult(aa, call_id, output))
+        inline .openai_responses, .openai_chat => |p| if (comptime isProviderCompiled(p))
+            try tr.appendOwned(try providerModule(p).toolResult(aa, call_id, output))
         else
             return error.ProviderDisabled,
     }
@@ -145,34 +157,28 @@ pub fn appendToolResult(
 
 pub fn digest(provider: pmod.ProviderKind, gpa: Allocator, resp: *const pmod.ModelResponse, keep_reasoning: bool) !pmod.DigestResult {
     return switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses) try responses.digest(gpa, resp, keep_reasoning) else return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic) try anthropic.digest(gpa, resp, keep_reasoning) else return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat) try chat.digest(gpa, resp, keep_reasoning) else return error.ProviderDisabled,
+        inline else => |p| if (comptime isProviderCompiled(p))
+            try providerModule(p).digest(gpa, resp, keep_reasoning)
+        else
+            error.ProviderDisabled,
     };
 }
 
 pub fn openCalls(provider: pmod.ProviderKind, allocator: Allocator, items: []const Value) ![][]u8 {
     return switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses) try responses.openCalls(allocator, items) else return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic) try anthropic.openCalls(allocator, items) else return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat) try chat.openCalls(allocator, items) else return error.ProviderDisabled,
+        inline else => |p| if (comptime isProviderCompiled(p))
+            try providerModule(p).openCalls(allocator, items)
+        else
+            error.ProviderDisabled,
     };
 }
 
 pub fn buildRequest(provider: pmod.ProviderKind, gpa: Allocator, req_ctx: pmod.RequestContext) !pmod.BuiltRequest {
     return switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses)
-            try responses.buildRequest(gpa, req_ctx)
+        inline else => |p| if (comptime isProviderCompiled(p))
+            try providerModule(p).buildRequest(gpa, req_ctx)
         else
-            return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic)
-            try anthropic.buildRequest(gpa, req_ctx)
-        else
-            return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat)
-            try chat.buildRequest(gpa, req_ctx)
-        else
-            return error.ProviderDisabled,
+            error.ProviderDisabled,
     };
 }
 
@@ -213,18 +219,10 @@ pub fn parseNonStreamJson(
     fail_info: *?pmod.StreamFailureInfo,
 ) ParseStreamError!pmod.ModelResponse {
     return switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses)
-            responses.parseNonStreamJson(gpa, body, fail_info)
+        inline else => |p| if (comptime isProviderCompiled(p))
+            providerModule(p).parseNonStreamJson(gpa, body, fail_info)
         else
-            return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic)
-            anthropic.parseNonStreamJson(gpa, body, fail_info)
-        else
-            return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat)
-            chat.parseNonStreamJson(gpa, body, fail_info)
-        else
-            return error.ProviderDisabled,
+            error.ProviderDisabled,
     };
 }
 
@@ -238,16 +236,12 @@ pub fn addNote(
     const aa = tr.allocator();
     const prev_len = tr.items.items.len;
     switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses)
-            try responses.addNote(aa, &tr.items, text)
-        else
-            return error.ProviderDisabled,
         .anthropic => if (comptime build_options.enable_anthropic)
             try anthropic.addNote(aa, &tr.items, model, text)
         else
             return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat)
-            try chat.addNote(aa, &tr.items, text)
+        inline .openai_responses, .openai_chat => |p| if (comptime isProviderCompiled(p))
+            try providerModule(p).addNote(aa, &tr.items, text)
         else
             return error.ProviderDisabled,
     }
@@ -255,6 +249,7 @@ pub fn addNote(
         if (tr.append_only_count == prev_len) {
             tr.append_only_count = tr.items.items.len;
         }
+        tr.sha_serialized_valid = false;
         tr.generation +%= 1;
     } else if (prev_len > 0) {
         if (tr.items.items.len == prev_len) {
@@ -270,16 +265,8 @@ pub fn addNote(
 pub fn pairCalls(provider: pmod.ProviderKind, tr: *transcript_mod.Transcript, text: []const u8) !usize {
     const aa = tr.allocator();
     const added = switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses)
-            try responses.pairCalls(aa, &tr.items, text)
-        else
-            return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic)
-            try anthropic.pairCalls(aa, &tr.items, text)
-        else
-            return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat)
-            try chat.pairCalls(aa, &tr.items, text)
+        inline else => |p| if (comptime isProviderCompiled(p))
+            try providerModule(p).pairCalls(aa, &tr.items, text)
         else
             return error.ProviderDisabled,
     };
@@ -292,16 +279,8 @@ pub fn pairCalls(provider: pmod.ProviderKind, tr: *transcript_mod.Transcript, te
 pub fn stripImages(provider: pmod.ProviderKind, tr: *transcript_mod.Transcript) !usize {
     const aa = tr.allocator();
     const removed = switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses)
-            try responses.stripImages(aa, &tr.items)
-        else
-            return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic)
-            try anthropic.stripImages(aa, &tr.items)
-        else
-            return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat)
-            try chat.stripImages(aa, &tr.items)
+        inline else => |p| if (comptime isProviderCompiled(p))
+            try providerModule(p).stripImages(aa, &tr.items)
         else
             return error.ProviderDisabled,
     };
@@ -316,16 +295,8 @@ pub fn stripImages(provider: pmod.ProviderKind, tr: *transcript_mod.Transcript) 
 /// Strips reasoning items/blocks/fields directly on `tr.items` in-place.
 pub fn stripReasoning(provider: pmod.ProviderKind, tr: *transcript_mod.Transcript) error{ProviderDisabled}!usize {
     const removed = switch (provider) {
-        .openai_responses => if (comptime build_options.enable_responses)
-            responses.stripReasoning(&tr.items)
-        else
-            return error.ProviderDisabled,
-        .anthropic => if (comptime build_options.enable_anthropic)
-            anthropic.stripReasoning(&tr.items)
-        else
-            return error.ProviderDisabled,
-        .openai_chat => if (comptime build_options.enable_chat)
-            chat.stripReasoning(&tr.items)
+        inline else => |p| if (comptime isProviderCompiled(p))
+            providerModule(p).stripReasoning(&tr.items)
         else
             return error.ProviderDisabled,
     };

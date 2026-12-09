@@ -11,7 +11,6 @@ const calltrace_mod = @import("calltrace.zig");
 const compaction_mod = @import("compaction.zig");
 const pmod = @import("providers/mod.zig");
 const responses = @import("providers/responses.zig");
-const convert = @import("providers/convert.zig");
 const root = @import("root.zig");
 
 pub const config = @import("harness/config.zig");
@@ -44,6 +43,7 @@ pub const NetworkErrorKind = events.NetworkErrorKind;
 pub const EventKind = events.EventKind;
 pub const HarnessEvent = events.HarnessEvent;
 pub const Action = events.Action;
+pub const writeEventJson = events.writeEventJson;
 
 const StreamUnion = provider_dispatch.StreamUnion;
 
@@ -351,14 +351,12 @@ pub const Session = struct {
                 gpa,
                 sp,
                 cfg.transcript_path,
-                cfg.interactive,
                 cfg.progress_updates,
             );
         }
         return prompt_mod.renderPromptOpts(gpa, .{
             .template = cfg.prompt_template,
             .transcript_path = cfg.transcript_path,
-            .interactive = cfg.interactive,
             .progress_updates = cfg.progress_updates,
             .ephemeral = cfg.ephemeral,
             .tools_mode = cfg.toolsMode(),
@@ -488,6 +486,7 @@ pub const Session = struct {
         self.gpa.free(self.rendered_prompt);
         self.rendered_prompt = next;
         self.prompt_generation +%= 1;
+        self.transcript.wire_cache.clear();
         self.invalidateToolsStatsCache();
     }
 
@@ -683,69 +682,6 @@ pub const Session = struct {
         std.debug.assert(self.pending_calls.items.len == 0);
         std.debug.assert(!self.compaction.active);
         std.debug.assert(self.persist_save_transcript and self.persist_save_meta);
-    }
-
-    /// Switch provider/model between turns.
-    pub fn switchApi(self: *Session, new_model: []const u8, new_provider: pmod.ProviderKind, now_ms: i64) !void {
-        const old_provider = self.cfg.provider;
-        if (!old_provider.isEnabled() or !new_provider.isEnabled()) return error.ProviderDisabled;
-        const old_model = try self.gpa.dupe(u8, self.cfg.model);
-        defer self.gpa.free(old_model);
-        var owned_model: ?[]u8 = try self.gpa.dupe(u8, new_model);
-        errdefer if (owned_model) |m| self.gpa.free(m);
-        const before_len = self.transcript.items.items.len;
-
-        if (old_provider != new_provider) {
-            if (comptime pmod.enabled_provider_count >= 2) {
-                var arena = std.heap.ArenaAllocator.init(self.gpa);
-                defer arena.deinit();
-                const converted = try convert.convert(arena.allocator(), self.transcript.items.items, old_provider, new_provider);
-                try self.transcript.replaceItemsClone(converted.items);
-            } else {
-                return error.ProviderDisabled;
-            }
-        }
-
-        self.cfg.provider = new_provider;
-        if (self.override_model) |old| self.gpa.free(old);
-        self.override_model = owned_model.?;
-        self.cfg.model = owned_model.?;
-        owned_model = null;
-        self.cfg.context_window = (try self.resolveModelSpec()).context_window;
-        try self.rerenderPrompt();
-        self.request_ends_len = 0;
-        self.transcript.edited_pending = false;
-        self.transcript.compacted_pending = false;
-        if (old_provider != new_provider) {
-            if (self.transcript.last_good_json) |lg| {
-                self.transcript.gpa.free(lg);
-                self.transcript.last_good_json = null;
-            }
-            self.ws_off = false;
-            self.no_stream_options = false;
-            self.context_est = null;
-        }
-
-        if (before_len > 0) {
-            const note = try std.fmt.allocPrint(
-                self.gpa,
-                "[harness] the person switched the model from {s} to {s}. {s} was converted to the {s} API format; earlier reasoning could not be carried over.",
-                .{ old_model, self.cfg.model, self.cfg.transcript_path, new_provider.formatName() },
-            );
-            try self.notes.append(self.gpa, note);
-            var j_arena = std.heap.ArenaAllocator.init(self.gpa);
-            defer j_arena.deinit();
-            const ja = j_arena.allocator();
-            var j_obj: json_util.ObjectMap = .empty;
-            try json_util.putString(ja, &j_obj, "model", self.cfg.model);
-            try json_util.putString(ja, &j_obj, "before", old_provider.toString());
-            try json_util.putString(ja, &j_obj, "after", new_provider.toString());
-            try json_util.putInt(ja, &j_obj, "items_before", clampI64(@intCast(before_len)));
-            try json_util.putInt(ja, &j_obj, "items_after", clampI64(@intCast(self.transcript.items.items.len)));
-            const jdata = try json_util.stringify(self.gpa, Value{ .object = j_obj });
-            defer self.gpa.free(jdata);
-            try self.appendJournal(now_ms, "api_switch", jdata);
-        }
     }
 
     pub fn repairToolPairs(self: *Session, now_ms: i64) !usize {
@@ -981,17 +917,11 @@ pub const Session = struct {
         if (idx < self.started_call_idx) return;
         const call = &self.pending_calls.items[idx];
         const tool_num: u32 = @intCast(idx + 1);
-        self.meta.tool_calls +|= 1;
 
-        {
-            var aa_arena = std.heap.ArenaAllocator.init(self.gpa);
-            defer aa_arena.deinit();
-            var j_obj: json_util.ObjectMap = .empty;
-            try json_util.putString(aa_arena.allocator(), &j_obj, "tool", call.name);
-            try json_util.putString(aa_arena.allocator(), &j_obj, "args", call.arguments);
-            const js = try json_util.stringify(aa_arena.allocator(), Value{ .object = j_obj });
-            try self.appendJournal(now_ms, "tool_call", js);
-        }
+        const js = try json_util.stringifyAny(self.gpa, .{ .tool = call.name, .args = call.arguments });
+        defer self.gpa.free(js);
+        const jline = try events.formatJournalLine(self.gpa, now_ms, self.meta.turn, "tool_call", js);
+        errdefer self.gpa.free(jline);
 
         const name_dup = try self.gpa.dupe(u8, call.name);
         errdefer self.gpa.free(name_dup);
@@ -1000,7 +930,12 @@ pub const Session = struct {
         const cid_dup = try self.gpa.dupe(u8, call.call_id);
         errdefer self.gpa.free(cid_dup);
 
-        try self.emitEvent(.{
+        try self.pending_journal.ensureUnusedCapacity(self.gpa, 1);
+        try self.pending_events.ensureUnusedCapacity(self.gpa, 1);
+
+        self.meta.tool_calls +|= 1;
+        self.pending_journal.appendAssumeCapacity(jline);
+        self.pending_events.appendAssumeCapacity(.{
             .kind = .tool_start,
             .turn = self.meta.turn,
             .tool_name = name_dup,
@@ -1043,16 +978,14 @@ pub const Session = struct {
             try self.markToolCallStarted(idx, now_ms);
 
             if (call.immediate_error) |err_msg| {
-                try self.recordToolResultInternal(call.call_id, call.name, err_msg, true);
-                self.next_call_idx += 1;
+                try self.commitToolResult(call.call_id, call.name, err_msg, true, false, null);
                 continue;
             }
 
             if (self.lookupTool(call.name) == .unknown) {
                 const unk = try std.fmt.allocPrint(self.gpa, "unknown tool {s}", .{call.name});
                 defer self.gpa.free(unk);
-                try self.recordToolResultInternal(call.call_id, call.name, unk, true);
-                self.next_call_idx += 1;
+                try self.commitToolResult(call.call_id, call.name, unk, true, false, null);
                 continue;
             }
 
@@ -1200,7 +1133,23 @@ pub const Session = struct {
         try self.feedTranscriptDisk(null, now_ms);
     }
 
+    fn replaceOwnedOptionalStr(self: *Session, slot: *?[]u8, cfg_field: *?[]const u8, val: ?[]const u8) Allocator.Error!void {
+        const s = val orelse return;
+        if (s.len > 0) {
+            const dup = try self.gpa.dupe(u8, s);
+            if (slot.*) |old| self.gpa.free(old);
+            slot.* = dup;
+            cfg_field.* = dup;
+        } else {
+            if (slot.*) |old| self.gpa.free(old);
+            slot.* = null;
+            cfg_field.* = null;
+        }
+    }
+
     /// Applies owned per-turn overrides to `SessionConfig` (freed on overwrite and in `Session.deinit`).
+    /// When `model` changes on the same provider, resets overflow compaction/masking flags and
+    /// proactively strips incompatible reasoning items to avoid a wasted HTTP 400 round-trip.
     pub fn applyTurnOverrides(
         self: *Session,
         model: ?[]const u8,
@@ -1218,44 +1167,16 @@ pub const Session = struct {
                 if (model_changed or self.cfg.context_window == null) {
                     self.cfg.context_window = (try self.resolveModelSpec()).context_window;
                 }
+                if (model_changed) {
+                    self.overflow_compacted = false;
+                    self.overflow_masked = false;
+                    _ = try self.providerStripReasoning();
+                }
             }
         }
-        if (effort) |e| {
-            if (e.len > 0) {
-                const dup = try self.gpa.dupe(u8, e);
-                if (self.override_effort) |old| self.gpa.free(old);
-                self.override_effort = dup;
-                self.cfg.reasoning_effort = dup;
-            } else {
-                if (self.override_effort) |old| self.gpa.free(old);
-                self.override_effort = null;
-                self.cfg.reasoning_effort = null;
-            }
-        }
-        if (speed) |sp| {
-            if (sp.len > 0) {
-                const dup = try self.gpa.dupe(u8, sp);
-                if (self.override_speed) |old| self.gpa.free(old);
-                self.override_speed = dup;
-                self.cfg.speed = dup;
-            } else {
-                if (self.override_speed) |old| self.gpa.free(old);
-                self.override_speed = null;
-                self.cfg.speed = null;
-            }
-        }
-        if (service_tier) |st| {
-            if (st.len > 0) {
-                const dup = try self.gpa.dupe(u8, st);
-                if (self.override_service_tier) |old| self.gpa.free(old);
-                self.override_service_tier = dup;
-                self.cfg.service_tier = dup;
-            } else {
-                if (self.override_service_tier) |old| self.gpa.free(old);
-                self.override_service_tier = null;
-                self.cfg.service_tier = null;
-            }
-        }
+        try self.replaceOwnedOptionalStr(&self.override_effort, &self.cfg.reasoning_effort, effort);
+        try self.replaceOwnedOptionalStr(&self.override_speed, &self.cfg.speed, speed);
+        try self.replaceOwnedOptionalStr(&self.override_service_tier, &self.cfg.service_tier, service_tier);
     }
 
     /// Appends an owned harness note to be flushed into the transcript before the next model call.
@@ -1317,17 +1238,36 @@ pub const Session = struct {
         });
     }
 
-    /// Counts consecutive valid executable tool calls starting at `next_call_idx`, capped at `max_n`.
-    pub fn peekExecutableToolCount(self: *const Session, max_n: usize) usize {
+    fn peekExecutableCount(self: *const Session, max_n: usize, bash_only: bool) usize {
         if (self.phase != .executing_tools or max_n == 0) return 0;
         var count: usize = 0;
         var idx = self.next_call_idx;
         while (idx < self.pending_calls.items.len and count < max_n) : (idx += 1) {
             const call = &self.pending_calls.items[idx];
-            if (call.immediate_error != null or self.lookupTool(call.name) == .unknown) break;
+            if (call.immediate_error != null) break;
+            if (bash_only) {
+                if (!call.is_builtin_bash) break;
+            } else if (self.lookupTool(call.name) == .unknown) break;
             count += 1;
         }
         return count;
+    }
+
+    fn beginParallelBatch(self: *Session, count: usize, bash_only: bool, now_ms: i64) ![]const PendingToolCall {
+        if (self.phase != .executing_tools) return &.{};
+        const avail = self.peekExecutableCount(count, bash_only);
+        if (avail == 0) return &.{};
+        const start = self.next_call_idx;
+        const end = start + avail;
+        for (start..end) |idx| {
+            try self.markToolCallStarted(idx, now_ms);
+        }
+        return self.pending_calls.items[start..end];
+    }
+
+    /// Counts consecutive valid executable tool calls starting at `next_call_idx`, capped at `max_n`.
+    pub fn peekExecutableToolCount(self: *const Session, max_n: usize) usize {
+        return self.peekExecutableCount(max_n, false);
     }
 
     /// Marks up to `count` consecutive valid executable tool calls starting at `next_call_idx` as started
@@ -1335,28 +1275,12 @@ pub const Session = struct {
     /// without duplicating any call already started by `step()`). Returns the batch slice for concurrent
     /// execution; callers must feed results in order via `feedToolOutput` / `feedToolResult` / `feedToolRawResult`.
     pub fn beginParallelToolBatch(self: *Session, count: usize, now_ms: i64) ![]const PendingToolCall {
-        if (self.phase != .executing_tools) return &.{};
-        const avail = self.peekExecutableToolCount(count);
-        if (avail == 0) return &.{};
-        const start = self.next_call_idx;
-        const end = start + avail;
-        for (start..end) |idx| {
-            try self.markToolCallStarted(idx, now_ms);
-        }
-        return self.pending_calls.items[start..end];
+        return self.beginParallelBatch(count, false, now_ms);
     }
 
     /// Counts consecutive valid built-in `bash` tool calls starting at `next_call_idx`, capped at `max_n`.
     pub fn peekExecutableBashCount(self: *const Session, max_n: usize) usize {
-        if (self.phase != .executing_tools or max_n == 0) return 0;
-        var count: usize = 0;
-        var idx = self.next_call_idx;
-        while (idx < self.pending_calls.items.len and count < max_n) : (idx += 1) {
-            const call = &self.pending_calls.items[idx];
-            if (call.immediate_error != null or !call.is_builtin_bash) break;
-            count += 1;
-        }
-        return count;
+        return self.peekExecutableCount(max_n, true);
     }
 
     /// Marks up to `count` consecutive valid built-in `bash` calls starting at `next_call_idx` as started
@@ -1364,15 +1288,7 @@ pub const Session = struct {
     /// without duplicating any call already started by `step()`). Returns the batch slice for concurrent
     /// execution; callers must feed results in order via `feedToolResult` / `feedToolRawResult`.
     pub fn beginParallelBashBatch(self: *Session, count: usize, now_ms: i64) ![]const PendingToolCall {
-        if (self.phase != .executing_tools) return &.{};
-        const avail = self.peekExecutableBashCount(count);
-        if (avail == 0) return &.{};
-        const start = self.next_call_idx;
-        const end = start + avail;
-        for (start..end) |idx| {
-            try self.markToolCallStarted(idx, now_ms);
-        }
-        return self.pending_calls.items[start..end];
+        return self.beginParallelBatch(count, true, now_ms);
     }
 
     /// Decides whether the current Responses request should use WebSocket transport.
@@ -1581,7 +1497,7 @@ pub const Session = struct {
     /// Signal WebSocket handshake refusal (non-101 HTTP status) or pre-stream WS failure.
     pub fn feedWsHandshakeError(self: *Session, status: u16, retry_after_header: ?[]const u8, body: []const u8, now_ms: i64) !void {
         if (self.phase != .awaiting_http) return;
-        if (status == 401 or status == 429 or status >= 500) {
+        if (status == 401 or status == 429 or status >= 500 or errors.isPolicyRejection(null, body)) {
             try self.feedHttpResponse(status, retry_after_header, body, now_ms);
             return;
         }
@@ -1706,24 +1622,18 @@ pub const Session = struct {
             try self.gpa.dupe(u8, tail);
         defer self.gpa.free(formatted);
 
-        if (call.is_builtin_bash) self.meta.bash_calls +|= 1;
-        {
-            var aa = std.heap.ArenaAllocator.init(self.gpa);
-            defer aa.deinit();
-            var jo: json_util.ObjectMap = .empty;
-            try json_util.putString(aa.allocator(), &jo, "tool", call.name);
-            try json_util.putString(aa.allocator(), &jo, "call_id", call_id);
-            try json_util.putInt(aa.allocator(), &jo, "exit_code", exit_code);
-            try json_util.putBool(aa.allocator(), &jo, "killed", timed_out);
-            try json_util.putFloat(aa.allocator(), &jo, "duration_s", meter.round1(duration_s));
-            try json_util.putInt(aa.allocator(), &jo, "chars", clampI64(@intCast(output_text.len)));
-            if (effective_full_path) |p| try json_util.putString(aa.allocator(), &jo, "output", p);
-            const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
-            try self.appendJournal(now_ms, "tool_result", js);
-        }
-
-        try self.recordToolResultInternal(call_id, call.name, formatted, false);
-        self.next_call_idx += 1;
+        const js = try json_util.stringifyAny(self.gpa, .{
+            .tool = call.name,
+            .call_id = call_id,
+            .exit_code = exit_code,
+            .killed = timed_out,
+            .duration_s = meter.round1(duration_s),
+            .chars = clampI64(@intCast(output_text.len)),
+            .output = effective_full_path,
+        });
+        defer self.gpa.free(js);
+        const jline = try events.formatJournalLine(self.gpa, now_ms, self.meta.turn, "tool_result", js);
+        try self.commitToolResult(call_id, call.name, formatted, false, call.is_builtin_bash, jline);
     }
 
     /// Feed execution output for a generic or custom `.tool_exec` call.
@@ -1762,22 +1672,16 @@ pub const Session = struct {
         );
         defer self.gpa.free(shown);
 
-        if (call.is_builtin_bash) self.meta.bash_calls +|= 1;
-        {
-            var aa = std.heap.ArenaAllocator.init(self.gpa);
-            defer aa.deinit();
-            var jo: json_util.ObjectMap = .empty;
-            try json_util.putString(aa.allocator(), &jo, "tool", call.name);
-            try json_util.putString(aa.allocator(), &jo, "call_id", call_id);
-            try json_util.putBool(aa.allocator(), &jo, "is_error", is_error);
-            try json_util.putInt(aa.allocator(), &jo, "chars", clampI64(@intCast(output_text.len)));
-            if (effective_full_path) |p| try json_util.putString(aa.allocator(), &jo, "output", p);
-            const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
-            try self.appendJournal(now_ms, "tool_result", js);
-        }
-
-        try self.recordToolResultInternal(call_id, call.name, shown, is_error);
-        self.next_call_idx += 1;
+        const js = try json_util.stringifyAny(self.gpa, .{
+            .tool = call.name,
+            .call_id = call_id,
+            .is_error = is_error,
+            .chars = clampI64(@intCast(output_text.len)),
+            .output = effective_full_path,
+        });
+        defer self.gpa.free(js);
+        const jline = try events.formatJournalLine(self.gpa, now_ms, self.meta.turn, "tool_result", js);
+        try self.commitToolResult(call_id, call.name, shown, is_error, call.is_builtin_bash, jline);
     }
 
     /// Feed an explicit hook-blocked or tool-exception text result for the active `.tool_exec`.
@@ -1785,8 +1689,7 @@ pub const Session = struct {
         if (self.phase != .executing_tools or self.next_call_idx >= self.pending_calls.items.len) return;
         const call = &self.pending_calls.items[self.next_call_idx];
         if (!std.mem.eql(u8, call_id, call.call_id)) return error.ToolCallIdMismatch;
-        try self.recordToolResultInternal(call_id, call.name, result_text, false);
-        self.next_call_idx += 1;
+        try self.commitToolResult(call_id, call.name, result_text, false, false, null);
     }
 
     fn onStreamEventTrampoline(ctx_ptr: *anyopaque, ev: pmod.StreamEvent) anyerror!void {
@@ -1899,8 +1802,8 @@ pub const Session = struct {
             try self.trace.recordRequestFastWithRawTools(
                 br.trace_frame,
                 br.trace_key,
-                br.wire_items_json,
-                br.wire_item_hashes,
+                br.wire_items,
+                br.wire_digests,
                 br.tools_json,
                 self.meta.turn,
                 ts_s,
@@ -1997,6 +1900,7 @@ pub const Session = struct {
                 return null;
             }
         }
+        req_ctx.skip_body_json = !self.trace.enabled and (self.cfg.skip_body_json or self.shouldUseWebsocket(req_ctx));
 
         self.built_req = try provider_dispatch.buildRequest(self.cfg.provider, self.gpa, req_ctx);
         return try self.startRequestTransport(req_ctx, now_ms);
@@ -2085,6 +1989,7 @@ pub const Session = struct {
     };
 
     fn tryTier1RequestRetry(self: *Session, fail: *const ModelCallFailure, req_limit: u32) !Tier1Outcome {
+        if (errors.isPolicyRejection(fail.code, fail.body)) return .exhausted_non_local;
         if (fail.status >= 500 and !errors.isNonRetryableCode(fail.code) and self.req_retries < req_limit) {
             const wait_ms = if (fail.retry_after_s) |ra| retryAfterToMs(ra) else self.backoffDelayMs(self.req_retries);
             if (!self.canWaitBudget(wait_ms)) return .exhausted_non_local;
@@ -2125,6 +2030,7 @@ pub const Session = struct {
     }
 
     fn tryTier2StreamRetry(self: *Session, fail: *const ModelCallFailure, stream_limit: u32) !bool {
+        if (errors.isPolicyRejection(fail.code, fail.body)) return false;
         var should_retry = false;
         var reason_buf: [128]u8 = undefined;
         var reason_slice: []const u8 = fail.body;
@@ -2731,21 +2637,49 @@ pub const Session = struct {
         });
     }
 
-    fn recordToolResultInternal(self: *Session, call_id: []const u8, tool_name: []const u8, result_text: []const u8, is_error: bool) !void {
-        try self.providerAppendToolResult(call_id, result_text, is_error);
+    /// Atomically commits a tool result so OOM never duplicates a transcript item, journal line,
+    /// or event on retry: all event strings, journal line ownership, and ArrayList capacities are
+    /// staged BEFORE mutating `self.transcript`, `meta.bash_calls`, or `next_call_idx`.
+    fn commitToolResult(
+        self: *Session,
+        call_id: []const u8,
+        tool_name: []const u8,
+        result_text: []const u8,
+        is_error: bool,
+        count_bash_call: bool,
+        journal_line_opt: ?[]u8,
+    ) !void {
+        var journal_line = journal_line_opt;
+        errdefer if (journal_line) |jl| self.gpa.free(jl);
+
         const name_dup = try self.gpa.dupe(u8, tool_name);
         errdefer self.gpa.free(name_dup);
         const cid_dup = try self.gpa.dupe(u8, call_id);
         errdefer self.gpa.free(cid_dup);
         const txt_dup = try self.gpa.dupe(u8, result_text);
         errdefer self.gpa.free(txt_dup);
-        try self.emitEvent(.{
+
+        try self.pending_events.ensureUnusedCapacity(self.gpa, 1);
+        if (journal_line != null) {
+            try self.pending_journal.ensureUnusedCapacity(self.gpa, 1);
+        }
+
+        try self.providerAppendToolResult(call_id, result_text, is_error);
+
+        // Infallible commit tail:
+        if (count_bash_call) self.meta.bash_calls +|= 1;
+        if (journal_line) |jl| {
+            self.pending_journal.appendAssumeCapacity(jl);
+            journal_line = null;
+        }
+        self.pending_events.appendAssumeCapacity(.{
             .kind = .tool_end,
             .turn = self.meta.turn,
             .tool_name = name_dup,
             .tool_call_id = cid_dup,
             .text = txt_dup,
         });
+        self.next_call_idx += 1;
     }
 
     fn detectRefusal(self: *const Session, resp: *const pmod.ModelResponse) ?[]const u8 {
@@ -3510,6 +3444,7 @@ pub const Session = struct {
         try json_util.putInt(a, &m, "bash_calls", clampI64(self.meta.bash_calls));
         try json_util.putInt(a, &m, "transcript_edits", clampI64(self.meta.transcript_edits));
         try json_util.putBool(a, &m, "transcript_edit_pending", self.transcript.edited_pending);
+        try json_util.putBool(a, &m, "compacted_pending", self.transcript.compacted_pending);
         if (self.transcript.has_saved_sha) {
             try json_util.putString(a, &m, "transcript_sha", &self.transcript.saved_sha);
         } else {
@@ -3525,6 +3460,42 @@ pub const Session = struct {
         @memcpy(with_nl[0..body.len], body);
         with_nl[body.len] = '\n';
         return with_nl;
+    }
+
+    /// Restores persisted `meta.json` counters and pending rollback flags (`transcript_edit_pending`,
+    /// `compacted_pending`) onto `self` during cold session resume.
+    pub fn restoreMetaJson(self: *Session, pm: Value) void {
+        if (pm != .object) return;
+        if (json_util.getInt(pm, "turn")) |v| self.meta.turn = @intCast(@max(0, v));
+        if (json_util.getFloat(pm, "t0")) |v| {
+            const ms = v * 1000.0;
+            if (std.math.isFinite(ms) and
+                ms >= @as(f64, @floatFromInt(std.math.minInt(i64))) and
+                ms < @as(f64, @floatFromInt(std.math.maxInt(i64))))
+            {
+                self.meta.t0_ms = @intFromFloat(ms);
+            }
+        }
+        if (json_util.getInt(pm, "model_calls")) |v| self.meta.model_calls = @intCast(@max(0, v));
+        if (json_util.getInt(pm, "input_tokens")) |v| self.meta.input_tokens = @intCast(@max(0, v));
+        if (json_util.getInt(pm, "cached_tokens")) |v| self.meta.cached_tokens = @intCast(@max(0, v));
+        if (json_util.getInt(pm, "cache_write_tokens")) |v| self.meta.cache_write_tokens = @intCast(@max(0, v));
+        if (json_util.getInt(pm, "output_tokens")) |v| self.meta.output_tokens = @intCast(@max(0, v));
+        if (json_util.getInt(pm, "reasoning_tokens")) |v| self.meta.reasoning_tokens = @intCast(@max(0, v));
+        if (json_util.getFloat(pm, "cost_usd")) |v| self.meta.cost_usd = v;
+        if (json_util.getBool(pm, "cost_known")) |v| self.meta.cost_known = v;
+        if (json_util.getInt(pm, "last_context_tokens")) |v| self.meta.last_context_tokens = @intCast(@max(0, v));
+        if (json_util.getInt(pm, "last_cached_tokens")) |v| {
+            if (v >= 0) self.meta.last_cached_tokens = @intCast(v);
+        }
+        if (json_util.getFloat(pm, "model_latency_s")) |v| self.meta.model_latency_s = v;
+        if (json_util.getInt(pm, "throttle_waits")) |v| self.meta.throttle_waits = @intCast(@max(0, v));
+        if (json_util.getFloat(pm, "throttle_wait_s")) |v| self.meta.throttle_wait_s = v;
+        if (json_util.getInt(pm, "tool_calls")) |v| self.meta.tool_calls = @intCast(@max(0, v));
+        if (json_util.getInt(pm, "bash_calls")) |v| self.meta.bash_calls = @intCast(@max(0, v));
+        if (json_util.getInt(pm, "transcript_edits")) |v| self.meta.transcript_edits = @intCast(@max(0, v));
+        if (json_util.getBool(pm, "transcript_edit_pending")) |v| self.transcript.edited_pending = v;
+        if (json_util.getBool(pm, "compacted_pending")) |v| self.transcript.compacted_pending = v;
     }
 };
 

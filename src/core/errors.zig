@@ -26,6 +26,25 @@ pub const NON_RETRYABLE_CODES = [_][]const u8{
     "context_length_exceeded",
     "model_not_found",
     "content_policy_violation",
+    "content_filter",
+    "policy_violation",
+    "safety_filter",
+};
+
+pub const POLICY_REJECTION_CODES = [_][]const u8{
+    "content_policy_violation",
+    "content_filter",
+    "policy_violation",
+    "safety_filter",
+};
+
+pub const POLICY_REJECTION_PATTERNS = [_][]const u8{
+    "cybersecurity risk",
+    "content_policy_violation",
+    "content_filter",
+    "policy_violation",
+    "flagged for possible",
+    "safety_filter",
 };
 
 comptime {
@@ -46,6 +65,20 @@ pub fn isNonRetryableCode(code: ?[]const u8) bool {
     const c = code orelse return false;
     for (NON_RETRYABLE_CODES) |item| {
         if (std.mem.eql(u8, c, item)) return true;
+    }
+    return false;
+}
+
+/// Returns true for deterministic provider policy / content-safety rejections that will not
+/// succeed on retry or transport fallback.
+pub fn isPolicyRejection(code: ?[]const u8, body: []const u8) bool {
+    if (code) |c| {
+        for (POLICY_REJECTION_CODES) |item| {
+            if (std.ascii.eqlIgnoreCase(c, item)) return true;
+        }
+    }
+    for (POLICY_REJECTION_PATTERNS) |pat| {
+        if (containsIgnoreCase(body, pat)) return true;
     }
     return false;
 }
@@ -634,7 +667,23 @@ test "errors scanners classify provider failures" {
     const gpa = std.testing.allocator;
 
     try std.testing.expect(isNonRetryableCode("insufficient_quota"));
+    try std.testing.expect(isNonRetryableCode("content_filter"));
+    try std.testing.expect(isNonRetryableCode("policy_violation"));
+    try std.testing.expect(isNonRetryableCode("safety_filter"));
     try std.testing.expect(!isNonRetryableCode("server_error"));
+
+    try std.testing.expect(isPolicyRejection("content_policy_violation", ""));
+    try std.testing.expect(isPolicyRejection("CONTENT_FILTER", ""));
+    try std.testing.expect(isPolicyRejection("policy_violation", ""));
+    try std.testing.expect(isPolicyRejection("safety_filter", ""));
+    try std.testing.expect(isPolicyRejection("server_error", "Request blocked due to Cybersecurity Risk detected"));
+    try std.testing.expect(isPolicyRejection(null, "{\"error\":{\"message\":\"Prompt was flagged for possible policy misuse\"}}"));
+    try std.testing.expect(isPolicyRejection(null, "blocked by content_policy_violation"));
+    try std.testing.expect(isPolicyRejection(null, "blocked by content_filter"));
+    try std.testing.expect(isPolicyRejection(null, "blocked by policy_violation"));
+    try std.testing.expect(isPolicyRejection(null, "triggered safety_filter"));
+    try std.testing.expect(!isPolicyRejection("server_error", "internal server error"));
+    try std.testing.expect(!isPolicyRejection("rate_limit_exceeded", "too many requests"));
 
     try std.testing.expect(isEffortError(400, "output_config.effort: unsupported value xhigh"));
     try std.testing.expect(!isEffortError(500, "reasoning_effort"));

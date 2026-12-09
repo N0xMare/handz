@@ -18,7 +18,7 @@ const PROMPT_DURABLE_CONTEXT_NOTE =
 const PROMPT_SUFFIX =
     "To view an image, run `hz attach <path>` via bash; you will see it on the next turn.\n" ++
     "\n" ++
-    "After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.\n";
+    "After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When you are ready to respond or the task is done, reply without calling a tool: that ends your turn and returns your response (say what was produced and where if applicable); a follow-up message may continue the session.\n";
 
 pub const PROMPT_MD = PROMPT_PREFIX ++ PROMPT_DURABLE_CONTEXT_NOTE ++ PROMPT_SUFFIX;
 
@@ -81,7 +81,7 @@ pub fn builtinBashToolSpecWithOpts(
 }
 
 /// Validates a tool name strictly against `^[A-Za-z0-9_-]{1,64}$` so names remain valid across
-/// all providers (including Anthropic after cross-provider `switchApi`).
+/// all providers.
 pub fn isValidToolName(name: []const u8) bool {
     if (name.len == 0 or name.len > MAX_TOOL_NAME_LEN) return false;
     for (name) |c| {
@@ -220,10 +220,6 @@ fn validateParametersJson(raw: []const u8) bool {
     return false;
 }
 
-pub const INTERACTIVE_NOTE =
-    "\nThis is an interactive session with a person. A reply without a tool call ends your turn and is " ++
-    "shown to them; their next message continues the session.\n";
-
 pub const PROGRESS_PROMPT =
     "\n## Progress updates\n" ++
     "Before your first tool call, state in one sentence what you are about to do. While working, give short updates at\n" ++
@@ -298,7 +294,6 @@ pub const ShellMode = enum {
 pub const RenderPromptOpts = struct {
     template: []const u8 = PROMPT_MD,
     transcript_path: []const u8 = "transcript.json",
-    interactive: bool = false,
     progress_updates: bool = false,
     ephemeral: bool = false,
     tools_mode: ToolsMode = .default_bash,
@@ -310,9 +305,6 @@ pub fn renderPromptOpts(allocator: Allocator, opts: RenderPromptOpts) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         try out.appendSlice(allocator, base);
-        if (opts.interactive) {
-            try out.appendSlice(allocator, INTERACTIVE_NOTE);
-        }
         if (opts.progress_updates) {
             try out.appendSlice(allocator, PROGRESS_PROMPT);
         }
@@ -325,9 +317,6 @@ pub fn renderPromptOpts(allocator: Allocator, opts: RenderPromptOpts) ![]u8 {
         errdefer out.deinit(allocator);
         try out.appendSlice(allocator, PROMPT_MD[0..PROMPT_PREFIX.len]);
         try out.appendSlice(allocator, PROMPT_MD[suffix_start..]);
-        if (opts.interactive) {
-            try out.appendSlice(allocator, INTERACTIVE_NOTE);
-        }
         if (opts.progress_updates) {
             try out.appendSlice(allocator, PROGRESS_PROMPT);
         }
@@ -337,7 +326,6 @@ pub fn renderPromptOpts(allocator: Allocator, opts: RenderPromptOpts) ![]u8 {
         allocator,
         opts.template,
         opts.transcript_path,
-        opts.interactive,
         opts.progress_updates,
     );
 }
@@ -346,7 +334,6 @@ pub fn renderPrompt(
     allocator: Allocator,
     template: []const u8,
     transcript_path: []const u8,
-    interactive: bool,
     progress_updates: bool,
 ) ![]u8 {
     const step1 = try replaceAll(allocator, template, "{transcript_path}", transcript_path);
@@ -355,9 +342,6 @@ pub fn renderPrompt(
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, step1);
-    if (interactive and std.mem.indexOf(u8, step1, "interactive session with a person") == null) {
-        try out.appendSlice(allocator, INTERACTIVE_NOTE);
-    }
     if (progress_updates) {
         try out.appendSlice(allocator, PROGRESS_PROMPT);
     }
@@ -811,12 +795,13 @@ pub fn globMatchIgnoreCase(text: []const u8, pattern: []const u8) bool {
 test "prompt rendering, bash schema, frontmatter, truncateMiddle, and filterEnv" {
     const gpa = std.testing.allocator;
 
-    const rendered = try renderPrompt(gpa, PROMPT_MD, "/tmp/sess/transcript.json", true, true);
+    const rendered = try renderPrompt(gpa, PROMPT_MD, "/tmp/sess/transcript.json", true);
     defer gpa.free(rendered);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "/tmp/sess/transcript.json") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Unchanged prefixes are cached across turns") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "hz attach <path>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "interactive session with a person") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "When you are ready to respond or the task is done, reply without calling a tool: that ends your turn and returns your response (say what was produced and where if applicable); a follow-up message may continue the session.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "interactive session with a person") == null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "## Progress updates") != null);
 
     const eph = try renderPromptOpts(gpa, .{ .ephemeral = true, .transcript_path = "/tmp/unused.json" });
@@ -825,7 +810,7 @@ test "prompt rendering, bash schema, frontmatter, truncateMiddle, and filterEnv"
     try std.testing.expect(std.mem.indexOf(u8, eph, "transcript") == null);
     try std.testing.expect(std.mem.indexOf(u8, eph, "hz attach <path>") != null);
 
-    const custom = try renderPrompt(gpa, "Use {transcript_path}", "/t.json", false, false);
+    const custom = try renderPrompt(gpa, "Use {transcript_path}", "/t.json", false);
     defer gpa.free(custom);
     try std.testing.expectEqualStrings("Use /t.json", custom);
 

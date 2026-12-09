@@ -159,6 +159,10 @@ pub const SessionConfig = struct {
     /// Optional image materializer hook for local image paths.
     image_loader_ctx: ?*anyopaque = null,
     image_loader_fn: ?*const fn (ctx: *anyopaque, allocator: Allocator, path: []const u8) pmod.ImageLoadResult = null,
+    /// When true (and calltrace is disabled), skips building unused HTTP `body_json` on
+    /// `BuiltRequest` while still populating `wire_items`, `wire_digests`, `stable_prefix_count`,
+    /// `tools_json`, and `system_prompt` (for `EnginePlugin` and WebSocket hosts).
+    skip_body_json: bool = false,
 
     pub fn effectiveApiBase(self: *const SessionConfig) []const u8 {
         return if (self.api_base.len > 0) self.api_base else self.provider.defaultApiBase();

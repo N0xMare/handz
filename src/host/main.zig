@@ -27,6 +27,7 @@ fn disabledSurface(io: std.Io, cmd: []const u8) !u8 {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    defer if (comptime build_options.enable_oauth) native.auth.waitForAsyncRefresh();
     const gpa = init.gpa;
     const arena = init.arena.allocator();
     const io = init.io;
