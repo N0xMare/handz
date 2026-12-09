@@ -865,7 +865,7 @@ pub fn convertTools(allocator: Allocator, tools_spec: Value) Allocator.Error!jso
         var fn_obj: json_util.ObjectMap = .empty;
         try json_util.putString(allocator, &fn_obj, "name", json_util.getString(t, "name") orelse "");
         try json_util.putString(allocator, &fn_obj, "description", json_util.getString(t, "description") orelse "");
-        const params = if (t.object.get("parameters")) |p| try json_util.clone(allocator, p) else json_util.newObject();
+        const params = try common.normalizeToolParameters(allocator, t.object.get("parameters"));
         try json_util.putValue(allocator, &fn_obj, "parameters", params);
 
         var wrapper: json_util.ObjectMap = .empty;
@@ -1204,7 +1204,9 @@ fn buildRequestBodyParams(
         try json_util.putString(aa, &body, "tools", "<tools>");
     } else {
         const wire_tools = try convertTools(aa, ctx.tools_spec);
-        try json_util.putValue(aa, &body, "tools", .{ .array = wire_tools });
+        if (wire_tools.items.len > 0) {
+            try json_util.putValue(aa, &body, "tools", .{ .array = wire_tools });
+        }
     }
     try json_util.putBool(aa, &body, "stream", ctx.stream);
 
@@ -1258,7 +1260,8 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
         try prepareWireMessagesDom(aa, ctx, policy.send, policy.fill_empty, is_cerebras, mistral, openrouter_ant_cache);
 
     const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
-    const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
+    const use_cached_tools = use_fast and !extra_overrides_tools and
+        ctx.cached_tools_json != null and !common.isEmptyJsonArray(ctx.cached_tools_json.?);
     const body = try buildRequestBodyParams(aa, ctx, host, slug, is_cerebras, use_cached_tools, prep.messages_val);
 
     const body_val: Value = .{ .object = body };

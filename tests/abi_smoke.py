@@ -118,9 +118,14 @@ int main(void) {
           "hz_feed_auth_error_ex(NULL) == -1");
     CHECK(hz_drain_events(NULL, NULL, 0) == -1, "hz_drain_events(NULL) == -1");
     CHECK(hz_drain_journal(NULL, NULL, 0) == -1, "hz_drain_journal(NULL) == -1");
+    CHECK(hz_feed_tool_output(NULL, NULL, 0, NULL, 0, false, 0) == -1,
+          "hz_feed_tool_output(NULL) == -1");
+    CHECK(hz_begin_tool_batch(NULL, 4, NULL, 0) == -1, "hz_begin_tool_batch(NULL) == -1");
     {
         const char* bad_cfg = "{\"provider\":\"not_a_provider\"}";
         CHECK(hz_create(bad_cfg, strlen(bad_cfg)) == NULL, "unknown provider must fail closed");
+        const char* bad_tools = "{\"tools\":[{\"name\":\"bad.tool\"}]}";
+        CHECK(hz_create(bad_tools, strlen(bad_tools)) == NULL, "invalid tool name must fail closed");
     }
 
     /* Session 1: complete multi-turn flow with overrides, note, tool call, transcript & meta */
@@ -691,12 +696,121 @@ int main(void) {
     CHECK(s9_saw_ws == 1 && s9_saw_http_fb == 1 && s9_saw_sleep == 1 && s9_auth_prompts == 2,
           "s9 ws handshake fallback + transient auth retry failed");
 
+    /* Session 10: Custom non-bash tools + system_prompt + hz_begin_tool_batch + hz_feed_tool_output (is_error=false/true) */
+    const char* cfg10 =
+        "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"stream\":false,\"now_ms\":6000,"
+        "\"system_prompt\":\"Custom C tools prompt.\","
+        "\"tools\":["
+        "{\"name\":\"get_weather\",\"description\":\"Weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}},"
+        "{\"name\":\"lookup_db\",\"description\":\"DB\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}}"
+        "]}";
+    hz_session_t* s10 = hz_create(cfg10, strlen(cfg10));
+    CHECK(s10 != NULL, "hz_create(cfg10 custom tools) failed");
+    CHECK(hz_begin_tool_batch(s10, 4, NULL, 0) == 0, "s10 idle hz_begin_tool_batch must be 0");
+    CHECK(hz_submit(s10, "weather and db", 14) == 0, "hz_submit(s10) failed");
+    int s10_http = 0;
+    int s10_batch = 0;
+    int s10_done = 0;
+    for (int i = 0; i < 24; ++i) {
+        char* act = step_alloc(s10, NULL);
+        CHECK(act != NULL, "s10 step_alloc failed");
+        if (strstr(act, "\"action\":\"check_transcript_edit\"") != NULL) {
+            CHECK(hz_feed_transcript_unchanged(s10) == 0, "s10 unchanged failed");
+        } else if (strstr(act, "\"action\":\"http_request\"") != NULL) {
+            s10_http++;
+            if (s10_http == 1) {
+                CHECK(strstr(act, "Custom C tools prompt.") != NULL, "s10 missing system_prompt");
+                CHECK(strstr(act, "get_weather") != NULL && strstr(act, "lookup_db") != NULL,
+                      "s10 missing custom tools on wire");
+                const char* r1 =
+                    "{\"id\":\"m10_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\","
+                    "\"stop_reason\":\"tool_use\",\"content\":["
+                    "{\"type\":\"tool_use\",\"id\":\"tu_c10_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}},"
+                    "{\"type\":\"tool_use\",\"id\":\"tu_c10_2\",\"name\":\"lookup_db\",\"input\":{\"id\":42}}"
+                    "],\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}";
+                CHECK(hz_feed_http_response(s10, 200, NULL, 0, r1, strlen(r1)) == 0, "s10 r1 failed");
+            } else {
+                CHECK(strstr(act, "21C clear") != NULL, "s10 missing weather output");
+                CHECK(strstr(act, "not found") != NULL, "s10 missing db error output");
+                CHECK(strstr(act, "\\\"is_error\\\":true") != NULL, "s10 missing is_error:true on wire");
+                const char* r2 =
+                    "{\"id\":\"m10_2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\","
+                    "\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"custom c ok\"}],"
+                    "\"usage\":{\"input_tokens\":90,\"output_tokens\":8}}";
+                CHECK(hz_feed_http_response(s10, 200, NULL, 0, r2, strlen(r2)) == 0, "s10 r2 failed");
+            }
+        } else if (strstr(act, "\"action\":\"tool_exec\"") != NULL) {
+            CHECK(strstr(act, "\"is_builtin_bash\":false") != NULL, "s10 expected is_builtin_bash=false");
+            CHECK(strstr(act, "\"command\":") == NULL, "s10 custom tool_exec must omit command");
+            int32_t bprobe = hz_begin_tool_batch(s10, 8, NULL, 0);
+            CHECK(bprobe < 0, "s10 expected negative batch probe");
+            size_t bneed = (size_t)(-bprobe);
+            char* bbuf = (char*)malloc(bneed + 1);
+            CHECK(bbuf != NULL, "s10 bbuf alloc failed");
+            CHECK(hz_begin_tool_batch(s10, 8, bbuf, bneed) == (int32_t)bneed, "s10 batch read failed");
+            bbuf[bneed] = '\0';
+            CHECK(strstr(bbuf, "\"name\":\"get_weather\"") != NULL &&
+                      strstr(bbuf, "\"name\":\"lookup_db\"") != NULL,
+                  "s10 batch missing both custom tools");
+            free(bbuf);
+            s10_batch++;
+            CHECK(hz_feed_tool_output(s10, "tu_c10_1", 8, "21C clear", 9, false, 6100) == 0,
+                  "s10 feed tool 1 failed");
+            CHECK(hz_feed_tool_output(s10, "tu_c10_2", 8, "not found", 9, true, 6200) == 0,
+                  "s10 feed tool 2 failed");
+        } else if (strstr(act, "\"action\":\"done\"") != NULL) {
+            CHECK(strstr(act, "\"summary\":\"custom c ok\"") != NULL, "s10 wrong summary");
+            s10_done = 1;
+            free(act);
+            break;
+        }
+        free(act);
+    }
+    CHECK(s10_done == 1 && s10_http == 2 && s10_batch == 1, "s10 custom tools flow failed");
+    char* meta10 = get_meta_alloc(s10);
+    CHECK(meta10 != NULL && strstr(meta10, "\"bash_calls\": 0") != NULL &&
+              strstr(meta10, "\"tool_calls\": 2") != NULL,
+          "s10 meta must have tool_calls=2 and bash_calls=0");
+
+    /* Session 11: Zero-tool mode on Anthropic with parallel_tool_calls=false omits tools & tool_choice */
+    const char* cfg11 =
+        "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"stream\":false,"
+        "\"parallel_tool_calls\":false,\"tools\":[],\"now_ms\":7000}";
+    hz_session_t* s11 = hz_create(cfg11, strlen(cfg11));
+    CHECK(s11 != NULL, "hz_create(cfg11 zero tools) failed");
+    CHECK(hz_submit(s11, "plain text only", 15) == 0, "hz_submit(s11) failed");
+    int s11_done = 0;
+    for (int i = 0; i < 16; ++i) {
+        char* act = step_alloc(s11, NULL);
+        CHECK(act != NULL, "s11 step_alloc failed");
+        if (strstr(act, "\"action\":\"check_transcript_edit\"") != NULL) {
+            CHECK(hz_feed_transcript_unchanged(s11) == 0, "s11 unchanged failed");
+        } else if (strstr(act, "\"action\":\"http_request\"") != NULL) {
+            CHECK(strstr(act, "\\\"tools\\\":") == NULL, "s11 zero-tool Anthropic must omit tools");
+            CHECK(strstr(act, "\\\"tool_choice\\\":") == NULL, "s11 zero-tool Anthropic must omit tool_choice");
+            const char* r =
+                "{\"id\":\"m11\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\","
+                "\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"zero tools c ok\"}],"
+                "\"usage\":{\"input_tokens\":20,\"output_tokens\":5}}";
+            CHECK(hz_feed_http_response(s11, 200, NULL, 0, r, strlen(r)) == 0, "s11 resp failed");
+        } else if (strstr(act, "\"action\":\"done\"") != NULL) {
+            CHECK(strstr(act, "\"summary\":\"zero tools c ok\"") != NULL, "s11 wrong summary");
+            s11_done = 1;
+            free(act);
+            break;
+        }
+        free(act);
+    }
+    CHECK(s11_done == 1, "s11 zero-tool flow failed");
+
     /* Emit JSON payload so Python harness also parses transcript, meta & streamed events */
     printf("{\"version\":\"%.*s\",\"transcript\":%s,\"meta1\":%s,\"meta2\":%s,"
            "\"stream_events\":%s,\"journal_ok\":true,\"mark_saved_rollback_ok\":true,"
-           "\"anthropic_ok\":true,\"chat_ok\":true,\"ws_auth_ex_ok\":true}\n",
+           "\"anthropic_ok\":true,\"chat_ok\":true,\"ws_auth_ex_ok\":true,"
+           "\"custom_tools_ok\":true,\"zero_tools_ok\":true}\n",
            (int)vlen, vptr, tr1, meta1, meta2, s5_delta_events);
 
+    free(meta10);
     free(s6_disk);
     free(j_buf);
     free(s5_delta_events);
@@ -712,6 +826,8 @@ int main(void) {
     hz_destroy(s7);
     hz_destroy(s8);
     hz_destroy(s9);
+    hz_destroy(s10);
+    hz_destroy(s11);
     return 0;
 }
 """
@@ -780,7 +896,10 @@ async function main() {
     assert.strictEqual(ex.hz_feed_auth_error_ex(0, 0, 0, 0, 1000n), -1);
     assert.strictEqual(ex.hz_drain_events(0, 0, 0), -1);
     assert.strictEqual(ex.hz_drain_journal(0, 0, 0), -1);
+    assert.strictEqual(ex.hz_feed_tool_output(0, 0, 0, 0, 0, 0, 0n), -1);
+    assert.strictEqual(ex.hz_begin_tool_batch(0, 4, 0, 0), -1);
     assert.strictEqual(withBytes(JSON.stringify({ provider: 'not_a_provider' }), (p, n) => ex.hz_create(p, n)), 0);
+    assert.strictEqual(withBytes(JSON.stringify({ tools: [{ name: 'bad.tool' }] }), (p, n) => ex.hz_create(p, n)), 0);
 
     // Session 1: full multi-turn + overrides + note + tool_exec + transcript + meta
     const cfg1 = JSON.stringify({
@@ -1380,6 +1499,142 @@ async function main() {
     assert(s9SawWs && s9SawHttpFb && s9SawSleep && s9AuthPrompts === 2, 'WASM s9 ws+auth_ex failed');
     ex.hz_destroy(s9);
 
+    // Session 10: Custom non-bash tools + system_prompt + hz_begin_tool_batch + hz_feed_tool_output (is_error=0/1)
+    const cfg10 = JSON.stringify({
+        provider: 'anthropic',
+        model: 'claude-opus-5-5',
+        stream: false,
+        now_ms: 6000,
+        system_prompt: 'Custom WASM tools prompt.',
+        tools: [
+            { name: 'get_weather', description: 'Weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } },
+            { name: 'lookup_db', description: 'DB', parameters: { type: 'object', properties: { id: { type: 'integer' } } } },
+        ],
+    });
+    const s10 = withBytes(cfg10, (p, n) => ex.hz_create(p, n));
+    assert(s10 !== 0, 'hz_create(cfg10 custom tools) failed');
+    assert.strictEqual(ex.hz_begin_tool_batch(s10, 4, 0, 0), 0);
+    assert.strictEqual(withBytes('weather and db', (p, n) => ex.hz_submit(s10, p, n)), 0);
+    let s10Http = 0;
+    let s10Batch = 0;
+    let s10Done = false;
+    for (let i = 0; i < 24; i++) {
+        const act = JSON.parse(readSized((p, cap) => ex.hz_step(s10, p, cap)));
+        if (act.action === 'check_transcript_edit') {
+            assert.strictEqual(ex.hz_feed_transcript_unchanged(s10), 0);
+        } else if (act.action === 'http_request') {
+            s10Http++;
+            const wireBody = JSON.parse(act.body);
+            if (s10Http === 1) {
+                assert.strictEqual(wireBody.system, 'Custom WASM tools prompt.');
+                assert.deepStrictEqual(wireBody.tools.map((t) => t.name), ['get_weather', 'lookup_db']);
+                const r1 = JSON.stringify({
+                    id: 'm10_w1',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-opus-5-5',
+                    stop_reason: 'tool_use',
+                    content: [
+                        { type: 'tool_use', id: 'tu_w10_1', name: 'get_weather', input: { city: 'Berlin' } },
+                        { type: 'tool_use', id: 'tu_w10_2', name: 'lookup_db', input: { id: 7 } },
+                    ],
+                    usage: { input_tokens: 50, output_tokens: 20 },
+                });
+                assert.strictEqual(withBytes(r1, (p, n) => ex.hz_feed_http_response(s10, 200, 0, 0, p, n)), 0);
+            } else {
+                const trMsgs = wireBody.messages.filter(
+                    (m) => m.role === 'user' && Array.isArray(m.content) && m.content.every((b) => b.type === 'tool_result')
+                );
+                assert.strictEqual(trMsgs.length, 1, 'expected coalesced single user tool_result message');
+                assert.strictEqual(trMsgs[0].content.length, 2);
+                assert.strictEqual(trMsgs[0].content[0].content, '19C windy');
+                assert.strictEqual(trMsgs[0].content[0].is_error, undefined);
+                assert.strictEqual(trMsgs[0].content[1].content, 'missing id 7');
+                assert.strictEqual(trMsgs[0].content[1].is_error, true);
+                const r2 = JSON.stringify({
+                    id: 'm10_w2',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-opus-5-5',
+                    stop_reason: 'end_turn',
+                    content: [{ type: 'text', text: 'custom wasm ok' }],
+                    usage: { input_tokens: 90, output_tokens: 8 },
+                });
+                assert.strictEqual(withBytes(r2, (p, n) => ex.hz_feed_http_response(s10, 200, 0, 0, p, n)), 0);
+            }
+        } else if (act.action === 'tool_exec') {
+            assert.strictEqual(act.is_builtin_bash, false);
+            assert.strictEqual(act.tool_count, 2);
+            assert.strictEqual(act.command, undefined);
+            const batch = JSON.parse(readSized((p, cap) => ex.hz_begin_tool_batch(s10, 8, p, cap)));
+            assert.strictEqual(batch.length, 2);
+            assert.strictEqual(batch[0].name, 'get_weather');
+            assert.strictEqual(batch[1].name, 'lookup_db');
+            s10Batch++;
+            assert.strictEqual(
+                withBytes('tu_w10_1', (cp, cn) =>
+                    withBytes('19C windy', (op, on) => ex.hz_feed_tool_output(s10, cp, cn, op, on, 0, 6100n))
+                ),
+                0
+            );
+            assert.strictEqual(
+                withBytes('tu_w10_2', (cp, cn) =>
+                    withBytes('missing id 7', (op, on) => ex.hz_feed_tool_output(s10, cp, cn, op, on, 1, 6200n))
+                ),
+                0
+            );
+        } else if (act.action === 'done') {
+            assert.strictEqual(act.summary, 'custom wasm ok');
+            s10Done = true;
+            break;
+        }
+    }
+    assert(s10Done && s10Http === 2 && s10Batch === 1, 'WASM s10 custom tools failed');
+    const meta10 = JSON.parse(readSized((p, cap) => ex.hz_get_meta(s10, p, cap)));
+    assert.strictEqual(meta10.tool_calls, 2);
+    assert.strictEqual(meta10.bash_calls, 0);
+    ex.hz_destroy(s10);
+
+    // Session 11: Zero-tool mode on Anthropic with parallel_tool_calls=false omits tools & tool_choice
+    const cfg11 = JSON.stringify({
+        provider: 'anthropic',
+        model: 'claude-opus-5-5',
+        stream: false,
+        parallel_tool_calls: false,
+        tools: [],
+        now_ms: 7000,
+    });
+    const s11 = withBytes(cfg11, (p, n) => ex.hz_create(p, n));
+    assert(s11 !== 0, 'hz_create(cfg11 zero tools) failed');
+    assert.strictEqual(withBytes('plain reply', (p, n) => ex.hz_submit(s11, p, n)), 0);
+    let s11Done = false;
+    for (let i = 0; i < 16; i++) {
+        const act = JSON.parse(readSized((p, cap) => ex.hz_step(s11, p, cap)));
+        if (act.action === 'check_transcript_edit') {
+            assert.strictEqual(ex.hz_feed_transcript_unchanged(s11), 0);
+        } else if (act.action === 'http_request') {
+            const wireBody = JSON.parse(act.body);
+            assert.strictEqual(wireBody.tools, undefined, 'zero-tool Anthropic must omit tools');
+            assert.strictEqual(wireBody.tool_choice, undefined, 'zero-tool Anthropic must omit tool_choice');
+            const r = JSON.stringify({
+                id: 'm11_w',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-opus-5-5',
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: 'zero tools wasm ok' }],
+                usage: { input_tokens: 20, output_tokens: 5 },
+            });
+            assert.strictEqual(withBytes(r, (p, n) => ex.hz_feed_http_response(s11, 200, 0, 0, p, n)), 0);
+        } else if (act.action === 'done') {
+            assert.strictEqual(act.summary, 'zero tools wasm ok');
+            s11Done = true;
+            break;
+        }
+    }
+    assert(s11Done, 'WASM s11 zero tools failed');
+    ex.hz_destroy(s11);
+
     console.log(JSON.stringify({
         version,
         wasm_bytes: bytes.length,
@@ -1392,6 +1647,8 @@ async function main() {
         anthropic_ok: true,
         chat_ok: true,
         ws_auth_ex_ok: true,
+        custom_tools_ok: true,
+        zero_tools_ok: true,
     }));
 }
 
@@ -1462,6 +1719,8 @@ def test_c_consumer() -> None:
         assert payload["anthropic_ok"] is True
         assert payload["chat_ok"] is True
         assert payload["ws_auth_ex_ok"] is True
+        assert payload["custom_tools_ok"] is True
+        assert payload["zero_tools_ok"] is True
         print(
             f"[PASS] C ABI consumer ({SHARED_LIB.name}, version={payload['version']}, "
             f"transcript_items={len(payload['transcript']['items'])})"
@@ -1500,6 +1759,8 @@ def test_wasm_node_consumer() -> None:
         assert summary["anthropic_ok"] is True
         assert summary["chat_ok"] is True
         assert summary["ws_auth_ex_ok"] is True
+        assert summary["custom_tools_ok"] is True
+        assert summary["zero_tools_ok"] is True
         kib = summary["wasm_bytes"] / 1024.0
         print(
             f"[PASS] WASM32-freestanding Node consumer ({WASM_PATH.name}, "

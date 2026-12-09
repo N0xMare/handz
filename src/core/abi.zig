@@ -27,6 +27,7 @@ const Handle = struct {
     session: harness.Session,
     now_ms: i64 = 0,
     pending_step_json: ?[]u8 = null,
+    pending_batch_json: ?[]u8 = null,
     pending_events_json: ?[]u8 = null,
     pending_journal_json: ?[]u8 = null,
     pending_ws_frames: std.ArrayListUnmanaged([]u8) = .empty,
@@ -37,6 +38,13 @@ const Handle = struct {
         if (self.pending_step_json) |buf| {
             self.allocator.free(buf);
             self.pending_step_json = null;
+        }
+    }
+
+    fn clearPendingBatch(self: *Handle) void {
+        if (self.pending_batch_json) |buf| {
+            self.allocator.free(buf);
+            self.pending_batch_json = null;
         }
     }
 
@@ -164,6 +172,7 @@ pub export fn hz_destroy(sess_ptr: ?*anyopaque) void {
     const h: *Handle = @ptrCast(@alignCast(ptr));
     const gpa = h.allocator;
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.clearPendingEvents();
     h.clearPendingJournal();
     h.clearPendingWsFrames();
@@ -186,6 +195,7 @@ pub export fn hz_submit(sess_ptr: ?*anyopaque, text_ptr: ?[*]const u8, text_len:
     if (text_ptr == null and text_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.clearPendingWsFrames();
     const text = if (text_ptr) |p| p[0..text_len] else "";
     h.session.submit(text, null, h.now_ms) catch return -2;
@@ -212,6 +222,7 @@ pub export fn hz_cancel(sess_ptr: ?*anyopaque) void {
     const ptr = sess_ptr orelse return;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.clearPendingWsFrames();
     h.session.cancel();
 }
@@ -276,6 +287,7 @@ pub export fn hz_trigger_compaction(sess_ptr: ?*anyopaque, force: i32) i32 {
     const started = h.session.triggerProactiveCompaction(h.now_ms) catch return -2;
     if (started) {
         h.clearPendingStep();
+        h.clearPendingBatch();
         h.clearPendingWsFrames();
     }
     return if (started) 1 else 0;
@@ -301,6 +313,7 @@ pub export fn hz_stop_with(
         raw_summary;
 
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.clearPendingWsFrames();
     h.session.stopWith(st, summary, h.now_ms) catch return -2;
     return 0;
@@ -324,6 +337,39 @@ fn writeBoolField(w: *std.Io.Writer, key: []const u8, val: bool) std.Io.Writer.E
     try w.writeAll(",\"");
     try w.writeAll(key);
     try w.writeAll(if (val) "\":true" else "\":false");
+}
+
+fn writeToolCallPayload(
+    w: *std.Io.Writer,
+    include_action: bool,
+    call_id: []const u8,
+    tool_index: u32,
+    tool_count: u32,
+    name: []const u8,
+    is_builtin_bash: bool,
+    command: []const u8,
+    description: ?[]const u8,
+    timeout_s: u32,
+    args_json: []const u8,
+) std.Io.Writer.Error!void {
+    if (include_action) {
+        try w.writeAll("{\"action\":\"tool_exec\"");
+        try writeStrField(w, "call_id", call_id);
+    } else {
+        try w.writeAll("{\"call_id\":");
+        try json_util.writeJsonString(w, call_id);
+    }
+    try writeIntField(w, "tool_index", tool_index);
+    try writeIntField(w, "tool_count", tool_count);
+    try writeStrField(w, "name", name);
+    try writeBoolField(w, "is_builtin_bash", is_builtin_bash);
+    if (is_builtin_bash) {
+        try writeStrField(w, "command", command);
+        if (description) |d| try writeStrField(w, "description", d);
+        try writeIntField(w, "timeout_s", timeout_s);
+    }
+    try writeStrField(w, "args_json", args_json);
+    try w.writeByte('}');
 }
 
 fn writeActionJson(w: *std.Io.Writer, act: harness.Action) std.Io.Writer.Error!void {
@@ -357,15 +403,19 @@ fn writeActionJson(w: *std.Io.Writer, act: harness.Action) std.Io.Writer.Error!v
             try w.writeAll("}}");
         },
         .tool_exec => |t| {
-            try w.writeAll("{\"action\":\"tool_exec\"");
-            try writeStrField(w, "call_id", t.call_id);
-            try writeIntField(w, "tool_index", t.tool_index);
-            try writeStrField(w, "name", t.name);
-            try writeStrField(w, "command", t.command);
-            if (t.description) |d| try writeStrField(w, "description", d);
-            try writeIntField(w, "timeout_s", t.timeout_s);
-            try writeStrField(w, "args_json", t.args_json);
-            try w.writeByte('}');
+            try writeToolCallPayload(
+                w,
+                true,
+                t.call_id,
+                t.tool_index,
+                t.tool_count,
+                t.name,
+                t.is_builtin_bash,
+                t.command,
+                t.description,
+                t.timeout_s,
+                t.args_json,
+            );
         },
         .sleep => |sl| {
             try w.writeAll("{\"action\":\"sleep\"");
@@ -457,6 +507,7 @@ pub export fn hz_feed_transcript_disk(sess_ptr: ?*anyopaque, data_ptr: ?[*]const
     if (data_ptr == null and data_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     const slice: ?[]const u8 = if (data_ptr) |p| p[0..data_len] else null;
     h.session.feedTranscriptDisk(slice, h.now_ms) catch return -2;
     return 0;
@@ -466,6 +517,7 @@ pub export fn hz_feed_transcript_unchanged(sess_ptr: ?*anyopaque) i32 {
     const ptr = sess_ptr orelse return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.session.feedTranscriptUnchanged(h.now_ms) catch return -2;
     return 0;
 }
@@ -498,6 +550,7 @@ pub export fn hz_feed_http_response(
     if (body_ptr == null and body_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     const ra: ?[]const u8 = if (retry_after_ptr != null and retry_after_len > 0) retry_after_ptr.?[0..retry_after_len] else null;
     const body = if (body_ptr) |p| p[0..body_len] else "";
     h.session.feedHttpResponse(@intCast(status), ra, body, h.now_ms) catch return -2;
@@ -509,6 +562,7 @@ pub export fn hz_feed_sse_chunk(sess_ptr: ?*anyopaque, chunk_ptr: ?[*]const u8, 
     if (chunk_ptr == null and chunk_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     const chunk = if (chunk_ptr) |p| p[0..chunk_len] else "";
     h.session.feedSseChunk(chunk, h.now_ms) catch return -2;
     return 0;
@@ -518,6 +572,7 @@ pub export fn hz_feed_sse_eof(sess_ptr: ?*anyopaque) i32 {
     const ptr = sess_ptr orelse return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.session.feedSseEof(null, h.now_ms) catch return -2;
     return 0;
 }
@@ -527,6 +582,7 @@ pub export fn hz_feed_ws_event(sess_ptr: ?*anyopaque, json_ptr: ?[*]const u8, js
     if (json_ptr == null or json_len == 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     const raw = json_ptr.?[0..json_len];
     const maybe_frames = h.session.feedWsTextFrame(raw, h.now_ms) catch {
         if (h.session.active_stream != .ws) h.clearPendingWsFrames();
@@ -560,6 +616,7 @@ pub export fn hz_feed_ws_handshake_error(
     if (body_ptr == null and body_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.clearPendingWsFrames();
     const body = if (body_ptr) |p| p[0..body_len] else "";
     h.session.feedWsHandshakeError(status, null, body, clampI64(now_ms)) catch return -2;
@@ -617,6 +674,7 @@ pub export fn hz_feed_auth_refreshed(
     } else h.session.cfg.auth_kind;
 
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.session.feedAuthRefreshed(if (new_tok_owned) |t| t else null, kind_slice);
     return 0;
 }
@@ -626,6 +684,7 @@ pub export fn hz_feed_auth_error(sess_ptr: ?*anyopaque, msg_ptr: ?[*]const u8, m
     if (msg_ptr == null and msg_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     const msg = if (msg_ptr) |p| p[0..msg_len] else "";
     h.session.feedAuthError(msg, true, h.now_ms) catch return -2;
     return 0;
@@ -642,6 +701,7 @@ pub export fn hz_feed_auth_error_ex(
     if (msg_ptr == null and msg_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     const msg = if (msg_ptr) |p| p[0..msg_len] else "";
     h.session.feedAuthError(msg, need_login, clampI64(now_ms)) catch return -2;
     return 0;
@@ -652,6 +712,7 @@ pub export fn hz_feed_network_error(sess_ptr: ?*anyopaque, kind: i32, msg_ptr: ?
     if (msg_ptr == null and msg_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.clearPendingWsFrames();
     const msg = if (msg_ptr) |p| p[0..msg_len] else "network error";
     const nk: harness.NetworkErrorKind = switch (kind) {
@@ -670,8 +731,95 @@ pub export fn hz_feed_sleep_done(sess_ptr: ?*anyopaque) i32 {
     const ptr = sess_ptr orelse return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     h.session.feedSleepDone();
     return 0;
+}
+
+fn encodeToolBatchJson(
+    allocator: Allocator,
+    batch: []const harness.PendingToolCall,
+    base_idx: usize,
+    total_calls: u32,
+) Allocator.Error![]u8 {
+    var est: usize = 2 +| (batch.len *| 96);
+    for (batch) |c| {
+        est = est +| c.call_id.len +| c.name.len +| c.command.len +| c.arguments.len;
+    }
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, est);
+    errdefer out.deinit();
+    const w = &out.writer;
+    w.writeByte('[') catch return error.OutOfMemory;
+    for (batch, 0..) |c, i| {
+        if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+        writeToolCallPayload(
+            w,
+            false,
+            c.call_id,
+            @intCast(base_idx + i + 1),
+            total_calls,
+            c.name,
+            c.is_builtin_bash,
+            c.command,
+            c.description,
+            c.timeout_s,
+            c.arguments,
+        ) catch return error.OutOfMemory;
+    }
+    w.writeByte(']') catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+pub export fn hz_begin_tool_batch(
+    sess_ptr: ?*anyopaque,
+    max_count: u32,
+    out_ptr: ?[*]u8,
+    out_cap: usize,
+) i32 {
+    const ptr = sess_ptr orelse return -1;
+    const h: *Handle = @ptrCast(@alignCast(ptr));
+
+    if (h.pending_batch_json) |cached| {
+        std.debug.assert(cached.len <= @as(usize, std.math.maxInt(i32)));
+        if (cached.len > @as(usize, std.math.maxInt(i32))) {
+            h.allocator.free(cached);
+            h.pending_batch_json = null;
+            return -3;
+        }
+        if (out_ptr == null or out_cap < cached.len) {
+            return -@as(i32, @intCast(cached.len));
+        }
+        @memcpy(out_ptr.?[0..cached.len], cached);
+        const written: i32 = @intCast(cached.len);
+        h.allocator.free(cached);
+        h.pending_batch_json = null;
+        return written;
+    }
+
+    if (max_count == 0) return 0;
+    const avail = h.session.peekExecutableToolCount(max_count);
+    if (avail == 0) return 0;
+
+    const base_idx = h.session.next_call_idx;
+    const total_calls: u32 = @intCast(h.session.pending_calls.items.len);
+    const batch = h.session.beginParallelToolBatch(avail, h.now_ms) catch return -2;
+    if (batch.len == 0) return 0;
+
+    h.clearPendingStep();
+
+    const encoded = encodeToolBatchJson(h.allocator, batch, base_idx, total_calls) catch return -3;
+    if (encoded.len > @as(usize, std.math.maxInt(i32))) {
+        h.allocator.free(encoded);
+        return -3;
+    }
+    if (out_ptr == null or out_cap < encoded.len) {
+        h.pending_batch_json = encoded;
+        return -@as(i32, @intCast(encoded.len));
+    }
+    @memcpy(out_ptr.?[0..encoded.len], encoded);
+    const written: i32 = @intCast(encoded.len);
+    h.allocator.free(encoded);
+    return written;
 }
 
 pub export fn hz_feed_tool_result(
@@ -688,9 +836,31 @@ pub export fn hz_feed_tool_result(
     if (output_ptr == null and output_len > 0) return -1;
     const h: *Handle = @ptrCast(@alignCast(ptr));
     h.clearPendingStep();
+    h.clearPendingBatch();
     const cid = if (call_id_ptr) |p| p[0..call_id_len] else "";
     const out = if (output_ptr) |p| p[0..output_len] else "";
     h.session.feedToolResult(cid, out, exit_code, timed_out != 0, 0.0, null, h.now_ms) catch return -2;
+    return 0;
+}
+
+pub export fn hz_feed_tool_output(
+    sess_ptr: ?*anyopaque,
+    call_id_ptr: ?[*]const u8,
+    call_id_len: usize,
+    output_ptr: ?[*]const u8,
+    output_len: usize,
+    is_error: bool,
+    now_ms: i64,
+) i32 {
+    const ptr = sess_ptr orelse return -1;
+    if (call_id_ptr == null and call_id_len > 0) return -1;
+    if (output_ptr == null and output_len > 0) return -1;
+    const h: *Handle = @ptrCast(@alignCast(ptr));
+    h.clearPendingStep();
+    h.clearPendingBatch();
+    const cid = if (call_id_ptr) |p| p[0..call_id_len] else "";
+    const out = if (output_ptr) |p| p[0..output_len] else "";
+    h.session.feedToolOutput(cid, out, is_error, null, now_ms) catch return -2;
     return 0;
 }
 
@@ -2092,5 +2262,191 @@ test "C ABI P0/P1 fixes: hz_mark_saved prevents duplication & enables rollback, 
         const ev_len = hz_drain_events(s, &buf, buf.len);
         try std.testing.expect(ev_len > 0);
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(ev_len)], "\"kind\":\"model_call\"") != null);
+    }
+}
+
+test "C ABI Phase 4 custom tools: hz_begin_tool_batch, hz_feed_tool_output, zero-tool mode, and invalid tools rejection" {
+    const gpa = std.testing.allocator;
+
+    // 1. Null / invalid argument checks for new exports
+    try std.testing.expectEqual(@as(i32, -1), hz_feed_tool_output(null, null, 0, null, 0, false, 0));
+    try std.testing.expectEqual(@as(i32, -1), hz_begin_tool_batch(null, 4, null, 0));
+
+    // Invalid tool config fails closed in hz_create
+    const bad_tools_cfg = "{\"tools\":[{\"name\":\"bad.dot\"}]}";
+    try std.testing.expect(hz_create(bad_tools_cfg.ptr, bad_tools_cfg.len) == null);
+
+    // 2. Custom non-bash tools on Anthropic: system_prompt, hz_begin_tool_batch (probe + clearPendingStep + read),
+    //    hz_feed_tool_output (is_error=false/true + mismatch -> -2), coalesced tool_result, bash_calls==0
+    if (comptime build_options.enable_anthropic) {
+        const cfg =
+            \\{"provider":"anthropic","model":"claude-opus-5-5","stream":false,"now_ms":1000,
+            \\ "system_prompt":"Weather & DB assistant.",
+            \\ "tools":[
+            \\   {"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}},
+            \\   {"name":"lookup_db","description":"DB","parameters":{"type":"object","properties":{"id":{"type":"integer"}}}}
+            \\ ]}
+        ;
+        const s = hz_create(cfg.ptr, cfg.len).?;
+        defer hz_destroy(s);
+
+        // Bounds checks on live handle
+        try std.testing.expectEqual(@as(i32, -1), hz_feed_tool_output(s, null, 3, null, 0, false, 1000));
+        try std.testing.expectEqual(@as(i32, -1), hz_feed_tool_output(s, null, 0, null, 3, false, 1000));
+        try std.testing.expectEqual(@as(i32, 0), hz_begin_tool_batch(s, 4, null, 0));
+
+        const task = "weather + db";
+        try std.testing.expectEqual(@as(i32, 0), hz_submit(s, task.ptr, task.len));
+
+        var buf: [16384]u8 = undefined;
+        var http_n: usize = 0;
+        var saw_batch = false;
+        var finished = false;
+        for (0..32) |_| {
+            const n = hz_step(s, &buf, buf.len);
+            try std.testing.expect(n > 0);
+            const slice = buf[0..@intCast(n)];
+            var parsed = try json_util.parse(gpa, slice);
+            defer parsed.deinit();
+            const act = json_util.getString(parsed.value, "action").?;
+
+            if (std.mem.eql(u8, act, "check_transcript_edit")) {
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
+            } else if (std.mem.eql(u8, act, "http_request")) {
+                http_n += 1;
+                const body = json_util.getString(parsed.value, "body").?;
+                if (http_n == 1) {
+                    try std.testing.expect(std.mem.indexOf(u8, body, "Weather & DB assistant.") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, body, "\"name\":\"get_weather\"") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, body, "\"name\":\"lookup_db\"") != null);
+                    const resp1 =
+                        \\{"id":"m1","type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"tool_use",
+                        \\"content":[
+                        \\ {"type":"tool_use","id":"tu_a1","name":"get_weather","input":{"city":"Oslo"}},
+                        \\ {"type":"tool_use","id":"tu_a2","name":"lookup_db","input":{"id":99}}
+                        \\],"usage":{"input_tokens":50,"output_tokens":20}}
+                    ;
+                    try std.testing.expectEqual(@as(i32, 0), hz_feed_http_response(s, 200, null, 0, resp1.ptr, resp1.len));
+                } else {
+                    // Verify coalesced user tool_result + is_error:true on second call
+                    try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_use_id\":\"tu_a1\"") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_use_id\":\"tu_a2\"") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, body, "\"is_error\":true") != null);
+                    const resp2 =
+                        \\{"id":"m2","type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn",
+                        \\"content":[{"type":"text","text":"Oslo 5C; id 99 error."}],
+                        \\"usage":{"input_tokens":90,"output_tokens":10}}
+                    ;
+                    try std.testing.expectEqual(@as(i32, 0), hz_feed_http_response(s, 200, null, 0, resp2.ptr, resp2.len));
+                }
+            } else if (std.mem.eql(u8, act, "tool_exec")) {
+                // Custom tool_exec must set is_builtin_bash=false, tool_count=2, omit command/timeout_s
+                try std.testing.expectEqual(@as(?bool, false), json_util.getBool(parsed.value, "is_builtin_bash"));
+                try std.testing.expectEqual(@as(?i64, 2), json_util.getInt(parsed.value, "tool_count"));
+                try std.testing.expect(parsed.value.object.get("command") == null);
+                try std.testing.expect(parsed.value.object.get("timeout_s") == null);
+
+                // Size probe + undersized retry + exact read of hz_begin_tool_batch
+                const probe = hz_begin_tool_batch(s, 8, null, 0);
+                try std.testing.expect(probe < 0);
+                var tiny: [4]u8 = undefined;
+                try std.testing.expectEqual(probe, hz_begin_tool_batch(s, 8, &tiny, tiny.len));
+                const need: usize = @intCast(-probe);
+                const batch_buf = try gpa.alloc(u8, need);
+                defer gpa.free(batch_buf);
+                try std.testing.expectEqual(@as(i32, @intCast(need)), hz_begin_tool_batch(s, 8, batch_buf.ptr, batch_buf.len));
+
+                var batch_parsed = try json_util.parse(gpa, batch_buf);
+                defer batch_parsed.deinit();
+                try std.testing.expectEqual(@as(usize, 2), batch_parsed.value.array.items.len);
+                try std.testing.expectEqualStrings("get_weather", json_util.getString(batch_parsed.value.array.items[0], "name").?);
+                try std.testing.expectEqualStrings("lookup_db", json_util.getString(batch_parsed.value.array.items[1], "name").?);
+                saw_batch = true;
+
+                // Out-of-order call_id returns -2
+                try std.testing.expectEqual(@as(i32, -2), hz_feed_tool_output(s, "tu_a2".ptr, 5, "err".ptr, 3, true, 1200));
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_tool_output(s, "tu_a1".ptr, 5, "5C cloudy".ptr, 9, false, 1210));
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_tool_output(s, "tu_a2".ptr, 5, "db timeout".ptr, 10, true, 1220));
+            } else if (std.mem.eql(u8, act, "done")) {
+                try std.testing.expectEqualStrings("Oslo 5C; id 99 error.", json_util.getString(parsed.value, "summary").?);
+                finished = true;
+                break;
+            }
+        }
+        try std.testing.expect(saw_batch);
+        try std.testing.expect(finished);
+
+        const meta_len = hz_get_meta(s, &buf, buf.len);
+        try std.testing.expect(meta_len > 0);
+        const meta_slice = buf[0..@intCast(meta_len)];
+        try std.testing.expect(std.mem.indexOf(u8, meta_slice, "\"bash_calls\": 0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, meta_slice, "\"tool_calls\": 2") != null);
+    }
+
+    // 3. Pending batch cache cleared cleanly on hz_cancel / hz_stop_with / hz_destroy & clearPendingStep in hz_begin_tool_batch
+    if (comptime build_options.enable_responses) {
+        const cfg =
+            \\{"provider":"openai-responses","model":"gpt-6.2-sol","stream":false,"ws_mode":"off",
+            \\ "tools":[{"name":"alpha"},{"name":"beta"}]}
+        ;
+        const s = hz_create(cfg.ptr, cfg.len).?;
+        defer hz_destroy(s);
+        try std.testing.expectEqual(@as(i32, 0), hz_submit(s, "go".ptr, 2));
+
+        var buf: [16384]u8 = undefined;
+        for (0..12) |_| {
+            const n = hz_step(s, &buf, buf.len);
+            try std.testing.expect(n > 0);
+            const slice = buf[0..@intCast(n)];
+            if (std.mem.indexOf(u8, slice, "\"action\":\"check_transcript_edit\"") != null) {
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
+            } else if (std.mem.indexOf(u8, slice, "\"action\":\"http_request\"") != null) {
+                const resp =
+                    \\{"id":"r1","status":"completed","model":"gpt-6.2-sol","output":[
+                    \\ {"type":"function_call","id":"fc1","call_id":"c1","name":"alpha","arguments":"{}"},
+                    \\ {"type":"function_call","id":"fc2","call_id":"c2","name":"beta","arguments":"{}"}
+                    \\],"usage":{"input_tokens":10,"output_tokens":5}}
+                ;
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_http_response(s, 200, null, 0, resp.ptr, resp.len));
+                break;
+            }
+        }
+        // Probe hz_step(NULL, 0) so pending_step_json is populated, then call hz_begin_tool_batch -> MUST clear pending_step_json!
+        try std.testing.expect(hz_step(s, null, 0) < 0);
+        try std.testing.expect(hz_begin_tool_batch(s, 4, null, 0) < 0);
+        // Cancel clears pending_batch_json cleanly (zero leaks on hz_destroy)
+        hz_cancel(s);
+    }
+
+    // 4. Zero-tool mode via C ABI (`"tools":[]`, `"parallel_tool_calls":false`) on Anthropic omits tools & tool_choice
+    if (comptime build_options.enable_anthropic) {
+        const cfg =
+            \\{"provider":"anthropic","model":"claude-opus-5-5","stream":false,"parallel_tool_calls":false,"tools":[]}
+        ;
+        const s = hz_create(cfg.ptr, cfg.len).?;
+        defer hz_destroy(s);
+        try std.testing.expectEqual(@as(i32, 0), hz_submit(s, "plain reply".ptr, 11));
+
+        var buf: [16384]u8 = undefined;
+        var saw_http = false;
+        for (0..12) |_| {
+            const n = hz_step(s, &buf, buf.len);
+            try std.testing.expect(n > 0);
+            const slice = buf[0..@intCast(n)];
+            if (std.mem.indexOf(u8, slice, "\"action\":\"check_transcript_edit\"") != null) {
+                try std.testing.expectEqual(@as(i32, 0), hz_feed_transcript_unchanged(s));
+            } else if (std.mem.indexOf(u8, slice, "\"action\":\"http_request\"") != null) {
+                var parsed = try json_util.parse(gpa, slice);
+                defer parsed.deinit();
+                const body = json_util.getString(parsed.value, "body").?;
+                var body_doc = try json_util.parse(gpa, body);
+                defer body_doc.deinit();
+                try std.testing.expect(body_doc.value.object.get("tools") == null);
+                try std.testing.expect(body_doc.value.object.get("tool_choice") == null);
+                saw_http = true;
+                break;
+            }
+        }
+        try std.testing.expect(saw_http);
     }
 }

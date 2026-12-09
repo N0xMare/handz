@@ -107,6 +107,42 @@ pub fn toolResult(provider: pmod.ProviderKind, allocator: Allocator, call_id: []
     };
 }
 
+/// Appends a tool result directly onto `tr.items`, coalescing consecutive Anthropic `tool_result`
+/// blocks into a single `user` message and invalidating the mutated trailing transcript slot
+/// (`raw_items`, `item_chars`, `wire_cache`, and `append_only_count`).
+pub fn appendToolResult(
+    provider: pmod.ProviderKind,
+    tr: *transcript_mod.Transcript,
+    call_id: []const u8,
+    output: []const u8,
+    is_error: bool,
+) !void {
+    const aa = tr.allocator();
+    const prev_len = tr.items.items.len;
+    switch (provider) {
+        .openai_responses => if (comptime build_options.enable_responses)
+            try tr.appendOwned(try responses.toolResult(aa, call_id, output))
+        else
+            return error.ProviderDisabled,
+        .anthropic => if (comptime build_options.enable_anthropic) {
+            try anthropic.appendToolResult(aa, &tr.items, call_id, output, is_error);
+            if (tr.items.items.len > prev_len) {
+                if (tr.append_only_count == prev_len) {
+                    tr.append_only_count = tr.items.items.len;
+                }
+                tr.generation +%= 1;
+            } else if (prev_len > 0) {
+                tr.invalidateItem(prev_len - 1);
+            }
+            tr.assertValidItems();
+        } else return error.ProviderDisabled,
+        .openai_chat => if (comptime build_options.enable_chat)
+            try tr.appendOwned(try chat.toolResult(aa, call_id, output))
+        else
+            return error.ProviderDisabled,
+    }
+}
+
 pub fn digest(provider: pmod.ProviderKind, gpa: Allocator, resp: *const pmod.ModelResponse, keep_reasoning: bool) !pmod.DigestResult {
     return switch (provider) {
         .openai_responses => if (comptime build_options.enable_responses) try responses.digest(gpa, resp, keep_reasoning) else return error.ProviderDisabled,

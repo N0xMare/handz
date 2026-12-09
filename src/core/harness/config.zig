@@ -8,6 +8,9 @@ const pmod = @import("../providers/mod.zig");
 
 pub const Value = json_util.Value;
 pub const AccountMapping = meter.AccountMapping;
+pub const ToolSpec = prompt_mod.ToolSpec;
+pub const ToolsMode = prompt_mod.ToolsMode;
+pub const MAX_CUSTOM_TOOLS = prompt_mod.MAX_CUSTOM_TOOLS;
 pub const MAX_RETRY_BASE_MS: i64 = 3_600_000;
 
 pub const AuthMode = enum {
@@ -90,6 +93,7 @@ pub const SessionStatus = enum {
 pub const ConfigError = Allocator.Error || error{
     UnknownProvider,
     InvalidCompactionConfig,
+    InvalidToolsConfig,
 };
 
 pub const SessionConfig = struct {
@@ -138,6 +142,13 @@ pub const SessionConfig = struct {
     user_name: []const u8 = "root",
     session_id: []const u8 = "00000000000040008000000000000001",
     prompt_template: []const u8 = prompt_mod.PROMPT_MD,
+    /// Optional explicit system prompt override (takes precedence over `prompt_template` when non-null,
+    /// including `""` for an empty system prompt; JSON key `"system_prompt"`).
+    system_prompt: ?[]const u8 = null,
+    /// `null` = built-in single `bash` tool (default, 100% byte-identical).
+    /// `&.{}` = zero tools (text-only replies).
+    /// non-empty = custom tools dispatched via `.tool_exec`.
+    tools: ?[]const prompt_mod.ToolSpec = null,
     user_agent: []const u8 = pmod.default_user_agent,
     accounts: []const meter.AccountMapping = &.{},
     extra_headers: []const pmod.Header = &.{},
@@ -158,6 +169,19 @@ pub const SessionConfig = struct {
             if (k.len > 0) return k;
         }
         return self.provider.defaultApiKeyEnv();
+    }
+
+    pub fn toolsMode(self: *const SessionConfig) prompt_mod.ToolsMode {
+        const specs = self.tools orelse return .default_bash;
+        return if (specs.len == 0) .none else .custom;
+    }
+
+    pub fn hasBuiltinBashTool(self: *const SessionConfig) bool {
+        const specs = self.tools orelse return true;
+        for (specs) |spec| {
+            if (spec.is_builtin_bash) return true;
+        }
+        return false;
     }
 };
 
@@ -372,6 +396,7 @@ pub fn applySessionConfigJson(aa: Allocator, cfg: *SessionConfig, val: Value) Co
     if (json_util.getString(val, "user_name")) |s| cfg.user_name = try aa.dupe(u8, s);
     if (json_util.getString(val, "session_id")) |s| cfg.session_id = try aa.dupe(u8, s);
     if (json_util.getString(val, "prompt_template")) |s| cfg.prompt_template = try aa.dupe(u8, s);
+    try applyOptStringField(aa, obj, "system_prompt", &cfg.system_prompt);
     if (json_util.getString(val, "user_agent")) |s| cfg.user_agent = try aa.dupe(u8, s);
 
     if (json_util.getInt(val, "retry_delay_base_ms")) |i| {
@@ -431,6 +456,67 @@ pub fn applySessionConfigJson(aa: Allocator, cfg: *SessionConfig, val: Value) Co
         if (comp_v != .null) {
             cfg.compaction = try compaction_mod.parseSettings(comp_v, cfg.provider.toString(), cfg.model);
         }
+    }
+
+    if (obj.get("tools")) |tv| {
+        try applyToolsConfigJson(aa, cfg, tv);
+    }
+}
+
+fn applyToolsConfigJson(aa: Allocator, cfg: *SessionConfig, tv: Value) ConfigError!void {
+    switch (tv) {
+        .null => {
+            cfg.tools = null;
+            return;
+        },
+        .array => |arr| {
+            if (arr.items.len > prompt_mod.MAX_CUSTOM_TOOLS) return error.InvalidToolsConfig;
+            if (arr.items.len == 0) {
+                cfg.tools = &.{};
+                return;
+            }
+            var specs: std.ArrayList(prompt_mod.ToolSpec) = .empty;
+            try specs.ensureTotalCapacity(aa, arr.items.len);
+            for (arr.items) |entry| {
+                if (entry != .object) return error.InvalidToolsConfig;
+                const name_v = entry.object.get("name") orelse return error.InvalidToolsConfig;
+                if (name_v != .string) return error.InvalidToolsConfig;
+
+                const desc: []const u8 = if (entry.object.get("description")) |dv| switch (dv) {
+                    .string => |s| try aa.dupe(u8, s),
+                    .null => "",
+                    else => return error.InvalidToolsConfig,
+                } else "";
+
+                const params_json: []const u8 = if (entry.object.get("parameters")) |pv| switch (pv) {
+                    .object => blk: {
+                        if (json_util.exceedsMaxDepth(pv, json_util.MAX_JSON_DEPTH)) return error.InvalidToolsConfig;
+                        if (pv.object.get("type")) |type_v| {
+                            if (type_v != .string or !std.mem.eql(u8, type_v.string, "object")) {
+                                return error.InvalidToolsConfig;
+                            }
+                        }
+                        break :blk try json_util.stringify(aa, pv);
+                    },
+                    .null => "",
+                    else => return error.InvalidToolsConfig,
+                } else if (entry.object.get("parameters_json")) |pjv| switch (pjv) {
+                    .string => |s| try aa.dupe(u8, s),
+                    .null => "",
+                    else => return error.InvalidToolsConfig,
+                } else "";
+
+                specs.appendAssumeCapacity(.{
+                    .name = try aa.dupe(u8, name_v.string),
+                    .description = desc,
+                    .parameters_json = params_json,
+                    .is_builtin_bash = false,
+                });
+            }
+            prompt_mod.validateToolSpecs(specs.items) catch return error.InvalidToolsConfig;
+            cfg.tools = specs.items;
+        },
+        else => return error.InvalidToolsConfig,
     }
 }
 
@@ -538,5 +624,60 @@ test "applySessionConfigJson: full schema, bool/string modes, pricing per millio
 
         const bad_comp = try json_util.parseLeaky(aa, "{\"compaction\":{\"mode\":\"typo\"}}");
         try std.testing.expectError(error.InvalidCompactionConfig, applySessionConfigJson(aa, &cfg, bad_comp));
+    }
+
+    // 4. Custom tools + zero tools + system_prompt + invalid tools fail closed
+    {
+        var cfg = SessionConfig{};
+        try std.testing.expect(cfg.tools == null);
+        try std.testing.expectEqual(ToolsMode.default_bash, cfg.toolsMode());
+        try std.testing.expect(cfg.hasBuiltinBashTool());
+
+        const custom_doc = try json_util.parseLeaky(aa,
+            \\{
+            \\  "system_prompt": "You are a weather bot.",
+            \\  "tools": [
+            \\    {"name": "get_weather", "description": "Fetch weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+            \\    {"name": "lookup_db", "parameters_json": "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}"}
+            \\  ]
+            \\}
+        );
+        try applySessionConfigJson(aa, &cfg, custom_doc);
+        try std.testing.expectEqualStrings("You are a weather bot.", cfg.system_prompt.?);
+        try std.testing.expectEqual(ToolsMode.custom, cfg.toolsMode());
+        try std.testing.expect(!cfg.hasBuiltinBashTool());
+        try std.testing.expectEqual(@as(usize, 2), cfg.tools.?.len);
+        try std.testing.expectEqualStrings("get_weather", cfg.tools.?[0].name);
+        try std.testing.expect(!cfg.tools.?[0].is_builtin_bash);
+        try std.testing.expectEqualStrings("lookup_db", cfg.tools.?[1].name);
+
+        // Zero-tool mode (`"tools": []`) & empty system_prompt
+        const zero_doc = try json_util.parseLeaky(aa, "{\"tools\":[],\"system_prompt\":\"\"}");
+        try applySessionConfigJson(aa, &cfg, zero_doc);
+        try std.testing.expectEqual(ToolsMode.none, cfg.toolsMode());
+        try std.testing.expectEqual(@as(usize, 0), cfg.tools.?.len);
+        try std.testing.expectEqualStrings("", cfg.system_prompt.?);
+
+        // Reset back to default bash via null
+        const reset_doc = try json_util.parseLeaky(aa, "{\"tools\":null,\"system_prompt\":null}");
+        try applySessionConfigJson(aa, &cfg, reset_doc);
+        try std.testing.expect(cfg.tools == null);
+        try std.testing.expect(cfg.system_prompt == null);
+        try std.testing.expectEqual(ToolsMode.default_bash, cfg.toolsMode());
+
+        // Invalid tool configs return error.InvalidToolsConfig
+        const bad_cases = [_][]const u8{
+            "{\"tools\":\"bash\"}",
+            "{\"tools\":[123]}",
+            "{\"tools\":[{\"name\":\"bad.dot\"}]}",
+            "{\"tools\":[{\"name\":\"dup\"},{\"name\":\"dup\"}]}",
+            "{\"tools\":[{\"name\":\"ok\",\"parameters\":{\"type\":\"array\"}}]}",
+            "{\"tools\":[{\"name\":\"ok\",\"parameters\":\"not-obj\"}]}",
+            "{\"tools\":[{\"name\":\"ok\",\"parameters_json\":\"{bad\"}]}",
+        };
+        for (bad_cases) |raw| {
+            const bad_doc = try json_util.parseLeaky(aa, raw);
+            try std.testing.expectError(error.InvalidToolsConfig, applySessionConfigJson(aa, &cfg, bad_doc));
+        }
     }
 }

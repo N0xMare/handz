@@ -47,6 +47,33 @@ pub fn nonEmpty(opt: ?[]const u8) ?[]const u8 {
     return if (s.len > 0) s else null;
 }
 
+/// Returns true when a pre-serialized JSON array string is empty (`""` or `"[]"`).
+pub fn isEmptyJsonArray(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return trimmed.len == 0 or std.mem.eql(u8, trimmed, "[]");
+}
+
+/// Clones a tool parameter JSON Schema object, defaulting missing/non-object schemas to
+/// `{"type":"object","properties":{}}` and injecting `"type":"object"` when omitted.
+pub fn normalizeToolParameters(allocator: Allocator, params_opt: ?Value) Allocator.Error!Value {
+    if (params_opt) |params| {
+        if (params == .object) {
+            var cloned = try json_util.clone(allocator, params);
+            if (!cloned.object.contains("type")) {
+                try json_util.putString(allocator, &cloned.object, "type", "object");
+                if (!cloned.object.contains("properties")) {
+                    try json_util.putValue(allocator, &cloned.object, "properties", json_util.newObject());
+                }
+            }
+            return cloned;
+        }
+    }
+    var fallback: json_util.ObjectMap = .empty;
+    try json_util.putString(allocator, &fallback, "type", "object");
+    try json_util.putValue(allocator, &fallback, "properties", json_util.newObject());
+    return .{ .object = fallback };
+}
+
 /// Python-compatible JSON truthiness check (treating null, false, 0, 0.0, "", "0" number_string, [], {} as falsy).
 pub fn isTruthy(opt: ?Value) bool {
     const v = opt orelse return false;

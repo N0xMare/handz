@@ -26,6 +26,208 @@ pub const PROMPT_MD = PROMPT_PREFIX ++ PROMPT_DURABLE_CONTEXT_NOTE ++ PROMPT_SUF
 /// Ephemeral system prompt (omits `{transcript_path}` editing instructions when no transcript file is persisted).
 pub const PROMPT_MD_EPHEMERAL = PROMPT_PREFIX ++ PROMPT_SUFFIX;
 
+/// Generic system prompt used automatically when custom tools (`tools != null`, `tools.len > 0`)
+/// are configured and the caller did not specify a custom `prompt_template` / `system_prompt`.
+pub const PROMPT_MD_CUSTOM =
+    "You are a helpful AI assistant. You run inside a minimal tool loop that sends this conversation to you, executes the tools you call, and appends their results. Use the available tools when needed, and reply without calling a tool when you are ready to answer.\n";
+
+/// Minimal system prompt used automatically when zero tools (`tools = &.{}`) are configured
+/// and the caller did not specify a custom `prompt_template` / `system_prompt`.
+pub const PROMPT_MD_NO_TOOLS = "You are a helpful AI assistant.\n";
+
+pub const MAX_CUSTOM_TOOLS: usize = 256;
+pub const MAX_TOOL_NAME_LEN: usize = 64;
+
+pub const ToolsMode = enum {
+    default_bash,
+    custom,
+    none,
+};
+
+pub const ToolSpec = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    /// JSON Schema object string (e.g. `{"type":"object","properties":{...}}`).
+    /// Empty defaults to `{"type":"object","properties":{}}`.
+    parameters_json: []const u8 = "",
+    /// Marks the built-in shell `bash` tool so harness arg validation, timeout handling,
+    /// `bash_calls` metrics, and `Action.tool_exec` bash fields apply strictly to it.
+    is_builtin_bash: bool = false,
+};
+
+pub const BASH_TOOL_PARAMETERS_JSON =
+    "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_s\":{\"type\":\"integer\",\"description\":\"seconds before the command is killed\"}},\"required\":[\"command\"],\"additionalProperties\":false}";
+
+/// Non-allocating `ToolSpec` marker for the built-in `bash` tool.
+/// When `description` is empty, `customToolSpecs` fills in the full shell description
+/// using the session's `user_name`, `shell_mode`, and `bash_timeout_s`.
+pub fn builtinBashToolSpec(bash_timeout_s: u32) ToolSpec {
+    _ = bash_timeout_s;
+    return .{
+        .name = "bash",
+        .description = "",
+        .parameters_json = BASH_TOOL_PARAMETERS_JSON,
+        .is_builtin_bash = true,
+    };
+}
+
+/// Allocates a `ToolSpec` describing the built-in `bash` tool with rendered shell metadata.
+pub fn builtinBashToolSpecWithOpts(
+    allocator: Allocator,
+    user: []const u8,
+    shell_mode: ShellMode,
+    default_timeout_s: u32,
+) Allocator.Error!ToolSpec {
+    const desc = try formatBashToolDescription(allocator, user, shell_mode, default_timeout_s);
+    return .{
+        .name = "bash",
+        .description = desc,
+        .parameters_json = BASH_TOOL_PARAMETERS_JSON,
+        .is_builtin_bash = true,
+    };
+}
+
+/// Validates a tool name strictly against `^[A-Za-z0-9_-]{1,64}$` so names remain valid across
+/// all providers (including Anthropic after cross-provider `switchApi`).
+pub fn isValidToolName(name: []const u8) bool {
+    if (name.len == 0 or name.len > MAX_TOOL_NAME_LEN) return false;
+    for (name) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Validates a slice of custom `ToolSpec`s (zero heap allocations):
+/// - `specs.len <= MAX_CUSTOM_TOOLS`
+/// - Every `name` matches `^[A-Za-z0-9_-]{1,64}$` and is unique
+/// - Every non-empty `parameters_json` is a valid JSON object within `MAX_JSON_DEPTH`,
+///   and if a top-level `"type"` key is present its value must be `"object"`.
+pub fn validateToolSpecs(specs: []const ToolSpec) error{InvalidToolSpec}!void {
+    if (specs.len > MAX_CUSTOM_TOOLS) return error.InvalidToolSpec;
+    for (specs, 0..) |spec, i| {
+        if (!isValidToolName(spec.name)) return error.InvalidToolSpec;
+        for (specs[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.name, spec.name)) return error.InvalidToolSpec;
+        }
+        if (spec.parameters_json.len > 0) {
+            if (!validateParametersJson(spec.parameters_json)) return error.InvalidToolSpec;
+        }
+    }
+}
+
+fn readBoundedStringEq(scanner: *std.json.Scanner, buf: []u8, target: []const u8) ?bool {
+    const first = scanner.next() catch return null;
+    switch (first) {
+        .string => |s| return std.mem.eql(u8, s, target),
+        .partial_string,
+        .partial_string_escaped_1,
+        .partial_string_escaped_2,
+        .partial_string_escaped_3,
+        .partial_string_escaped_4,
+        => {
+            var len: usize = 0;
+            var overflow = false;
+            var tok = first;
+            // Bounded by remaining scanner input length.
+            const max_parts: usize = scanner.input.len *| 2 +| 4;
+            var parts: usize = 0;
+            while (parts < max_parts) : (parts += 1) {
+                const piece: []const u8 = switch (tok) {
+                    .string => |s| s,
+                    .partial_string => |s| s,
+                    .partial_string_escaped_1 => |*a| a[0..],
+                    .partial_string_escaped_2 => |*a| a[0..],
+                    .partial_string_escaped_3 => |*a| a[0..],
+                    .partial_string_escaped_4 => |*a| a[0..],
+                    else => return null,
+                };
+                if (!overflow) {
+                    if (len + piece.len > buf.len) {
+                        overflow = true;
+                    } else {
+                        @memcpy(buf[len .. len + piece.len], piece);
+                        len += piece.len;
+                    }
+                }
+                if (tok == .string) {
+                    return !overflow and std.mem.eql(u8, buf[0..len], target);
+                }
+                tok = scanner.next() catch return null;
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+fn validateParametersJson(raw: []const u8) bool {
+    var fba_buf: [json_util.SCANNER_STACK_BYTES]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    var scanner = std.json.Scanner.initCompleteInput(fba.allocator(), raw);
+
+    const first = scanner.next() catch return false;
+    if (first != .object_begin) return false;
+
+    var depth: u16 = 1;
+    var expect_root_key = true;
+    var check_root_type_val = false;
+    const max_tokens: usize = raw.len *| 2 +| 4;
+    var tok_count: usize = 0;
+    while (tok_count < max_tokens) : (tok_count += 1) {
+        if (depth == 1 and expect_root_key) {
+            const peek = scanner.peekNextTokenType() catch return false;
+            if (peek == .object_end) {
+                _ = scanner.next() catch return false;
+                const eof = scanner.next() catch return false;
+                return eof == .end_of_document;
+            }
+            var key_buf: [16]u8 = undefined;
+            const is_type_key = readBoundedStringEq(&scanner, &key_buf, "type") orelse return false;
+            expect_root_key = false;
+            check_root_type_val = is_type_key;
+            continue;
+        }
+
+        if (depth == 1 and check_root_type_val) {
+            var val_buf: [16]u8 = undefined;
+            const is_object_type = readBoundedStringEq(&scanner, &val_buf, "object") orelse return false;
+            if (!is_object_type) return false;
+            check_root_type_val = false;
+            expect_root_key = true;
+            continue;
+        }
+
+        const tok = scanner.next() catch return false;
+        switch (tok) {
+            .object_begin, .array_begin => {
+                depth += 1;
+                if (depth > json_util.MAX_JSON_DEPTH) return false;
+            },
+            .object_end, .array_end => {
+                std.debug.assert(depth > 1);
+                depth -= 1;
+                if (depth == 1) expect_root_key = true;
+            },
+            .string, .number, .true, .false, .null => {
+                if (depth == 1) expect_root_key = true;
+            },
+            .partial_string,
+            .partial_string_escaped_1,
+            .partial_string_escaped_2,
+            .partial_string_escaped_3,
+            .partial_string_escaped_4,
+            .partial_number,
+            => {},
+            else => return false,
+        }
+    }
+    return false;
+}
+
 pub const INTERACTIVE_NOTE =
     "\nThis is an interactive session with a person. A reply without a tool call ends your turn and is " ++
     "shown to them; their next message continues the session.\n";
@@ -107,9 +309,23 @@ pub const RenderPromptOpts = struct {
     interactive: bool = false,
     progress_updates: bool = false,
     ephemeral: bool = false,
+    tools_mode: ToolsMode = .default_bash,
 };
 
 pub fn renderPromptOpts(allocator: Allocator, opts: RenderPromptOpts) ![]u8 {
+    if (opts.tools_mode != .default_bash and std.mem.eql(u8, opts.template, PROMPT_MD)) {
+        const base = if (opts.tools_mode == .custom) PROMPT_MD_CUSTOM else PROMPT_MD_NO_TOOLS;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, base);
+        if (opts.interactive) {
+            try out.appendSlice(allocator, INTERACTIVE_NOTE);
+        }
+        if (opts.progress_updates) {
+            try out.appendSlice(allocator, PROGRESS_PROMPT);
+        }
+        return out.toOwnedSlice(allocator);
+    }
     if (opts.ephemeral and std.mem.eql(u8, opts.template, PROMPT_MD)) {
         // Slice `PROMPT_MD` directly so the duplicate `PROMPT_MD_EPHEMERAL` string is not linked into `.rodata`.
         const suffix_start = PROMPT_PREFIX.len + PROMPT_DURABLE_CONTEXT_NOTE.len;
@@ -170,6 +386,21 @@ fn replaceAll(allocator: Allocator, haystack: []const u8, needle: []const u8, re
     return out.toOwnedSlice(allocator);
 }
 
+fn formatBashToolDescription(
+    allocator: Allocator,
+    user: []const u8,
+    shell_mode: ShellMode,
+    default_timeout_s: u32,
+) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "Run a bash command ({s}) as {s} in the working directory. Returns combined stdout+stderr and the " ++
+            "exit code; the process group is killed after timeout_s seconds (default {d}s). For a job that " ++
+            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
+        .{ shell_mode.label(), user, default_timeout_s },
+    );
+}
+
 /// Minimal single-tool `bash` specification (Responses shape, adapted by Anthropic/Chat providers).
 pub fn bashToolSpecs(allocator: Allocator, user: []const u8, shell_mode: ShellMode) !json_util.Value {
     return bashToolSpecsWithTimeout(allocator, user, shell_mode, 120);
@@ -181,13 +412,7 @@ pub fn bashToolSpecsWithTimeout(
     shell_mode: ShellMode,
     default_timeout_s: u32,
 ) !json_util.Value {
-    const desc = try std.fmt.allocPrint(
-        allocator,
-        "Run a bash command ({s}) as {s} in the working directory. Returns combined stdout+stderr and the " ++
-            "exit code; the process group is killed after timeout_s seconds (default {d}s). For a job that " ++
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
-        .{ shell_mode.label(), user, default_timeout_s },
-    );
+    const desc = try formatBashToolDescription(allocator, user, shell_mode, default_timeout_s);
     defer allocator.free(desc);
 
     var cmd_prop: json_util.ObjectMap = .empty;
@@ -218,6 +443,62 @@ pub fn bashToolSpecsWithTimeout(
 
     var arr = json_util.Array.init(allocator);
     try arr.append(.{ .object = tool });
+    return .{ .array = arr };
+}
+
+/// Builds a canonical `{"type":"object","properties":{}}` JSON Schema value.
+pub fn defaultToolParameters(allocator: Allocator) Allocator.Error!json_util.Value {
+    var params: json_util.ObjectMap = .empty;
+    try json_util.putString(allocator, &params, "type", "object");
+    try json_util.putValue(allocator, &params, "properties", json_util.newObject());
+    return .{ .object = params };
+}
+
+/// Materializes custom `ToolSpec`s into a canonical Responses-shaped JSON array
+/// (`[{"type":"function","name":...,"description":...,"parameters":...}]`).
+/// Empty `parameters_json` defaults to `{"type":"object","properties":{}}`;
+/// objects omitting `"type"` get `"type":"object"` injected so Anthropic `input_schema` never 400s.
+pub fn customToolSpecs(
+    allocator: Allocator,
+    specs: []const ToolSpec,
+    user: []const u8,
+    shell_mode: ShellMode,
+    default_timeout_s: u32,
+) !json_util.Value {
+    try validateToolSpecs(specs);
+    var arr = json_util.Array.init(allocator);
+    try arr.ensureTotalCapacity(specs.len);
+
+    for (specs) |spec| {
+        const desc: []const u8 = if (spec.is_builtin_bash and spec.description.len == 0)
+            try formatBashToolDescription(allocator, user, shell_mode, default_timeout_s)
+        else
+            spec.description;
+
+        var params_val: json_util.Value = undefined;
+        if (spec.parameters_json.len == 0) {
+            params_val = try defaultToolParameters(allocator);
+        } else {
+            params_val = json_util.parseLeaky(allocator, spec.parameters_json) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidToolSpec,
+            };
+            if (params_val != .object) return error.InvalidToolSpec;
+            if (!params_val.object.contains("type")) {
+                try json_util.putString(allocator, &params_val.object, "type", "object");
+                if (!params_val.object.contains("properties")) {
+                    try json_util.putValue(allocator, &params_val.object, "properties", json_util.newObject());
+                }
+            }
+        }
+
+        var tool: json_util.ObjectMap = .empty;
+        try json_util.putString(allocator, &tool, "type", "function");
+        try json_util.putString(allocator, &tool, "name", spec.name);
+        try json_util.putString(allocator, &tool, "description", desc);
+        try json_util.putValue(allocator, &tool, "parameters", params_val);
+        try arr.append(.{ .object = tool });
+    }
     return .{ .array = arr };
 }
 
@@ -627,4 +908,84 @@ test "prompt rendering, bash schema, frontmatter, truncateMiddle, and filterEnv"
     rem.observe("", 10_000);
     try std.testing.expect(rem.note(10_000) != null);
     try std.testing.expect(rem.note(10_000) == null);
+}
+
+test "ToolSpec validation, customToolSpecs, builtinBashToolSpec, and ToolsMode prompt auto-selection" {
+    const gpa = std.testing.allocator;
+
+    // Strict name validation: ^[A-Za-z0-9_-]{1,64}$
+    try std.testing.expect(isValidToolName("get_weather"));
+    try std.testing.expect(isValidToolName("mcp__srv__tool-1"));
+    try std.testing.expect(isValidToolName("A"));
+    try std.testing.expect(!isValidToolName(""));
+    try std.testing.expect(!isValidToolName("has.dot"));
+    try std.testing.expect(!isValidToolName("has space"));
+    try std.testing.expect(!isValidToolName("bad/slash"));
+    const name64: [64]u8 = @splat('a');
+    const name65: [65]u8 = @splat('a');
+    try std.testing.expect(isValidToolName(&name64));
+    try std.testing.expect(!isValidToolName(&name65));
+
+    // validateToolSpecs accepts valid specs & empty slice
+    try validateToolSpecs(&.{});
+    try validateToolSpecs(&.{
+        .{ .name = "get_weather", .description = "Weather", .parameters_json = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}" },
+        .{ .name = "ping", .description = "Ping" },
+        .{ .name = "empty_obj", .parameters_json = "{}" },
+    });
+
+    // Rejects invalid names, duplicates, malformed JSON, non-object schema, non-object type, and >256 tools
+    try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "bad.name" }}));
+    try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{ .{ .name = "dup" }, .{ .name = "dup" } }));
+    try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "t1", .parameters_json = "{broken" }}));
+    try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "t1", .parameters_json = "[]" }}));
+    try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "t1", .parameters_json = "{\"type\":\"array\"}" }}));
+    try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "t1", .parameters_json = "{\"type\":123}" }}));
+    try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&.{.{ .name = "t1", .parameters_json = "{} trailing" }}));
+    // Nested `"type":"string"` inside `"properties"` must pass (only root `"type"` is constrained to `"object"`)
+    try validateToolSpecs(&.{.{ .name = "nested_type", .parameters_json = "{\"properties\":{\"type\":{\"type\":\"string\"}}}" }});
+
+    var too_many: [MAX_CUSTOM_TOOLS + 1]ToolSpec = undefined;
+    for (&too_many) |*slot| slot.* = .{ .name = "x" };
+    try std.testing.expectError(error.InvalidToolSpec, validateToolSpecs(&too_many));
+
+    // customToolSpecs materialization + empty/missing-type fallback + builtinBashToolSpec expansion
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const bash_marker = builtinBashToolSpec(120);
+    try std.testing.expect(bash_marker.is_builtin_bash);
+    try std.testing.expectEqualStrings("bash", bash_marker.name);
+
+    const bash_full = try builtinBashToolSpecWithOpts(aa, "alice", .fast, 180);
+    try std.testing.expect(bash_full.is_builtin_bash);
+    try std.testing.expect(std.mem.indexOf(u8, bash_full.description, "default 180s") != null);
+
+    const materialized = try customToolSpecs(aa, &.{
+        bash_marker,
+        .{ .name = "get_weather", .description = "Weather" },
+        .{ .name = "raw_obj", .description = "Raw", .parameters_json = "{}" },
+    }, "bob", .fast, 90);
+    const mat_json = try json_util.stringify(aa, materialized);
+    try std.testing.expect(std.mem.indexOf(u8, mat_json, "(default 90s)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mat_json, "\"name\":\"get_weather\"") != null);
+    // Empty parameters_json & "{}" both materialize {"type":"object","properties":{}}
+    const w_params = materialized.array.items[1].object.get("parameters").?;
+    try std.testing.expectEqualStrings("object", json_util.getString(w_params, "type").?);
+    try std.testing.expect(w_params.object.get("properties").? == .object);
+    const r_params = materialized.array.items[2].object.get("parameters").?;
+    try std.testing.expectEqualStrings("object", json_util.getString(r_params, "type").?);
+    try std.testing.expect(r_params.object.get("properties").? == .object);
+
+    // Prompt auto-selection for ToolsMode
+    const p_custom = try renderPromptOpts(gpa, .{ .tools_mode = .custom });
+    defer gpa.free(p_custom);
+    try std.testing.expectEqualStrings(PROMPT_MD_CUSTOM, p_custom);
+    try std.testing.expect(std.mem.indexOf(u8, p_custom, "bash") == null);
+
+    const p_none = try renderPromptOpts(gpa, .{ .tools_mode = .none });
+    defer gpa.free(p_none);
+    try std.testing.expectEqualStrings(PROMPT_MD_NO_TOOLS, p_none);
+    try std.testing.expect(std.mem.indexOf(u8, p_none, "bash") == null);
 }

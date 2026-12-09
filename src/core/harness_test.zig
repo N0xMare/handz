@@ -6,7 +6,10 @@ const json_util = @import("json_util.zig");
 const calltrace_mod = @import("calltrace.zig");
 const pmod = @import("providers/mod.zig");
 const responses = @import("providers/responses.zig");
+const anthropic = @import("providers/anthropic.zig");
 const chat = @import("providers/chat.zig");
+const prompt_mod = @import("prompt.zig");
+const compaction_mod = @import("compaction.zig");
 
 const Session = harness.Session;
 const SessionStatus = harness.SessionStatus;
@@ -3281,5 +3284,663 @@ test "harness StreamDeltaCallback zero-alloc borrowed deltas, CachedModelSpec, a
         try sess.switchApi("claude-opus-5-5", .anthropic, 1300);
         try std.testing.expectEqualStrings("claude-opus-5-5", sess.cached_model_spec.?.model);
         try std.testing.expectEqual(@as(?u64, 1_000_000), sess.cfg.context_window);
+    }
+}
+
+test "Phase 4 custom tool seam: default bash parity, zero-tool mode across all 3 providers, and invalid tool rejection" {
+    const gpa = std.testing.allocator;
+
+    // 1. Default `tools == null`: byte-identical prompt & bash tool schema, zero extra cache rebuilds
+    if (comptime build_options.enable_responses) {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6.2-sol",
+            .stream = false,
+            .ws_mode = .off,
+            .ephemeral = true,
+        }, 1000);
+        defer sess.deinit();
+
+        try std.testing.expectEqualStrings(prompt_mod.PROMPT_MD_EPHEMERAL, sess.rendered_prompt);
+        try std.testing.expect(sess.cfg.hasBuiltinBashTool());
+
+        try sess.submit("hello default", null, 1000);
+        var saw_http = false;
+        for (0..12) |_| {
+            const act = try sess.step(1100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                .persist => {},
+                .http_request => |req| {
+                    saw_http = true;
+                    var parsed = try json_util.parse(gpa, req.body_json);
+                    defer parsed.deinit();
+                    try std.testing.expectEqualStrings(prompt_mod.PROMPT_MD_EPHEMERAL, json_util.getString(parsed.value, "instructions").?);
+                    const tools = json_util.getArray(parsed.value, "tools").?;
+                    try std.testing.expectEqual(@as(usize, 1), tools.len);
+                    try std.testing.expectEqualStrings("bash", json_util.getString(tools[0], "name").?);
+                    try std.testing.expectEqual(@as(u64, 1), sess.tools_stats_rebuilds);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_http);
+    }
+
+    // 2. Zero-tool mode (`tools: &.{}`) across Responses, Anthropic (`parallel_tool_calls=false`), and Chat
+    if (comptime build_options.enable_responses) {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6.2-sol",
+            .stream = false,
+            .ws_mode = .off,
+            .tools = &.{},
+        }, 1000);
+        defer sess.deinit();
+        try std.testing.expectEqualStrings(prompt_mod.PROMPT_MD_NO_TOOLS, sess.rendered_prompt);
+        try std.testing.expect(!sess.cfg.hasBuiltinBashTool());
+
+        try sess.submit("just chat", null, 1000);
+        for (0..12) |_| {
+            const act = try sess.step(1100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                .persist => {},
+                .http_request => |req| {
+                    var parsed = try json_util.parse(gpa, req.body_json);
+                    defer parsed.deinit();
+                    // Responses keeps `"tools": []`
+                    const tools = json_util.getArray(parsed.value, "tools").?;
+                    try std.testing.expectEqual(@as(usize, 0), tools.len);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+    }
+
+    if (comptime build_options.enable_anthropic) {
+        var sess = try Session.init(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-5",
+            .stream = false,
+            .parallel_tool_calls = false,
+            .system_prompt = "Custom no-tool system.",
+            .tools = &.{},
+        }, 1000);
+        defer sess.deinit();
+        try std.testing.expectEqualStrings("Custom no-tool system.", sess.rendered_prompt);
+
+        try sess.submit("hello anthropic zero tools", null, 1000);
+        var saw_http = false;
+        for (0..12) |_| {
+            const act = try sess.step(1100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                .persist => {},
+                .http_request => |req| {
+                    saw_http = true;
+                    var parsed = try json_util.parse(gpa, req.body_json);
+                    defer parsed.deinit();
+                    // Anthropic MUST omit `"tools"` AND `"tool_choice"` when empty (even with parallel_tool_calls=false!)
+                    try std.testing.expect(parsed.value.object.get("tools") == null);
+                    try std.testing.expect(parsed.value.object.get("tool_choice") == null);
+                    try std.testing.expectEqualStrings("Custom no-tool system.", json_util.getString(parsed.value, "system").?);
+
+                    // Verify DOM slow path (`wire_cache = null`) matches fast path byte-for-byte
+                    var arena = std.heap.ArenaAllocator.init(gpa);
+                    defer arena.deinit();
+                    var dom = try anthropic.buildRequest(gpa, .{
+                        .provider = .anthropic,
+                        .model = sess.cfg.model,
+                        .api_base = sess.cfg.effectiveApiBase(),
+                        .system_prompt = sess.rendered_prompt,
+                        .tools_spec = json_util.newArray(arena.allocator()),
+                        .items = sess.transcript.items.items,
+                        .session_id = sess.cfg.session_id,
+                        .stream = false,
+                        .parallel_tool_calls = false,
+                        .wire_cache = null,
+                    });
+                    defer dom.deinit();
+                    try std.testing.expectEqualStrings(dom.body_json, req.body_json);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_http);
+
+        // Fallback `{}` schema in anthropic.convertTools emits `{"type":"object","properties":{}}`
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const raw_tools = try json_util.parseLeaky(aa, "[{\"type\":\"function\",\"name\":\"no_params\",\"description\":\"d\"},{\"type\":\"function\",\"name\":\"empty_obj\",\"description\":\"e\",\"parameters\":{}}]");
+        const conv = try anthropic.convertTools(aa, raw_tools);
+        for (conv.array.items) |t| {
+            const schema = t.object.get("input_schema").?;
+            try std.testing.expectEqualStrings("object", json_util.getString(schema, "type").?);
+            try std.testing.expect(schema.object.get("properties").? == .object);
+        }
+    }
+
+    if (comptime build_options.enable_chat) {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_chat,
+            .model = "qwen4",
+            .api_base = "http://127.0.0.1:9999/v1",
+            .stream = false,
+            .tools = &.{},
+        }, 1000);
+        defer sess.deinit();
+
+        try sess.submit("hello chat zero tools", null, 1000);
+        var saw_http = false;
+        for (0..12) |_| {
+            const act = try sess.step(1100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                .persist => {},
+                .http_request => |req| {
+                    saw_http = true;
+                    var parsed = try json_util.parse(gpa, req.body_json);
+                    defer parsed.deinit();
+                    // Chat Completions MUST omit `"tools"` when empty
+                    try std.testing.expect(parsed.value.object.get("tools") == null);
+
+                    // Verify DOM slow path matches fast path byte-for-byte
+                    var arena = std.heap.ArenaAllocator.init(gpa);
+                    defer arena.deinit();
+                    var dom = try chat.buildRequest(gpa, .{
+                        .provider = .openai_chat,
+                        .model = sess.cfg.model,
+                        .api_base = sess.cfg.effectiveApiBase(),
+                        .system_prompt = sess.rendered_prompt,
+                        .tools_spec = json_util.newArray(arena.allocator()),
+                        .items = sess.transcript.items.items,
+                        .session_id = sess.cfg.session_id,
+                        .stream = false,
+                        .wire_cache = null,
+                    });
+                    defer dom.deinit();
+                    try std.testing.expectEqualStrings(dom.body_json, req.body_json);
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_http);
+
+        // Fallback `{}` schema in chat.convertTools emits `{"type":"object","properties":{}}`
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const raw_tools = try json_util.parseLeaky(aa, "[{\"type\":\"function\",\"name\":\"no_params\",\"description\":\"d\"},{\"type\":\"function\",\"name\":\"empty_obj\",\"description\":\"e\",\"parameters\":{}}]");
+        const conv = try chat.convertTools(aa, raw_tools);
+        for (conv.items) |t| {
+            const params = t.object.get("function").?.object.get("parameters").?;
+            try std.testing.expectEqualStrings("object", json_util.getString(params, "type").?);
+            try std.testing.expect(params.object.get("properties").? == .object);
+        }
+    }
+
+    // 3. Invalid tool names / schemas rejected in Session.init
+    if (comptime pmod.enabled_provider_count > 0) {
+        try std.testing.expectError(error.InvalidToolSpec, Session.init(gpa, .{
+            .tools = &.{.{ .name = "bad.name" }},
+        }, 0));
+        try std.testing.expectError(error.InvalidToolSpec, Session.init(gpa, .{
+            .tools = &.{ .{ .name = "dup" }, .{ .name = "dup" } },
+        }, 0));
+        try std.testing.expectError(error.InvalidToolSpec, Session.init(gpa, .{
+            .tools = &.{.{ .name = "ok", .parameters_json = "{\"type\":\"string\"}" }},
+        }, 0));
+        try std.testing.expectError(error.InvalidToolSpec, Session.init(gpa, .{
+            .tools = &.{.{ .name = "ok", .parameters_json = "{malformed" }},
+        }, 0));
+    }
+
+    // 4. Bash-free image rejection note when `!hasBuiltinBashTool()`
+    if (comptime build_options.enable_responses) {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6.2-sol",
+            .stream = false,
+            .ws_mode = .off,
+            .retry_delay_base_ms = 1,
+            .tools = &.{.{ .name = "get_weather", .description = "Weather" }},
+        }, 1000);
+        defer sess.deinit();
+
+        try sess.submit("look at img", "[{\"type\":\"image\",\"path\":\"/tmp/fake.png\"}]", 1000);
+        var req_n: usize = 0;
+        var saw_no_bash_note = false;
+        for (0..24) |_| {
+            const act = try sess.step(1100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                .persist => {},
+                .http_request => |req| {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"invalid_image_format: unsupported image\"}}", 1150);
+                    } else {
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "removed from your transcript") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "with bash") == null);
+                        saw_no_bash_note = true;
+                        break;
+                    }
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(saw_no_bash_note);
+    }
+}
+
+test "Phase 4 custom multi-tool parallel execution, is_error, Anthropic coalescing, WireCache coherence, markInterrupted, and switchApi" {
+    const gpa = std.testing.allocator;
+
+    const custom_tools = [_]prompt_mod.ToolSpec{
+        .{
+            .name = "get_weather",
+            .description = "Get city weather",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}",
+        },
+        .{
+            .name = "lookup_db",
+            .description = "Lookup record by id",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}",
+        },
+    };
+
+    // 1. Anthropic parallel custom tools + is_error + coalesced single user message + WireCache byte parity + journal/metrics
+    if (comptime build_options.enable_anthropic) {
+        var sess = try Session.init(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-5",
+            .stream = false,
+            .tools = &custom_tools,
+        }, 1000);
+        defer sess.deinit();
+
+        try std.testing.expectEqualStrings(prompt_mod.PROMPT_MD_CUSTOM, sess.rendered_prompt);
+        try sess.submit("Check Paris weather and record 42", null, 1000);
+
+        var req_n: usize = 0;
+        var finished = false;
+        for (0..32) |_| {
+            const act = try sess.step(1100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+                .persist => {},
+                .http_request => |req| {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        var parsed = try json_util.parse(gpa, req.body_json);
+                        defer parsed.deinit();
+                        const tools = json_util.getArray(parsed.value, "tools").?;
+                        try std.testing.expectEqual(@as(usize, 2), tools.len);
+                        try std.testing.expectEqualStrings("get_weather", json_util.getString(tools[0], "name").?);
+                        try std.testing.expectEqualStrings("lookup_db", json_util.getString(tools[1], "name").?);
+
+                        const resp1 =
+                            \\{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"tool_use",
+                            \\"content":[
+                            \\ {"type":"tool_use","id":"toolu_w1","name":"get_weather","input":{"city":"Paris"}},
+                            \\ {"type":"tool_use","id":"toolu_d2","name":"lookup_db","input":{"id":42}},
+                            \\ {"type":"tool_use","id":"toolu_u3","name":"nonexistent","input":{}}
+                            \\],"usage":{"input_tokens":80,"output_tokens":30}}
+                        ;
+                        try sess.feedHttpResponse(200, null, resp1, 1150);
+                        // Pre-step peek sees 2 executable custom tools (stops before unknown "nonexistent")
+                        try std.testing.expectEqual(@as(usize, 2), sess.peekExecutableToolCount(8));
+                        // Built-in bash peek sees 0!
+                        try std.testing.expectEqual(@as(usize, 0), sess.peekExecutableBashCount(8));
+                    } else {
+                        // Verify req 2 coalesced ALL 3 tool_results (get_weather ok, lookup_db is_error=true, nonexistent unknown is_error=true)
+                        // into a SINGLE Anthropic `role: "user"` message!
+                        var parsed = try json_util.parse(gpa, req.body_json);
+                        defer parsed.deinit();
+                        const msgs = json_util.getArray(parsed.value, "messages").?;
+                        var user_tr_msgs: usize = 0;
+                        var tr_blocks_count: usize = 0;
+                        for (msgs) |m| {
+                            if (anthropic.isToolResultOnlyUserMessage(m)) {
+                                user_tr_msgs += 1;
+                                const blocks = json_util.getArray(m, "content").?;
+                                tr_blocks_count = blocks.len;
+                                try std.testing.expectEqualStrings("toolu_w1", json_util.getString(blocks[0], "tool_use_id").?);
+                                try std.testing.expectEqualStrings("22C sunny", json_util.getString(blocks[0], "content").?);
+                                try std.testing.expect(blocks[0].object.get("is_error") == null);
+
+                                try std.testing.expectEqualStrings("toolu_d2", json_util.getString(blocks[1], "tool_use_id").?);
+                                try std.testing.expectEqualStrings("row 42 not found", json_util.getString(blocks[1], "content").?);
+                                try std.testing.expectEqual(@as(?bool, true), json_util.getBool(blocks[1], "is_error"));
+
+                                try std.testing.expectEqualStrings("toolu_u3", json_util.getString(blocks[2], "tool_use_id").?);
+                                try std.testing.expect(std.mem.indexOf(u8, json_util.getString(blocks[2], "content").?, "unknown tool nonexistent") != null);
+                                try std.testing.expectEqual(@as(?bool, true), json_util.getBool(blocks[2], "is_error"));
+                            }
+                        }
+                        try std.testing.expectEqual(@as(usize, 1), user_tr_msgs);
+                        try std.testing.expectEqual(@as(usize, 3), tr_blocks_count);
+
+                        // Verify WireCache + Transcript.serialize + contextTokensFast coherence against DOM slow path!
+                        const tr_raw = try sess.transcript.serialize(gpa);
+                        defer gpa.free(tr_raw);
+                        try std.testing.expect(std.mem.indexOf(u8, tr_raw, "22C sunny") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, tr_raw, "row 42 not found") != null);
+
+                        var arena = std.heap.ArenaAllocator.init(gpa);
+                        defer arena.deinit();
+                        const aa = arena.allocator();
+                        const tools_spec = try prompt_mod.customToolSpecs(aa, &custom_tools, sess.cfg.user_name, sess.cfg.shell_mode, sess.cfg.bash_timeout_s);
+                        var dom = try anthropic.buildRequest(gpa, .{
+                            .provider = .anthropic,
+                            .model = sess.cfg.model,
+                            .api_base = sess.cfg.effectiveApiBase(),
+                            .system_prompt = sess.rendered_prompt,
+                            .tools_spec = tools_spec,
+                            .items = sess.transcript.items.items,
+                            .session_id = sess.cfg.session_id,
+                            .stream = false,
+                            .request_ends = sess.request_ends[0..sess.request_ends_len],
+                            .wire_cache = null,
+                        });
+                        defer dom.deinit();
+                        try std.testing.expectEqualStrings(dom.body_json, req.body_json);
+
+                        const resp2 =
+                            \\{"id":"msg_2","type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn",
+                            \\"content":[{"type":"text","text":"Paris is 22C sunny; record 42 missing."}],
+                            \\"usage":{"input_tokens":140,"output_tokens":15}}
+                        ;
+                        try sess.feedHttpResponse(200, null, resp2, 1300);
+                    }
+                },
+                .tool_exec => |t| {
+                    try std.testing.expect(!t.is_builtin_bash);
+                    try std.testing.expectEqual(@as(u32, 3), t.tool_count);
+                    try std.testing.expectEqual(@as(u32, 0), t.timeout_s);
+                    try std.testing.expectEqualStrings("", t.command);
+
+                    const batch = try sess.beginParallelToolBatch(4, 1200);
+                    try std.testing.expectEqual(@as(usize, 2), batch.len);
+                    try std.testing.expectEqualStrings("get_weather", batch[0].name);
+                    try std.testing.expectEqualStrings("lookup_db", batch[1].name);
+
+                    // Out-of-order call_id must return error.ToolCallIdMismatch
+                    try std.testing.expectError(error.ToolCallIdMismatch, sess.feedToolOutput("toolu_d2", "bad order", false, null, 1210));
+                    // Feed with ANSI escape to verify output.zig hygiene runs & no [exit ...] trailer is added
+                    try sess.feedToolOutput("toolu_w1", "\x1b[32m22C sunny\x1b[0m", false, null, 1210);
+                    try sess.feedToolOutput("toolu_d2", "row 42 not found", true, null, 1220);
+                },
+                .done => |d| {
+                    try std.testing.expectEqual(SessionStatus.done, d.status);
+                    try std.testing.expectEqualStrings("Paris is 22C sunny; record 42 missing.", d.summary);
+                    finished = true;
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        try std.testing.expect(finished);
+        try std.testing.expectEqual(@as(u64, 3), sess.meta.tool_calls);
+        try std.testing.expectEqual(@as(u64, 0), sess.meta.bash_calls);
+
+        // Verify journal recorded exact tool names (`get_weather`, `lookup_db`) and `is_error`
+        var saw_weather_j = false;
+        var saw_db_err_j = false;
+        for (sess.pending_journal.items) |line| {
+            if (std.mem.indexOf(u8, line, "\"kind\":\"tool_result\"") != null) {
+                if (std.mem.indexOf(u8, line, "\"tool\":\"get_weather\"") != null and
+                    std.mem.indexOf(u8, line, "\"is_error\":false") != null)
+                {
+                    saw_weather_j = true;
+                }
+                if (std.mem.indexOf(u8, line, "\"tool\":\"lookup_db\"") != null and
+                    std.mem.indexOf(u8, line, "\"is_error\":true") != null)
+                {
+                    saw_db_err_j = true;
+                }
+            }
+        }
+        try std.testing.expect(saw_weather_j);
+        try std.testing.expect(saw_db_err_j);
+    }
+
+    // 2. markInterrupted on Anthropic with 2 open parallel calls coalesces both into 1 user message with is_error=true
+    if (comptime build_options.enable_anthropic) {
+        var sess = try Session.init(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-5",
+            .stream = false,
+            .tools = &custom_tools,
+        }, 2000);
+        defer sess.deinit();
+
+        try sess.submit("parallel cancel", null, 2000);
+        for (0..12) |_| {
+            const act = try sess.step(2100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(2100),
+                .persist => {},
+                .http_request => {
+                    const resp =
+                        \\{"id":"msg_i1","type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"tool_use",
+                        \\"content":[
+                        \\ {"type":"tool_use","id":"tu_int_1","name":"get_weather","input":{"city":"NYC"}},
+                        \\ {"type":"tool_use","id":"tu_int_2","name":"lookup_db","input":{"id":7}}
+                        \\],"usage":{"input_tokens":50,"output_tokens":20}}
+                    ;
+                    try sess.feedHttpResponse(200, null, resp, 2150);
+                },
+                .tool_exec => {
+                    sess.cancel();
+                    break;
+                },
+                else => return error.UnexpectedAction,
+            }
+        }
+        // Next step triggers markInterrupted() -> persist -> done(.interrupted)
+        _ = try sess.step(2200);
+        try std.testing.expectEqual(SessionStatus.interrupted, sess.status);
+
+        const items = sess.transcript.items.items;
+        // [user, assistant(2 tool_use), user(2 coalesced tool_result with is_error=true)]
+        try std.testing.expectEqual(@as(usize, 3), items.len);
+        try std.testing.expect(anthropic.isToolResultOnlyUserMessage(items[2]));
+        const tr_blocks = json_util.getArray(items[2], "content").?;
+        try std.testing.expectEqual(@as(usize, 2), tr_blocks.len);
+        try std.testing.expectEqual(@as(?bool, true), json_util.getBool(tr_blocks[0], "is_error"));
+        try std.testing.expectEqual(@as(?bool, true), json_util.getBool(tr_blocks[1], "is_error"));
+    }
+
+    // 3. Cross-provider switchApi (Responses -> Anthropic -> Chat) with parallel custom tools coalesces tool_results
+    if (comptime build_options.enable_responses and build_options.enable_anthropic and build_options.enable_chat) {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-6.2-sol",
+            .stream = false,
+            .ws_mode = .off,
+            .tools = &custom_tools,
+        }, 3000);
+        defer sess.deinit();
+
+        try sess.submit("parallel custom switch", null, 3000);
+        var req_n: usize = 0;
+        for (0..32) |_| {
+            const act = try sess.step(3100);
+            switch (act) {
+                .check_transcript_edit => try sess.feedTranscriptUnchanged(3100),
+                .persist => {},
+                .http_request => {
+                    req_n += 1;
+                    if (req_n == 1) {
+                        const resp1 =
+                            \\{"id":"r1","status":"completed","model":"gpt-6.2-sol","output":[
+                            \\ {"type":"function_call","id":"fc1","call_id":"call_sw_1","name":"get_weather","arguments":"{\"city\":\"Tokyo\"}"},
+                            \\ {"type":"function_call","id":"fc2","call_id":"call_sw_2","name":"lookup_db","arguments":"{\"id\":9}"}
+                            \\],"usage":{"input_tokens":50,"output_tokens":20}}
+                        ;
+                        try sess.feedHttpResponse(200, null, resp1, 3150);
+                    } else {
+                        const resp2 =
+                            \\{"id":"r2","status":"completed","model":"gpt-6.2-sol","output":[
+                            \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"switched ok"}]}
+                            \\],"usage":{"input_tokens":90,"output_tokens":10}}
+                        ;
+                        try sess.feedHttpResponse(200, null, resp2, 3250);
+                    }
+                },
+                .tool_exec => |t| {
+                    try sess.feedToolOutput(t.call_id, if (std.mem.eql(u8, t.name, "get_weather")) "18C clear" else "row9", false, null, 3200);
+                },
+                .done => break,
+                else => return error.UnexpectedAction,
+            }
+        }
+
+        try sess.switchApi("claude-opus-5-5", .anthropic, 3300);
+        // Converted Anthropic transcript MUST coalesce the 2 consecutive function_call_output items into ONE user message!
+        var ant_tr_msgs: usize = 0;
+        var ant_tr_blocks: usize = 0;
+        for (sess.transcript.items.items) |it| {
+            if (anthropic.isToolResultOnlyUserMessage(it)) {
+                ant_tr_msgs += 1;
+                ant_tr_blocks = json_util.getArray(it, "content").?.len;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), ant_tr_msgs);
+        try std.testing.expectEqual(@as(usize, 2), ant_tr_blocks);
+
+        // Switch to Chat and verify custom tool names preserved
+        try sess.switchApi("qwen4", .openai_chat, 3400);
+        const chat_raw = try sess.transcript.serialize(gpa);
+        defer gpa.free(chat_raw);
+        try std.testing.expect(std.mem.indexOf(u8, chat_raw, "\"get_weather\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, chat_raw, "\"lookup_db\"") != null);
+    }
+
+    // 4. Custom tool named "bash" (is_builtin_bash=false) bypasses bash arg/timeout validation,
+    //    while builtinBashToolSpec composed with custom tool validates ONLY built-in bash!
+    if (comptime build_options.enable_responses) {
+        // 4a. Custom tool named "bash" with arbitrary non-bash args (`{"query":"hi"}`)
+        {
+            const custom_bash = [_]prompt_mod.ToolSpec{.{
+                .name = "bash",
+                .description = "Custom non-shell bash tool",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}",
+                .is_builtin_bash = false,
+            }};
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .stream = false,
+                .ws_mode = .off,
+                .tools = &custom_bash,
+            }, 4000);
+            defer sess.deinit();
+            try std.testing.expect(!sess.cfg.hasBuiltinBashTool());
+
+            try sess.submit("call custom bash", null, 4000);
+            var saw_exec = false;
+            for (0..16) |_| {
+                const act = try sess.step(4100);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(4100),
+                    .persist => {},
+                    .http_request => {
+                        const resp =
+                            \\{"id":"r_cb","status":"completed","model":"gpt-6.2-sol","output":[
+                            \\ {"type":"function_call","id":"fc_cb","call_id":"call_cb_1","name":"bash","arguments":"{\"query\":\"no command key\"}"}
+                            \\],"usage":{"input_tokens":20,"output_tokens":10}}
+                        ;
+                        try sess.feedHttpResponse(200, null, resp, 4150);
+                    },
+                    .tool_exec => |t| {
+                        saw_exec = true;
+                        try std.testing.expect(!t.is_builtin_bash);
+                        try std.testing.expectEqual(@as(u32, 0), t.timeout_s);
+                        try std.testing.expectEqualStrings("", t.command);
+                        try std.testing.expectEqualStrings("{\"query\":\"no command key\"}", t.args_json);
+                        try std.testing.expectEqual(@as(usize, 0), sess.peekExecutableBashCount(4));
+                        try std.testing.expectEqual(@as(usize, 1), sess.peekExecutableToolCount(4));
+                        try sess.feedToolOutput(t.call_id, "custom result", false, null, 4200);
+                        try std.testing.expectEqual(@as(u64, 0), sess.meta.bash_calls);
+                        break;
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+            try std.testing.expect(saw_exec);
+        }
+
+        // 4b. Composed [builtinBashToolSpec, get_weather] sets is_builtin_bash=true ONLY on bash
+        {
+            const mixed = [_]prompt_mod.ToolSpec{
+                prompt_mod.builtinBashToolSpec(120),
+                custom_tools[0],
+            };
+            var sess = try Session.init(gpa, .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .stream = false,
+                .ws_mode = .off,
+                .tools = &mixed,
+            }, 5000);
+            defer sess.deinit();
+            try std.testing.expect(sess.cfg.hasBuiltinBashTool());
+
+            try sess.submit("mixed tools", null, 5000);
+            var exec_n: usize = 0;
+            for (0..24) |_| {
+                const act = try sess.step(5100);
+                switch (act) {
+                    .check_transcript_edit => try sess.feedTranscriptUnchanged(5100),
+                    .persist => {},
+                    .http_request => {
+                        const resp =
+                            \\{"id":"r_mx","status":"completed","model":"gpt-6.2-sol","output":[
+                            \\ {"type":"function_call","id":"fc_m1","call_id":"call_m1","name":"bash","arguments":"{\"command\":\"echo ok\",\"timeout_s\":30}"},
+                            \\ {"type":"function_call","id":"fc_m2","call_id":"call_m2","name":"get_weather","arguments":"{\"city\":\"Rome\"}"}
+                            \\],"usage":{"input_tokens":20,"output_tokens":10}}
+                        ;
+                        try sess.feedHttpResponse(200, null, resp, 5150);
+                    },
+                    .tool_exec => |t| {
+                        exec_n += 1;
+                        if (exec_n == 1) {
+                            try std.testing.expect(t.is_builtin_bash);
+                            try std.testing.expectEqualStrings("echo ok", t.command);
+                            try std.testing.expectEqual(@as(u32, 30), t.timeout_s);
+                            try std.testing.expectEqual(@as(usize, 1), sess.peekExecutableBashCount(4));
+                            try std.testing.expectEqual(@as(usize, 2), sess.peekExecutableToolCount(4));
+                            try sess.feedToolResult(t.call_id, "ok\n", 0, false, 0.1, null, 5200);
+                        } else {
+                            try std.testing.expect(!t.is_builtin_bash);
+                            try std.testing.expectEqualStrings("get_weather", t.name);
+                            try std.testing.expectEqual(@as(u32, 0), t.timeout_s);
+                            try sess.feedToolOutput(t.call_id, "25C", false, null, 5210);
+                            break;
+                        }
+                    },
+                    else => return error.UnexpectedAction,
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), exec_n);
+            try std.testing.expectEqual(@as(u64, 1), sess.meta.bash_calls);
+            try std.testing.expectEqual(@as(u64, 2), sess.meta.tool_calls);
+        }
+    }
+
+    // 5. compaction.buildPointerFooter omits bash copy when !hasBuiltinBashTool()
+    {
+        const no_bash_footer = try compaction_mod.buildPointerFooter(gpa, "/tmp/log", false);
+        defer gpa.free(no_bash_footer);
+        try std.testing.expect(std.mem.indexOf(u8, no_bash_footer, "bash") == null);
+        try std.testing.expect(std.mem.indexOf(u8, no_bash_footer, "Full tool outputs") != null);
     }
 }

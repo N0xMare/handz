@@ -373,13 +373,21 @@ pub fn maskOldToolOutputs(
 
 /// Builds the Stage-2 summary pointer footer directing the model to the immutable journal and
 /// persisted full tool output files when `log_dir` is available.
-pub fn buildPointerFooter(allocator: Allocator, log_dir: ?[]const u8) ![]u8 {
+/// When `has_bash` is false, omits bash-specific (`rg/sed`) instructions.
+pub fn buildPointerFooter(allocator: Allocator, log_dir: ?[]const u8, has_bash: bool) ![]u8 {
     const raw = log_dir orelse return allocator.dupe(u8, "");
     if (raw.len == 0) return allocator.dupe(u8, "");
     const dir = if (raw.len > 1) std.mem.trimEnd(u8, raw, "/") else raw;
+    if (has_bash) {
+        return std.fmt.allocPrint(
+            allocator,
+            "\n\n[Immutable raw log: {s}/journal.jsonl | Full command outputs: {s}/outputs/ — inspect via bash (rg/sed) if exact earlier details are needed.]",
+            .{ dir, dir },
+        );
+    }
     return std.fmt.allocPrint(
         allocator,
-        "\n\n[Immutable raw log: {s}/journal.jsonl | Full command outputs: {s}/outputs/ — inspect via bash (rg/sed) if exact earlier details are needed.]",
+        "\n\n[Immutable raw log: {s}/journal.jsonl | Full tool outputs: {s}/outputs/]",
         .{ dir, dir },
     );
 }
@@ -903,18 +911,25 @@ test "O(1) contextTokensFast, Stage-1 maskOldToolOutputs across providers, build
 
     // 3. buildPointerFooter
     {
-        const with_dir = try buildPointerFooter(gpa, "/tmp/sess/.state/");
+        const with_dir = try buildPointerFooter(gpa, "/tmp/sess/.state/", true);
         defer gpa.free(with_dir);
         try std.testing.expectEqualStrings(
             "\n\n[Immutable raw log: /tmp/sess/.state/journal.jsonl | Full command outputs: /tmp/sess/.state/outputs/ — inspect via bash (rg/sed) if exact earlier details are needed.]",
             with_dir,
         );
 
-        const empty_dir = try buildPointerFooter(gpa, "");
+        const no_bash = try buildPointerFooter(gpa, "/tmp/sess/.state/", false);
+        defer gpa.free(no_bash);
+        try std.testing.expectEqualStrings(
+            "\n\n[Immutable raw log: /tmp/sess/.state/journal.jsonl | Full tool outputs: /tmp/sess/.state/outputs/]",
+            no_bash,
+        );
+
+        const empty_dir = try buildPointerFooter(gpa, "", true);
         defer gpa.free(empty_dir);
         try std.testing.expectEqualStrings("", empty_dir);
 
-        const null_dir = try buildPointerFooter(gpa, null);
+        const null_dir = try buildPointerFooter(gpa, null, false);
         defer gpa.free(null_dir);
         try std.testing.expectEqualStrings("", null_dir);
     }

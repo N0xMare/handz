@@ -29,10 +29,11 @@ void hz_free(void* ptr, size_t size);
  * pricing_per_million, pricing_per_token, context_window, send_reasoning,
  * mid_turn_steering, retry_budget_s, request_max_retries, stream_max_retries,
  * unbounded_connection_retries, stream_idle_timeout_ms, interactive, steerable,
- * transcript_path, user_name, session_id, prompt_template, user_agent, now_ms,
- * retry_delay_base_ms, connection_retry_base_ms, accounts, extra_headers,
- * compaction, request_extra).
- * Pass (NULL, 0) for defaults. Returns NULL on invalid config or allocation failure.
+ * transcript_path, user_name, session_id, prompt_template, system_prompt, tools,
+ * user_agent, now_ms, retry_delay_base_ms, connection_retry_base_ms, accounts,
+ * extra_headers, compaction, request_extra).
+ * Pass (NULL, 0) for defaults. Returns NULL on invalid config (including invalid
+ * tool specs) or allocation failure.
  */
 hz_session_t* hz_create(const char* config_json, size_t config_len);
 void hz_destroy(hz_session_t* sess);
@@ -209,6 +210,38 @@ int32_t hz_feed_tool_result(
     size_t output_len,
     int32_t exit_code,
     int32_t timed_out);
+
+/*
+ * Feeds execution output for a custom (or generic) tool call without appending
+ * a shell exit-code trailer or incrementing bash_calls. Runs standard output
+ * hygiene/truncation, records exact tool name in the journal, and forwards
+ * `is_error` to providers that support it (e.g. Anthropic `tool_result.is_error`).
+ * Returns 0 on success, -1 on invalid arguments, -2 on session error (including call_id mismatch).
+ */
+int32_t hz_feed_tool_output(
+    hz_session_t* sess,
+    const char* call_id_ptr,
+    size_t call_id_len,
+    const char* output_ptr,
+    size_t output_len,
+    bool is_error,
+    int64_t now_ms);
+
+/*
+ * Claims up to `max_count` consecutive executable tool calls starting at the
+ * current pending tool index for parallel host execution (emitting tool_start
+ * events and journal entries without duplicating any call already started by hz_step).
+ * Writes a JSON array of tool call objects into out_buf.
+ * Returns 0 if no executable tool calls are pending, >0 bytes written when claimed,
+ * or -required_len if out_buf is NULL or out_cap is too small (cached until read,
+ * fed, cancelled, or destroyed).
+ * Returns -1 on NULL session, -2 on session error, -3 on encoding error.
+ */
+int32_t hz_begin_tool_batch(
+    hz_session_t* sess,
+    uint32_t max_count,
+    char* out_buf,
+    size_t out_cap);
 
 /*
  * Drains queued harness events (e.g. stream_text_delta, stream_reasoning_delta,

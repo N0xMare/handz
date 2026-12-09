@@ -33,6 +33,9 @@ pub const AuthMode = config.AuthMode;
 pub const WsMode = config.WsMode;
 pub const SessionStatus = config.SessionStatus;
 pub const SessionConfig = config.SessionConfig;
+pub const ToolSpec = config.ToolSpec;
+pub const ToolsMode = config.ToolsMode;
+pub const MAX_CUSTOM_TOOLS = config.MAX_CUSTOM_TOOLS;
 pub const applySessionConfigJson = config.applySessionConfigJson;
 
 pub const EditPoint = events.EditPoint;
@@ -108,6 +111,7 @@ pub const PendingToolCall = struct {
     command: []u8,
     description: ?[]u8,
     timeout_s: u32,
+    is_builtin_bash: bool = false,
     immediate_error: ?[]u8,
 
     fn deinit(self: *PendingToolCall, allocator: Allocator) void {
@@ -201,6 +205,10 @@ const CachedToolsStats = struct {
     user_name: []const u8,
     shell_mode: prompt_mod.ShellMode,
     bash_timeout_s: u32,
+    has_custom_tools: bool,
+    tools_ptr: ?[*]const prompt_mod.ToolSpec,
+    tools_len: usize,
+    tools_generation: u64,
     prompt_generation: u64,
     rendered_prompt_ptr: [*]const u8,
     rendered_prompt_len: usize,
@@ -210,6 +218,17 @@ const CachedToolsStats = struct {
     prompt_tools_tokens: u64,
 
     fn matches(self: *const CachedToolsStats, sess: *const Session) bool {
+        if (sess.cfg.tools) |specs| {
+            if (!self.has_custom_tools or
+                self.tools_ptr != specs.ptr or
+                self.tools_len != specs.len or
+                self.tools_generation != sess.tools_generation)
+            {
+                return false;
+            }
+        } else {
+            if (self.has_custom_tools) return false;
+        }
         return self.provider == sess.cfg.provider and
             self.shell_mode == sess.cfg.shell_mode and
             self.bash_timeout_s == sess.cfg.bash_timeout_s and
@@ -248,6 +267,7 @@ pub const Session = struct {
     cfg: SessionConfig,
     rendered_prompt: []u8,
     prompt_generation: u64 = 0,
+    tools_generation: u64 = 0,
     tools_stats_cache: ?CachedToolsStats = null,
     tools_stats_rebuilds: u64 = 0,
     cached_model_spec: ?CachedModelSpec = null,
@@ -334,15 +354,32 @@ pub const Session = struct {
     // Deterministic PRNG state for retry jitter (0.9..1.1) — sans-IO!
     prng: std.Random.DefaultPrng,
 
-    pub fn init(gpa: Allocator, cfg: SessionConfig, now_ms: i64) !Session {
-        if (!cfg.provider.isEnabled()) return error.ProviderDisabled;
-        const rendered = try prompt_mod.renderPromptOpts(gpa, .{
+    fn renderConfiguredPrompt(gpa: Allocator, cfg: *const SessionConfig) ![]u8 {
+        if (cfg.system_prompt) |sp| {
+            return prompt_mod.renderPrompt(
+                gpa,
+                sp,
+                cfg.transcript_path,
+                cfg.interactive,
+                cfg.progress_updates,
+            );
+        }
+        return prompt_mod.renderPromptOpts(gpa, .{
             .template = cfg.prompt_template,
             .transcript_path = cfg.transcript_path,
             .interactive = cfg.interactive,
             .progress_updates = cfg.progress_updates,
             .ephemeral = cfg.ephemeral,
+            .tools_mode = cfg.toolsMode(),
         });
+    }
+
+    pub fn init(gpa: Allocator, cfg: SessionConfig, now_ms: i64) !Session {
+        if (!cfg.provider.isEnabled()) return error.ProviderDisabled;
+        if (cfg.tools) |specs| {
+            try prompt_mod.validateToolSpecs(specs);
+        }
+        const rendered = try renderConfiguredPrompt(gpa, &cfg);
 
         var s = Session{
             .gpa = gpa,
@@ -456,16 +493,15 @@ pub const Session = struct {
     }
 
     pub fn rerenderPrompt(self: *Session) !void {
-        const next = try prompt_mod.renderPromptOpts(self.gpa, .{
-            .template = self.cfg.prompt_template,
-            .transcript_path = self.cfg.transcript_path,
-            .interactive = self.cfg.interactive,
-            .progress_updates = self.cfg.progress_updates,
-            .ephemeral = self.cfg.ephemeral,
-        });
+        const next = try renderConfiguredPrompt(self.gpa, &self.cfg);
         self.gpa.free(self.rendered_prompt);
         self.rendered_prompt = next;
         self.prompt_generation +%= 1;
+        self.invalidateToolsStatsCache();
+    }
+
+    pub fn invalidateToolsCache(self: *Session) void {
+        self.tools_generation +%= 1;
         self.invalidateToolsStatsCache();
     }
 
@@ -639,8 +675,7 @@ pub const Session = struct {
             self.gpa.free(open);
         }
         for (open) |cid| {
-            const tr = try self.providerToolResult(self.transcript.allocator(), cid, "[interrupted by the user before this finished]");
-            try self.transcript.appendOwned(tr);
+            try self.providerAppendToolResult(cid, "[interrupted by the user before this finished]", true);
         }
         try self.notes.append(self.gpa, try self.gpa.dupe(u8, "[harness] the user interrupted your previous turn."));
         try self.appendJournal(now_ms, "interrupt", "{}");
@@ -988,6 +1023,24 @@ pub const Session = struct {
         self.started_call_idx = idx + 1;
     }
 
+    const ToolLookup = union(enum) {
+        unknown,
+        builtin_bash,
+        custom: *const prompt_mod.ToolSpec,
+    };
+
+    fn lookupTool(self: *const Session, name: []const u8) ToolLookup {
+        if (self.cfg.tools) |specs| {
+            for (specs) |*spec| {
+                if (std.mem.eql(u8, spec.name, name)) {
+                    return if (spec.is_builtin_bash) .builtin_bash else .{ .custom = spec };
+                }
+            }
+            return .unknown;
+        }
+        return if (std.mem.eql(u8, name, "bash")) .builtin_bash else .unknown;
+    }
+
     fn stepExecutingTools(self: *Session, now_ms: i64) !?Action {
         std.debug.assert(self.next_call_idx <= self.pending_calls.items.len);
         if (self.cancelled) {
@@ -1002,15 +1055,15 @@ pub const Session = struct {
             try self.markToolCallStarted(idx, now_ms);
 
             if (call.immediate_error) |err_msg| {
-                try self.recordToolResultInternal(call.call_id, call.name, err_msg);
+                try self.recordToolResultInternal(call.call_id, call.name, err_msg, true);
                 self.next_call_idx += 1;
                 continue;
             }
 
-            if (!std.mem.eql(u8, call.name, "bash")) {
+            if (self.lookupTool(call.name) == .unknown) {
                 const unk = try std.fmt.allocPrint(self.gpa, "unknown tool {s}", .{call.name});
                 defer self.gpa.free(unk);
-                try self.recordToolResultInternal(call.call_id, call.name, unk);
+                try self.recordToolResultInternal(call.call_id, call.name, unk, true);
                 self.next_call_idx += 1;
                 continue;
             }
@@ -1018,11 +1071,13 @@ pub const Session = struct {
             return .{ .tool_exec = .{
                 .call_id = call.call_id,
                 .tool_index = tool_num,
+                .tool_count = @intCast(self.pending_calls.items.len),
                 .name = call.name,
                 .command = call.command,
                 .description = call.description,
                 .timeout_s = call.timeout_s,
                 .args_json = call.arguments,
+                .is_builtin_bash = call.is_builtin_bash,
             } };
         }
         self.phase = .mid_turn_check_edit;
@@ -1277,20 +1332,49 @@ pub const Session = struct {
         });
     }
 
-    /// Counts consecutive valid `bash` tool calls starting at `next_call_idx`, capped at `max_n`.
+    /// Counts consecutive valid executable tool calls starting at `next_call_idx`, capped at `max_n`.
+    pub fn peekExecutableToolCount(self: *const Session, max_n: usize) usize {
+        if (self.phase != .executing_tools or max_n == 0) return 0;
+        var count: usize = 0;
+        var idx = self.next_call_idx;
+        while (idx < self.pending_calls.items.len and count < max_n) : (idx += 1) {
+            const call = &self.pending_calls.items[idx];
+            if (call.immediate_error != null or self.lookupTool(call.name) == .unknown) break;
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Marks up to `count` consecutive valid executable tool calls starting at `next_call_idx` as started
+    /// (emitting `tool_call` journal entries, `tool_start` events, and incrementing `meta.tool_calls`
+    /// without duplicating any call already started by `step()`). Returns the batch slice for concurrent
+    /// execution; callers must feed results in order via `feedToolOutput` / `feedToolResult` / `feedToolRawResult`.
+    pub fn beginParallelToolBatch(self: *Session, count: usize, now_ms: i64) ![]const PendingToolCall {
+        if (self.phase != .executing_tools) return &.{};
+        const avail = self.peekExecutableToolCount(count);
+        if (avail == 0) return &.{};
+        const start = self.next_call_idx;
+        const end = start + avail;
+        for (start..end) |idx| {
+            try self.markToolCallStarted(idx, now_ms);
+        }
+        return self.pending_calls.items[start..end];
+    }
+
+    /// Counts consecutive valid built-in `bash` tool calls starting at `next_call_idx`, capped at `max_n`.
     pub fn peekExecutableBashCount(self: *const Session, max_n: usize) usize {
         if (self.phase != .executing_tools or max_n == 0) return 0;
         var count: usize = 0;
         var idx = self.next_call_idx;
         while (idx < self.pending_calls.items.len and count < max_n) : (idx += 1) {
             const call = &self.pending_calls.items[idx];
-            if (call.immediate_error != null or !std.mem.eql(u8, call.name, "bash")) break;
+            if (call.immediate_error != null or !call.is_builtin_bash) break;
             count += 1;
         }
         return count;
     }
 
-    /// Marks up to `count` consecutive valid `bash` calls starting at `next_call_idx` as started
+    /// Marks up to `count` consecutive valid built-in `bash` calls starting at `next_call_idx` as started
     /// (emitting `tool_call` journal entries, `tool_start` events, and incrementing `meta.tool_calls`
     /// without duplicating any call already started by `step()`). Returns the batch slice for concurrent
     /// execution; callers must feed results in order via `feedToolResult` / `feedToolRawResult`.
@@ -1639,12 +1723,12 @@ pub const Session = struct {
             try self.gpa.dupe(u8, tail);
         defer self.gpa.free(formatted);
 
-        self.meta.bash_calls +|= 1;
+        if (call.is_builtin_bash) self.meta.bash_calls +|= 1;
         {
             var aa = std.heap.ArenaAllocator.init(self.gpa);
             defer aa.deinit();
             var jo: json_util.ObjectMap = .empty;
-            try json_util.putString(aa.allocator(), &jo, "tool", "bash");
+            try json_util.putString(aa.allocator(), &jo, "tool", call.name);
             try json_util.putString(aa.allocator(), &jo, "call_id", call_id);
             try json_util.putInt(aa.allocator(), &jo, "exit_code", exit_code);
             try json_util.putBool(aa.allocator(), &jo, "killed", timed_out);
@@ -1655,7 +1739,61 @@ pub const Session = struct {
             try self.appendJournal(now_ms, "tool_result", js);
         }
 
-        try self.recordToolResultInternal(call_id, call.name, formatted);
+        try self.recordToolResultInternal(call_id, call.name, formatted, false);
+        self.next_call_idx += 1;
+    }
+
+    /// Feed execution output for a generic or custom `.tool_exec` call.
+    /// Runs `output.zig` hygiene/truncation (binary guard, ANSI/CR clean unless `raw_output`,
+    /// 25/75 truncation), omits shell exit-code trailers, records exact `tool: <name>` in
+    /// `journal.jsonl`, increments `meta.bash_calls` only for built-in bash, and forwards
+    /// `is_error` to providers that support it (e.g. Anthropic `tool_result.is_error`).
+    pub fn feedToolOutput(
+        self: *Session,
+        call_id: []const u8,
+        output_text: []const u8,
+        is_error: bool,
+        full_output_path: ?[]const u8,
+        now_ms: i64,
+    ) !void {
+        if (self.phase != .executing_tools or self.next_call_idx >= self.pending_calls.items.len) return;
+        const call = &self.pending_calls.items[self.next_call_idx];
+        if (!std.mem.eql(u8, call_id, call.call_id)) return error.ToolCallIdMismatch;
+
+        const effective_full_path: ?[]const u8 = if (!self.cfg.ephemeral) blk: {
+            if (full_output_path) |p| {
+                if (p.len > 0) {
+                    try self.registerToolOutputPath(call_id, p);
+                    break :blk p;
+                }
+            }
+            break :blk null;
+        } else null;
+
+        const shown = try output_mod.sanitizeAndTruncate(
+            self.gpa,
+            output_text,
+            self.cfg.tool_output_max_chars,
+            effective_full_path,
+            self.cfg.raw_output,
+        );
+        defer self.gpa.free(shown);
+
+        if (call.is_builtin_bash) self.meta.bash_calls +|= 1;
+        {
+            var aa = std.heap.ArenaAllocator.init(self.gpa);
+            defer aa.deinit();
+            var jo: json_util.ObjectMap = .empty;
+            try json_util.putString(aa.allocator(), &jo, "tool", call.name);
+            try json_util.putString(aa.allocator(), &jo, "call_id", call_id);
+            try json_util.putBool(aa.allocator(), &jo, "is_error", is_error);
+            try json_util.putInt(aa.allocator(), &jo, "chars", clampI64(@intCast(output_text.len)));
+            if (effective_full_path) |p| try json_util.putString(aa.allocator(), &jo, "output", p);
+            const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
+            try self.appendJournal(now_ms, "tool_result", js);
+        }
+
+        try self.recordToolResultInternal(call_id, call.name, shown, is_error);
         self.next_call_idx += 1;
     }
 
@@ -1664,7 +1802,7 @@ pub const Session = struct {
         if (self.phase != .executing_tools or self.next_call_idx >= self.pending_calls.items.len) return;
         const call = &self.pending_calls.items[self.next_call_idx];
         if (!std.mem.eql(u8, call_id, call.call_id)) return error.ToolCallIdMismatch;
-        try self.recordToolResultInternal(call_id, call.name, result_text);
+        try self.recordToolResultInternal(call_id, call.name, result_text, false);
         self.next_call_idx += 1;
     }
 
@@ -2178,11 +2316,18 @@ pub const Session = struct {
             if ((try self.providerStripImages()) > 0) {
                 const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1000)];
                 if (fail.status == 400 or fail.status == 422) {
-                    const note = try std.fmt.allocPrint(
-                        self.gpa,
-                        "[harness] the API rejected an attached image (HTTP {d}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: {s}",
-                        .{ fail.status, body_trunc },
-                    );
+                    const note = if (self.cfg.hasBuiltinBashTool())
+                        try std.fmt.allocPrint(
+                            self.gpa,
+                            "[harness] the API rejected an attached image (HTTP {d}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: {s}",
+                            .{ fail.status, body_trunc },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            self.gpa,
+                            "[harness] the API rejected an attached image (HTTP {d}), so every image attached so far was removed from your transcript. Error: {s}",
+                            .{ fail.status, body_trunc },
+                        );
                     defer self.gpa.free(note);
                     try self.providerAddNote(note);
                 }
@@ -2565,32 +2710,41 @@ pub const Session = struct {
         var parsed_args: ?std.json.Parsed(Value) = null;
         defer if (parsed_args) |*p| p.deinit();
 
+        const lookup = self.lookupTool(tc.name);
+        const is_builtin_bash = (lookup == .builtin_bash);
+
         var immediate_err: ?[]u8 = null;
         errdefer if (immediate_err) |v| self.gpa.free(v);
         var cmd: []u8 = &.{};
         errdefer if (cmd.len > 0) self.gpa.free(cmd);
         var desc: ?[]u8 = null;
         errdefer if (desc) |v| self.gpa.free(v);
-        var timeout_s: u32 = self.cfg.bash_timeout_s;
+        var timeout_s: u32 = if (is_builtin_bash) self.cfg.bash_timeout_s else 0;
 
         if (tc.invalid) |inv| {
             immediate_err = try self.gpa.dupe(u8, inv);
+        } else if (lookup == .unknown) {
+            immediate_err = try std.fmt.allocPrint(self.gpa, "unknown tool {s}", .{tc.name});
         } else {
             if (json_util.parse(self.gpa, if (tc.arguments.len > 0) tc.arguments else "{}")) |p| {
                 parsed_args = p;
-                if (try transcript_mod.invalidArguments(self.gpa, tc.name, p.value)) |inv_msg| {
-                    immediate_err = inv_msg;
-                } else if (std.mem.eql(u8, tc.name, "bash")) {
-                    const tres = try transcript_mod.resolveBashTimeout(self.gpa, p.value, self.cfg.bash_timeout_s);
-                    switch (tres) {
-                        .ok => |t| {
-                            timeout_s = t;
-                            cmd = try self.gpa.dupe(u8, json_util.getString(p.value, "command") orelse "");
-                            if (json_util.getString(p.value, "description")) |d| {
-                                desc = try self.gpa.dupe(u8, d);
-                            }
-                        },
-                        .err_msg => |em| immediate_err = em,
+                if (p.value != .object) {
+                    immediate_err = try std.fmt.allocPrint(self.gpa, "{s}: arguments must be a JSON object; nothing was run", .{tc.name});
+                } else if (is_builtin_bash) {
+                    if (try transcript_mod.invalidArguments(self.gpa, tc.name, p.value)) |inv_msg| {
+                        immediate_err = inv_msg;
+                    } else {
+                        const tres = try transcript_mod.resolveBashTimeout(self.gpa, p.value, self.cfg.bash_timeout_s);
+                        switch (tres) {
+                            .ok => |t| {
+                                timeout_s = t;
+                                cmd = try self.gpa.dupe(u8, json_util.getString(p.value, "command") orelse "");
+                                if (json_util.getString(p.value, "description")) |d| {
+                                    desc = try self.gpa.dupe(u8, d);
+                                }
+                            },
+                            .err_msg => |em| immediate_err = em,
+                        }
                     }
                 }
             } else |err| {
@@ -2615,13 +2769,13 @@ pub const Session = struct {
             .command = cmd,
             .description = desc,
             .timeout_s = timeout_s,
+            .is_builtin_bash = is_builtin_bash,
             .immediate_error = immediate_err,
         });
     }
 
-    fn recordToolResultInternal(self: *Session, call_id: []const u8, tool_name: []const u8, result_text: []const u8) !void {
-        const item = try self.providerToolResult(self.transcript.allocator(), call_id, result_text);
-        try self.transcript.appendOwned(item);
+    fn recordToolResultInternal(self: *Session, call_id: []const u8, tool_name: []const u8, result_text: []const u8, is_error: bool) !void {
+        try self.providerAppendToolResult(call_id, result_text, is_error);
         const name_dup = try self.gpa.dupe(u8, tool_name);
         errdefer self.gpa.free(name_dup);
         const cid_dup = try self.gpa.dupe(u8, call_id);
@@ -2710,12 +2864,21 @@ pub const Session = struct {
         errdefer arena.deinit();
         const aa = arena.allocator();
 
-        const tools = try prompt_mod.bashToolSpecsWithTimeout(
-            aa,
-            self.cfg.user_name,
-            self.cfg.shell_mode,
-            self.cfg.bash_timeout_s,
-        );
+        const tools = if (self.cfg.tools) |specs|
+            try prompt_mod.customToolSpecs(
+                aa,
+                specs,
+                self.cfg.user_name,
+                self.cfg.shell_mode,
+                self.cfg.bash_timeout_s,
+            )
+        else
+            try prompt_mod.bashToolSpecsWithTimeout(
+                aa,
+                self.cfg.user_name,
+                self.cfg.shell_mode,
+                self.cfg.bash_timeout_s,
+            );
         const provider_tools_json = try provider_dispatch.serializeTools(
             self.cfg.provider,
             self.gpa,
@@ -2743,6 +2906,10 @@ pub const Session = struct {
             .user_name = user_copy,
             .shell_mode = self.cfg.shell_mode,
             .bash_timeout_s = self.cfg.bash_timeout_s,
+            .has_custom_tools = self.cfg.tools != null,
+            .tools_ptr = if (self.cfg.tools) |s| s.ptr else null,
+            .tools_len = if (self.cfg.tools) |s| s.len else 0,
+            .tools_generation = self.tools_generation,
             .prompt_generation = self.prompt_generation,
             .rendered_prompt_ptr = self.rendered_prompt.ptr,
             .rendered_prompt_len = self.rendered_prompt.len,
@@ -2950,6 +3117,7 @@ pub const Session = struct {
         const footer = try compaction_mod.buildPointerFooter(
             aa,
             if (self.cfg.ephemeral) null else self.cfg.log_dir,
+            self.cfg.hasBuiltinBashTool(),
         );
         const summary_text = try std.fmt.allocPrint(aa, "{s}{s}{s}{s}", .{
             compaction_mod.PREFIX,
@@ -3341,8 +3509,8 @@ pub const Session = struct {
         try provider_dispatch.addNote(self.cfg.provider, &self.transcript, self.cfg.model, text);
     }
 
-    fn providerToolResult(self: *const Session, allocator: Allocator, call_id: []const u8, output: []const u8) !Value {
-        return provider_dispatch.toolResult(self.cfg.provider, allocator, call_id, output);
+    fn providerAppendToolResult(self: *Session, call_id: []const u8, output: []const u8, is_error: bool) !void {
+        try provider_dispatch.appendToolResult(self.cfg.provider, &self.transcript, call_id, output, is_error);
     }
 
     fn providerDigest(self: *const Session, resp: *const pmod.ModelResponse, keep_reasoning: bool) !pmod.DigestResult {

@@ -1426,13 +1426,17 @@ const SessionRuntime = struct {
     fn setupTransportsHooksAndKickoff(self: *SessionRuntime) !void {
         if (self.warm_opt) |w| {
             try w.syncEndpoint(self.sess.cfg.provider, self.sess.cfg.effectiveApiBase());
-            try w.syncPersistentShell(self.scfg().shell_mode, self.scfg().workdir, self.loaded.env_policy, self.child_handz_depth);
+            if (self.scfg().tools == null) {
+                try w.syncPersistentShell(self.scfg().shell_mode, self.scfg().workdir, self.loaded.env_policy, self.child_handz_depth);
+            } else if (w.persistent_shell != null) {
+                w.resetShell();
+            }
         } else {
             self.local_transport = if (comptime build_options.enable_net)
                 http.SessionTransport.init(self.allocator, self.io, self.opts.environ_map)
             else
                 .{};
-            if (self.scfg().shell_mode == .persistent) {
+            if (self.scfg().tools == null and self.scfg().shell_mode == .persistent) {
                 var ps = exec.PersistentShell.init(
                     self.allocator,
                     self.io,
@@ -1689,6 +1693,17 @@ const SessionRuntime = struct {
 
     fn handleToolAction(self: *SessionRuntime, t: @FieldType(harness.Action, "tool_exec")) !void {
         self.just_persisted_clean = false;
+        if (self.scfg().tools != null or !t.is_builtin_bash) {
+            const msg = try std.fmt.allocPrint(
+                self.allocator,
+                "{s}: custom tools are not supported by the bash-only native runner",
+                .{t.name},
+            );
+            defer self.allocator.free(msg);
+            try self.sess.feedToolOutput(t.call_id, msg, true, null, store.nowMs(self.io));
+            try self.flushLogs();
+            return;
+        }
         if (self.loaded.extra.parallel_tools > 1 and self.scfg().shell_mode != .persistent) {
             const batch_n = self.sess.peekExecutableBashCount(self.loaded.extra.parallel_tools);
             if (batch_n > 1) {
@@ -4929,4 +4944,135 @@ test "WarmSession reuses HTTP keep-alive socket, PersistentShell state, and log 
     warm.resetForConfigChange();
     try std.testing.expect(warm.persistent_shell == null);
     try std.testing.expect(warm.log_handles.journal.file == null);
+}
+
+test "runner guards against custom tools (even named 'bash') and skips PersistentShell init" {
+    if (comptime !(build_options.enable_net and build_options.enable_responses)) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_root = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-custom-tools-{s}", .{&hex});
+    defer alloc.free(tmp_root);
+    defer Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    const session_dir = try std.fmt.allocPrint(alloc, "{s}/sess", .{tmp_root});
+    defer alloc.free(session_dir);
+    const home_dir = try std.fmt.allocPrint(alloc, "{s}/home", .{tmp_root});
+    defer alloc.free(home_dir);
+    const work_dir = try std.fmt.allocPrint(alloc, "{s}/work", .{tmp_root});
+    defer alloc.free(work_dir);
+    try store.ensureDir(io, session_dir);
+    try store.ensureDir(io, home_dir);
+    try store.ensureDir(io, work_dir);
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    // Configure session config.json with custom tools (including a custom tool named "bash"!),
+    // persistent shell mode, and parallel_tools=4 to prove PersistentShell is skipped and
+    // neither bash -c "" nor parallel bash batching ever runs!
+    const cfg_json = try std.fmt.allocPrint(
+        alloc,
+        "{{\"provider\":\"openai-responses\",\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:{d}/v1\"," ++
+            "\"auth\":\"none\",\"stream\":false,\"ws_mode\":\"off\",\"shell_mode\":\"persistent\"," ++
+            "\"parallel_tools\":4,\"workdir\":\"{s}\"," ++
+            "\"tools\":[{{\"name\":\"bash\",\"description\":\"custom non-shell bash\"}}," ++
+            "{{\"name\":\"get_weather\",\"description\":\"fetch weather\"}}]}}",
+        .{ port, work_dir },
+    );
+    defer alloc.free(cfg_json);
+    const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{session_dir});
+    defer alloc.free(cfg_path);
+    try store.writeFileAtomicOpts(alloc, io, cfg_path, cfg_json, false, false);
+
+    const SrvCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        saw_bash_guard: std.atomic.Value(bool) = .init(false),
+        saw_weather_guard: std.atomic.Value(bool) = .init(false),
+
+        fn writeJson(w: *Io.Writer, body: []const u8) !void {
+            try w.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ body.len, body },
+            );
+            try w.flush();
+        }
+
+        fn run(ctx: *@This()) !void {
+            // Request 1 -> return custom "bash" (without command!) + "get_weather"
+            {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                var rbuf: [8192]u8 = undefined;
+                var wbuf: [8192]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                var sw = conn.writer(ctx.io, &wbuf);
+                const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+                defer ctx.alloc.free(req.head);
+                defer ctx.alloc.free(req.body);
+                const resp =
+                    "{\"id\":\"r1\",\"status\":\"completed\"," ++
+                    "\"output\":[" ++
+                    "{\"type\":\"function_call\",\"call_id\":\"c_custom_bash\",\"name\":\"bash\",\"arguments\":\"{\\\"query\\\":\\\"noop\\\"}\"}," ++
+                    "{\"type\":\"function_call\",\"call_id\":\"c_weather\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}" ++
+                    "],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}";
+                try writeJson(&sw.interface, resp);
+            }
+            // Request 2 -> verify both calls were cleanly rejected by runner guard (no [exit 0])
+            {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                var rbuf: [8192]u8 = undefined;
+                var wbuf: [8192]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                var sw = conn.writer(ctx.io, &wbuf);
+                const req = try testReadHttpRequest(ctx.alloc, &sr.interface);
+                defer ctx.alloc.free(req.head);
+                defer ctx.alloc.free(req.body);
+                if (std.mem.indexOf(u8, req.body, "bash: custom tools are not supported") != null and
+                    std.mem.indexOf(u8, req.body, "[exit ") == null)
+                {
+                    ctx.saw_bash_guard.store(true, .release);
+                }
+                if (std.mem.indexOf(u8, req.body, "get_weather: custom tools are not supported") != null) {
+                    ctx.saw_weather_guard.store(true, .release);
+                }
+                const resp =
+                    "{\"id\":\"r2\",\"status\":\"completed\"," ++
+                    "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"guarded ok\"}]}]," ++
+                    "\"usage\":{\"input_tokens\":20,\"output_tokens\":4}}";
+                try writeJson(&sw.interface, resp);
+            }
+        }
+    };
+
+    var sctx = SrvCtx{ .srv = &server, .io = io, .alloc = alloc };
+    var srv_future = try io.concurrent(SrvCtx.run, .{&sctx});
+
+    var warm = try WarmSession.init(alloc, io, null, session_dir);
+    defer warm.deinit();
+
+    var out = try runSession(alloc, io, .{
+        .session_dir = session_dir,
+        .home_dir = home_dir,
+        .message = "try custom tools",
+        .warm = &warm,
+    });
+    defer out.deinit(alloc);
+
+    try srv_future.await(io);
+    try std.testing.expectEqual(harness.SessionStatus.done, out.status);
+    try std.testing.expectEqualStrings("guarded ok", out.summary);
+    try std.testing.expect(warm.persistent_shell == null);
+    try std.testing.expect(sctx.saw_bash_guard.load(.acquire));
+    try std.testing.expect(sctx.saw_weather_guard.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 2), out.meta.tool_calls);
+    try std.testing.expectEqual(@as(u64, 0), out.meta.bash_calls);
 }

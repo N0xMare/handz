@@ -184,20 +184,65 @@ pub fn addNote(allocator: Allocator, items: *std.ArrayList(Value), model: []cons
     try items.append(allocator, try note(allocator, text));
 }
 
-/// Builds a `tool_result` user message (`{"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":output}]}`).
-pub fn toolResult(allocator: Allocator, call_id: []const u8, output: []const u8) !Value {
+/// Builds a single Anthropic `tool_result` content block (emitting `"is_error":true` only when `is_error` is true).
+pub fn toolResultBlock(allocator: Allocator, call_id: []const u8, output: []const u8, is_error: bool) !Value {
     var blk: json_util.ObjectMap = .empty;
     try json_util.putString(allocator, &blk, "type", "tool_result");
     try json_util.putString(allocator, &blk, "tool_use_id", call_id);
     try json_util.putString(allocator, &blk, "content", output);
+    if (is_error) {
+        try json_util.putBool(allocator, &blk, "is_error", true);
+    }
+    return .{ .object = blk };
+}
 
+/// Builds a `tool_result` user message with optional `"is_error":true`.
+pub fn toolResultWithError(allocator: Allocator, call_id: []const u8, output: []const u8, is_error: bool) !Value {
     var content = json_util.Array.init(allocator);
-    try content.append(.{ .object = blk });
+    try content.append(try toolResultBlock(allocator, call_id, output, is_error));
 
     var msg: json_util.ObjectMap = .empty;
     try json_util.putString(allocator, &msg, "role", "user");
     try json_util.putValue(allocator, &msg, "content", .{ .array = content });
     return .{ .object = msg };
+}
+
+/// Builds a `tool_result` user message (`{"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":output}]}`).
+pub fn toolResult(allocator: Allocator, call_id: []const u8, output: []const u8) !Value {
+    return toolResultWithError(allocator, call_id, output, false);
+}
+
+/// Returns true if `item` is a `role: "user"` message whose `content` is a non-empty array
+/// containing exclusively `tool_result` blocks.
+pub fn isToolResultOnlyUserMessage(item: Value) bool {
+    if (item != .object) return false;
+    const role = json_util.getString(item, "role") orelse return false;
+    if (!std.mem.eql(u8, role, "user")) return false;
+    const blocks = json_util.getArray(item, "content") orelse return false;
+    if (blocks.len == 0) return false;
+    for (blocks) |b| {
+        if (b != .object) return false;
+        if (!std.mem.eql(u8, json_util.getString(b, "type") orelse "", "tool_result")) return false;
+    }
+    return true;
+}
+
+/// Appends a `tool_result` block to `items`, coalescing into the trailing message when it is
+/// already a `tool_result`-only `user` message (preventing consecutive `user` turns on parallel calls).
+pub fn appendToolResult(
+    allocator: Allocator,
+    items: *std.ArrayList(Value),
+    call_id: []const u8,
+    output: []const u8,
+    is_error: bool,
+) !void {
+    if (items.items.len > 0 and isToolResultOnlyUserMessage(items.items[items.items.len - 1])) {
+        const last = &items.items[items.items.len - 1];
+        const c_ptr = last.object.getPtr("content").?;
+        try c_ptr.array.append(try toolResultBlock(allocator, call_id, output, is_error));
+        return;
+    }
+    try items.append(allocator, try toolResultWithError(allocator, call_id, output, is_error));
 }
 
 /// Returns all `tool_use` IDs in `items` that do not have a matching `tool_result`.
@@ -703,11 +748,8 @@ pub fn convertTools(allocator: Allocator, specs: Value) !Value {
         var obj: json_util.ObjectMap = .empty;
         try json_util.putString(allocator, &obj, "name", json_util.getString(t, "name") orelse "");
         try json_util.putString(allocator, &obj, "description", json_util.getString(t, "description") orelse "");
-        if (t.object.get("parameters")) |params| {
-            try json_util.putValue(allocator, &obj, "input_schema", try json_util.clone(allocator, params));
-        } else {
-            try json_util.putValue(allocator, &obj, "input_schema", json_util.newObject());
-        }
+        const schema = try common.normalizeToolParameters(allocator, t.object.get("parameters"));
+        try json_util.putValue(allocator, &obj, "input_schema", schema);
         try json_util.putBool(allocator, &obj, "eager_input_streaming", true);
         try out.append(.{ .object = obj });
     }
@@ -1119,10 +1161,16 @@ fn buildRequestBodyParams(
     try json_util.putInt(aa, &params, "max_tokens", @intCast(@min(max_tokens, @as(u64, std.math.maxInt(i64)))));
     try json_util.putString(aa, &params, "system", ctx.system_prompt);
     try json_util.putValue(aa, &params, "messages", messages_val);
+    var has_tools = false;
     if (use_cached_tools) {
         try json_util.putString(aa, &params, "tools", "<tools>");
+        has_tools = true;
     } else {
-        try json_util.putValue(aa, &params, "tools", try convertTools(aa, ctx.tools_spec));
+        const wire_tools = try convertTools(aa, ctx.tools_spec);
+        if (wire_tools.array.items.len > 0) {
+            try json_util.putValue(aa, &params, "tools", wire_tools);
+            has_tools = true;
+        }
     }
     try json_util.putValue(aa, &params, "cache_control", .{ .object = cc_top });
     try json_util.putBool(aa, &params, "stream", ctx.stream);
@@ -1143,7 +1191,7 @@ fn buildRequestBodyParams(
     if (ctx.speed) |sp| {
         if (sp.len > 0) try json_util.putString(aa, &params, "speed", sp);
     }
-    if (!ctx.parallel_tool_calls) {
+    if (!ctx.parallel_tool_calls and has_tools) {
         var tc: json_util.ObjectMap = .empty;
         try json_util.putString(aa, &tc, "type", "auto");
         try json_util.putBool(aa, &tc, "disable_parallel_tool_use", true);
@@ -1175,7 +1223,8 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         try prepareWireMessagesDom(aa, ctx, system);
 
     const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
-    const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
+    const use_cached_tools = use_fast and !extra_overrides_tools and
+        ctx.cached_tools_json != null and !common.isEmptyJsonArray(ctx.cached_tools_json.?);
     const params = try buildRequestBodyParams(aa, ctx, old, max_tokens, use_cached_tools, prep.messages_val);
 
     var points = prep.points;

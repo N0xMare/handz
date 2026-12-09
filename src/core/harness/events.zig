@@ -106,11 +106,13 @@ pub const Action = union(enum) {
     tool_exec: struct {
         call_id: []const u8,
         tool_index: u32,
+        tool_count: u32,
         name: []const u8,
         command: []const u8,
         description: ?[]const u8,
         timeout_s: u32,
         args_json: []const u8,
+        is_builtin_bash: bool,
     },
     sleep: struct {
         wait_ms: u64,

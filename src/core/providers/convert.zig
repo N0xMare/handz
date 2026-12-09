@@ -375,15 +375,29 @@ pub fn responsesToAnthropic(allocator: Allocator, items: []const Value) !json_ut
     return out;
 }
 
+fn isAllToolResultBlocks(blocks: []const Value) bool {
+    if (blocks.len == 0) return false;
+    for (blocks) |b| {
+        if (b != .object) return false;
+        if (!std.mem.eql(u8, json_util.getString(b, "type") orelse "", "tool_result")) return false;
+    }
+    return true;
+}
+
 fn pushAnthropicMsg(allocator: Allocator, out: *json_util.Array, role: []const u8, blocks: []const Value) !void {
     if (blocks.len == 0) return;
-    if (std.mem.eql(u8, role, "assistant") and out.items.len > 0) {
+    if (out.items.len > 0) {
         const last = &out.items[out.items.len - 1];
-        if (last.* == .object and std.mem.eql(u8, json_util.getString(last.*, "role") orelse "", "assistant")) {
-            if (last.object.getPtr("content")) |c_ptr| {
-                if (c_ptr.* == .array) {
-                    for (blocks) |b| try c_ptr.array.append(b);
-                    return;
+        if (last.* == .object) {
+            const last_role = json_util.getString(last.*, "role") orelse "";
+            const merge_assistant = std.mem.eql(u8, role, "assistant") and std.mem.eql(u8, last_role, "assistant");
+            const merge_tool_results = std.mem.eql(u8, role, "user") and std.mem.eql(u8, last_role, "user") and isAllToolResultBlocks(blocks);
+            if (merge_assistant or merge_tool_results) {
+                if (last.object.getPtr("content")) |c_ptr| {
+                    if (c_ptr.* == .array and (merge_assistant or isAllToolResultBlocks(c_ptr.array.items))) {
+                        for (blocks) |b| try c_ptr.array.append(b);
+                        return;
+                    }
                 }
             }
         }
