@@ -607,22 +607,24 @@ pub fn formatFailureText(allocator: Allocator, ctx: FailureContext) ![]u8 {
         "";
 
     const chatgpt = std.mem.eql(u8, ctx.auth_kind, "chatgpt");
+    const grok = std.mem.eql(u8, ctx.auth_kind, "grok");
     if (ctx.status == 0) {
         return std.fmt.allocPrint(allocator, "No answer from {s}{s}: {s}{s}", .{ host, retried, raw_detail, dot });
     }
     if (ctx.status == 401) {
-        const who = if (chatgpt) "ChatGPT sign-in" else "API key";
-        if (chatgpt) {
+        if (chatgpt or grok) {
+            const who = if (grok) "Grok sign-in" else "ChatGPT sign-in";
+            const login_cmd = if (grok) "hz login grok" else "hz login";
             return std.fmt.allocPrint(
                 allocator,
-                "{s} did not accept the {s} (HTTP 401): {s}{s} Run `hz login` to sign in again.",
-                .{ host, who, raw_detail, dot },
+                "{s} did not accept the {s} (HTTP 401): {s}{s} Run `{s}` to sign in again.",
+                .{ host, who, raw_detail, dot, login_cmd },
             );
         }
         return std.fmt.allocPrint(
             allocator,
-            "{s} did not accept the {s} (HTTP 401): {s}{s} Check the key in ${s}, or save a new one with `hz login`.",
-            .{ host, who, raw_detail, dot, ctx.api_key_env },
+            "{s} did not accept the API key (HTTP 401): {s}{s} Check the key in ${s}, or save a new one with `hz login`.",
+            .{ host, raw_detail, dot, ctx.api_key_env },
         );
     }
     if (ctx.status == 402 or (ctx.code != null and std.mem.eql(u8, ctx.code.?, "insufficient_quota"))) {
@@ -732,6 +734,22 @@ test "errors scanners classify provider failures" {
     try std.testing.expectEqualStrings(
         "api.openai.com is limiting requests from this account (HTTP 429), still after retrying for 13s: Slow down.",
         retried_txt,
+    );
+
+    const grok_401 = try formatFailureText(gpa, .{
+        .api_base = "https://cli-chat-proxy.grok.com/v1",
+        .model = "grok-4.7-build-fast",
+        .auth_kind = "grok",
+        .api_key_env = "XAI_API_KEY",
+        .status = 401,
+        .code = null,
+        .body = "{\"error\":{\"message\":\"Token expired\"}}",
+        .retried_s = 0.0,
+    });
+    defer gpa.free(grok_401);
+    try std.testing.expectEqualStrings(
+        "cli-chat-proxy.grok.com did not accept the Grok sign-in (HTTP 401): Token expired. Run `hz login grok` to sign in again.",
+        grok_401,
     );
 
     try std.testing.expectEqual(@as(?f64, null), parseRetryAfter("Sun, 06 Nov 999999999999999999 08:49:37 GMT", 1000.0));

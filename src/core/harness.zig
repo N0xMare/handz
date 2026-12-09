@@ -1303,7 +1303,9 @@ pub const Session = struct {
             self.ws_off or
             self.cfg.provider != .openai_responses or
             !self.cfg.stream or
-            self.compaction.active)
+            self.compaction.active or
+            req_ctx.is_grok_plan or
+            responses.isXaiEndpoint(req_ctx.api_base))
         {
             return false;
         }
@@ -1693,7 +1695,9 @@ pub const Session = struct {
             }
         } else if (std.mem.eql(u8, ev.kind, "response.reasoning_summary_part.added")) {
             try self.emitEvent(.{ .kind = .stream_reasoning_added, .turn = self.meta.turn });
-        } else if (std.mem.eql(u8, ev.kind, "response.reasoning_summary_text.delta")) {
+        } else if (std.mem.eql(u8, ev.kind, "response.reasoning_summary_text.delta") or
+            std.mem.eql(u8, ev.kind, "response.reasoning_text.delta"))
+        {
             if (ev.delta) |d| {
                 try self.active_summary_buf.appendSlice(self.gpa, d);
                 if (self.stream_delta_cb) |cb| {
@@ -1706,7 +1710,9 @@ pub const Session = struct {
                     });
                 }
             }
-        } else if (std.mem.eql(u8, ev.kind, "response.reasoning_summary_part.done")) {
+        } else if (std.mem.eql(u8, ev.kind, "response.reasoning_summary_part.done") or
+            std.mem.eql(u8, ev.kind, "response.reasoning_text.done"))
+        {
             if (self.active_summary_buf.items.len > 0) {
                 const cap = prompt_mod.utf8FloorBoundary(self.active_summary_buf.items, 20_000);
                 try self.pending_summaries.append(self.gpa, try self.gpa.dupe(u8, self.active_summary_buf.items[0..cap]));
@@ -1851,6 +1857,8 @@ pub const Session = struct {
             .session_id = self.cfg.session_id,
             .stream = self.cfg.stream,
             .is_chatgpt_plan = self.cfg.is_chatgpt_plan,
+            .is_grok_plan = self.cfg.is_grok_plan,
+            .grok_client_version = self.cfg.grok_client_version,
             .prompt_cache_key = self.cfg.prompt_cache_key,
             .reasoning_effort = self.cfg.reasoning_effort,
             .reasoning_summary = self.cfg.reasoning_summary,
@@ -2093,7 +2101,10 @@ pub const Session = struct {
             return;
         }
 
-        if (fail.status == 401 and std.mem.eql(u8, self.cfg.auth_kind, "chatgpt") and !self.auth_refreshed) {
+        if (fail.status == 401 and
+            (std.mem.eql(u8, self.cfg.auth_kind, "chatgpt") or std.mem.eql(u8, self.cfg.auth_kind, "grok")) and
+            !self.auth_refreshed)
+        {
             self.auth_refreshed = true;
             self.clearActiveRequest();
             self.phase = .awaiting_auth_refresh;

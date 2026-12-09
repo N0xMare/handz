@@ -19,7 +19,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import zlib
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -383,27 +385,186 @@ def test_responses_websocket_and_http_fallback() -> None:
         assert len(ws_refuse.http) == 1
 
 
+def _clean_auth_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = base_env(home)
+    for k in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "XAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "CEREBRAS_API_KEY",
+    ):
+        env.pop(k, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+class _FakeGrokAuth:
+    """Self-contained RFC 8628 device-code OAuth + refresh mock server for `hz login grok` E2E."""
+
+    def __init__(self) -> None:
+        self.device_requests: list[dict[str, str]] = []
+        self.token_requests: list[dict[str, str]] = []
+        self.refresh_requests: list[dict[str, str]] = []
+        self.revoke_requests: list[dict[str, str]] = []
+        self.device_polls = 0
+        self.issued = 0
+        self._lock = threading.Lock()
+        srv = self
+
+        def _parse_body(raw: str) -> dict[str, str]:
+            s = raw.strip()
+            if not s:
+                return {}
+            if s.startswith("{"):
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return {str(k): str(v) for k, v in parsed.items() if v is not None}
+                return {}
+            return {k: v[0] for k, v in urllib.parse.parse_qs(s, keep_blank_values=True).items()}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                path = urllib.parse.urlsplit(self.path).path
+                if path in ("/.well-known/openid-configuration", "/.well-known/oauth-authorization-server"):
+                    mp.send_json(
+                        self,
+                        200,
+                        {
+                            "issuer": srv.url,
+                            "device_authorization_endpoint": srv.url + "/oauth/device/code",
+                            "token_endpoint": srv.url + "/oauth/token",
+                            "revocation_endpoint": srv.url + "/oauth/revoke",
+                            "userinfo_endpoint": srv.url + "/oauth/userinfo",
+                        },
+                    )
+                elif path.endswith("/userinfo"):
+                    mp.send_json(self, 200, {"sub": "grok-user-1", "email": "grok@example.com"})
+                else:
+                    mp.send_json(self, 404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                path = urllib.parse.urlsplit(self.path).path
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n).decode("utf-8") if n > 0 else ""
+                form = _parse_body(raw)
+
+                if "device" in path and not path.endswith("/token"):
+                    with srv._lock:
+                        srv.device_requests.append(form)
+                    mp.send_json(
+                        self,
+                        200,
+                        {
+                            "device_code": "grok-device-code-1",
+                            "user_code": "GROK-4242",
+                            "verification_uri": f"{srv.url}/activate",
+                            "verification_uri_complete": f"{srv.url}/activate?user_code=GROK-4242",
+                            "expires_in": 600,
+                            "interval": 1,
+                        },
+                    )
+                    return
+
+                if path.endswith("/revoke"):
+                    with srv._lock:
+                        srv.revoke_requests.append(form)
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                if path.endswith("/token"):
+                    with srv._lock:
+                        srv.token_requests.append(form)
+                        if form.get("grant_type") == "refresh_token":
+                            srv.refresh_requests.append(form)
+                            srv.issued += 1
+                            issued = srv.issued
+                        else:
+                            srv.device_polls += 1
+                            if srv.device_polls == 1:
+                                mp.send_json(
+                                    self,
+                                    400,
+                                    {
+                                        "error": "authorization_pending",
+                                        "error_description": "User has not yet authorized",
+                                    },
+                                )
+                                return
+                            srv.issued += 1
+                            issued = srv.issued
+
+                    mp.send_json(
+                        self,
+                        200,
+                        {
+                            "access_token": f"grok-access-{issued}",
+                            "refresh_token": f"grok-refresh-{issued}",
+                            "id_token": mp.fake_jwt(
+                                {
+                                    "iss": srv.url,
+                                    "aud": form.get("client_id", "xai-grok-cli"),
+                                    "sub": "grok-user-1",
+                                    "email": "grok@example.com",
+                                    "exp": int(time.time()) + 3600,
+                                }
+                            ),
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "scope": form.get("scope") or "openid profile email offline_access",
+                        },
+                    )
+                    return
+
+                mp.send_json(self, 404, {"error": "not_found"})
+
+        self.httpd = mp._QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self._thread = threading.Thread(
+            target=self.httpd.serve_forever,
+            kwargs={"poll_interval": mp.SERVER_POLL_INTERVAL},
+            daemon=True,
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
 def test_auth_login_keys_and_chatgpt_refresh() -> None:
-    print("  [5/17] Saved API keys (login/status/logout) + ChatGPT OAuth refresh against FakeAuth ...")
+    print("  [5/17] Saved API keys + ChatGPT & Grok RFC 8628 OAuth + reactive 401 + single-cred auto-detect ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-auth-") as td:
         root = Path(td)
         home = root / "home"
         work = root / "work"
         work.mkdir()
-        env = base_env(home)
+        env = _clean_auth_env(home)
 
-        # Save OpenRouter and Cerebras keys, verify status, remove keys
+        # Save OpenRouter, Cerebras, and xAI keys, verify status, remove keys
         r1 = run_hz(["login", "openrouter"], env=env, cwd=work, stdin_text="sk-or-test-123\n")
         assert r1.returncode == 0, r1.stderr
         r_cb = run_hz(["login", "cerebras"], env=env, cwd=work, stdin_text="csk-test-456\n")
         assert r_cb.returncode == 0, r_cb.stderr
+        r_xai = run_hz(["login", "xai"], env=env, cwd=work, stdin_text="xai-test-789\n")
+        assert r_xai.returncode == 0, r_xai.stderr
         st = run_hz(["status"], env=env, cwd=work)
         assert st.returncode == 0 and "OPENROUTER_API_KEY: saved" in st.stdout
         assert "CEREBRAS_API_KEY: saved" in st.stdout
+        assert "XAI_API_KEY: saved" in st.stdout
         r2 = run_hz(["logout", "openrouter"], env=env, cwd=work)
         assert r2.returncode == 0
         r_cb_out = run_hz(["logout", "cerebras"], env=env, cwd=work)
         assert r_cb_out.returncode == 0
+        r_xai_out = run_hz(["logout", "xai"], env=env, cwd=work)
+        assert r_xai_out.returncode == 0
 
         # Test ChatGPT token auto-refresh against local FakeAuth
         auth_srv = mp.FakeAuth(rotate_refresh_tokens=True)
@@ -421,7 +582,7 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
                 "auth": "chatgpt",
                 "workdir": str(work),
             }))
-            r3 = run_hz(["run", "--session", str(sdir)], env=base_env(home, {"HANDZ_AUTH_BASE": auth_srv.url}), cwd=work)
+            r3 = run_hz(["run", "--session", str(sdir)], env=_clean_auth_env(home, {"HANDZ_AUTH_BASE": auth_srv.url}), cwd=work)
             assert r3.returncode == 0, f"hz chatgpt refresh failed: {r3.stderr}"
         finally:
             auth_srv.close()
@@ -433,6 +594,161 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
         assert hdrs["authorization"] == "Bearer access-1"
         saved_auth = json.loads((home / "auth.json").read_text())
         assert saved_auth["accounts"]["user-1"]["refresh_token"] == "refresh-1"
+
+        # ---- Grok RFC 8628 device-code OAuth (`hz login grok` -> `status` -> proxy headers + reasoning + 401 refresh -> `logout grok`) ----
+        home_grok = root / "home_grok"
+        grok_auth = _FakeGrokAuth()
+        grok_done_msg = mp.say("Grok OAuth recovered and answered.")
+        grok_sse_events = [
+            {"type": "response.created", "response": {"id": "resp_grok_1", "status": "in_progress", "output": []}},
+            {"type": "response.reasoning_text.delta", "output_index": 0, "delta": "grok reasoning chunk"},
+            {"type": "response.output_item.added", "output_index": 1, "item": {**grok_done_msg, "status": "in_progress"}},
+            {"type": "response.output_text.delta", "output_index": 1, "delta": "Grok OAuth recovered and answered."},
+            {"type": "response.output_item.done", "output_index": 1, "item": grok_done_msg},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_grok_1",
+                    "status": "completed",
+                    "model": "grok-4.7-build-fast",
+                    "output": [],
+                    "usage": {
+                        "input_tokens": 120,
+                        "input_tokens_details": {"cached_tokens": 40},
+                        "output_tokens": 15,
+                        "output_tokens_details": {"reasoning_tokens": 8},
+                    },
+                },
+            },
+        ]
+        grok_resp_srv = mp.FakeResponses([
+            ("error", 401, {"error": {"code": "invalid_api_key", "message": "grok token expired"}}),
+            ("sse_events", grok_sse_events),
+        ])
+        grok_env = _clean_auth_env(
+            home_grok,
+            {
+                "HANDZ_GROK_AUTH_ISSUER": grok_auth.url,
+                "HANDZ_GROK_POLL_MS": "20",
+                "HANDZ_GROK_CLIENT_VERSION": "1.0.199",
+            },
+        )
+        try:
+            r_glogin = run_hz(["login", "grok", "--no-browser"], env=grok_env, cwd=work)
+            assert r_glogin.returncode == 0, f"hz login grok failed: {r_glogin.stderr}\nstdout: {r_glogin.stdout}"
+            assert len(grok_auth.device_requests) == 1, f"expected 1 device-code request, got {grok_auth.device_requests}"
+            assert grok_auth.device_polls >= 2, (
+                f"expected authorization_pending -> 200 (>=2 device polls), got {grok_auth.device_polls}"
+            )
+            assert any(f.get("device_code") == "grok-device-code-1" for f in grok_auth.token_requests), (
+                f"expected device_code in token poll requests: {grok_auth.token_requests}"
+            )
+            assert "GROK-4242" in (r_glogin.stdout + r_glogin.stderr), (
+                f"user_code not shown during hz login grok:\nstdout={r_glogin.stdout}\nstderr={r_glogin.stderr}"
+            )
+
+            st_grok = run_hz(["status"], env=grok_env, cwd=work)
+            assert st_grok.returncode == 0, f"hz status failed after Grok login: {st_grok.stdout}\n{st_grok.stderr}"
+            assert "grok" in st_grok.stdout.lower() and "not signed in with grok" not in st_grok.stdout.lower(), (
+                f"hz status did not report Grok OAuth login: {st_grok.stdout!r}"
+            )
+
+            r_grok = run_hz(
+                [
+                    "-p", "Verify Grok OAuth headers and reasoning",
+                    "--json",
+                    "--provider", "grok",
+                    "--auth", "grok",
+                    "--api-base", grok_resp_srv.url + "/v1",
+                ],
+                env=grok_env,
+                cwd=work,
+            )
+            assert r_grok.returncode == 0, f"hz --provider grok --auth grok failed: {r_grok.stderr}\nstdout: {r_grok.stdout}"
+
+            r_gout = run_hz(["logout", "grok"], env=grok_env, cwd=work)
+            assert r_gout.returncode == 0, f"hz logout grok failed: {r_gout.stderr}"
+        finally:
+            grok_resp_srv.close()
+            grok_auth.close()
+
+        assert len(grok_resp_srv.requests) == 2, (
+            f"expected 2 Grok requests (401 -> refresh -> retry), got {len(grok_resp_srv.requests)}"
+        )
+        assert grok_resp_srv.requests[0]["model"] == "grok-4.7-build-fast", (
+            f"unexpected default Grok model: {grok_resp_srv.requests[0].get('model')!r}"
+        )
+        gh0 = {k.lower(): v for k, v in grok_resp_srv.headers[0].items()}
+        gh1 = {k.lower(): v for k, v in grok_resp_srv.headers[1].items()}
+        assert gh0.get("authorization") == "Bearer grok-access-1", f"unexpected initial Grok bearer: {gh0}"
+        assert gh1.get("authorization") == "Bearer grok-access-2", f"unexpected refreshed Grok bearer: {gh1}"
+        for idx, gh in enumerate((gh0, gh1)):
+            assert gh.get("x-xai-token-auth") == "xai-grok-cli", f"req {idx} missing X-XAI-Token-Auth: {gh}"
+            assert gh.get("x-authenticateresponse") == "authenticate-response", (
+                f"req {idx} missing x-authenticateresponse: {gh}"
+            )
+            assert gh.get("x-grok-client-version") == "1.0.199", f"req {idx} missing x-grok-client-version: {gh}"
+            assert gh.get("x-grok-conv-id"), f"req {idx} missing x-grok-conv-id: {gh}"
+        assert gh0["x-grok-conv-id"] == gh1["x-grok-conv-id"]
+
+        assert len(grok_auth.refresh_requests) == 1, f"expected 1 Grok 401 refresh, got {grok_auth.refresh_requests}"
+        assert grok_auth.refresh_requests[0].get("refresh_token") == "grok-refresh-1"
+
+        grok_events = [json.loads(line) for line in r_grok.stdout.strip().splitlines()]
+        reasoning_deltas = [e.get("delta", "") for e in grok_events if e.get("type") == "reasoning"]
+        assert "grok reasoning chunk" in "".join(reasoning_deltas), (
+            f"response.reasoning_text.delta not emitted as reasoning event: {grok_events}"
+        )
+        assert grok_events[-1]["type"] == "result" and grok_events[-1]["status"] == "done"
+        assert grok_events[-1]["summary"] == "Grok OAuth recovered and answered."
+
+        st_grok_after = run_hz(["status"], env=grok_env, cwd=work)
+        assert st_grok_after.returncode == 1, (
+            f"expected status rc=1 after hz logout grok, got {st_grok_after.returncode}: {st_grok_after.stdout}"
+        )
+        if (home_grok / "auth.json").is_file():
+            auth_after = (home_grok / "auth.json").read_text(encoding="utf-8")
+            assert "grok-access-2" not in auth_after and "grok-refresh-2" not in auth_after, (
+                f"Grok tokens persisted after hz logout grok: {auth_after}"
+            )
+
+        # ---- Zero-config single-credential auto-detect (fresh HANDZ_HOME, no --provider/--model/--auth) ----
+        home_auto_ant = root / "home_auto_ant"
+        ant_auto_srv = mp.FakeAnthropic([[mp.text("Anthropic auto-detected.")]])
+        try:
+            r_auto_ant = run_hz(
+                ["-p", "auto-detect anthropic", "--api-base", ant_auto_srv.url],
+                env=_clean_auth_env(home_auto_ant, {"ANTHROPIC_API_KEY": "sk-ant-auto-only"}),
+                cwd=work,
+            )
+            assert r_auto_ant.returncode == 0, (
+                f"Anthropic single-credential auto-detect failed: {r_auto_ant.stderr}\n{r_auto_ant.stdout}"
+            )
+        finally:
+            ant_auto_srv.close()
+        assert r_auto_ant.stdout.strip() == "Anthropic auto-detected."
+        assert len(ant_auto_srv.requests) == 1 and ant_auto_srv.paths == ["/v1/messages"]
+        assert ant_auto_srv.headers[0]["x-api-key"] == "sk-ant-auto-only"
+        assert ant_auto_srv.requests[0]["model"] == "claude-opus-5-5"
+
+        home_auto_xai = root / "home_auto_xai"
+        xai_auto_srv = mp.FakeResponses([[mp.say("xAI auto-detected.")]])
+        try:
+            r_auto_xai = run_hz(
+                ["-p", "auto-detect xai", "--api-base", xai_auto_srv.url + "/v1"],
+                env=_clean_auth_env(home_auto_xai, {"XAI_API_KEY": "xai-auto-only"}),
+                cwd=work,
+            )
+            assert r_auto_xai.returncode == 0, (
+                f"xAI single-credential auto-detect failed: {r_auto_xai.stderr}\n{r_auto_xai.stdout}"
+            )
+        finally:
+            xai_auto_srv.close()
+        assert r_auto_xai.stdout.strip() == "xAI auto-detected."
+        assert len(xai_auto_srv.requests) == 1 and xai_auto_srv.paths == ["/v1/responses"]
+        xh = {k.lower(): v for k, v in xai_auto_srv.headers[0].items()}
+        assert xh.get("authorization") == "Bearer xai-auto-only"
+        assert xai_auto_srv.requests[0]["model"] == "grok-4.7-build-fast"
 
 
 def test_hooks_pre_bash_blocking() -> None:
@@ -2097,11 +2413,7 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
         corrupt_dir.mkdir()
         (corrupt_dir / "config.json").write_text("{corrupt json", encoding="utf-8")
         (corrupt_dir / "task.md").write_text("hi\n", encoding="utf-8")
-        env_no_keys = {
-            k: v
-            for k, v in env.items()
-            if k not in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "CEREBRAS_API_KEY")
-        }
+        env_no_keys = _clean_auth_env(home)
         r_corrupt = run_hz(["run", "--session", str(corrupt_dir)], env=env_no_keys, cwd=work)
         assert 0 < r_corrupt.returncode < 128, (
             f"expected clean non-zero exit for corrupt config.json, got {r_corrupt.returncode}: {r_corrupt.stderr}"

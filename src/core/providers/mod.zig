@@ -200,6 +200,8 @@ pub const RequestContext = struct {
     session_id: []const u8,
     stream: bool = true,
     is_chatgpt_plan: bool = false,
+    is_grok_plan: bool = false,
+    grok_client_version: ?[]const u8 = null,
     prompt_cache_key: bool = true,
     reasoning_effort: ?[]const u8 = "high",
     reasoning_summary: ?[]const u8 = null,

@@ -534,10 +534,17 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
         scfg.provider = po;
     }
 
-    // Snapshot unmodified config.json baseline before per-turn CLI overrides.
+    // Snapshot unmodified config.json baseline before per-turn CLI / env overrides.
     const base_scfg = scfg;
     const base_parallel_tools = extra.parallel_tools;
     const base_persist_mode = extra.persist_mode;
+
+    if (opts.environ_map) |em| {
+        if (em.get("HANDZ_GROK_CLIENT_VERSION")) |v| {
+            const trimmed = std.mem.trim(u8, v, " \t\r\n");
+            if (trimmed.len > 0) scfg.grok_client_version = trimmed;
+        }
+    }
 
     if (has_config_file and opts.provider_override != null) {
         if (opts.api_base_override) |ab| {

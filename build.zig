@@ -9,16 +9,19 @@ pub fn build(b: *std.Build) void {
     const cli_only = b.option(bool, "cli-only", "Shorthand for -Dsurfaces=cli (build CLI-only hz without serve/acp/mcp/rpc surfaces)") orelse false;
     const surfaces_opt = b.option([]const u8, "surfaces", "Enabled host surfaces: 'all' (default), 'cli', or comma-separated subset of cli,serve,acp,mcp-serve,mcp,rpc");
     const providers_opt = b.option([]const u8, "providers", "Enabled model providers: 'all' (default), 'none', or comma-separated subset of responses,anthropic,chat") orelse "all";
-    const no_oauth = b.option(bool, "no-oauth", "Disable ChatGPT/Codex OAuth PKCE browser login and token refresh") orelse false;
+    const oauth_opt = b.option([]const u8, "oauth", "Enabled OAuth login providers: 'all' (default), 'none', or comma-separated subset of chatgpt,grok") orelse "all";
     const no_tls = b.option(bool, "no-tls", "Disable TLS/X.509 (https:// and wss://); keep http:// and unix://") orelse false;
     const no_net = b.option(bool, "no-net", "Disable all networking (TCP/HTTP/TLS/WS/DNS/OAuth/network servers); local EnginePlugin + bash + optional stdio acp/rpc") orelse false;
     const link_libc = b.option(bool, "link-libc", "Dynamically link libc (required on Linux for --engine-plugin dlopen)") orelse false;
     const test_filters = b.option([]const []const u8, "test-filter", "Filter unit tests by name substring (repeatable)") orelse &.{};
 
     const providers = parseProvidersOption(b, providers_opt);
+    const oauth = parseOauthOption(b, oauth_opt);
     const enable_net = !no_net;
     const enable_tls = !no_tls and enable_net;
-    const enable_oauth = !no_oauth and enable_net;
+    const enable_chatgpt_oauth = oauth.chatgpt and enable_net and providers.responses;
+    const enable_grok_oauth = oauth.grok and enable_net and providers.responses;
+    const enable_oauth = enable_chatgpt_oauth or enable_grok_oauth;
 
     const raw_surfaces: SurfaceFlags = if (surfaces_opt) |so|
         parseSurfacesOption(b, so)
@@ -50,6 +53,8 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_anthropic", providers.anthropic);
     build_options.addOption(bool, "enable_chat", providers.chat);
     build_options.addOption(bool, "enable_oauth", enable_oauth);
+    build_options.addOption(bool, "enable_chatgpt_oauth", enable_chatgpt_oauth);
+    build_options.addOption(bool, "enable_grok_oauth", enable_grok_oauth);
     build_options.addOption(bool, "enable_tls", enable_tls);
     build_options.addOption(bool, "enable_net", enable_net);
     const build_options_mod = build_options.createModule();
@@ -531,6 +536,38 @@ fn parseProvidersOption(b: *std.Build, raw: []const u8) ProviderFlags {
             flags.chat = true;
         } else {
             @panic(b.fmt("Unknown -Dproviders token '{s}'. Expected 'all', 'none', or comma-separated subset of: responses, anthropic, chat", .{tok}));
+        }
+    }
+    return flags;
+}
+
+const OauthFlags = struct {
+    chatgpt: bool = false,
+    grok: bool = false,
+};
+
+fn parseOauthOption(b: *std.Build, raw: []const u8) OauthFlags {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) {
+        @panic("Invalid -Doauth value '': expected 'all', 'none', or comma-separated subset of: chatgpt, grok");
+    }
+    if (std.ascii.eqlIgnoreCase(trimmed, "all")) {
+        return .{ .chatgpt = true, .grok = true };
+    }
+    if (std.ascii.eqlIgnoreCase(trimmed, "none")) {
+        return .{};
+    }
+
+    var flags: OauthFlags = .{};
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    while (it.next()) |part| {
+        const tok = std.mem.trim(u8, part, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(tok, "chatgpt")) {
+            flags.chatgpt = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "grok")) {
+            flags.grok = true;
+        } else {
+            @panic(b.fmt("Unknown -Doauth token '{s}'. Expected 'all', 'none', or comma-separated subset of: chatgpt, grok", .{tok}));
         }
     }
     return flags;

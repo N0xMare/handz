@@ -10,6 +10,34 @@ const common = @import("common.zig");
 
 pub const Value = json_util.Value;
 
+pub const GROK_PROXY_API_BASE = "https://cli-chat-proxy.grok.com/v1";
+pub const GROK_API_BASE = "https://api.x.ai/v1";
+pub const GROK_DEFAULT_CLIENT_VERSION = "1.0.106";
+
+fn uriHostEquals(api_base: []const u8, expected: []const u8) bool {
+    const uri = std.Uri.parse(api_base) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
+    if (uri.user != null or uri.password != null) return false;
+    if (uri.port) |p| if (p != 443) return false;
+    if (uri.query != null or uri.fragment != null) return false;
+    const host_comp = uri.host orelse return false;
+    var buf: [256]u8 = undefined;
+    const host = host_comp.toRaw(&buf) catch return false;
+    return std.ascii.eqlIgnoreCase(host, expected);
+}
+
+pub fn isGrokProxyBase(api_base: []const u8) bool {
+    return uriHostEquals(api_base, "cli-chat-proxy.grok.com");
+}
+
+pub fn isXaiApiBase(api_base: []const u8) bool {
+    return uriHostEquals(api_base, "api.x.ai");
+}
+
+pub fn isXaiEndpoint(api_base: []const u8) bool {
+    return isGrokProxyBase(api_base) or isXaiApiBase(api_base);
+}
+
 /// Item types whose `id` is stripped before sending with `store: false`
 /// (prevents upstream pooled-connection rejections of IDs minted on another connection).
 pub const UNSENT_ID = [_][]const u8{ "message", "reasoning", "function_call" };
@@ -304,11 +332,12 @@ fn isGpt6OrHigher(slug: []const u8) bool {
 }
 
 /// Whether this call should use WebSocket mid-turn steering (`response.steer`):
-/// - `off`, non-steerable interface, or `ws_off` -> false
+/// - `off`, non-steerable interface, `ws_off`, or xAI/Grok endpoints -> false
 /// - `on` -> true
 /// - `auto` -> GPT-6+ at `api.openai.com`
 pub fn steerable(ctx: mod.RequestContext, interface_steerable: bool, ws_off: bool) bool {
     if (ctx.mid_turn_steering == .off or !interface_steerable or ws_off) return false;
+    if (ctx.is_grok_plan or isXaiEndpoint(ctx.api_base)) return false;
     if (ctx.mid_turn_steering == .on) return true;
     const host = extractAuthorityHost(ctx.api_base);
     if (!std.ascii.eqlIgnoreCase(host, "api.openai.com")) return false;
@@ -507,6 +536,7 @@ fn buildRequestBodyParams(
     aa: Allocator,
     ctx: mod.RequestContext,
     want_stream: bool,
+    is_xai: bool,
     use_cached_tools: bool,
     input_val: Value,
 ) !json_util.ObjectMap {
@@ -539,13 +569,16 @@ fn buildRequestBodyParams(
 
     const effective_tier: ?[]const u8 = if (ctx.service_tier) |st|
         (if (std.ascii.eqlIgnoreCase(st, "fast")) "priority" else st)
-    else if (common.nonEmpty(ctx.speed)) |sp|
-        (if (std.ascii.eqlIgnoreCase(sp, "fast"))
-            "priority"
-        else if (std.ascii.eqlIgnoreCase(sp, "standard"))
-            "default"
+    else if (!is_xai)
+        if (common.nonEmpty(ctx.speed)) |sp|
+            (if (std.ascii.eqlIgnoreCase(sp, "fast"))
+                "priority"
+            else if (std.ascii.eqlIgnoreCase(sp, "standard"))
+                "default"
+            else
+                sp)
         else
-            sp)
+            null
     else
         null;
     if (effective_tier) |st| {
@@ -569,6 +602,8 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     errdefer arena.deinit();
     const aa = arena.allocator();
 
+    const is_grok_proxy = ctx.is_grok_plan or isGrokProxyBase(ctx.api_base);
+    const is_xai = is_grok_proxy or isXaiApiBase(ctx.api_base);
     const want_stream = ctx.stream or ctx.is_chatgpt_plan;
     const use_fast = ctx.wire_cache != null and !common.extraOverridesKey(ctx.request_extra, "input");
     const prep = if (use_fast)
@@ -578,7 +613,7 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
     const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
-    const body_obj = try buildRequestBodyParams(aa, ctx, want_stream, use_cached_tools, prep.input_val);
+    const body_obj = try buildRequestBodyParams(aa, ctx, want_stream, is_xai, use_cached_tools, prep.input_val);
 
     const body_val: Value = .{ .object = body_obj };
     const effective_stream = json_util.getBool(body_val, "stream") orelse want_stream;
@@ -607,13 +642,35 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         try json_util.stringify(aa, trace_body);
 
     var uuid36: [36]u8 = undefined;
-    var extra_hdr_buf: [1]common.HeaderKV = undefined;
-    const provider_headers: []const common.HeaderKV = if (ctx.prompt_cache_key) blk: {
+    var have_uuid = false;
+    var extra_hdr_buf: [6]common.HeaderKV = undefined;
+    var extra_hdr_len: usize = 0;
+    if (ctx.prompt_cache_key) {
         uuid36 = json_util.formatUuid36(ctx.session_id);
-        extra_hdr_buf[0] = .{ .name = "session_id", .value = &uuid36 };
-        break :blk extra_hdr_buf[0..1];
-    } else &.{};
-    const headers_slice = try common.buildBaseHeaders(aa, ctx, .bearer, provider_headers);
+        have_uuid = true;
+        extra_hdr_buf[extra_hdr_len] = .{ .name = "session_id", .value = &uuid36 };
+        extra_hdr_len += 1;
+    }
+    if (is_grok_proxy) {
+        const client_ver = common.nonEmpty(ctx.grok_client_version) orelse GROK_DEFAULT_CLIENT_VERSION;
+        extra_hdr_buf[extra_hdr_len] = .{ .name = "X-XAI-Token-Auth", .value = "xai-grok-cli" };
+        extra_hdr_len += 1;
+        extra_hdr_buf[extra_hdr_len] = .{ .name = "x-authenticateresponse", .value = "authenticate-response" };
+        extra_hdr_len += 1;
+        extra_hdr_buf[extra_hdr_len] = .{ .name = "x-grok-client-version", .value = client_ver };
+        extra_hdr_len += 1;
+        extra_hdr_buf[extra_hdr_len] = .{ .name = "x-grok-client-identifier", .value = "handz" };
+        extra_hdr_len += 1;
+        if (ctx.session_id.len > 0) {
+            if (!have_uuid) {
+                uuid36 = json_util.formatUuid36(ctx.session_id);
+                have_uuid = true;
+            }
+            extra_hdr_buf[extra_hdr_len] = .{ .name = "x-grok-conv-id", .value = &uuid36 };
+            extra_hdr_len += 1;
+        }
+    }
+    const headers_slice = try common.buildBaseHeaders(aa, ctx, .bearer, extra_hdr_buf[0..extra_hdr_len]);
 
     const base = std.mem.trimEnd(u8, ctx.api_base, "/");
     const url = try std.fmt.allocPrint(aa, "{s}/responses", .{base});
@@ -1024,6 +1081,7 @@ const FastDelta = struct {
 fn isHotDeltaType(t: []const u8) bool {
     return std.mem.eql(u8, t, "response.output_text.delta") or
         std.mem.eql(u8, t, "response.reasoning_summary_text.delta") or
+        std.mem.eql(u8, t, "response.reasoning_text.delta") or
         std.mem.eql(u8, t, "response.function_call_arguments.delta");
 }
 
@@ -2728,5 +2786,203 @@ test "responses P0/P1 fixes: WsChain inter-response steer buffers in early, stri
         );
         try std.testing.expectEqual(std.math.maxInt(u64), sum.input_tokens);
         try std.testing.expectEqual(std.math.maxInt(u64), sum.output_tokens);
+    }
+}
+
+test "responses Grok/xAI host matching, proxy headers, speed suppression, steerable, and reasoning_text streaming" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Strict host checks (case-insensitive exact equality; never substring match).
+    try std.testing.expect(isGrokProxyBase(GROK_PROXY_API_BASE));
+    try std.testing.expect(isGrokProxyBase("https://CLI-CHAT-PROXY.GROK.COM:443/v1/"));
+    try std.testing.expect(!isGrokProxyBase("https://cli-chat-proxy.grok.com.evil.com/v1"));
+    try std.testing.expect(!isGrokProxyBase("https://evil.com/cli-chat-proxy.grok.com/v1"));
+    try std.testing.expect(!isGrokProxyBase("https://cli-chat-proxy.grok.com@evil.com/v1"));
+    try std.testing.expect(!isGrokProxyBase("cli-chat-proxy.grok.com/v1"));
+    try std.testing.expect(!isGrokProxyBase(""));
+
+    try std.testing.expect(isXaiApiBase(GROK_API_BASE));
+    try std.testing.expect(isXaiApiBase("https://API.X.AI/v1"));
+    try std.testing.expect(!isXaiApiBase("https://api.x.ai.evil.com/v1"));
+    try std.testing.expect(!isXaiApiBase(GROK_PROXY_API_BASE));
+
+    try std.testing.expect(isXaiEndpoint(GROK_PROXY_API_BASE));
+    try std.testing.expect(isXaiEndpoint(GROK_API_BASE));
+    try std.testing.expect(!isXaiEndpoint("https://cli-chat-proxy.grok.com.evil.com/v1"));
+    try std.testing.expect(!isXaiEndpoint("https://api.openai.com/v1"));
+
+    const tools_val = try json_util.parseLeaky(aa, "[{\"type\":\"function\",\"name\":\"bash\"}]");
+    const findHeader = struct {
+        fn find(hdrs: []const mod.Header, name: []const u8) ?[]const u8 {
+            for (hdrs) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+            }
+            return null;
+        }
+    }.find;
+
+    // steerable returns false on xAI/Grok endpoints (even with mid_turn_steering = .on or GPT-6 model name).
+    {
+        var sctx = mod.RequestContext{
+            .provider = .openai_responses,
+            .model = "gpt-6.1-sol",
+            .api_base = GROK_PROXY_API_BASE,
+            .system_prompt = "sys",
+            .tools_spec = tools_val,
+            .items = &.{},
+            .session_id = "00000000000040008000000000000001",
+            .mid_turn_steering = .on,
+        };
+        try std.testing.expect(!steerable(sctx, true, false));
+        sctx.api_base = GROK_API_BASE;
+        try std.testing.expect(!steerable(sctx, true, false));
+        sctx.api_base = "https://api.openai.com/v1";
+        sctx.is_grok_plan = true;
+        try std.testing.expect(!steerable(sctx, true, false));
+    }
+
+    // Grok proxy headers (default client version, custom version, extra_headers override, empty session_id, speed suppression).
+    {
+        const ctx = mod.RequestContext{
+            .provider = .openai_responses,
+            .model = "grok-4.7-build-fast",
+            .api_base = GROK_PROXY_API_BASE,
+            .system_prompt = "sys",
+            .tools_spec = tools_val,
+            .items = &.{},
+            .session_id = "00000000000040008000000000000001",
+            .speed = "fast",
+            .token = "grok-tok",
+        };
+        var built = try buildRequest(gpa, ctx);
+        defer built.deinit();
+
+        try std.testing.expectEqualStrings("xai-grok-cli", findHeader(built.headers, "X-XAI-Token-Auth").?);
+        try std.testing.expectEqualStrings("authenticate-response", findHeader(built.headers, "x-authenticateresponse").?);
+        try std.testing.expectEqualStrings(GROK_DEFAULT_CLIENT_VERSION, findHeader(built.headers, "x-grok-client-version").?);
+        try std.testing.expectEqualStrings("handz", findHeader(built.headers, "x-grok-client-identifier").?);
+        try std.testing.expectEqualStrings("00000000-0000-4000-8000-000000000001", findHeader(built.headers, "x-grok-conv-id").?);
+        try std.testing.expectEqualStrings("00000000-0000-4000-8000-000000000001", findHeader(built.headers, "session_id").?);
+
+        var body_parsed = try json_util.parse(gpa, built.body_json);
+        defer body_parsed.deinit();
+        try std.testing.expect(!body_parsed.value.object.contains("service_tier"));
+
+        // Custom grok_client_version, prompt_cache_key=false still sends x-grok-conv-id, and extra_headers override wins.
+        const extra_hdrs = [_]mod.Header{
+            .{ .name = @constCast("x-grok-client-identifier"), .value = @constCast("custom-id") },
+        };
+        var custom_ctx = ctx;
+        custom_ctx.api_base = "http://127.0.0.1:9999/v1";
+        custom_ctx.is_grok_plan = true;
+        custom_ctx.prompt_cache_key = false;
+        custom_ctx.grok_client_version = "1.0.250";
+        custom_ctx.extra_headers = &extra_hdrs;
+        var built_custom = try buildRequest(gpa, custom_ctx);
+        defer built_custom.deinit();
+
+        try std.testing.expectEqualStrings("1.0.250", findHeader(built_custom.headers, "x-grok-client-version").?);
+        try std.testing.expectEqualStrings("custom-id", findHeader(built_custom.headers, "x-grok-client-identifier").?);
+        try std.testing.expectEqualStrings("00000000-0000-4000-8000-000000000001", findHeader(built_custom.headers, "x-grok-conv-id").?);
+        try std.testing.expect(findHeader(built_custom.headers, "session_id") == null);
+
+        // Empty session_id omits x-grok-conv-id; explicit service_tier still emits on xAI.
+        var no_sid_ctx = custom_ctx;
+        no_sid_ctx.session_id = "";
+        no_sid_ctx.service_tier = "priority";
+        var built_no_sid = try buildRequest(gpa, no_sid_ctx);
+        defer built_no_sid.deinit();
+        try std.testing.expect(findHeader(built_no_sid.headers, "x-grok-conv-id") == null);
+        var no_sid_body = try json_util.parse(gpa, built_no_sid.body_json);
+        defer no_sid_body.deinit();
+        try std.testing.expectEqualStrings("priority", json_util.getString(no_sid_body.value, "service_tier").?);
+
+        // Direct api.x.ai (non-proxy) suppresses speed->service_tier and omits Grok CLI proxy headers.
+        var xai_ctx = ctx;
+        xai_ctx.api_base = GROK_API_BASE;
+        xai_ctx.is_grok_plan = false;
+        var built_xai = try buildRequest(gpa, xai_ctx);
+        defer built_xai.deinit();
+        try std.testing.expect(findHeader(built_xai.headers, "X-XAI-Token-Auth") == null);
+        try std.testing.expect(findHeader(built_xai.headers, "x-grok-client-version") == null);
+        var xai_body = try json_util.parse(gpa, built_xai.body_json);
+        defer xai_body.deinit();
+        try std.testing.expect(!xai_body.value.object.contains("service_tier"));
+
+        // Non-xAI OpenAI endpoint keeps speed="fast" -> service_tier="priority".
+        var oai_ctx = ctx;
+        oai_ctx.api_base = "https://api.openai.com/v1";
+        oai_ctx.is_grok_plan = false;
+        var built_oai = try buildRequest(gpa, oai_ctx);
+        defer built_oai.deinit();
+        var oai_body = try json_util.parse(gpa, built_oai.body_json);
+        defer oai_body.deinit();
+        try std.testing.expectEqualStrings("priority", json_util.getString(oai_body.value, "service_tier").?);
+
+        // Strict origin checks reject plaintext, non-443 ports, userinfo, and query/fragment.
+        try std.testing.expect(isGrokProxyBase("https://cli-chat-proxy.grok.com:443/v1"));
+        try std.testing.expect(!isGrokProxyBase("http://cli-chat-proxy.grok.com/v1"));
+        try std.testing.expect(!isGrokProxyBase("https://cli-chat-proxy.grok.com:8443/v1"));
+        try std.testing.expect(!isGrokProxyBase("https://user:pass@cli-chat-proxy.grok.com/v1"));
+        try std.testing.expect(!isXaiApiBase("http://api.x.ai/v1"));
+        try std.testing.expect(!isXaiApiBase("https://api.x.ai:8443/v1"));
+        try std.testing.expect(!isXaiApiBase("https://api.x.ai/v1?x=1"));
+        try std.testing.expect(!isXaiEndpoint("https://api.x.ai/v1#frag"));
+    }
+
+    // response.reasoning_text.delta (fast scanner + DOM fallback) & response.reasoning_text.done streaming.
+    {
+        var fast_buf: [1024]u8 = undefined;
+        const fast = tryScanFastDelta(
+            "{\"type\":\"response.reasoning_text.delta\",\"delta\":\"step 1\\n\",\"output_index\":0,\"content_index\":0}",
+            null,
+            &fast_buf,
+        ).?;
+        try std.testing.expectEqualStrings("response.reasoning_text.delta", fast.kind);
+        try std.testing.expectEqualStrings("step 1\n", fast.delta.?);
+
+        const Collector = struct {
+            alloc: Allocator,
+            reasoning: std.ArrayList(u8) = .empty,
+            saw_done: bool = false,
+
+            fn onEv(ctx_ptr: *anyopaque, ev: mod.StreamEvent) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                if (std.mem.eql(u8, ev.kind, "response.reasoning_text.delta")) {
+                    if (ev.delta) |d| try self.reasoning.appendSlice(self.alloc, d);
+                } else if (std.mem.eql(u8, ev.kind, "response.reasoning_text.done")) {
+                    self.saw_done = true;
+                }
+            }
+        };
+        var col = Collector{ .alloc = gpa };
+        defer col.reasoning.deinit(gpa);
+        const cb = mod.StreamCallback{ .ctx = &col, .func = Collector.onEv };
+
+        // Include both a short delta (zero-alloc fast scanner) and an escaped >1024-byte delta (DOM fallback).
+        const big_chunk = try aa.alloc(u8, 1200);
+        @memset(big_chunk, 'r');
+        const sse_stream = try std.fmt.allocPrint(
+            aa,
+            "data: {{\"type\":\"response.reasoning_text.delta\",\"delta\":\"first \"}}\n\n" ++
+                "data: {{\"type\":\"response.reasoning_text.delta\",\"delta\":\"\\n{s}\"}}\n\n" ++
+                "data: {{\"type\":\"response.reasoning_text.done\",\"text\":\"done\"}}\n\n" ++
+                "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"ok\"}}]}}}}\n\n" ++
+                "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"grok-4.7-build-fast\",\"output\":[],\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}}}\n\n",
+            .{big_chunk},
+        );
+
+        var assembler = StreamAssembler.init(gpa);
+        defer assembler.deinit();
+        try assembler.feed(sse_stream, cb);
+        var resp = try assembler.finish(cb);
+        defer resp.deinit();
+
+        try std.testing.expect(col.saw_done);
+        try std.testing.expectEqual(@as(usize, 6 + 1 + 1200), col.reasoning.items.len);
+        try std.testing.expect(std.mem.startsWith(u8, col.reasoning.items, "first \n"));
     }
 }

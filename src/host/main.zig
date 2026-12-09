@@ -201,6 +201,7 @@ fn parseEffortValue(raw: []const u8) ?[]const u8 {
 fn parseAuthValue(raw: []const u8) ?[]const u8 {
     if (std.ascii.eqlIgnoreCase(raw, "auto")) return "auto";
     if (std.ascii.eqlIgnoreCase(raw, "chatgpt")) return "chatgpt";
+    if (std.ascii.eqlIgnoreCase(raw, "grok")) return "grok";
     if (std.ascii.eqlIgnoreCase(raw, "api_key") or std.ascii.eqlIgnoreCase(raw, "api-key")) return "api_key";
     if (std.ascii.eqlIgnoreCase(raw, "none")) return "none";
     return null;
@@ -270,7 +271,7 @@ fn parseRunFlagsDetailed(
             } else if (std.mem.eql(u8, a, "--provider")) {
                 const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
                 if (!cli.isKnownProviderName(val)) {
-                    return failParse(arena, err_msg_out, error.InvalidValue, "unknown --provider value '{s}' (expected openai-responses|anthropic|openai-chat|openai|openrouter|gemini|google|cerebras)", .{val});
+                    return failParse(arena, err_msg_out, error.InvalidValue, "unknown --provider value '{s}' (expected openai-responses|anthropic|openai-chat|openai|grok|xai|openrouter|gemini|google|cerebras)", .{val});
                 }
                 flags.overrides.provider = val;
             } else if (std.mem.eql(u8, a, "--api-base")) {
@@ -280,7 +281,7 @@ fn parseRunFlagsDetailed(
             } else if (std.mem.eql(u8, a, "--auth")) {
                 const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
                 flags.overrides.auth_mode = parseAuthValue(val) orelse
-                    return failParse(arena, err_msg_out, error.InvalidValue, "invalid --auth value '{s}' (expected auto|chatgpt|api_key|api-key|none)", .{val});
+                    return failParse(arena, err_msg_out, error.InvalidValue, "invalid --auth value '{s}' (expected auto|chatgpt|grok|api_key|api-key|none)", .{val});
             } else if (std.mem.eql(u8, a, "--shell-mode")) {
                 const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
                 flags.overrides.shell_mode = cli.parseShellModeValue(val) orelse
@@ -588,6 +589,13 @@ test "cli flag parsing fails closed on unknown flags, missing values, invalid en
         try std.testing.expectEqualStrings("api_key", f.overrides.auth_mode.?);
         try std.testing.expectEqualStrings("xhigh", f.overrides.effort.?);
         try std.testing.expectEqual(@as(?core.compaction.CompactionMode, .summarize), f.overrides.compaction_mode);
+    }
+    {
+        const f = try parseRunFlags(a, &.{ "t", "--auth", "grok", "--provider", "grok" });
+        try std.testing.expectEqualStrings("grok", f.overrides.auth_mode.?);
+        try std.testing.expectEqualStrings("grok", f.overrides.provider.?);
+        const fx = try parseRunFlags(a, &.{ "t", "--provider", "xai" });
+        try std.testing.expectEqualStrings("xai", fx.overrides.provider.?);
     }
 
     {

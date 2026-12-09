@@ -354,6 +354,10 @@ pub const CachedSessionState = struct {
         self.sess.cfg.image_loader_fn = null;
         self.sess.cfg.token = null;
         self.sess.cfg.auth_kind = "none";
+        self.sess.cfg.is_chatgpt_plan = false;
+        self.sess.cfg.is_grok_plan = false;
+        self.sess.cfg.api_base = self.loaded.scfg.api_base;
+        self.sess.cfg.grok_client_version = self.loaded.base_scfg.grok_client_version;
     }
 
     pub fn deinit(self: *CachedSessionState) void {
@@ -1407,7 +1411,37 @@ const SessionRuntime = struct {
                 false,
             ) catch |err| switch (err) {
                 error.NeedLogin => {
-                    const summary = try self.allocator.dupe(u8, "Not signed in with ChatGPT; run `hz login` or configure an API key.");
+                    const is_grok = cfg.auth_mode == .grok or core.providers.responses.isXaiEndpoint(cfg.effectiveApiBase());
+                    const summary = try self.allocator.dupe(
+                        u8,
+                        if (is_grok)
+                            "Not signed in with Grok; run `hz login grok` or configure XAI_API_KEY."
+                        else
+                            "Not signed in with ChatGPT; run `hz login` or configure an API key.",
+                    );
+                    errdefer self.allocator.free(summary);
+                    const model = try self.allocator.dupe(u8, cfg.model);
+                    errdefer self.allocator.free(model);
+                    const sdir = try self.allocator.dupe(u8, self.opts.session_dir);
+                    return .{
+                        .status = .@"error",
+                        .summary = summary,
+                        .meta = .{},
+                        .model = model,
+                        .session_dir = sdir,
+                    };
+                },
+                error.InvalidOAuthEndpoint => {
+                    const label: []const u8 = if (cfg.auth_mode == .grok) "Grok" else "ChatGPT";
+                    const expected: []const u8 = if (cfg.auth_mode == .grok)
+                        "pass --provider grok or an official https://api.x.ai/v1 / https://cli-chat-proxy.grok.com/v1 endpoint"
+                    else
+                        "pass --provider openai or https://api.openai.com/v1";
+                    const summary = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Refusing to send {s} OAuth token to untrusted api_base '{s}' (provider={s}); {s}.",
+                        .{ label, cfg.effectiveApiBase(), cfg.provider.toString(), expected },
+                    );
                     errdefer self.allocator.free(summary);
                     const model = try self.allocator.dupe(u8, cfg.model);
                     errdefer self.allocator.free(model);
@@ -1423,10 +1457,9 @@ const SessionRuntime = struct {
                 else => return err,
             };
         }
-        cfg.token = self.creds.token;
-        cfg.auth_kind = self.creds.auth_kind;
-        cfg.is_chatgpt_plan = self.creds.is_chatgpt_plan;
 
+        // Persist switched endpoint config BEFORE applying runtime Grok OAuth proxy routing so
+        // `config.json` keeps the logical configured `api_base` (e.g., `https://api.x.ai/v1`).
         if (self.loadedCfg().extra.endpoint_switched and self.persistMode() != .ephemeral) {
             try config.persistSwitchedSessionConfig(self.allocator, self.io, self.opts.session_dir, cfg, self.persistMode());
             self.loadedCfg().extra.endpoint_switched = false;
@@ -1438,6 +1471,24 @@ const SessionRuntime = struct {
                 self.active_state.?.config_sha = json_util.sha256Bytes(r.bytes);
             } else |_| {
                 self.active_state.?.config_sig = null;
+            }
+        }
+
+        cfg.token = self.creds.token;
+        cfg.auth_kind = self.creds.auth_kind;
+        cfg.is_chatgpt_plan = self.creds.is_chatgpt_plan;
+        cfg.is_grok_plan = self.creds.is_grok_plan;
+        if (self.creds.is_grok_plan) {
+            if (self.creds.effective_api_base) |routed_base| {
+                if (cfg.api_base.len == 0 or core.providers.responses.isXaiApiBase(cfg.api_base)) {
+                    cfg.api_base = routed_base;
+                }
+            }
+        }
+        if (self.opts.environ_map) |em| {
+            if (em.get("HANDZ_GROK_CLIENT_VERSION")) |v| {
+                const trimmed = std.mem.trim(u8, v, " \t\r\n");
+                if (trimmed.len > 0) cfg.grok_client_version = trimmed;
             }
         }
         return null;
@@ -1609,6 +1660,22 @@ const SessionRuntime = struct {
         self.just_persisted_clean = false;
         self.persistentWs().close(self.pwsAllocator());
         resetNetConnections(self.sessionTransport());
+        if (self.creds.is_grok_plan) {
+            if (self.auth_store.grokAccessToken(true)) |new_tok| {
+                if (self.creds.token) |old| self.allocator.free(old);
+                self.creds.token = new_tok;
+                self.sess().feedAuthRefreshed(new_tok, "grok");
+            } else |err| {
+                if (err == error.OAuthDisabled) return err;
+                const need_login = err == error.NeedLogin;
+                const msg = if (need_login)
+                    "Grok sign-in expired; run `hz login grok`."
+                else
+                    "Grok token refresh failed.";
+                try self.sess().feedAuthError(msg, need_login, store.nowMs(self.io));
+            }
+            return;
+        }
         if (self.auth_store.accessToken(true)) |new_tok| {
             if (self.creds.token) |old| self.allocator.free(old);
             self.creds.token = new_tok;
@@ -5804,4 +5871,222 @@ test "drainPendingAttachmentsToSession propagates OOM, preserves drain files unt
     store.deleteDrainFiles(alloc, io, tracked.items);
     tracked.clearRetainingCapacity();
     try std.testing.expect(!store.fileExists(io, saved_path));
+}
+
+test "runner Grok OAuth routes api.x.ai to proxy base, forwards client version, and refreshes transparently on HTTP 401" {
+    if (comptime !(build_options.enable_net and build_options.enable_responses and build_options.enable_grok_oauth)) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_root = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-grok-oauth-{s}", .{&hex});
+    defer {
+        store.deleteTreeAuto(io, tmp_root);
+        alloc.free(tmp_root);
+    }
+    const home_dir = try std.fmt.allocPrint(alloc, "{s}/home", .{tmp_root});
+    defer alloc.free(home_dir);
+    const sdir = try std.fmt.allocPrint(alloc, "{s}/sess", .{tmp_root});
+    defer alloc.free(sdir);
+    try store.ensureDir(io, home_dir);
+    try store.ensureDir(io, sdir);
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var oauth_srv = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer oauth_srv.deinit(io);
+    const oauth_port = oauth_srv.socket.address.getPort();
+    const issuer_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{oauth_port});
+    defer alloc.free(issuer_url);
+
+    const now_s: i64 = @divFloor(store.nowMs(io), 1000);
+    const auth_path = try std.fmt.allocPrint(alloc, "{s}/auth.json", .{home_dir});
+    defer alloc.free(auth_path);
+    const auth_seed = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\ "active": null,
+        \\ "accounts": {{}},
+        \\ "grok": {{
+        \\  "access_token": "grok-stale-tok",
+        \\  "refresh_token": "grok-rt-1",
+        \\  "expires_at": {d},
+        \\  "email": "grok@example.com",
+        \\  "issuer": "{s}",
+        \\  "client_id": "{s}"
+        \\ }}
+        \\}}
+        \\
+    , .{ now_s + 3600, issuer_url, auth.GROK_CLIENT_ID });
+    defer alloc.free(auth_seed);
+    try store.writeFileAtomic(alloc, io, auth_path, auth_seed, true);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HANDZ_GROK_AUTH_ISSUER", issuer_url);
+    try env_map.put("HANDZ_GROK_CLIENT_VERSION", "2.3.4");
+
+    // 1. Verify resolveInitialCreds routes https://api.x.ai/v1 -> GROK_PROXY_API_BASE,
+    //    applies HANDZ_GROK_CLIENT_VERSION, and WarmSession detach restores api.x.ai/v1.
+    {
+        const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{sdir});
+        defer alloc.free(cfg_path);
+        const cfg_json =
+            \\{"provider":"openai-responses","model":"grok-4.7-build-fast","api_base":"https://api.x.ai/v1","api_key_env":"XAI_API_KEY","auth":"auto","persist_mode":"fast"}
+            \\
+        ;
+        try store.writeFileAtomicOpts(alloc, io, cfg_path, cfg_json, false, false);
+
+        var rt = SessionRuntime.init(alloc, io, .{
+            .session_dir = sdir,
+            .home_dir = home_dir,
+            .environ_map = &env_map,
+        });
+        defer rt.deinit();
+        try rt.initAndRestore();
+        try std.testing.expect((try rt.resolveInitialCreds()) == null);
+        try std.testing.expect(rt.activeCfg().is_grok_plan);
+        try std.testing.expectEqualStrings(auth.GROK_PROXY_API_BASE, rt.activeCfg().api_base);
+        try std.testing.expectEqualStrings("2.3.4", rt.activeCfg().grok_client_version.?);
+        try std.testing.expectEqualStrings("grok-stale-tok", rt.activeCfg().token.?);
+
+        rt.active_state.?.detachRunLocalPointers();
+        try std.testing.expect(!rt.activeCfg().is_grok_plan);
+        try std.testing.expectEqualStrings("https://api.x.ai/v1", rt.activeCfg().api_base);
+    }
+
+    // 2. Verify end-to-end reactive 401 refresh via grokAccessToken(true) on local mock server.
+    var api_srv = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer api_srv.deinit(io);
+    const api_port = api_srv.socket.address.getPort();
+    const api_base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{api_port});
+    defer alloc.free(api_base);
+
+    const sdir2 = try std.fmt.allocPrint(alloc, "{s}/sess2", .{tmp_root});
+    defer alloc.free(sdir2);
+    try store.ensureDir(io, sdir2);
+    const cfg2_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{sdir2});
+    defer alloc.free(cfg2_path);
+    const cfg2_json = try std.fmt.allocPrint(alloc,
+        \\{{"provider":"openai-responses","model":"grok-4.7-build-fast","api_base":"{s}","auth":"grok","stream":false,"persist_mode":"ephemeral"}}
+        \\
+    , .{api_base});
+    defer alloc.free(cfg2_json);
+    try store.writeFileAtomicOpts(alloc, io, cfg2_path, cfg2_json, false, false);
+
+    const OauthMock = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+
+        fn run(ctx: *@This()) !void {
+            const conn = try ctx.srv.accept(ctx.io);
+            defer conn.close(ctx.io);
+            var rbuf: [4096]u8 = undefined;
+            var sr = conn.reader(ctx.io, &rbuf);
+            const head = try testWsReadHttpHead(ctx.alloc, &sr.interface);
+            defer ctx.alloc.free(head);
+            const body = "{\"access_token\":\"grok-fresh-tok\",\"refresh_token\":\"grok-rt-2\",\"expires_in\":3600}";
+            var wbuf: [1024]u8 = undefined;
+            var sw = conn.writer(ctx.io, &wbuf);
+            try sw.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ body.len, body },
+            );
+            try sw.interface.flush();
+        }
+    };
+
+    const ApiMock = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        req1_head: ?[]u8 = null,
+        req2_head: ?[]u8 = null,
+
+        fn deinit(ctx: *@This()) void {
+            if (ctx.req1_head) |h| ctx.alloc.free(h);
+            if (ctx.req2_head) |h| ctx.alloc.free(h);
+        }
+
+        fn drainBody(r: *Io.Reader, head: []const u8) !void {
+            const cl_str = testWsFindHeader(head, "Content-Length") orelse return;
+            const cl = std.fmt.parseInt(usize, cl_str, 10) catch return;
+            var rem = cl;
+            var scratch: [1024]u8 = undefined;
+            while (rem > 0) {
+                const take = @min(rem, scratch.len);
+                try r.readSliceAll(scratch[0..take]);
+                rem -= take;
+            }
+        }
+
+        fn run(ctx: *@This()) !void {
+            // Attempt 1: reject stale token with HTTP 401.
+            {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [1024]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                var sw = conn.writer(ctx.io, &wbuf);
+                const head = try testWsReadHttpHead(ctx.alloc, &sr.interface);
+                ctx.req1_head = head;
+                try drainBody(&sr.interface, head);
+                const err_body = "{\"error\":{\"message\":\"token expired\"}}";
+                try sw.interface.print(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ err_body.len, err_body },
+                );
+                try sw.interface.flush();
+            }
+            // Attempt 2: accept refreshed token and return completed Responses JSON.
+            {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [2048]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                var sw = conn.writer(ctx.io, &wbuf);
+                const head = try testWsReadHttpHead(ctx.alloc, &sr.interface);
+                ctx.req2_head = head;
+                try drainBody(&sr.interface, head);
+                const ok_body =
+                    "{\"id\":\"resp_grok_1\",\"status\":\"completed\"," ++
+                    "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"grok refreshed ok\"}]}]," ++
+                    "\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}";
+                try sw.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ ok_body.len, ok_body },
+                );
+                try sw.interface.flush();
+            }
+        }
+    };
+
+    var oauth_mock = OauthMock{ .srv = &oauth_srv, .io = io, .alloc = alloc };
+    var api_mock = ApiMock{ .srv = &api_srv, .io = io, .alloc = alloc };
+    defer api_mock.deinit();
+
+    var oauth_fut = try io.concurrent(OauthMock.run, .{&oauth_mock});
+    var api_fut = try io.concurrent(ApiMock.run, .{&api_mock});
+
+    var outcome = try runSession(alloc, io, .{
+        .session_dir = sdir2,
+        .home_dir = home_dir,
+        .environ_map = &env_map,
+        .message = "hi grok",
+        .persist_mode_override = .ephemeral,
+    });
+    defer outcome.deinit(alloc);
+
+    try oauth_fut.await(io);
+    try api_fut.await(io);
+
+    try std.testing.expectEqual(harness.SessionStatus.done, outcome.status);
+    try std.testing.expectEqualStrings("grok refreshed ok", outcome.summary);
+    try std.testing.expectEqualStrings("Bearer grok-stale-tok", testWsFindHeader(api_mock.req1_head.?, "Authorization").?);
+    try std.testing.expectEqualStrings("2.3.4", testWsFindHeader(api_mock.req1_head.?, "x-grok-client-version").?);
+    try std.testing.expectEqualStrings("xai-grok-cli", testWsFindHeader(api_mock.req1_head.?, "X-XAI-Token-Auth").?);
+    try std.testing.expectEqualStrings("Bearer grok-fresh-tok", testWsFindHeader(api_mock.req2_head.?, "Authorization").?);
 }

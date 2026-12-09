@@ -16,11 +16,13 @@ pub const MAX_RETRY_BASE_MS: i64 = 3_600_000;
 pub const AuthMode = enum {
     auto,
     chatgpt,
+    grok,
     api_key,
     none,
 
     pub fn fromString(s: []const u8) AuthMode {
         if (std.ascii.eqlIgnoreCase(s, "chatgpt")) return .chatgpt;
+        if (std.ascii.eqlIgnoreCase(s, "grok")) return .grok;
         if (std.ascii.eqlIgnoreCase(s, "api_key")) return .api_key;
         if (std.ascii.eqlIgnoreCase(s, "none")) return .none;
         return .auto;
@@ -30,6 +32,7 @@ pub const AuthMode = enum {
         return switch (self) {
             .auto => "auto",
             .chatgpt => "chatgpt",
+            .grok => "grok",
             .api_key => "api_key",
             .none => "none",
         };
@@ -104,6 +107,8 @@ pub const SessionConfig = struct {
     auth_mode: AuthMode = .auto,
     stream: bool = true,
     is_chatgpt_plan: bool = false,
+    is_grok_plan: bool = false,
+    grok_client_version: ?[]const u8 = null,
     prompt_cache_key: bool = true,
     reasoning_effort: ?[]const u8 = "high",
     reasoning_summary: ?[]const u8 = null,
@@ -261,6 +266,8 @@ pub fn applySessionConfigJson(aa: Allocator, cfg: *SessionConfig, val: Value) Co
 
     if (json_util.getBool(val, "stream")) |b| cfg.stream = b;
     if (json_util.getBool(val, "is_chatgpt_plan")) |b| cfg.is_chatgpt_plan = b;
+    if (json_util.getBool(val, "is_grok_plan")) |b| cfg.is_grok_plan = b;
+    try applyOptStringField(aa, obj, "grok_client_version", &cfg.grok_client_version);
     if (json_util.getBool(val, "prompt_cache_key")) |b| cfg.prompt_cache_key = b;
 
     if (obj.contains("reasoning_effort")) {
@@ -676,5 +683,28 @@ test "applySessionConfigJson: full schema, bool/string modes, pricing per millio
             const bad_doc = try json_util.parseLeaky(aa, raw);
             try std.testing.expectError(error.InvalidToolsConfig, applySessionConfigJson(aa, &cfg, bad_doc));
         }
+    }
+
+    {
+        try std.testing.expectEqual(AuthMode.grok, AuthMode.fromString("grok"));
+        try std.testing.expectEqual(AuthMode.grok, AuthMode.fromString("GROK"));
+        try std.testing.expectEqualStrings("grok", AuthMode.grok.toString());
+
+        var cfg = SessionConfig{};
+        try std.testing.expect(!cfg.is_grok_plan);
+        try std.testing.expect(cfg.grok_client_version == null);
+
+        const grok_doc = try json_util.parseLeaky(aa,
+            \\{"auth": "grok", "is_grok_plan": true, "grok_client_version": "1.0.200"}
+        );
+        try applySessionConfigJson(aa, &cfg, grok_doc);
+        try std.testing.expectEqual(AuthMode.grok, cfg.auth_mode);
+        try std.testing.expect(cfg.is_grok_plan);
+        try std.testing.expectEqualStrings("1.0.200", cfg.grok_client_version.?);
+
+        const clear_doc = try json_util.parseLeaky(aa, "{\"is_grok_plan\": false, \"grok_client_version\": null}");
+        try applySessionConfigJson(aa, &cfg, clear_doc);
+        try std.testing.expect(!cfg.is_grok_plan);
+        try std.testing.expect(cfg.grok_client_version == null);
     }
 }

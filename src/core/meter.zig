@@ -253,9 +253,10 @@ const RAW_BUILTIN_MODELS = blk: {
         rawModel("mistral-large-4-0", 1_048_576),
         rawModel("devstral-2512", 262_144),
         rawFlat("gpt-oss-120b", 131_072, 0.15, 0.075, 0.15, 0.60),
-        rawTiered("grok-4.7", 500_000, 2.00, 0.50, 2.00, 6.00, 4.00, 1.00, 4.00, 12.00, 200_000),
-        rawModel("grok-4.6", 500_000),
-        rawModel("grok-4.5", 500_000),
+        rawTiered("grok-4.7-build-fast", 256_000, 4.00, 1.00, 4.00, 12.00, 8.00, 2.00, 8.00, 24.00, 200_000),
+        rawTiered("grok-4.7", 256_000, 2.00, 0.50, 2.00, 6.00, 4.00, 1.00, 4.00, 12.00, 200_000),
+        rawModel("grok-4.6", 256_000),
+        rawModel("grok-4.5", 256_000),
         rawFlat("grok-4", 256_000, 3.00, 0.75, 3.00, 15.00),
     };
 };
@@ -1155,15 +1156,15 @@ test "meter rejects negative/NaN/Inf costs & pricing, saturates u64 tokens, and 
     try std.testing.expectEqual(@as(u64, 83_616), thr);
 }
 
-test "packed BUILTIN_MODELS stays compact and lossless across all 69 models and 15 tiered specs" {
-    try std.testing.expectEqual(@as(usize, 69), BUILTIN_MODELS.len);
+test "packed BUILTIN_MODELS stays compact and lossless across all 70 models and 16 tiered specs" {
+    try std.testing.expectEqual(@as(usize, 70), BUILTIN_MODELS.len);
     try std.testing.expect(@sizeOf(PackedModelSpec) <= 12);
 
     var tiered_count: usize = 0;
     for (BUILTIN_MODELS) |row| {
         if (row.long_idx != NONE_IDX) tiered_count += 1;
     }
-    try std.testing.expectEqual(@as(usize, 15), tiered_count);
+    try std.testing.expectEqual(@as(usize, 16), tiered_count);
 
     const ds_flash = lookupPricing("deepseek-v4-flash").?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.15 / 1e6), ds_flash.standard.input, 1e-18);
@@ -1210,4 +1211,43 @@ test "Meta.toUsageObject emits all usage keys and clamps u64 values to i64" {
     try std.testing.expectEqual(@as(?i64, 300), json_util.getInt(v, "output_tokens"));
     try std.testing.expectEqual(@as(?i64, 75), json_util.getInt(v, "reasoning_tokens"));
     try std.testing.expectApproxEqAbs(@as(f64, 0.125), json_util.getFloat(v, "cost_usd").?, 1e-9);
+}
+
+test "grok-4.7-build-fast pricing (2x grok-4.7), 256k context window, and 180k compaction threshold" {
+    const reserve: u64 = 16_384;
+
+    try std.testing.expectEqual(@as(?u64, 256_000), lookupContextWindow("grok-4.7-build-fast"));
+    try std.testing.expectEqual(@as(?u64, 256_000), lookupContextWindow("grok-4.7"));
+    try std.testing.expectEqual(@as(?u64, 256_000), lookupContextWindow("grok-4.6"));
+    try std.testing.expectEqual(@as(?u64, 256_000), lookupContextWindow("grok-4.5"));
+
+    try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "grok-4.7-build-fast", null, null, reserve));
+    try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "grok-4.7", null, null, reserve));
+    try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "grok-4.7", 500_000, null, reserve));
+
+    const p_base = lookupPricing("grok-4.7").?;
+    const p_fast = lookupPricing("grok-4.7-build-fast").?;
+    try std.testing.expectEqual(@as(u64, 200_000), p_fast.long_above);
+    try std.testing.expectApproxEqAbs(p_base.standard.input * 2.0, p_fast.standard.input, 1e-18);
+    try std.testing.expectApproxEqAbs(p_base.standard.cached_input * 2.0, p_fast.standard.cached_input, 1e-18);
+    try std.testing.expectApproxEqAbs(p_base.standard.cache_write * 2.0, p_fast.standard.cache_write, 1e-18);
+    try std.testing.expectApproxEqAbs(p_base.standard.output * 2.0, p_fast.standard.output, 1e-18);
+    try std.testing.expectApproxEqAbs(p_base.long.?.input * 2.0, p_fast.long.?.input, 1e-18);
+    try std.testing.expectApproxEqAbs(p_base.long.?.cached_input * 2.0, p_fast.long.?.cached_input, 1e-18);
+    try std.testing.expectApproxEqAbs(p_base.long.?.cache_write * 2.0, p_fast.long.?.cache_write, 1e-18);
+    try std.testing.expectApproxEqAbs(p_base.long.?.output * 2.0, p_fast.long.?.output, 1e-18);
+
+    const std_usage = Usage{ .input_tokens = 100_000, .cached_tokens = 40_000, .output_tokens = 10_000 };
+    var m_base = Meta{ .turn = 1, .t0_ms = 0 };
+    var m_fast = Meta{ .turn = 1, .t0_ms = 0 };
+    const c_base = m_base.account(std_usage, "grok-4.7", null, 0.5).?;
+    const c_fast = m_fast.account(std_usage, "grok-4.7-build-fast", null, 0.5).?;
+    try std.testing.expectApproxEqAbs(c_base * 2.0, c_fast, 1e-9);
+
+    const long_usage = Usage{ .input_tokens = 250_000, .cached_tokens = 100_000, .output_tokens = 20_000 };
+    var ml_base = Meta{ .turn = 1, .t0_ms = 0 };
+    var ml_fast = Meta{ .turn = 1, .t0_ms = 0 };
+    const cl_base = ml_base.account(long_usage, "grok-4.7", null, 0.5).?;
+    const cl_fast = ml_fast.account(long_usage, "grok-4.7-build-fast", null, 0.5).?;
+    try std.testing.expectApproxEqAbs(cl_base * 2.0, cl_fast, 1e-9);
 }

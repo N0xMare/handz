@@ -1481,7 +1481,7 @@ const RUN_INPUT_SCHEMA_JSON =
     "\"task\":{\"type\":\"string\",\"description\":\"Task prompt or follow-up instruction to execute.\"}," ++
     "\"cwd\":{\"type\":\"string\",\"description\":\"Working directory for the session (defaults to server cwd).\"}," ++
     "\"model\":{\"type\":\"string\",\"description\":\"Model slug override (e.g. gpt-6.2-sol, claude-opus-5-5, local model).\"}," ++
-    "\"provider\":{\"type\":\"string\",\"description\":\"Provider wire format or preset.\",\"enum\":[\"openai-responses\",\"anthropic\",\"openai-chat\",\"openrouter\",\"gemini\",\"cerebras\"]}," ++
+    "\"provider\":{\"type\":\"string\",\"description\":\"Provider wire format or preset.\",\"enum\":[\"openai-responses\",\"anthropic\",\"openai-chat\",\"openai\",\"grok\",\"xai\",\"openrouter\",\"gemini\",\"cerebras\"]}," ++
     "\"api_base\":{\"type\":\"string\",\"description\":\"Provider API base URL (http://, https://, or unix:///path.sock).\"}," ++
     "\"effort\":{\"type\":\"string\",\"description\":\"Reasoning effort level.\",\"enum\":[\"off\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}," ++
     "\"speed\":{\"type\":\"string\",\"description\":\"Inference speed tier (maps to OpenAI service_tier or Anthropic speed).\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]}," ++
@@ -1496,7 +1496,7 @@ const RUN_INPUT_SCHEMA_JSON =
     "\"bash_timeout_s\":{\"type\":\"integer\",\"description\":\"Default bash tool timeout in seconds (1..86400).\",\"minimum\":1,\"maximum\":86400}," ++
     "\"compaction\":{\"type\":\"string\",\"description\":\"Context compaction mode.\",\"enum\":[\"auto\",\"mask_only\",\"summarize\",\"off\"]}," ++
     "\"session_id\":{\"type\":\"string\",\"description\":\"Existing session ID (or unique prefix) to continue.\"}," ++
-    "\"auth\":{\"type\":\"string\",\"description\":\"Authentication mode override.\",\"enum\":[\"auto\",\"chatgpt\",\"api_key\",\"none\"]}," ++
+    "\"auth\":{\"type\":\"string\",\"description\":\"Authentication mode override.\",\"enum\":[\"auto\",\"chatgpt\",\"grok\",\"api_key\",\"none\"]}," ++
     "\"api_key_env\":{\"type\":\"string\",\"description\":\"Environment variable holding the provider API key.\"}," ++
     "\"stream\":{\"type\":\"boolean\",\"description\":\"Whether to stream provider responses (default true).\"}," ++
     "\"steerable\":{\"type\":\"boolean\",\"description\":\"Enable live WebSocket steering when supported by the provider.\"}," ++
@@ -1563,7 +1563,7 @@ fn buildMcpToolErrorFromErr(allocator: Allocator, id_val: Value, err: anyerror) 
         error.SessionBusy => "session is already locked by another active run",
         error.UnknownJob => "unknown job_id",
         error.JobNotRunning => "job is no longer running",
-        error.UnknownProvider => "unknown provider (expected openai-responses, anthropic, openai-chat, openai, openrouter, gemini, or cerebras)",
+        error.UnknownProvider => "unknown provider (expected openai-responses, anthropic, openai-chat, openai, grok, xai, openrouter, gemini, or cerebras)",
         else => if (std.mem.eql(u8, @errorName(err), "ProviderSwitchNotSupported"))
             "cannot switch provider on an existing session; start a new session or use the same provider"
         else
@@ -2081,11 +2081,11 @@ fn printMcpServeUsage(io: Io) void {
         \\  --token SECRET              Require Authorization: Bearer <SECRET> for HTTP endpoints (except GET /health)
         \\  --allow-unauthenticated     Allow binding non-loopback HTTP host without --token
         \\  --model MODEL               Default model override for delegated runs
-        \\  --provider NAME             Default provider (openai-responses | anthropic | openai-chat | openrouter | gemini | cerebras)
+        \\  --provider NAME             Default provider (openai-responses | anthropic | openai-chat | grok | openrouter | gemini | cerebras)
         \\  --api-base URL              Default provider API base URL
         \\  --effort LEVEL              Default reasoning effort (off|low|medium|high|xhigh|max)
         \\  --shell-mode MODE           Default shell mode (fast | login | persistent)
-        \\  --auth MODE                 Default auth mode (auto | chatgpt | api_key | none)
+        \\  --auth MODE                 Default auth mode (auto | chatgpt | grok | api_key | none)
         \\  --api-key-env VAR           Default API key environment variable
         \\  --no-stream                 Disable provider streaming by default
         \\  --no-project-instructions   Skip project AGENTS.md and skills by default
@@ -2375,6 +2375,20 @@ test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 t
                 try std.testing.expect(props.contains("effort"));
                 try std.testing.expect(props.contains("shell_mode"));
                 try std.testing.expect(props.contains("session_id"));
+                const prov_enum = json_util.getArray(props.get("provider").?, "enum").?;
+                var has_grok = false;
+                var has_xai = false;
+                for (prov_enum) |v| {
+                    if (v == .string and std.mem.eql(u8, v.string, "grok")) has_grok = true;
+                    if (v == .string and std.mem.eql(u8, v.string, "xai")) has_xai = true;
+                }
+                try std.testing.expect(has_grok and has_xai);
+                const auth_enum = json_util.getArray(props.get("auth").?, "enum").?;
+                var has_grok_auth = false;
+                for (auth_enum) |v| {
+                    if (v == .string and std.mem.eql(u8, v.string, "grok")) has_grok_auth = true;
+                }
+                try std.testing.expect(has_grok_auth);
                 try std.testing.expectEqual(@as(usize, 1), req.len);
                 try std.testing.expectEqualStrings("task", req[0].string);
             } else if (std.mem.eql(u8, ename, "hz_steer")) {

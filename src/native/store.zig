@@ -18,7 +18,7 @@ pub const ServicePreset = struct {
     default_model: []const u8,
 };
 
-/// Native supported cloud provider presets (ChatGPT OAuth handled separately in `auth.zig`).
+/// Native supported cloud provider presets (ChatGPT and Grok OAuth handled separately in `auth.zig`).
 pub const SERVICE_PRESETS = [_]ServicePreset{
     .{
         .name = "openai",
@@ -60,10 +60,23 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .api_base = "https://api.cerebras.ai/v1",
         .default_model = "qwen-3.8-27b",
     },
+    .{
+        .name = "grok",
+        .label = "Grok (xAI)",
+        .provider = .openai_responses,
+        .api_key_env = "XAI_API_KEY",
+        .api_base = "https://api.x.ai/v1",
+        .default_model = "grok-4.7-build-fast",
+    },
 };
 
 pub fn findServicePreset(name: []const u8) ?ServicePreset {
-    const canonical = if (std.ascii.eqlIgnoreCase(name, "google")) "gemini" else name;
+    const canonical = if (std.ascii.eqlIgnoreCase(name, "google"))
+        "gemini"
+    else if (std.ascii.eqlIgnoreCase(name, "xai"))
+        "grok"
+    else
+        name;
     for (SERVICE_PRESETS) |p| {
         if (std.ascii.eqlIgnoreCase(p.name, canonical)) return p;
     }
@@ -3389,6 +3402,16 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqualStrings("gemini-4-neon", findServicePreset("Google").?.default_model);
     try std.testing.expectEqualStrings("GEMINI_API_KEY", findServicePreset("google").?.api_key_env);
     try std.testing.expectEqualStrings("qwen-3.8-27b", findServicePreset("cerebras").?.default_model);
+    const grok_preset = findServicePreset("grok").?;
+    try std.testing.expectEqual(pmod.ProviderKind.openai_responses, grok_preset.provider);
+    try std.testing.expectEqualStrings("XAI_API_KEY", grok_preset.api_key_env);
+    try std.testing.expectEqualStrings("https://api.x.ai/v1", grok_preset.api_base);
+    try std.testing.expectEqualStrings("grok-4.7-build-fast", grok_preset.default_model);
+    const xai_preset = findServicePreset("XAI").?;
+    try std.testing.expectEqual(pmod.ProviderKind.openai_responses, xai_preset.provider);
+    try std.testing.expectEqualStrings("XAI_API_KEY", xai_preset.api_key_env);
+    try std.testing.expectEqualStrings("https://api.x.ai/v1", xai_preset.api_base);
+    try std.testing.expectEqualStrings("grok-4.7-build-fast", xai_preset.default_model);
     try std.testing.expect(findServicePreset("unknown") == null);
 
     try std.testing.expectEqual(prompt_mod.ShellMode.fast, parseShellModeFromConfigJson(gpa, "{}"));

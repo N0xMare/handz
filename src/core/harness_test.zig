@@ -4180,3 +4180,104 @@ test "harness B4: draining inbox/attachments emits durable persist before model_
     }
     try std.testing.expect(finished);
 }
+
+test "harness Grok plan forwards headers, stays HTTP SSE, streams reasoning_text, and refreshes on 401" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    var sess = try Session.init(gpa, .{
+        .provider = .openai_responses,
+        .model = "grok-4.7-build-fast",
+        .api_base = "http://127.0.0.1:9999/v1",
+        .stream = true,
+        .ws_mode = .auto,
+        .steerable = true,
+        .auth_mode = .grok,
+        .auth_kind = "grok",
+        .is_grok_plan = true,
+        .grok_client_version = "1.0.210",
+        .token = "stale-grok-tok",
+        .retry_delay_base_ms = 1,
+    }, 1000);
+    defer sess.deinit();
+
+    try std.testing.expectEqual(@as(?u64, 256_000), sess.cfg.context_window);
+    try sess.submit("think and answer", null, 1000);
+
+    var http_calls: usize = 0;
+    var refreshes: usize = 0;
+    var saw_reasoning_delta = false;
+    var saw_reasoning_done = false;
+    var saw_done = false;
+    for (0..30) |_| {
+        const act = try sess.step(1100);
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+            .persist => {},
+            .need_auth_refresh => {
+                refreshes += 1;
+                sess.feedAuthRefreshed("fresh-grok-tok", "grok");
+            },
+            .http_request => |req| {
+                http_calls += 1;
+                try std.testing.expect(!req.use_ws);
+                var saw_ver = false;
+                var saw_tok_auth = false;
+                var saw_auth = false;
+                for (req.headers) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "x-grok-client-version") and std.mem.eql(u8, h.value, "1.0.210")) {
+                        saw_ver = true;
+                    } else if (std.ascii.eqlIgnoreCase(h.name, "X-XAI-Token-Auth") and std.mem.eql(u8, h.value, "xai-grok-cli")) {
+                        saw_tok_auth = true;
+                    } else if (std.ascii.eqlIgnoreCase(h.name, "Authorization")) {
+                        const want = if (http_calls == 1) "Bearer stale-grok-tok" else "Bearer fresh-grok-tok";
+                        if (std.mem.eql(u8, h.value, want)) saw_auth = true;
+                    }
+                }
+                try std.testing.expect(saw_ver and saw_tok_auth and saw_auth);
+
+                if (http_calls == 1) {
+                    try sess.feedHttpResponse(401, null, "{\"error\":{\"message\":\"expired\"}}", 1200);
+                } else {
+                    sess.clearEvents();
+                    const sse_data =
+                        "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"checking \"}\n\n" ++
+                        "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"code\"}\n\n" ++
+                        "data: {\"type\":\"response.reasoning_text.done\",\"text\":\"checking code\"}\n\n" ++
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ready\"}\n\n" ++
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ready\"}]}}\n\n" ++
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"grok-4.7-build-fast\",\"output\":[],\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}}\n\n";
+                    try sess.feedSseChunk(sse_data, 1250);
+                    for (sess.pending_events.items) |ev| {
+                        if (ev.kind == .stream_reasoning_delta and std.mem.eql(u8, ev.text, "checking ")) {
+                            saw_reasoning_delta = true;
+                        } else if (ev.kind == .stream_reasoning_done) {
+                            saw_reasoning_done = true;
+                        }
+                    }
+                    try sess.feedSseEof(null, 1300);
+                }
+            },
+            .done => |d| {
+                try std.testing.expectEqual(SessionStatus.done, d.status);
+                try std.testing.expectEqualStrings("ready", d.summary);
+                saw_done = true;
+                break;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    try std.testing.expect(saw_done and saw_reasoning_delta and saw_reasoning_done);
+    try std.testing.expectEqual(@as(usize, 1), refreshes);
+    try std.testing.expectEqual(@as(usize, 2), http_calls);
+
+    var saw_journal_reasoning = false;
+    for (sess.pending_journal.items) |line| {
+        if (std.mem.indexOf(u8, line, "\"kind\":\"reasoning\"") != null and
+            std.mem.indexOf(u8, line, "checking code") != null)
+        {
+            saw_journal_reasoning = true;
+        }
+    }
+    try std.testing.expect(saw_journal_reasoning);
+}
