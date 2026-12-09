@@ -123,16 +123,14 @@ const PreparedSession = struct {
     session_dir: []u8,
     message: ?[]u8,
     interactive: bool,
-    model_override: ?[]u8,
-    effort_override: ?[]u8,
+    turn_overrides: cli.OwnedTurnOverrides = .{},
     steerable: bool,
 
     fn deinit(self: *PreparedSession, allocator: Allocator) void {
         allocator.free(self.session_id);
         allocator.free(self.session_dir);
         if (self.message) |m| allocator.free(m);
-        if (self.model_override) |m| allocator.free(m);
-        if (self.effort_override) |e| allocator.free(e);
+        self.turn_overrides.deinit(allocator);
     }
 };
 
@@ -146,8 +144,7 @@ const AsyncJob = struct {
     environ_map: ?*const std.process.Environ.Map,
     message: ?[]u8,
     interactive: bool,
-    model_override: ?[]u8,
-    effort_override: ?[]u8,
+    turn_overrides: cli.OwnedTurnOverrides = .{},
     steerable: bool,
 
     control: runner.RunControl,
@@ -182,8 +179,7 @@ const AsyncJob = struct {
         alloc.free(self.session_dir);
         alloc.free(self.home_dir);
         if (self.message) |m| alloc.free(m);
-        if (self.model_override) |m| alloc.free(m);
-        if (self.effort_override) |e| alloc.free(e);
+        self.turn_overrides.deinit(alloc);
         alloc.free(self.status);
         alloc.free(self.summary);
         if (self.stream_preview_active and self.recent_events.items.len > 0) {
@@ -359,7 +355,7 @@ fn jobWorkerMain(job: *AsyncJob) void {
         .func = JobSinkBridge.onEvent,
     };
 
-    const res = runner.runSession(job.allocator, job.io, .{
+    var run_opts: runner.RunOptions = .{
         .session_dir = job.session_dir,
         .home_dir = job.home_dir,
         .environ_map = job.environ_map,
@@ -368,9 +364,9 @@ fn jobWorkerMain(job: *AsyncJob) void {
         .steerable = job.steerable,
         .sink = sink,
         .control = &job.control,
-        .model_override = job.model_override,
-        .effort_override = job.effort_override,
-    });
+    };
+    job.turn_overrides.applyToRunOptions(&run_opts);
+    const res = runner.runSession(job.allocator, job.io, run_opts);
 
     job.state_mutex.lockUncancelable(job.io);
     defer job.state_mutex.unlock(job.io);
@@ -498,24 +494,37 @@ pub const JobManager = struct {
                 const msg = try self.allocator.dupe(u8, task_trimmed);
                 errdefer self.allocator.free(msg);
 
-                const model_ovr = if (args.model orelse self.default_overrides.model) |m|
-                    try self.allocator.dupe(u8, m)
-                else
-                    null;
-                errdefer if (model_ovr) |m| self.allocator.free(m);
+                var turn_ovr: cli.TurnOverrides = if (args.raw_args) |rv| cli.TurnOverrides.parseJson(rv) else .{};
+                if (args.model) |m| turn_ovr.model = m;
+                if (args.effort) |e| turn_ovr.effort = e;
+                if (args.shell_mode) |sm| turn_ovr.shell_mode = core.prompt.ShellMode.fromString(sm);
+                if (turn_ovr.model == null) turn_ovr.model = self.default_overrides.model;
+                if (turn_ovr.effort == null) turn_ovr.effort = self.default_overrides.effort;
+                if (turn_ovr.speed == null) turn_ovr.speed = self.default_overrides.speed;
+                if (turn_ovr.service_tier == null) turn_ovr.service_tier = self.default_overrides.service_tier;
+                if (turn_ovr.shell_mode == null) {
+                    if (self.default_overrides.shell_mode) |sm| turn_ovr.shell_mode = core.prompt.ShellMode.fromString(sm);
+                }
+                if (turn_ovr.ws_mode == null) {
+                    if (self.default_overrides.ws_mode) |wm| turn_ovr.ws_mode = harness.WsMode.fromString(wm);
+                }
+                if (turn_ovr.persist_mode == null) {
+                    if (self.default_overrides.persist_mode) |pm| turn_ovr.persist_mode = store.PersistMode.fromString(pm);
+                }
+                if (turn_ovr.parallel_tools == null) turn_ovr.parallel_tools = self.default_overrides.parallel_tools;
 
-                const effort_ovr = if (args.effort orelse self.default_overrides.effort) |e|
-                    try self.allocator.dupe(u8, e)
-                else
-                    null;
+                const owned_ovr = try turn_ovr.dupeOwned(self.allocator);
+                errdefer {
+                    var tmp = owned_ovr;
+                    tmp.deinit(self.allocator);
+                }
 
                 return .{
                     .session_id = sid,
                     .session_dir = sdir,
                     .message = msg,
                     .interactive = true,
-                    .model_override = model_ovr,
-                    .effort_override = effort_ovr,
+                    .turn_overrides = owned_ovr,
                     .steerable = steerable,
                 };
             }
@@ -581,8 +590,7 @@ pub const JobManager = struct {
             .session_dir = sdir,
             .message = null,
             .interactive = false,
-            .model_override = null,
-            .effort_override = null,
+            .turn_overrides = .{},
             .steerable = steerable,
         };
     }
@@ -613,7 +621,7 @@ pub const JobManager = struct {
             self.mutex.unlock(self.io);
         }
 
-        var outcome = try runner.runSession(self.allocator, self.io, .{
+        var run_opts: runner.RunOptions = .{
             .session_dir = prep.session_dir,
             .home_dir = self.home,
             .environ_map = self.environ_map,
@@ -621,9 +629,9 @@ pub const JobManager = struct {
             .interactive = prep.interactive,
             .steerable = prep.steerable,
             .control = &control,
-            .model_override = prep.model_override,
-            .effort_override = prep.effort_override,
-        });
+        };
+        prep.turn_overrides.applyToRunOptions(&run_opts);
+        var outcome = try runner.runSession(self.allocator, self.io, run_opts);
         errdefer outcome.deinit(self.allocator);
 
         const sid = try self.allocator.dupe(u8, prep.session_id);
@@ -683,8 +691,7 @@ pub const JobManager = struct {
             .environ_map = self.environ_map,
             .message = prep.message,
             .interactive = prep.interactive,
-            .model_override = prep.model_override,
-            .effort_override = prep.effort_override,
+            .turn_overrides = prep.turn_overrides,
             .steerable = prep.steerable,
             .control = runner.RunControl.init(self.allocator, self.io),
             .status = init_status,
@@ -695,8 +702,7 @@ pub const JobManager = struct {
         prep.session_id = &.{};
         prep.session_dir = &.{};
         prep.message = null;
-        prep.model_override = null;
-        prep.effort_override = null;
+        prep.turn_overrides = .{};
         errdefer if (job_owned) {
             job.deinit();
             self.allocator.destroy(job);
@@ -1250,11 +1256,21 @@ const RUN_INPUT_SCHEMA_JSON =
     "{\"type\":\"object\",\"properties\":{" ++
     "\"task\":{\"type\":\"string\",\"description\":\"Task prompt or follow-up instruction to execute.\"}," ++
     "\"cwd\":{\"type\":\"string\",\"description\":\"Working directory for the session (defaults to server cwd).\"}," ++
-    "\"model\":{\"type\":\"string\",\"description\":\"Model slug override (e.g. gpt-6.1-sol, claude-opus-5-5, local model).\"}," ++
+    "\"model\":{\"type\":\"string\",\"description\":\"Model slug override (e.g. gpt-6.2-sol, claude-opus-5-5, local model).\"}," ++
     "\"provider\":{\"type\":\"string\",\"description\":\"Provider wire format or preset.\",\"enum\":[\"openai-responses\",\"anthropic\",\"openai-chat\",\"openrouter\",\"gemini\",\"cerebras\"]}," ++
     "\"api_base\":{\"type\":\"string\",\"description\":\"Provider API base URL (http://, https://, or unix:///path.sock).\"}," ++
     "\"effort\":{\"type\":\"string\",\"description\":\"Reasoning effort level.\",\"enum\":[\"off\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}," ++
+    "\"speed\":{\"type\":\"string\",\"description\":\"Inference speed tier (maps to OpenAI service_tier or Anthropic speed).\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]}," ++
+    "\"service_tier\":{\"type\":\"string\",\"description\":\"OpenAI service tier override.\",\"enum\":[\"default\",\"flex\",\"priority\",\"ultrafast\",\"scale\"]}," ++
     "\"shell_mode\":{\"type\":\"string\",\"description\":\"Bash tool shell startup mode.\",\"enum\":[\"fast\",\"login\",\"persistent\"]}," ++
+    "\"persist_mode\":{\"type\":\"string\",\"description\":\"Session persistence mode.\",\"enum\":[\"durable\",\"fast\",\"ephemeral\"]}," ++
+    "\"ws_mode\":{\"type\":\"string\",\"description\":\"WebSocket transport mode.\",\"enum\":[\"auto\",\"on\",\"off\"]}," ++
+    "\"parallel_tools\":{\"type\":\"integer\",\"description\":\"Max parallel tool executions per turn (1..8).\",\"minimum\":1,\"maximum\":8}," ++
+    "\"max_output_tokens\":{\"type\":\"integer\",\"description\":\"Cap output tokens per turn.\",\"minimum\":1}," ++
+    "\"max_turns\":{\"type\":\"integer\",\"description\":\"Cap turns for this run.\",\"minimum\":1}," ++
+    "\"max_cost\":{\"type\":\"number\",\"description\":\"Cap session spend in USD (> 0).\"}," ++
+    "\"bash_timeout_s\":{\"type\":\"integer\",\"description\":\"Default bash tool timeout in seconds (1..86400).\",\"minimum\":1,\"maximum\":86400}," ++
+    "\"compaction\":{\"type\":\"string\",\"description\":\"Context compaction mode.\",\"enum\":[\"auto\",\"mask_only\",\"summarize\",\"off\"]}," ++
     "\"session_id\":{\"type\":\"string\",\"description\":\"Existing session ID (or unique prefix) to continue.\"}," ++
     "\"auth\":{\"type\":\"string\",\"description\":\"Authentication mode override.\",\"enum\":[\"auto\",\"chatgpt\",\"api_key\",\"none\"]}," ++
     "\"api_key_env\":{\"type\":\"string\",\"description\":\"Environment variable holding the provider API key.\"}," ++
@@ -2706,8 +2722,6 @@ test "mcp_serve event detail truncation preserves valid UTF-8 across multi-byte 
         .environ_map = null,
         .message = null,
         .interactive = false,
-        .model_override = null,
-        .effort_override = null,
         .steerable = false,
         .control = runner.RunControl.init(gpa, io),
         .status = try gpa.dupe(u8, "running"),
@@ -3140,8 +3154,6 @@ test "mcp_serve: JobManager reaps finished worker threads and caps retained fini
             .environ_map = null,
             .message = null,
             .interactive = false,
-            .model_override = null,
-            .effort_override = null,
             .steerable = false,
             .control = runner.RunControl.init(gpa, io),
             .status = try gpa.dupe(u8, "done"),
@@ -3182,4 +3194,88 @@ test "mcp_serve: JobManager reaps finished worker threads and caps retained fini
     try std.testing.expect(mgr.jobs.get("job-2") == null);
     try std.testing.expect(mgr.jobs.get("job-4") != null);
     try std.testing.expect(mgr.jobs.get("job-1") != null);
+}
+
+test "mcp_serve: tools/list exposes runtime overrides and resumed sessions forward TurnOverrides" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-schema-ovr-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{
+        .speed = "standard",
+        .parallel_tools = 2,
+    });
+    defer mcp.deinit();
+
+    const list_reply = (try mcp.handleJsonRpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).?;
+    defer gpa.free(list_reply);
+    var parsed_list = try json_util.parse(gpa, list_reply);
+    defer parsed_list.deinit();
+
+    const tools = parsed_list.value.object.get("result").?.object.get("tools").?.array.items;
+    const expected_props = [_][]const u8{
+        "speed",
+        "service_tier",
+        "persist_mode",
+        "ws_mode",
+        "parallel_tools",
+        "max_output_tokens",
+        "max_turns",
+        "max_cost",
+        "bash_timeout_s",
+        "compaction",
+    };
+    for (tools[0..2]) |tool| {
+        const props = tool.object.get("inputSchema").?.object.get("properties").?.object;
+        for (expected_props) |key| {
+            try std.testing.expect(props.get(key) != null);
+        }
+    }
+
+    var prep_new = try mcp.jobs.prepareSession(.{
+        .task = "initial task",
+        .cwd = "/tmp",
+    }, false);
+    defer prep_new.deinit(gpa);
+
+    var raw_resume = try json_util.parse(
+        gpa,
+        "{\"task\":\"follow-up\",\"session_id\":\"x\",\"speed\":\"fast\",\"service_tier\":\"priority\",\"shell_mode\":\"persistent\",\"ws_mode\":\"off\",\"persist_mode\":\"ephemeral\",\"parallel_tools\":4}",
+    );
+    defer raw_resume.deinit();
+
+    var prep_resumed = try mcp.jobs.prepareSession(.{
+        .task = "follow-up",
+        .session_id = prep_new.session_id,
+        .model = "gpt-6.2-astra",
+        .effort = "medium",
+        .raw_args = raw_resume.value,
+    }, true);
+    defer prep_resumed.deinit(gpa);
+
+    try std.testing.expect(prep_resumed.interactive);
+    try std.testing.expectEqualStrings("gpt-6.2-astra", prep_resumed.turn_overrides.model.?);
+    try std.testing.expectEqualStrings("medium", prep_resumed.turn_overrides.effort.?);
+    try std.testing.expectEqualStrings("fast", prep_resumed.turn_overrides.speed.?);
+    try std.testing.expectEqualStrings("priority", prep_resumed.turn_overrides.service_tier.?);
+    try std.testing.expectEqual(core.prompt.ShellMode.persistent, prep_resumed.turn_overrides.shell_mode.?);
+    try std.testing.expectEqual(harness.WsMode.off, prep_resumed.turn_overrides.ws_mode.?);
+    try std.testing.expectEqual(store.PersistMode.ephemeral, prep_resumed.turn_overrides.persist_mode.?);
+    try std.testing.expectEqual(@as(u8, 4), prep_resumed.turn_overrides.parallel_tools.?);
+
+    var prep_fallback = try mcp.jobs.prepareSession(.{
+        .task = "fallback defaults",
+        .session_id = prep_new.session_id,
+    }, true);
+    defer prep_fallback.deinit(gpa);
+    try std.testing.expectEqualStrings("standard", prep_fallback.turn_overrides.speed.?);
+    try std.testing.expectEqual(@as(u8, 2), prep_fallback.turn_overrides.parallel_tools.?);
 }
