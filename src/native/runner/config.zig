@@ -665,11 +665,7 @@ pub fn rehydrateToolOutputPaths(
 
     var chunk: [REHYDRATE_CHUNK_BYTES]u8 = undefined;
     while (true) {
-        var slices = [_][]u8{&chunk};
-        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return,
-        };
+        const n = store.readStreamingChunk(io, f, &chunk) catch return;
         if (n == 0) break;
 
         var pos: usize = 0;

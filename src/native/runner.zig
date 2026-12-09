@@ -150,10 +150,9 @@ pub const RunControl = struct {
         if (self.wakeup_r < 0) return;
         var scratch: [64]u8 = undefined;
         while (true) {
-            const rc = std.posix.system.read(self.wakeup_r, &scratch, scratch.len);
+            const rc = exec.process.retryEintr(std.posix.system.read, .{ self.wakeup_r, @as([*]u8, &scratch), scratch.len });
             switch (std.posix.errno(rc)) {
                 .SUCCESS => if (rc == 0) break,
-                .INTR => continue,
                 else => break,
             }
         }
@@ -163,11 +162,7 @@ pub const RunControl = struct {
         if (comptime !is_posix_pipes) return;
         if (self.wakeup_w < 0) return;
         const byte = [1]u8{'w'};
-        while (true) {
-            const rc = std.posix.system.write(self.wakeup_w, &byte, 1);
-            if (std.posix.errno(rc) == .INTR) continue;
-            break;
-        }
+        _ = exec.process.retryEintr(std.posix.system.write, .{ self.wakeup_w, @as([*]const u8, &byte), @as(usize, 1) });
     }
 
     /// Immediately cancels active HTTP/WS sockets and kills active bash process group.
@@ -847,144 +842,6 @@ fn allocToolOutputPath(
     };
 }
 
-fn pwsAllocatorFor(opts: RunOptions, fallback: Allocator) Allocator {
-    if (opts.warm) |w| {
-        if (w.matchesSessionDir(opts.session_dir)) return w.allocator;
-    }
-    return fallback;
-}
-
-fn executeToolAction(
-    allocator: Allocator,
-    io: Io,
-    opts: RunOptions,
-    scfg: *const harness.SessionConfig,
-    env_policy: ?core.prompt.EnvPolicy,
-    hook_cfg: *const exec.HookConfig,
-    out_dir_opt: ?[]const u8,
-    trace_dir: []const u8,
-    persist_mode: store.PersistMode,
-    log_handles: *SessionLogHandles,
-    sess: *harness.Session,
-    aproc: *exec.ActiveProcess,
-    persistent_shell: *?exec.PersistentShell,
-    pws: *PersistentWs,
-    session_transport: *exec.HookTransport,
-    last_tool_exit: *?i32,
-    child_handz_depth: u32,
-    t: @FieldType(harness.Action, "tool_exec"),
-) !void {
-    const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, opts.session_dir, "/"));
-
-    const pws_alloc = pwsAllocatorFor(opts, allocator);
-
-    // Pre-bash structured hook (allow / block / rewrite / note)
-    const hook_ctx = RunControl.toHookRunContext(opts.control, opts.environ_map);
-    var pre_dec = try runPreBashHook(allocator, io, hook_cfg, sid_name, scfg.workdir, t.command, session_transport, hook_ctx);
-    defer pre_dec.deinit(allocator);
-    if (opts.control != null and opts.control.?.isCancelled()) {
-        pws.close(pws_alloc);
-        resetNetConnections(session_transport);
-        sess.cancel();
-        return;
-    }
-    if (pre_dec.note) |note| {
-        try sess.injectHarnessNote(note);
-    }
-    if (pre_dec.kind == .block or pre_dec.kind == .stop) {
-        const reason = pre_dec.reason orelse "hook blocked";
-        const msg = try std.fmt.allocPrint(allocator, "bash: blocked by hook: {s}", .{reason});
-        defer allocator.free(msg);
-        try sess.feedToolRawResult(t.call_id, msg);
-        try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
-        return;
-    }
-    const exec_command: []const u8 = if (pre_dec.command) |cmd| cmd else t.command;
-
-    const out_info = try allocToolOutputPath(allocator, out_dir_opt, persist_mode, sess.meta.turn, t.tool_index);
-    defer out_info.cleanup(allocator);
-
-    aproc.reset();
-    if (opts.control) |c| {
-        if (c.isCancelled()) {
-            pws.close(pws_alloc);
-            resetNetConnections(session_transport);
-            sess.cancel();
-            return;
-        }
-    }
-
-    const bash_call_res = if (scfg.shell_mode == .persistent and persistent_shell.* != null)
-        persistent_shell.*.?.run(allocator, exec_command, out_info.path, t.timeout_s, aproc)
-    else
-        exec.runBash(allocator, io, .{
-            .command = exec_command,
-            .workdir = scfg.workdir,
-            .output_file_path = out_info.path,
-            .session_dir = opts.session_dir,
-            .timeout_s = t.timeout_s,
-            .shell_mode = scfg.shell_mode,
-            .env_policy = env_policy,
-            .base_environ = opts.environ_map,
-            .active_proc = aproc,
-            .handz_depth = child_handz_depth,
-        });
-
-    if (bash_call_res) |bres_val| {
-        var bres = bres_val;
-        defer bres.deinit(allocator);
-
-        if (bres.cancelled or (opts.control != null and opts.control.?.isCancelled())) {
-            pws.close(pws_alloc);
-            resetNetConnections(session_transport);
-            sess.cancel();
-            return;
-        }
-
-        last_tool_exit.* = bres.exit_code;
-        const reported_out_file: ?[]const u8 = out_info.path;
-
-        // Post-bash structured hook (replace output / inject note)
-        var post_dec = runPostBashHook(
-            allocator,
-            io,
-            hook_cfg,
-            sid_name,
-            scfg.workdir,
-            exec_command,
-            &bres,
-            reported_out_file,
-            session_transport,
-            hook_ctx,
-        ) catch |err| blk: {
-            config.warnRunner(io, "post_bash hook failed", err);
-            break :blk exec.HookDecision{};
-        };
-        defer post_dec.deinit(allocator);
-        if (post_dec.note) |note| {
-            try sess.injectHarnessNote(note);
-        }
-        const final_output: []const u8 = if (post_dec.output) |out| out else bres.output;
-
-        try sess.feedToolResultWithCwd(
-            t.call_id,
-            final_output,
-            bres.exit_code,
-            bres.timed_out,
-            bres.duration_s,
-            reported_out_file,
-            bres.cwd,
-            store.nowMs(io),
-        );
-        try config.drainPendingAttachmentsToSession(allocator, io, opts.session_dir, sess);
-    } else |err| {
-        const err_msg = try std.fmt.allocPrint(allocator, "bash: the tool call failed ({s})", .{@errorName(err)});
-        defer allocator.free(err_msg);
-        try sess.feedToolRawResult(t.call_id, err_msg);
-    }
-    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
-}
-
 const ParallelSlot = struct {
     call_id: []const u8 = "",
     orig_command: []const u8 = "",
@@ -1038,212 +895,10 @@ const ParallelWorkerCtx = struct {
     }
 };
 
-fn executeParallelBashBatch(
-    allocator: Allocator,
-    io: Io,
-    opts: RunOptions,
-    scfg: *const harness.SessionConfig,
-    env_policy: ?core.prompt.EnvPolicy,
-    hook_cfg: *const exec.HookConfig,
-    out_dir_opt: ?[]const u8,
-    trace_dir: []const u8,
-    persist_mode: store.PersistMode,
-    log_handles: *SessionLogHandles,
-    sess: *harness.Session,
-    pws: *PersistentWs,
-    session_transport: *exec.HookTransport,
-    last_tool_exit: *?i32,
-    child_handz_depth: u32,
-    batch_n: usize,
-) !void {
-    const sid_name = std.fs.path.basename(std.mem.trimEnd(u8, opts.session_dir, "/"));
-    const pws_alloc = pwsAllocatorFor(opts, allocator);
-    const base_idx = sess.next_call_idx;
-    const capped_n = @min(batch_n, @as(usize, MAX_PARALLEL_TOOLS));
-    const batch = try sess.beginParallelBashBatch(capped_n, store.nowMs(io));
-    if (batch.len == 0) return;
-
-    // Emit all tool_start events before workers spawn.
-    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
-
-    var slots: [MAX_PARALLEL_TOOLS]ParallelSlot = @splat(.{});
-    defer for (slots[0..batch.len]) |*s| s.deinit(allocator);
-
-    // 1. Run pre_bash hooks sequentially in deterministic original order.
-    const hook_ctx = RunControl.toHookRunContext(opts.control, opts.environ_map);
-    var first_runnable: ?usize = null;
-    for (batch, 0..) |call, i| {
-        const slot = &slots[i];
-        slot.call_id = call.call_id;
-        slot.orig_command = call.command;
-        slot.exec_command = call.command;
-        slot.timeout_s = call.timeout_s;
-        slot.tool_index = @intCast(base_idx + i + 1);
-
-        var pre_dec = try runPreBashHook(allocator, io, hook_cfg, sid_name, scfg.workdir, call.command, session_transport, hook_ctx);
-        defer pre_dec.deinit(allocator);
-        if (opts.control != null and opts.control.?.isCancelled()) {
-            pws.close(pws_alloc);
-            resetNetConnections(session_transport);
-            sess.cancel();
-            return;
-        }
-        if (pre_dec.note) |note| {
-            try sess.injectHarnessNote(note);
-        }
-        if (pre_dec.kind == .block or pre_dec.kind == .stop) {
-            const reason = pre_dec.reason orelse "hook blocked";
-            slot.blocked_msg = try std.fmt.allocPrint(allocator, "bash: blocked by hook: {s}", .{reason});
-            continue;
-        }
-        if (pre_dec.command != null) {
-            slot.owned_rewritten_cmd = pre_dec.command;
-            pre_dec.command = null;
-            slot.exec_command = slot.owned_rewritten_cmd.?;
-        }
-        slot.out_info = try allocToolOutputPath(allocator, out_dir_opt, persist_mode, sess.meta.turn, slot.tool_index);
-        if (first_runnable == null) first_runnable = i;
-    }
-
-    // 2. Execute all non-blocked slots concurrently (registering per-slot ActiveProcess handles on RunControl).
-    if (first_runnable) |inline_idx| {
-        var procs: [MAX_PARALLEL_TOOLS]exec.ActiveProcess = @splat(.{});
-        if (opts.control) |ctrl| {
-            ctrl.mutex.lockUncancelable(io);
-            const cancelled = ctrl.isCancelled();
-            if (!cancelled) {
-                ctrl.active_parallel_procs = procs[0..batch.len];
-            }
-            ctrl.mutex.unlock(io);
-            if (cancelled) {
-                pws.close(pws_alloc);
-                resetNetConnections(session_transport);
-                sess.cancel();
-                return;
-            }
-        }
-        defer if (opts.control) |ctrl| {
-            ctrl.mutex.lockUncancelable(io);
-            ctrl.active_parallel_procs = &.{};
-            ctrl.mutex.unlock(io);
-        };
-
-        var ctxs: [MAX_PARALLEL_TOOLS]ParallelWorkerCtx = undefined;
-        var threads: [MAX_PARALLEL_TOOLS]?std.Thread = @splat(null);
-        var ran_in_thread: [MAX_PARALLEL_TOOLS]bool = @splat(false);
-        defer {
-            for (threads[0..batch.len]) |t_opt| {
-                if (t_opt) |th| th.join();
-            }
-        }
-
-        for (0..batch.len) |i| {
-            if (slots[i].blocked_msg != null) continue;
-            ctxs[i] = .{
-                .allocator = allocator,
-                .io = io,
-                .slot = &slots[i],
-                .workdir = scfg.workdir,
-                .session_dir = opts.session_dir,
-                .shell_mode = scfg.shell_mode,
-                .env_policy = env_policy,
-                .base_environ = opts.environ_map,
-                .aproc = &procs[i],
-                .handz_depth = child_handz_depth,
-            };
-            if (i == inline_idx) continue;
-            if (std.Thread.spawn(.{}, ParallelWorkerCtx.run, .{&ctxs[i]})) |th| {
-                threads[i] = th;
-                ran_in_thread[i] = true;
-            } else |_| {
-                ran_in_thread[i] = false;
-            }
-        }
-
-        // Execute the first runnable slot directly on the caller thread while workers run in parallel.
-        ParallelWorkerCtx.run(&ctxs[inline_idx]);
-        // Fallback inline execution for any slot whose thread spawn failed.
-        for (0..batch.len) |i| {
-            if (slots[i].blocked_msg != null or i == inline_idx or ran_in_thread[i]) continue;
-            ParallelWorkerCtx.run(&ctxs[i]);
-        }
-
-        // Join all worker threads explicitly before inspecting results or clearing active_parallel_procs.
-        for (0..batch.len) |i| {
-            if (threads[i]) |th| {
-                th.join();
-                threads[i] = null;
-            }
-        }
-    }
-
-    // 3. Check cancellation across all workers.
-    var any_cancelled = opts.control != null and opts.control.?.isCancelled();
-    if (!any_cancelled) {
-        for (slots[0..batch.len]) |*slot| {
-            if (slot.bash_res) |br| {
-                if (br.cancelled) {
-                    any_cancelled = true;
-                    break;
-                }
-            }
-        }
-    }
-    if (any_cancelled) {
-        pws.close(pws_alloc);
-        resetNetConnections(session_transport);
-        sess.cancel();
-        return;
-    }
-
-    // 4. Run post_bash hooks and feed all results strictly in original deterministic index order.
-    for (slots[0..batch.len]) |*slot| {
-        if (slot.blocked_msg) |msg| {
-            try sess.feedToolRawResult(slot.call_id, msg);
-        } else if (slot.bash_err) |err| {
-            const err_msg = try std.fmt.allocPrint(allocator, "bash: the tool call failed ({s})", .{@errorName(err)});
-            defer allocator.free(err_msg);
-            try sess.feedToolRawResult(slot.call_id, err_msg);
-        } else if (slot.bash_res) |*bres| {
-            last_tool_exit.* = bres.exit_code;
-            const reported_out_file: ?[]const u8 = slot.out_info.path;
-
-            var post_dec = runPostBashHook(
-                allocator,
-                io,
-                hook_cfg,
-                sid_name,
-                scfg.workdir,
-                slot.exec_command,
-                bres,
-                reported_out_file,
-                session_transport,
-                hook_ctx,
-            ) catch |err| blk: {
-                config.warnRunner(io, "post_bash hook failed", err);
-                break :blk exec.HookDecision{};
-            };
-            defer post_dec.deinit(allocator);
-            if (post_dec.note) |note| {
-                try sess.injectHarnessNote(note);
-            }
-            const final_output: []const u8 = if (post_dec.output) |out| out else bres.output;
-
-            try sess.feedToolResultWithCwd(
-                slot.call_id,
-                final_output,
-                bres.exit_code,
-                bres.timed_out,
-                bres.duration_s,
-                reported_out_file,
-                bres.cwd,
-                store.nowMs(io),
-            );
-        }
-    }
-    try config.drainPendingAttachmentsToSession(allocator, io, opts.session_dir, sess);
-    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, sess, opts.sink, persist_mode, log_handles);
-}
+const PreHooksResult = union(enum) {
+    cancelled,
+    ready: ?usize,
+};
 
 fn isLocalOrUnixApiBase(api_base: []const u8) bool {
     if (std.ascii.startsWithIgnoreCase(api_base, "unix://") or
@@ -1361,699 +1016,1136 @@ const StreamDeltaBridge = struct {
     }
 };
 
-/// Drives `core.harness.Session` against real disk, HTTP/TLS/`AF_UNIX`, WebSocket, EnginePlugin, `bash`, auth, and hooks.
-pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
-    const warm_opt: ?*WarmSession = if (opts.warm) |w|
-        (if (w.matchesSessionDir(opts.session_dir)) w else null)
-    else
-        null;
-    defer if (warm_opt) |w| w.touch(io);
+const MAX_CONSECUTIVE_INTERNAL_ACTIONS: u16 = 256;
 
-    // 1. Arena holding config strings, prompt template, extra headers, accounts for the session's lifetime.
-    //    Load config first so `.ephemeral` mode skips advisory locking and directory creation entirely.
-    var cfg_arena = std.heap.ArenaAllocator.init(allocator);
-    defer cfg_arena.deinit();
-    const ca = cfg_arena.allocator();
-    var loaded = try config.loadSessionConfig(ca, io, opts.toConfigLoadOptions());
-    const scfg = &loaded.scfg;
-    const effective_persist_mode = loaded.extra.persist_mode;
-    const parallel_tools = loaded.extra.parallel_tools;
+/// Stack-pinned runtime state for a single `runSession` invocation.
+/// Must be initialized in-place via `initAndRestore` (never moved by value afterward)
+/// so `img_ctx` and `stream_bridge` addresses remain stable for the session's lifetime.
+const SessionRuntime = struct {
+    allocator: Allocator,
+    io: Io,
+    opts: RunOptions,
+    warm_opt: ?*WarmSession,
+    auth_store: auth.AuthStore,
+    transport_ctx: transports.TransportContext,
+    child_handz_depth: u32,
 
-    // 2. Advisory lock on `<session>/.state/session.lock` + standard session directories (skipped when ephemeral)
-    var lock: ?store.SessionLock = null;
-    if (effective_persist_mode != .ephemeral) {
-        lock = try store.SessionLock.acquire(allocator, io, opts.session_dir);
-    }
-    defer if (lock) |*l| l.release();
+    cfg_arena: std.heap.ArenaAllocator = undefined,
+    cfg_arena_init: bool = false,
+    loaded: config.LoadedSessionConfig = undefined,
+    lock: ?store.SessionLock = null,
+    dirs: ?SessionDirs = null,
+    owned_engine: ?engine_plugin.SharedEngine = null,
 
-    var dirs: ?SessionDirs = null;
-    if (effective_persist_mode != .ephemeral) {
-        dirs = try config.ensureSessionDirs(allocator, io, opts.session_dir);
-    }
-    defer if (dirs) |*d| d.deinit(allocator);
-    const out_dir_opt: ?[]const u8 = if (dirs) |d| d.out_dir else null;
-    const trace_dir: []const u8 = if (dirs) |d| d.trace_dir else "";
+    // Owned credentials buffer lives strictly longer than `sess` (`deinit` frees `sess` first).
+    creds: auth.ResolvedCreds = .{ .token = null, .auth_kind = "none", .is_chatgpt_plan = false },
+    img_ctx: store.ImageLoaderCtx = undefined,
+    sess: harness.Session = undefined,
+    sess_init: bool = false,
+    stream_bridge: StreamDeltaBridge = undefined,
 
-    const prior_meta = try config.loadPriorMetaAndSessionId(
-        ca,
-        io,
-        opts.session_dir,
-        effective_persist_mode,
-        scfg,
-    );
+    stat_cache: TranscriptStatCache = .{},
+    persist_state: PersistState = .{},
+    local_log_handles: SessionLogHandles = .{},
+    local_transport: ?exec.HookTransport = null,
+    local_pws: PersistentWs = PersistentWs.init(),
+    local_persistent_shell: ?exec.PersistentShell = null,
+    local_guard: NetSocketGuard = .{},
+    local_proc: exec.ActiveProcess = .{},
+    hook_cfg: exec.HookConfig = .{},
+    control_wired: bool = false,
 
-    // 3. Optional zero-HTTP EnginePlugin (shared caller engine or session-owned dlopen engine)
-    var owned_engine: ?engine_plugin.SharedEngine = null;
-    if (opts.shared_engine == null) {
-        if (loaded.extra.engine_plugin_path) |ep_path| {
-            if (ep_path.len > 0) {
-                owned_engine = try engine_plugin.SharedEngine.init(ep_path, loaded.extra.engine_config_json orelse "{}");
-            }
-        }
-    }
-    defer if (owned_engine) |*e| e.deinit();
-    const active_eng: ?*engine_plugin.SharedEngine = opts.shared_engine orelse (if (owned_engine) |*e| e else null);
-    if (comptime !build_options.enable_net) {
-        if (active_eng == null) return error.NetworkDisabled;
-    }
-    if (active_eng != null) {
-        scfg.ws_mode = .off;
-    }
+    resumed: bool = false,
+    switched_provider: bool = false,
+    prior_model_calls: u64 = 0,
+    pending_switch_commit: bool = false,
 
-    // Owned credentials buffer lives strictly longer than `sess` (LIFO defer frees `sess` first).
-    const auth_store = auth.AuthStore.init(allocator, io, opts.home_dir, opts.environ_map);
-    var creds: auth.ResolvedCreds = .{ .token = null, .auth_kind = "none", .is_chatgpt_plan = false };
-    defer creds.deinit(allocator);
-
-    // Local image path materializer hook (unconditional across Responses, Anthropic, and Chat providers)
-    var img_ctx = store.ImageLoaderCtx{ .io = io, .workdir = scfg.workdir, .session_dir = opts.session_dir };
-    scfg.image_loader_ctx = @ptrCast(&img_ctx);
-    scfg.image_loader_fn = store.loadImageBlob;
-
-    // 4. Initialize Sans-IO Session with original provider config so any prior `transcript.json`
-    //    is restored in its original provider format before an optional cross-provider switch.
-    var sess = try harness.Session.init(allocator, scfg.*, store.nowMs(io));
-    defer sess.deinit();
-
-    // Direct zero-alloc borrowed stream delta delivery to `opts.sink` (or no-op when `opts.sink == null`)
-    // across HTTP SSE, WebSocket, and EnginePlugin paths.
-    var stream_bridge = StreamDeltaBridge{
-        .sess = &sess,
-        .sink = opts.sink,
-    };
-    sess.setStreamDeltaCallback(.{
-        .ctx = @ptrCast(&stream_bridge),
-        .on_delta = StreamDeltaBridge.onDelta,
-    });
-    defer sess.setStreamDeltaCallback(null);
-
-    var stat_cache: TranscriptStatCache = .{};
-    var local_log_handles: SessionLogHandles = .{};
-    defer local_log_handles.close(io);
-    const log_handles: *SessionLogHandles = if (warm_opt) |w| &w.log_handles else &local_log_handles;
-
-    const resumed = if (effective_persist_mode != .ephemeral)
-        try config.loadPriorState(allocator, io, opts.session_dir, prior_meta, &sess, &stat_cache)
-    else
-        false;
-    if (prior_meta != null and !scfg.ephemeral) {
-        try config.rehydrateToolOutputPaths(allocator, io, opts.session_dir, &sess);
-    }
-    var persist_state = PersistState.initFromTranscript(&sess.transcript);
-    persist_state.last_seen_transcript_edits = sess.meta.transcript_edits;
-    if (effective_persist_mode != .ephemeral and trace_dir.len > 0) {
-        try config.loadExistingCalltrace(allocator, io, trace_dir, &sess);
-    }
-
-    // 4b. Optional cross-provider `--resume` via `Session.switchApi`:
-    //     converts restored transcript, updates endpoint/auth defaults, re-resolves context window & compaction.
-    var switched_provider = false;
-    if (opts.provider_override) |new_provider| {
-        if (new_provider != sess.cfg.provider) {
-            const new_model: []const u8 = if (opts.model_override) |m|
-                try ca.dupe(u8, m)
-            else
-                sess.cfg.model;
-            const new_api_base: []const u8 = if (opts.api_base_override) |ab|
-                try ca.dupe(u8, ab)
-            else
-                new_provider.defaultApiBase();
-            const new_api_key_env: ?[]const u8 = if (opts.api_key_env_override) |ake|
-                (if (ake.len > 0) try ca.dupe(u8, ake) else null)
-            else
-                new_provider.defaultApiKeyEnv();
-            const new_auth_mode: harness.AuthMode = opts.auth_mode_override orelse .auto;
-
-            sess.cfg.api_base = new_api_base;
-            sess.cfg.api_key_env = new_api_key_env;
-            sess.cfg.auth_mode = new_auth_mode;
-            // Clear provider-specific speed / service_tier on cross-provider switch unless explicitly overridden
-            // (e.g. OpenAI `--speed ultrafast` is rejected with HTTP 400 by Anthropic Messages API).
-            if (opts.speed_override == null) sess.cfg.speed = null;
-            if (opts.service_tier_override == null) sess.cfg.service_tier = null;
-            try sess.switchApi(new_model, new_provider, store.nowMs(io));
-
-            if (opts.context_window_override) |cw| {
-                if (cw > 0) sess.cfg.context_window = cw;
-            }
-            config.resolveCompactionSettings(
-                io,
-                &sess.cfg,
-                loaded.extra.raw_compaction,
-                opts.compaction_mode_override,
-                opts.compaction_threshold_override,
-            );
-            scfg.* = sess.cfg;
-            switched_provider = true;
-        }
-    }
-
-    // 4c. Resolve credentials for the final effective `(provider, auth_mode, api_base, api_key_env)`.
-    if (active_eng != null) {
-        creds = .{ .token = null, .auth_kind = "engine_plugin", .is_chatgpt_plan = false };
-    } else {
-        creds = auth_store.resolveCredentials(
-            sess.cfg.provider,
-            sess.cfg.auth_mode,
-            if (sess.cfg.api_base.len > 0) sess.cfg.api_base else sess.cfg.provider.defaultApiBase(),
-            sess.cfg.api_key_env,
-            false,
-        ) catch |err| switch (err) {
-            error.NeedLogin => {
-                return .{
-                    .status = .@"error",
-                    .summary = try allocator.dupe(u8, "Not signed in with ChatGPT; run `hz login` or configure an API key."),
-                    .meta = .{},
-                    .model = try allocator.dupe(u8, sess.cfg.model),
-                    .session_dir = try allocator.dupe(u8, opts.session_dir),
-                };
-            },
-            else => return err,
-        };
-    }
-    sess.cfg.token = creds.token;
-    sess.cfg.auth_kind = creds.auth_kind;
-    sess.cfg.is_chatgpt_plan = creds.is_chatgpt_plan;
-    scfg.token = creds.token;
-    scfg.auth_kind = creds.auth_kind;
-    scfg.is_chatgpt_plan = creds.is_chatgpt_plan;
-
-    // Persist updated `transcript.json` + `prompt.md` + `config.json` (in crash-safe order with
-    // pre-switch backups, without clobbering `last_good`) once credentials/config are valid; if
-    // credentials are missing for a remote cloud provider under `.auto`/`.api_key`, defer committing
-    // switched files until the first model call succeeds so an immediate 401 never corrupts the session.
-    const prior_model_calls = sess.meta.model_calls;
-    var pending_switch_commit = false;
-    if ((switched_provider or loaded.extra.endpoint_switched) and effective_persist_mode != .ephemeral) {
-        const eff_base = if (sess.cfg.api_base.len > 0) sess.cfg.api_base else sess.cfg.provider.defaultApiBase();
-        const creds_valid_for_commit = (active_eng != null) or
-            (sess.cfg.auth_mode == .none) or
-            (creds.token != null) or
-            isLocalOrUnixApiBase(eff_base);
-        if (creds_valid_for_commit) {
-            try commitProviderSwitchFiles(
-                allocator,
-                io,
-                opts.session_dir,
-                &sess,
-                &persist_state,
-                switched_provider,
-                effective_persist_mode,
-                &stat_cache,
-            );
-        } else {
-            pending_switch_commit = true;
-        }
-    }
-
-    // Persistent session-scoped HTTP keep-alive pool, Responses WebSocket handle, and optional PersistentShell.
-    // When `opts.warm` matches `opts.session_dir`, reuse warm handles across user turns (re-opening cleanly
-    // if `shell_mode`, `workdir`, `env_policy`, `provider`, or `api_base` changed).
-    var local_transport: ?exec.HookTransport = if (warm_opt == null)
-        (if (comptime build_options.enable_net)
-            http.SessionTransport.init(allocator, io, opts.environ_map)
-        else
-            .{})
-    else
-        null;
-    defer if (local_transport) |*lt| {
-        if (comptime build_options.enable_net) lt.deinit();
-    };
-    var local_pws = PersistentWs.init();
-    defer if (warm_opt == null) local_pws.deinit(allocator);
-
-    const child_handz_depth: u32 = config.resolveCurrentDepth(opts.environ_map) +| 1;
-
-    var local_persistent_shell: ?exec.PersistentShell = if (warm_opt == null and scfg.shell_mode == .persistent) blk: {
-        var ps = exec.PersistentShell.init(allocator, io, scfg.workdir, opts.session_dir, loaded.env_policy, opts.environ_map);
-        ps.handz_depth = child_handz_depth;
-        break :blk ps;
-    } else null;
-    defer if (local_persistent_shell) |*ps| ps.deinit();
-
-    if (warm_opt) |w| {
-        try w.syncEndpoint(sess.cfg.provider, sess.cfg.effectiveApiBase());
-        try w.syncPersistentShell(scfg.shell_mode, scfg.workdir, loaded.env_policy, child_handz_depth);
-    }
-
-    const session_transport: *exec.HookTransport = if (warm_opt) |w| &w.transport else &local_transport.?;
-    const pws: *PersistentWs = if (warm_opt) |w| &w.persistent_ws else &local_pws;
-    const pws_alloc: Allocator = if (warm_opt) |w| w.allocator else allocator;
-    const persistent_shell: *?exec.PersistentShell = if (warm_opt) |w| &w.persistent_shell else &local_persistent_shell;
-
-    // Load user lifecycle hooks strictly from `~/.handz/config.json` (never from a repository!).
-    // Fail closed if `config.json` exists but is malformed/unreadable so security hooks are never silently dropped.
-    var hook_cfg = exec.HookConfig.loadFromHome(allocator, io, opts.home_dir) catch |err| {
-        config.warnRunner(io, "failed to load hooks from config.json", err);
-        return err;
-    };
-    defer hook_cfg.deinit(allocator);
-    const hook_ctx = RunControl.toHookRunContext(opts.control, opts.environ_map);
-    try runSessionStartHook(allocator, io, &hook_cfg, opts.session_dir, scfg.workdir, scfg.ephemeral, session_transport, hook_ctx, &sess);
-
-    var local_guard = NetSocketGuard{};
-    var local_proc = exec.ActiveProcess{};
-    const guard: *NetSocketGuard = if (opts.control) |c| &c.socket_guard else &local_guard;
-    const aproc: *exec.ActiveProcess = if (opts.control) |c| &c.active_proc else &local_proc;
-    const transport_ctx = opts.toTransportContext();
-
-    // Wire RunControl if provided. Callers reset RunControl before spawning a new turn
-    // so an early cancel() arriving immediately after spawn is never lost here.
-    if (opts.control) |ctrl| {
-        if (ctrl.isCancelled()) {
-            pws.close(pws_alloc);
-            resetNetConnections(session_transport);
-            sess.cancel();
-        }
-        try ctrl.drainSteers(&sess, null);
-    }
-    defer if (opts.control) |ctrl| {
-        ctrl.mutex.lockUncancelable(io);
-        ctrl.ws_in_recv = false;
-        ctrl.active_ws = null;
-        ctrl.active_engine = null;
-        ctrl.waiting_engine = null;
-        ctrl.active_parallel_procs = &.{};
-        ctrl.mutex.unlock(io);
-    };
-
-    // Kick off session turn
-    if (opts.message) |msg| {
-        if (resumed) {
-            _ = try sess.repairToolPairs(store.nowMs(io));
-        }
-        try sess.submit(msg, opts.images_json, store.nowMs(io));
-    } else if (resumed and sess.transcript.items.items.len > 0) {
-        try sess.startHeadlessResume(store.nowMs(io));
-    } else {
-        const task_path = try std.fmt.allocPrint(allocator, "{s}/task.md", .{opts.session_dir});
-        defer allocator.free(task_path);
-        const task_text = store.readFileAllocAuto(allocator, io, task_path, 4 * 1024 * 1024) catch
-            try allocator.dupe(u8, "No task given.");
-        defer allocator.free(task_text);
-        try sess.submit(task_text, null, store.nowMs(io));
-    }
-
-    // 5. Main Sans-IO Event Loop
-    var final_status: harness.SessionStatus = .done;
-    var final_summary: []u8 = &.{};
-    errdefer if (final_summary.len > 0) allocator.free(final_summary);
-    var last_tool_exit: ?i32 = null;
-    var last_pre_turn_fired: u64 = 0;
-    var hook_continuations: u32 = 0;
+    final_status: harness.SessionStatus = .done,
+    final_summary: []u8 = &.{},
+    last_tool_exit: ?i32 = null,
+    last_pre_turn_fired: u64 = 0,
+    hook_continuations: u32 = 0,
     // True strictly when transitioning directly from our own `persistSessionFiles` atomic write
     // into `.before_call_check_edit` with no intervening tool, HTTP call, sleep, or hook execution.
-    var just_persisted_clean = false;
+    just_persisted_clean: bool = false,
 
-    while (true) {
-        if (opts.control) |c| {
-            if (c.isCancelled()) {
-                pws.close(pws_alloc);
-                resetNetConnections(session_transport);
-                sess.cancel();
+    fn init(allocator: Allocator, io: Io, opts: RunOptions) SessionRuntime {
+        const warm_opt: ?*WarmSession = if (opts.warm) |w|
+            (if (w.matchesSessionDir(opts.session_dir)) w else null)
+        else
+            null;
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .opts = opts,
+            .warm_opt = warm_opt,
+            .auth_store = auth.AuthStore.init(allocator, io, opts.home_dir, opts.environ_map),
+            .transport_ctx = opts.toTransportContext(),
+            .child_handz_depth = config.resolveCurrentDepth(opts.environ_map) +| 1,
+        };
+    }
+
+    /// Strict reverse-LIFO teardown matching all resource dependencies.
+    fn deinit(self: *SessionRuntime) void {
+        if (self.final_summary.len > 0) {
+            self.allocator.free(self.final_summary);
+            self.final_summary = &.{};
+        }
+        if (self.control_wired) {
+            if (self.opts.control) |ctrl| {
+                ctrl.mutex.lockUncancelable(self.io);
+                ctrl.ws_in_recv = false;
+                ctrl.active_ws = null;
+                ctrl.active_engine = null;
+                ctrl.waiting_engine = null;
+                ctrl.active_parallel_procs = &.{};
+                ctrl.mutex.unlock(self.io);
             }
-            try c.drainSteers(&sess, null);
+            self.control_wired = false;
+        }
+        self.hook_cfg.deinit(self.allocator);
+        if (self.local_persistent_shell) |*ps| {
+            ps.deinit();
+            self.local_persistent_shell = null;
+        }
+        if (self.warm_opt == null) {
+            self.local_pws.deinit(self.allocator);
+        }
+        if (self.local_transport) |*lt| {
+            if (comptime build_options.enable_net) lt.deinit();
+            self.local_transport = null;
+        }
+        self.local_log_handles.close(self.io);
+        if (self.sess_init) {
+            self.sess.setStreamDeltaCallback(null);
+            self.sess.deinit();
+            self.sess_init = false;
+        }
+        self.creds.deinit(self.allocator);
+        if (self.owned_engine) |*e| {
+            e.deinit();
+            self.owned_engine = null;
+        }
+        if (self.dirs) |*d| {
+            d.deinit(self.allocator);
+            self.dirs = null;
+        }
+        if (self.lock) |*l| {
+            l.release();
+            self.lock = null;
+        }
+        if (self.cfg_arena_init) {
+            self.cfg_arena.deinit();
+            self.cfg_arena_init = false;
+        }
+        if (self.warm_opt) |w| w.touch(self.io);
+    }
+
+    fn scfg(self: *SessionRuntime) *harness.SessionConfig {
+        return &self.loaded.scfg;
+    }
+
+    fn persistMode(self: *const SessionRuntime) store.PersistMode {
+        return self.loaded.extra.persist_mode;
+    }
+
+    fn outDir(self: *const SessionRuntime) ?[]const u8 {
+        return if (self.dirs) |d| d.out_dir else null;
+    }
+
+    fn traceDir(self: *const SessionRuntime) []const u8 {
+        return if (self.dirs) |d| d.trace_dir else "";
+    }
+
+    fn activeEngine(self: *SessionRuntime) ?*engine_plugin.SharedEngine {
+        return self.opts.shared_engine orelse (if (self.owned_engine) |*e| e else null);
+    }
+
+    fn logHandles(self: *SessionRuntime) *SessionLogHandles {
+        return if (self.warm_opt) |w| &w.log_handles else &self.local_log_handles;
+    }
+
+    fn sessionTransport(self: *SessionRuntime) *exec.HookTransport {
+        return if (self.warm_opt) |w| &w.transport else &self.local_transport.?;
+    }
+
+    fn persistentWs(self: *SessionRuntime) *PersistentWs {
+        return if (self.warm_opt) |w| &w.persistent_ws else &self.local_pws;
+    }
+
+    fn pwsAllocator(self: *const SessionRuntime) Allocator {
+        return if (self.warm_opt) |w| w.allocator else self.allocator;
+    }
+
+    fn persistentShell(self: *SessionRuntime) *?exec.PersistentShell {
+        return if (self.warm_opt) |w| &w.persistent_shell else &self.local_persistent_shell;
+    }
+
+    fn socketGuard(self: *SessionRuntime) *NetSocketGuard {
+        return if (self.opts.control) |c| &c.socket_guard else &self.local_guard;
+    }
+
+    fn activeProc(self: *SessionRuntime) *exec.ActiveProcess {
+        return if (self.opts.control) |c| &c.active_proc else &self.local_proc;
+    }
+
+    fn hookCtx(self: *const SessionRuntime) exec.HookRunContext {
+        return RunControl.toHookRunContext(self.opts.control, self.opts.environ_map);
+    }
+
+    fn sidName(self: *const SessionRuntime) []const u8 {
+        return std.fs.path.basename(std.mem.trimEnd(u8, self.opts.session_dir, "/"));
+    }
+
+    fn isCancelled(self: *const SessionRuntime) bool {
+        return self.opts.control != null and self.opts.control.?.isCancelled();
+    }
+
+    fn cancelSession(self: *SessionRuntime) void {
+        self.persistentWs().close(self.pwsAllocator());
+        resetNetConnections(self.sessionTransport());
+        self.sess.cancel();
+    }
+
+    fn flushLogs(self: *SessionRuntime) !void {
+        try config.flushEventsAndLogs(
+            self.allocator,
+            self.io,
+            self.opts.session_dir,
+            self.traceDir(),
+            &self.sess,
+            self.opts.sink,
+            self.persistMode(),
+            self.logHandles(),
+        );
+    }
+
+    fn persistFiles(self: *SessionRuntime, save_transcript: bool, save_last_good: bool, save_meta: bool, is_final: bool) !void {
+        try config.persistSessionFiles(
+            self.allocator,
+            self.io,
+            self.opts.session_dir,
+            &self.sess,
+            &self.persist_state,
+            save_transcript,
+            save_last_good,
+            save_meta,
+            self.persistMode(),
+            is_final,
+            &self.stat_cache,
+        );
+    }
+
+    fn commitSwitchFiles(self: *SessionRuntime) !void {
+        try commitProviderSwitchFiles(
+            self.allocator,
+            self.io,
+            self.opts.session_dir,
+            &self.sess,
+            &self.persist_state,
+            self.switched_provider,
+            self.persistMode(),
+            &self.stat_cache,
+        );
+    }
+
+    /// Loads config, acquires session lock & dirs, initializes optional engine plugin,
+    /// creates `harness.Session`, and restores prior transcript/meta/calltrace.
+    fn initAndRestore(self: *SessionRuntime) !void {
+        // 1. Arena holding config strings, prompt template, extra headers for the session's lifetime.
+        //    Load config first so `.ephemeral` mode skips advisory locking and directory creation entirely.
+        self.cfg_arena = std.heap.ArenaAllocator.init(self.allocator);
+        self.cfg_arena_init = true;
+        const ca = self.cfg_arena.allocator();
+        self.loaded = try config.loadSessionConfig(ca, self.io, self.opts.toConfigLoadOptions());
+
+        // 2. Advisory lock on `<session>/.state/session.lock` + standard session directories (skipped when ephemeral)
+        if (self.persistMode() != .ephemeral) {
+            self.lock = try store.SessionLock.acquire(self.allocator, self.io, self.opts.session_dir);
+            self.dirs = try config.ensureSessionDirs(self.allocator, self.io, self.opts.session_dir);
         }
 
-        // Fire structured `pre_turn` hook strictly once per upcoming model turn, right after
-        // `before_call` edit adoption and right BEFORE `stepBeforeCall` builds the wire payload.
-        if (hook_cfg.pre_turn.len > 0 and
-            sess.phase == .before_call_check_edit and
-            !sess.persist_save_transcript and
-            !sess.persist_save_meta and
-            !sess.compaction.active and
-            !sess.cancelled)
+        const prior_meta = try config.loadPriorMetaAndSessionId(
+            ca,
+            self.io,
+            self.opts.session_dir,
+            self.persistMode(),
+            self.scfg(),
+        );
+
+        // 3. Optional zero-HTTP EnginePlugin (shared caller engine or session-owned dlopen engine)
+        if (self.opts.shared_engine == null) {
+            if (self.loaded.extra.engine_plugin_path) |ep_path| {
+                if (ep_path.len > 0) {
+                    self.owned_engine = try engine_plugin.SharedEngine.init(ep_path, self.loaded.extra.engine_config_json orelse "{}");
+                }
+            }
+        }
+        const active_eng = self.activeEngine();
+        if (comptime !build_options.enable_net) {
+            if (active_eng == null) return error.NetworkDisabled;
+        }
+        if (active_eng != null) {
+            self.scfg().ws_mode = .off;
+        }
+
+        // Local image path materializer hook (unconditional across Responses, Anthropic, and Chat providers)
+        self.img_ctx = .{ .io = self.io, .workdir = self.scfg().workdir, .session_dir = self.opts.session_dir };
+        self.scfg().image_loader_ctx = @ptrCast(&self.img_ctx);
+        self.scfg().image_loader_fn = store.loadImageBlob;
+
+        // 4. Initialize Sans-IO Session with original provider config so any prior `transcript.json`
+        //    is restored in its original provider format before an optional cross-provider switch.
+        self.sess = try harness.Session.init(self.allocator, self.scfg().*, store.nowMs(self.io));
+        self.sess_init = true;
+
+        // Direct zero-alloc borrowed stream delta delivery to `opts.sink` (or no-op when `opts.sink == null`)
+        // across HTTP SSE, WebSocket, and EnginePlugin paths.
+        self.stream_bridge = .{ .sess = &self.sess, .sink = self.opts.sink };
+        self.sess.setStreamDeltaCallback(.{
+            .ctx = @ptrCast(&self.stream_bridge),
+            .on_delta = StreamDeltaBridge.onDelta,
+        });
+
+        self.resumed = if (self.persistMode() != .ephemeral)
+            try config.loadPriorState(self.allocator, self.io, self.opts.session_dir, prior_meta, &self.sess, &self.stat_cache)
+        else
+            false;
+        if (prior_meta != null and !self.scfg().ephemeral) {
+            try config.rehydrateToolOutputPaths(self.allocator, self.io, self.opts.session_dir, &self.sess);
+        }
+        self.persist_state = PersistState.initFromTranscript(&self.sess.transcript);
+        self.persist_state.last_seen_transcript_edits = self.sess.meta.transcript_edits;
+        if (self.persistMode() != .ephemeral and self.traceDir().len > 0) {
+            try config.loadExistingCalltrace(self.allocator, self.io, self.traceDir(), &self.sess);
+        }
+        self.prior_model_calls = self.sess.meta.model_calls;
+    }
+
+    /// Optional cross-provider `--resume` via `Session.switchApi`:
+    /// converts restored transcript, updates endpoint/auth defaults, re-resolves context window & compaction.
+    fn applyCrossProviderSwitch(self: *SessionRuntime) !void {
+        const new_provider = self.opts.provider_override orelse return;
+        if (new_provider == self.sess.cfg.provider) return;
+        const ca = self.cfg_arena.allocator();
+
+        const new_model: []const u8 = if (self.opts.model_override) |m|
+            try ca.dupe(u8, m)
+        else
+            self.sess.cfg.model;
+        const new_api_base: []const u8 = if (self.opts.api_base_override) |ab|
+            try ca.dupe(u8, ab)
+        else
+            new_provider.defaultApiBase();
+        const new_api_key_env: ?[]const u8 = if (self.opts.api_key_env_override) |ake|
+            (if (ake.len > 0) try ca.dupe(u8, ake) else null)
+        else
+            new_provider.defaultApiKeyEnv();
+        const new_auth_mode: harness.AuthMode = self.opts.auth_mode_override orelse .auto;
+
+        self.sess.cfg.api_base = new_api_base;
+        self.sess.cfg.api_key_env = new_api_key_env;
+        self.sess.cfg.auth_mode = new_auth_mode;
+        // Clear provider-specific speed / service_tier on cross-provider switch unless explicitly overridden
+        // (e.g. OpenAI `--speed ultrafast` is rejected with HTTP 400 by Anthropic Messages API).
+        if (self.opts.speed_override == null) self.sess.cfg.speed = null;
+        if (self.opts.service_tier_override == null) self.sess.cfg.service_tier = null;
+        try self.sess.switchApi(new_model, new_provider, store.nowMs(self.io));
+
+        if (self.opts.context_window_override) |cw| {
+            if (cw > 0) self.sess.cfg.context_window = cw;
+        }
+        config.resolveCompactionSettings(
+            self.io,
+            &self.sess.cfg,
+            self.loaded.extra.raw_compaction,
+            self.opts.compaction_mode_override,
+            self.opts.compaction_threshold_override,
+        );
+        self.scfg().* = self.sess.cfg;
+        self.switched_provider = true;
+    }
+
+    /// Resolves credentials for the final effective `(provider, auth_mode, api_base, api_key_env)`
+    /// and commits (or defers) cross-provider switch files. Returns an early `.@"error"` `RunOutcome`
+    /// on `error.NeedLogin`.
+    fn resolveInitialCreds(self: *SessionRuntime) !?RunOutcome {
+        const active_eng = self.activeEngine();
+        if (active_eng != null) {
+            self.creds = .{ .token = null, .auth_kind = "engine_plugin", .is_chatgpt_plan = false };
+        } else {
+            self.creds = self.auth_store.resolveCredentials(
+                self.sess.cfg.provider,
+                self.sess.cfg.auth_mode,
+                if (self.sess.cfg.api_base.len > 0) self.sess.cfg.api_base else self.sess.cfg.provider.defaultApiBase(),
+                self.sess.cfg.api_key_env,
+                false,
+            ) catch |err| switch (err) {
+                error.NeedLogin => {
+                    const summary = try self.allocator.dupe(u8, "Not signed in with ChatGPT; run `hz login` or configure an API key.");
+                    errdefer self.allocator.free(summary);
+                    const model = try self.allocator.dupe(u8, self.sess.cfg.model);
+                    errdefer self.allocator.free(model);
+                    const sdir = try self.allocator.dupe(u8, self.opts.session_dir);
+                    return .{
+                        .status = .@"error",
+                        .summary = summary,
+                        .meta = .{},
+                        .model = model,
+                        .session_dir = sdir,
+                    };
+                },
+                else => return err,
+            };
+        }
+        self.sess.cfg.token = self.creds.token;
+        self.sess.cfg.auth_kind = self.creds.auth_kind;
+        self.sess.cfg.is_chatgpt_plan = self.creds.is_chatgpt_plan;
+        self.scfg().token = self.creds.token;
+        self.scfg().auth_kind = self.creds.auth_kind;
+        self.scfg().is_chatgpt_plan = self.creds.is_chatgpt_plan;
+
+        // Persist updated `transcript.json` + `prompt.md` + `config.json` once credentials/config are valid;
+        // if credentials are missing for a remote cloud provider under `.auto`/`.api_key`, defer committing
+        // switched files until the first model call succeeds so an immediate 401 never corrupts the session.
+        if ((self.switched_provider or self.loaded.extra.endpoint_switched) and self.persistMode() != .ephemeral) {
+            const eff_base = if (self.sess.cfg.api_base.len > 0) self.sess.cfg.api_base else self.sess.cfg.provider.defaultApiBase();
+            const creds_valid_for_commit = (active_eng != null) or
+                (self.sess.cfg.auth_mode == .none) or
+                (self.creds.token != null) or
+                isLocalOrUnixApiBase(eff_base);
+            if (creds_valid_for_commit) {
+                try self.commitSwitchFiles();
+            } else {
+                self.pending_switch_commit = true;
+            }
+        }
+        return null;
+    }
+
+    fn setupTransportsHooksAndKickoff(self: *SessionRuntime) !void {
+        if (self.warm_opt) |w| {
+            try w.syncEndpoint(self.sess.cfg.provider, self.sess.cfg.effectiveApiBase());
+            try w.syncPersistentShell(self.scfg().shell_mode, self.scfg().workdir, self.loaded.env_policy, self.child_handz_depth);
+        } else {
+            self.local_transport = if (comptime build_options.enable_net)
+                http.SessionTransport.init(self.allocator, self.io, self.opts.environ_map)
+            else
+                .{};
+            if (self.scfg().shell_mode == .persistent) {
+                var ps = exec.PersistentShell.init(
+                    self.allocator,
+                    self.io,
+                    self.scfg().workdir,
+                    self.opts.session_dir,
+                    self.loaded.env_policy,
+                    self.opts.environ_map,
+                );
+                ps.handz_depth = self.child_handz_depth;
+                self.local_persistent_shell = ps;
+            }
+        }
+
+        // Load user lifecycle hooks strictly from `~/.handz/config.json` (never from a repository!).
+        // Fail closed if `config.json` exists but is malformed/unreadable so security hooks are never silently dropped.
+        self.hook_cfg = exec.HookConfig.loadFromHome(self.allocator, self.io, self.opts.home_dir) catch |err| {
+            config.warnRunner(self.io, "failed to load hooks from config.json", err);
+            return err;
+        };
+        try runSessionStartHook(
+            self.allocator,
+            self.io,
+            &self.hook_cfg,
+            self.opts.session_dir,
+            self.scfg().workdir,
+            self.scfg().ephemeral,
+            self.sessionTransport(),
+            self.hookCtx(),
+            &self.sess,
+        );
+
+        // Wire RunControl if provided. Callers reset RunControl before spawning a new turn
+        // so an early cancel() arriving immediately after spawn is never lost here.
+        self.control_wired = true;
+        try self.checkCancelAndDrainSteers();
+
+        // Kick off session turn
+        if (self.opts.message) |msg| {
+            if (self.resumed) {
+                _ = try self.sess.repairToolPairs(store.nowMs(self.io));
+            }
+            try self.sess.submit(msg, self.opts.images_json, store.nowMs(self.io));
+        } else if (self.resumed and self.sess.transcript.items.items.len > 0) {
+            try self.sess.startHeadlessResume(store.nowMs(self.io));
+        } else {
+            const task_path = try std.fmt.allocPrint(self.allocator, "{s}/task.md", .{self.opts.session_dir});
+            defer self.allocator.free(task_path);
+            const task_text = store.readFileAllocAuto(self.allocator, self.io, task_path, 4 * 1024 * 1024) catch
+                try self.allocator.dupe(u8, "No task given.");
+            defer self.allocator.free(task_text);
+            try self.sess.submit(task_text, null, store.nowMs(self.io));
+        }
+    }
+
+    fn checkCancelAndDrainSteers(self: *SessionRuntime) !void {
+        if (self.opts.control) |c| {
+            if (c.isCancelled()) {
+                self.cancelSession();
+            }
+            try c.drainSteers(&self.sess, null);
+        }
+    }
+
+    /// Fires structured `pre_turn` hook strictly once per upcoming model turn, right after
+    /// `before_call` edit adoption and right BEFORE `stepBeforeCall` builds the wire payload.
+    /// Returns `true` when the hook stopped/blocked the session and the event loop must break.
+    fn maybeRunPreTurnHook(self: *SessionRuntime) !bool {
+        if (self.hook_cfg.pre_turn.len == 0 or
+            self.sess.phase != .before_call_check_edit or
+            self.sess.persist_save_transcript or
+            self.sess.persist_save_meta or
+            self.sess.compaction.active or
+            self.sess.cancelled)
         {
-            const upcoming_turn: u64 = sess.meta.turn + 1;
-            if (upcoming_turn != last_pre_turn_fired) {
-                last_pre_turn_fired = upcoming_turn;
-                just_persisted_clean = false;
-                var dec = runPreTurnHook(
-                    allocator,
-                    io,
-                    &hook_cfg,
-                    opts.session_dir,
-                    scfg.workdir,
-                    &sess,
-                    upcoming_turn,
-                    last_tool_exit,
-                    session_transport,
+            return false;
+        }
+        const upcoming_turn: u64 = self.sess.meta.turn + 1;
+        if (upcoming_turn == self.last_pre_turn_fired) return false;
+        self.last_pre_turn_fired = upcoming_turn;
+        self.just_persisted_clean = false;
+
+        var dec = runPreTurnHook(
+            self.allocator,
+            self.io,
+            &self.hook_cfg,
+            self.opts.session_dir,
+            self.scfg().workdir,
+            &self.sess,
+            upcoming_turn,
+            self.last_tool_exit,
+            self.sessionTransport(),
+            self.hookCtx(),
+        ) catch |err| blk: {
+            config.warnRunner(self.io, "pre_turn hook failed", err);
+            break :blk exec.HookDecision{};
+        };
+        defer dec.deinit(self.allocator);
+
+        if (dec.kind == .stop or dec.kind == .block) {
+            const reason = dec.reason orelse "stopped by pre_turn hook";
+            self.final_status = if (self.opts.interactive) .replied else .done;
+            self.final_summary = try self.allocator.dupe(u8, reason);
+            try self.sess.stopWith(self.final_status, self.final_summary, store.nowMs(self.io));
+            if (!self.opts.interactive) {
+                config.writeResultMarkdown(self.allocator, self.io, self.opts.session_dir, self.final_status, self.final_summary, self.persistMode());
+            }
+            if (!self.pending_switch_commit) {
+                try self.persistFiles(true, true, true, true);
+            }
+            try self.flushLogs();
+            return true;
+        }
+
+        if (dec.model != null or dec.effort != null or dec.speed != null or dec.service_tier != null) {
+            try self.sess.applyTurnOverrides(dec.model, dec.effort, dec.speed, dec.service_tier);
+        }
+        if (dec.note) |note| {
+            try self.sess.injectHarnessNote(note);
+        }
+        if (dec.kind == .compact or dec.compact_requested) {
+            _ = try self.sess.triggerProactiveCompaction(store.nowMs(self.io));
+        }
+        return false;
+    }
+
+    fn handleCheckTranscriptEdit(self: *SessionRuntime, when: @FieldType(harness.Action, "check_transcript_edit")) !void {
+        const trust_recent = self.just_persisted_clean and
+            when == .before_call and
+            self.sess.phase == .before_call_check_edit;
+        self.just_persisted_clean = false;
+        _ = try config.checkTranscriptEditWithTrust(
+            self.allocator,
+            self.io,
+            self.scfg().transcript_path,
+            &self.sess,
+            self.persistMode(),
+            &self.stat_cache,
+            trust_recent,
+        );
+        try self.flushLogs();
+    }
+
+    fn handleAuthRefresh(self: *SessionRuntime) !void {
+        self.just_persisted_clean = false;
+        self.persistentWs().close(self.pwsAllocator());
+        resetNetConnections(self.sessionTransport());
+        if (self.auth_store.accessToken(true)) |new_tok| {
+            if (self.creds.token) |old| self.allocator.free(old);
+            self.creds.token = new_tok;
+            self.sess.feedAuthRefreshed(new_tok, "chatgpt");
+        } else |err| {
+            if (err == error.OAuthDisabled) return err;
+            const need_login = err == error.NeedLogin;
+            const msg = if (need_login)
+                "ChatGPT sign-in expired; run `hz login`."
+            else
+                "ChatGPT token refresh failed.";
+            try self.sess.feedAuthError(msg, need_login, store.nowMs(self.io));
+        }
+    }
+
+    fn handlePersistAction(self: *SessionRuntime, p: @FieldType(harness.Action, "persist")) !void {
+        self.just_persisted_clean = false;
+        if (self.pending_switch_commit and self.sess.meta.model_calls > self.prior_model_calls) {
+            try self.commitSwitchFiles();
+            self.pending_switch_commit = false;
+        }
+        if (!self.pending_switch_commit) {
+            try self.persistFiles(p.save_transcript, p.save_last_good, p.save_meta, false);
+            if (p.save_transcript and self.stat_cache.last_stat != null) {
+                self.just_persisted_clean = true;
+            }
+        }
+        try self.flushLogs();
+    }
+
+    fn handleSleepAction(self: *SessionRuntime, sl: @FieldType(harness.Action, "sleep")) void {
+        self.just_persisted_clean = false;
+        // Interruptible sleep in 25ms slices so cancel() returns immediately
+        var remaining: u64 = sl.wait_ms;
+        while (remaining > 0) {
+            if (self.isCancelled()) {
+                self.cancelSession();
+                break;
+            }
+            const step_ms = @min(remaining, 25);
+            // Interruptible retry backoff slice; early wakeups re-check cancellation next loop.
+            self.io.sleep(.fromMilliseconds(@intCast(step_ms)), .awake) catch {};
+            remaining -= step_ms;
+        }
+        if (!self.sess.cancelled) {
+            self.sess.feedSleepDone();
+        }
+    }
+
+    fn handleHttpAction(self: *SessionRuntime, req: @FieldType(harness.Action, "http_request")) !void {
+        self.just_persisted_clean = false;
+        if (self.activeEngine()) |eng| {
+            const built_req_ptr: ?*const pmod.BuiltRequest = if (self.sess.built_req) |*br| br else null;
+            try transports.executeEnginePluginRequest(
+                self.allocator,
+                self.io,
+                eng,
+                self.transport_ctx,
+                &self.sess,
+                built_req_ptr,
+                req.body_json,
+                self.traceDir(),
+                self.persistMode(),
+                self.logHandles(),
+            );
+        } else if (comptime !build_options.enable_net) {
+            return error.NetworkDisabled;
+        } else if (req.use_ws) {
+            try transports.executeWsRequest(
+                self.pwsAllocator(),
+                self.io,
+                self.persistentWs(),
+                self.transport_ctx,
+                &self.sess,
+                self.socketGuard(),
+                req.url,
+                req.headers,
+                req.ws_create_frame.?,
+                clampIdleTimeoutMs(req.idle_timeout_ms),
+                self.traceDir(),
+                self.persistMode(),
+                self.logHandles(),
+            );
+        } else {
+            try transports.executeHttpRequest(
+                self.allocator,
+                self.io,
+                self.sessionTransport(),
+                self.transport_ctx,
+                &self.sess,
+                self.socketGuard(),
+                req.url,
+                req.headers,
+                req.body_json,
+                req.is_stream,
+                clampIdleTimeoutMs(req.idle_timeout_ms),
+                self.traceDir(),
+                self.persistMode(),
+                self.logHandles(),
+            );
+        }
+        if (self.sess.cancelled or self.isCancelled()) {
+            self.persistentWs().close(self.pwsAllocator());
+            resetNetConnections(self.sessionTransport());
+        }
+        try self.flushLogs();
+    }
+
+    fn handleToolAction(self: *SessionRuntime, t: @FieldType(harness.Action, "tool_exec")) !void {
+        self.just_persisted_clean = false;
+        if (self.loaded.extra.parallel_tools > 1 and self.scfg().shell_mode != .persistent) {
+            const batch_n = self.sess.peekExecutableBashCount(self.loaded.extra.parallel_tools);
+            if (batch_n > 1) {
+                try self.executeParallelBashBatch(batch_n);
+                return;
+            }
+        }
+        try self.executeToolAction(t);
+    }
+
+    /// Returns `true` when the session is done and the event loop should break, or `false` when
+    /// a `post_turn` hook requested continuation.
+    fn handleDoneAction(self: *SessionRuntime, d: @FieldType(harness.Action, "done")) !bool {
+        self.just_persisted_clean = false;
+        if (self.pending_switch_commit and d.status != .@"error" and self.sess.meta.model_calls > self.prior_model_calls) {
+            try self.commitSwitchFiles();
+            self.pending_switch_commit = false;
+        }
+        if (self.hook_cfg.post_turn.len > 0) {
+            // Flush state before invoking `post_turn` so external evaluators see fresh disk files.
+            if (!self.pending_switch_commit) {
+                try self.persistFiles(true, true, true, false);
+            }
+            try self.flushLogs();
+
+            var post_dec = runPostTurnHook(
+                self.allocator,
+                self.io,
+                &self.hook_cfg,
+                self.opts.session_dir,
+                self.scfg().workdir,
+                self.scfg().ephemeral,
+                d.status,
+                self.sess.meta.turn,
+                d.summary,
+                self.sessionTransport(),
+                self.hookCtx(),
+            ) catch |err| blk: {
+                config.warnRunner(self.io, "post_turn hook failed", err);
+                break :blk exec.HookDecision{};
+            };
+            defer post_dec.deinit(self.allocator);
+
+            if ((d.status == .done or d.status == .replied) and
+                self.hook_continuations < MAX_HOOK_CONTINUATIONS and
+                (post_dec.kind == .@"continue" or post_dec.continue_requested) and
+                post_dec.message != null and
+                post_dec.message.?.len > 0)
+            {
+                self.hook_continuations += 1;
+                if (post_dec.note) |note| {
+                    try self.sess.injectHarnessNote(note);
+                }
+                try self.sess.submit(post_dec.message.?, null, store.nowMs(self.io));
+                return false;
+            }
+        }
+
+        self.final_status = d.status;
+        self.final_summary = try self.allocator.dupe(u8, d.summary);
+        if (!self.opts.interactive) {
+            config.writeResultMarkdown(self.allocator, self.io, self.opts.session_dir, d.status, d.summary, self.persistMode());
+        }
+        if (!self.pending_switch_commit) {
+            try self.persistFiles(true, true, true, true);
+        }
+        try self.flushLogs();
+        return true;
+    }
+
+    fn executeToolAction(self: *SessionRuntime, t: @FieldType(harness.Action, "tool_exec")) !void {
+        const sid_name = self.sidName();
+        const hook_ctx = self.hookCtx();
+
+        // Pre-bash structured hook (allow / block / rewrite / note)
+        var pre_dec = try runPreBashHook(self.allocator, self.io, &self.hook_cfg, sid_name, self.scfg().workdir, t.command, self.sessionTransport(), hook_ctx);
+        defer pre_dec.deinit(self.allocator);
+        if (self.isCancelled()) {
+            self.cancelSession();
+            return;
+        }
+        if (pre_dec.note) |note| {
+            try self.sess.injectHarnessNote(note);
+        }
+        if (pre_dec.kind == .block or pre_dec.kind == .stop) {
+            const reason = pre_dec.reason orelse "hook blocked";
+            const msg = try std.fmt.allocPrint(self.allocator, "bash: blocked by hook: {s}", .{reason});
+            defer self.allocator.free(msg);
+            try self.sess.feedToolRawResult(t.call_id, msg);
+            try self.flushLogs();
+            return;
+        }
+        const exec_command: []const u8 = if (pre_dec.command) |cmd| cmd else t.command;
+
+        const out_info = try allocToolOutputPath(self.allocator, self.outDir(), self.persistMode(), self.sess.meta.turn, t.tool_index);
+        defer out_info.cleanup(self.allocator);
+
+        const aproc = self.activeProc();
+        aproc.reset();
+        if (self.isCancelled()) {
+            self.cancelSession();
+            return;
+        }
+
+        const ps_ptr = self.persistentShell();
+        const bash_call_res = if (self.scfg().shell_mode == .persistent and ps_ptr.* != null)
+            ps_ptr.*.?.run(self.allocator, exec_command, out_info.path, t.timeout_s, aproc)
+        else
+            exec.runBash(self.allocator, self.io, .{
+                .command = exec_command,
+                .workdir = self.scfg().workdir,
+                .output_file_path = out_info.path,
+                .session_dir = self.opts.session_dir,
+                .timeout_s = t.timeout_s,
+                .shell_mode = self.scfg().shell_mode,
+                .env_policy = self.loaded.env_policy,
+                .base_environ = self.opts.environ_map,
+                .active_proc = aproc,
+                .handz_depth = self.child_handz_depth,
+            });
+
+        if (bash_call_res) |bres_val| {
+            var bres = bres_val;
+            defer bres.deinit(self.allocator);
+
+            if (bres.cancelled or self.isCancelled()) {
+                self.cancelSession();
+                return;
+            }
+
+            self.last_tool_exit = bres.exit_code;
+            const reported_out_file: ?[]const u8 = out_info.path;
+
+            // Post-bash structured hook (replace output / inject note)
+            var post_dec = runPostBashHook(
+                self.allocator,
+                self.io,
+                &self.hook_cfg,
+                sid_name,
+                self.scfg().workdir,
+                exec_command,
+                &bres,
+                reported_out_file,
+                self.sessionTransport(),
+                hook_ctx,
+            ) catch |err| blk: {
+                config.warnRunner(self.io, "post_bash hook failed", err);
+                break :blk exec.HookDecision{};
+            };
+            defer post_dec.deinit(self.allocator);
+            if (post_dec.note) |note| {
+                try self.sess.injectHarnessNote(note);
+            }
+            const final_output: []const u8 = if (post_dec.output) |out| out else bres.output;
+
+            try self.sess.feedToolResultWithCwd(
+                t.call_id,
+                final_output,
+                bres.exit_code,
+                bres.timed_out,
+                bres.duration_s,
+                reported_out_file,
+                bres.cwd,
+                store.nowMs(self.io),
+            );
+            try config.drainPendingAttachmentsToSession(self.allocator, self.io, self.opts.session_dir, &self.sess);
+        } else |err| {
+            const err_msg = try std.fmt.allocPrint(self.allocator, "bash: the tool call failed ({s})", .{@errorName(err)});
+            defer self.allocator.free(err_msg);
+            try self.sess.feedToolRawResult(t.call_id, err_msg);
+        }
+        try self.flushLogs();
+    }
+
+    fn executeParallelBashBatch(self: *SessionRuntime, batch_n: usize) !void {
+        const sid_name = self.sidName();
+        const base_idx = self.sess.next_call_idx;
+        const capped_n = @min(batch_n, @as(usize, MAX_PARALLEL_TOOLS));
+        const batch = try self.sess.beginParallelBashBatch(capped_n, store.nowMs(self.io));
+        std.debug.assert(batch.len <= MAX_PARALLEL_TOOLS);
+        if (batch.len == 0) return;
+
+        // Emit all tool_start events before workers spawn.
+        try self.flushLogs();
+
+        var slots: [MAX_PARALLEL_TOOLS]ParallelSlot = @splat(.{});
+        defer for (slots[0..batch.len]) |*s| s.deinit(self.allocator);
+
+        const hook_ctx = self.hookCtx();
+        const pre_res = try self.prepareBatchPreHooks(batch, base_idx, sid_name, hook_ctx, &slots);
+        const first_runnable: ?usize = switch (pre_res) {
+            .cancelled => {
+                self.cancelSession();
+                return;
+            },
+            .ready => |idx_opt| idx_opt,
+        };
+
+        if (first_runnable) |inline_idx| {
+            if (self.runBatchWorkers(slots[0..batch.len], inline_idx)) {
+                self.cancelSession();
+                return;
+            }
+        }
+
+        // Check cancellation across all workers.
+        var any_cancelled = self.isCancelled();
+        if (!any_cancelled) {
+            for (slots[0..batch.len]) |*slot| {
+                if (slot.bash_res) |br| {
+                    if (br.cancelled) {
+                        any_cancelled = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (any_cancelled) {
+            self.cancelSession();
+            return;
+        }
+
+        try self.feedBatchResultsInOrder(slots[0..batch.len], sid_name, hook_ctx);
+    }
+
+    /// Runs `pre_bash` hooks sequentially in deterministic original order and initializes slots.
+    fn prepareBatchPreHooks(
+        self: *SessionRuntime,
+        batch: anytype,
+        base_idx: usize,
+        sid_name: []const u8,
+        hook_ctx: exec.HookRunContext,
+        slots: *[MAX_PARALLEL_TOOLS]ParallelSlot,
+    ) !PreHooksResult {
+        std.debug.assert(batch.len <= MAX_PARALLEL_TOOLS);
+        var first_runnable: ?usize = null;
+        for (batch, 0..) |call, i| {
+            const slot = &slots[i];
+            slot.call_id = call.call_id;
+            slot.orig_command = call.command;
+            slot.exec_command = call.command;
+            slot.timeout_s = call.timeout_s;
+            slot.tool_index = @intCast(base_idx + i + 1);
+
+            var pre_dec = try runPreBashHook(self.allocator, self.io, &self.hook_cfg, sid_name, self.scfg().workdir, call.command, self.sessionTransport(), hook_ctx);
+            defer pre_dec.deinit(self.allocator);
+            if (self.isCancelled()) return .cancelled;
+            if (pre_dec.note) |note| {
+                try self.sess.injectHarnessNote(note);
+            }
+            if (pre_dec.kind == .block or pre_dec.kind == .stop) {
+                const reason = pre_dec.reason orelse "hook blocked";
+                slot.blocked_msg = try std.fmt.allocPrint(self.allocator, "bash: blocked by hook: {s}", .{reason});
+                continue;
+            }
+            if (pre_dec.command != null) {
+                slot.owned_rewritten_cmd = pre_dec.command;
+                pre_dec.command = null;
+                slot.exec_command = slot.owned_rewritten_cmd.?;
+            }
+            slot.out_info = try allocToolOutputPath(self.allocator, self.outDir(), self.persistMode(), self.sess.meta.turn, slot.tool_index);
+            if (first_runnable == null) first_runnable = i;
+        }
+        return .{ .ready = first_runnable };
+    }
+
+    /// Executes all non-blocked slots concurrently, registering per-slot `ActiveProcess` handles on
+    /// `RunControl` and verifying all worker threads are joined (`threads[i] == null`) before clearing
+    /// `active_parallel_procs`. Returns `true` if cancelled before worker spawn.
+    fn runBatchWorkers(self: *SessionRuntime, slots: []ParallelSlot, inline_idx: usize) bool {
+        std.debug.assert(slots.len <= MAX_PARALLEL_TOOLS);
+        var procs: [MAX_PARALLEL_TOOLS]exec.ActiveProcess = @splat(.{});
+        var threads: [MAX_PARALLEL_TOOLS]?std.Thread = @splat(null);
+
+        if (self.opts.control) |ctrl| {
+            ctrl.mutex.lockUncancelable(self.io);
+            const cancelled = ctrl.isCancelled();
+            if (!cancelled) {
+                ctrl.active_parallel_procs = procs[0..slots.len];
+            }
+            ctrl.mutex.unlock(self.io);
+            if (cancelled) return true;
+        }
+        // Registered BEFORE thread-join defer -> runs LAST, asserting every worker thread is joined.
+        defer if (self.opts.control) |ctrl| {
+            for (threads[0..slots.len]) |t_opt| {
+                std.debug.assert(t_opt == null);
+            }
+            ctrl.mutex.lockUncancelable(self.io);
+            ctrl.active_parallel_procs = &.{};
+            ctrl.mutex.unlock(self.io);
+        };
+        defer {
+            for (threads[0..slots.len]) |*t_opt| {
+                if (t_opt.*) |th| {
+                    th.join();
+                    t_opt.* = null;
+                }
+            }
+        }
+
+        var ctxs: [MAX_PARALLEL_TOOLS]ParallelWorkerCtx = undefined;
+        var ran_in_thread: [MAX_PARALLEL_TOOLS]bool = @splat(false);
+
+        for (0..slots.len) |i| {
+            if (slots[i].blocked_msg != null) continue;
+            ctxs[i] = .{
+                .allocator = self.allocator,
+                .io = self.io,
+                .slot = &slots[i],
+                .workdir = self.scfg().workdir,
+                .session_dir = self.opts.session_dir,
+                .shell_mode = self.scfg().shell_mode,
+                .env_policy = self.loaded.env_policy,
+                .base_environ = self.opts.environ_map,
+                .aproc = &procs[i],
+                .handz_depth = self.child_handz_depth,
+            };
+            if (i == inline_idx) continue;
+            if (std.Thread.spawn(.{}, ParallelWorkerCtx.run, .{&ctxs[i]})) |th| {
+                threads[i] = th;
+                ran_in_thread[i] = true;
+            } else |_| {
+                ran_in_thread[i] = false;
+            }
+        }
+
+        // Execute the first runnable slot directly on the caller thread while workers run in parallel.
+        ParallelWorkerCtx.run(&ctxs[inline_idx]);
+        // Fallback inline execution for any slot whose thread spawn failed.
+        for (0..slots.len) |i| {
+            if (slots[i].blocked_msg != null or i == inline_idx or ran_in_thread[i]) continue;
+            ParallelWorkerCtx.run(&ctxs[i]);
+        }
+
+        // Join all worker threads explicitly before inspecting results or clearing `active_parallel_procs`.
+        for (0..slots.len) |i| {
+            if (threads[i]) |th| {
+                th.join();
+                threads[i] = null;
+            }
+        }
+        return false;
+    }
+
+    /// Runs `post_bash` hooks and feeds all parallel batch results strictly in original index order.
+    fn feedBatchResultsInOrder(
+        self: *SessionRuntime,
+        slots: []ParallelSlot,
+        sid_name: []const u8,
+        hook_ctx: exec.HookRunContext,
+    ) !void {
+        for (slots) |*slot| {
+            if (slot.blocked_msg) |msg| {
+                try self.sess.feedToolRawResult(slot.call_id, msg);
+            } else if (slot.bash_err) |err| {
+                const err_msg = try std.fmt.allocPrint(self.allocator, "bash: the tool call failed ({s})", .{@errorName(err)});
+                defer self.allocator.free(err_msg);
+                try self.sess.feedToolRawResult(slot.call_id, err_msg);
+            } else if (slot.bash_res) |*bres| {
+                self.last_tool_exit = bres.exit_code;
+                const reported_out_file: ?[]const u8 = slot.out_info.path;
+
+                var post_dec = runPostBashHook(
+                    self.allocator,
+                    self.io,
+                    &self.hook_cfg,
+                    sid_name,
+                    self.scfg().workdir,
+                    slot.exec_command,
+                    bres,
+                    reported_out_file,
+                    self.sessionTransport(),
                     hook_ctx,
                 ) catch |err| blk: {
-                    config.warnRunner(io, "pre_turn hook failed", err);
+                    config.warnRunner(self.io, "post_bash hook failed", err);
                     break :blk exec.HookDecision{};
                 };
-                defer dec.deinit(allocator);
+                defer post_dec.deinit(self.allocator);
+                if (post_dec.note) |note| {
+                    try self.sess.injectHarnessNote(note);
+                }
+                const final_output: []const u8 = if (post_dec.output) |out| out else bres.output;
 
-                if (dec.kind == .stop or dec.kind == .block) {
-                    const reason = dec.reason orelse "stopped by pre_turn hook";
-                    final_status = if (opts.interactive) .replied else .done;
-                    final_summary = try allocator.dupe(u8, reason);
-                    try sess.stopWith(final_status, final_summary, store.nowMs(io));
-                    if (!opts.interactive) {
-                        config.writeResultMarkdown(allocator, io, opts.session_dir, final_status, final_summary, effective_persist_mode);
-                    }
-                    if (!pending_switch_commit) {
-                        try config.persistSessionFiles(
-                            allocator,
-                            io,
-                            opts.session_dir,
-                            &sess,
-                            &persist_state,
-                            true,
-                            true,
-                            true,
-                            effective_persist_mode,
-                            true,
-                            &stat_cache,
-                        );
-                    }
-                    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
-                    break;
-                }
-
-                if (dec.model != null or dec.effort != null or dec.speed != null or dec.service_tier != null) {
-                    try sess.applyTurnOverrides(dec.model, dec.effort, dec.speed, dec.service_tier);
-                }
-                if (dec.note) |note| {
-                    try sess.injectHarnessNote(note);
-                }
-                if (dec.kind == .compact or dec.compact_requested) {
-                    _ = try sess.triggerProactiveCompaction(store.nowMs(io));
-                }
+                try self.sess.feedToolResultWithCwd(
+                    slot.call_id,
+                    final_output,
+                    bres.exit_code,
+                    bres.timed_out,
+                    bres.duration_s,
+                    reported_out_file,
+                    bres.cwd,
+                    store.nowMs(self.io),
+                );
             }
         }
+        try config.drainPendingAttachmentsToSession(self.allocator, self.io, self.opts.session_dir, &self.sess);
+        try self.flushLogs();
+    }
 
-        const act = try sess.step(store.nowMs(io));
-        try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
+    fn finishOutcome(self: *SessionRuntime) !RunOutcome {
+        const model_dup = try self.allocator.dupe(u8, self.sess.cfg.model);
+        errdefer self.allocator.free(model_dup);
+        const dir_dup = try self.allocator.dupe(u8, self.opts.session_dir);
+        const summary = self.final_summary;
+        self.final_summary = &.{};
+        return .{
+            .status = self.final_status,
+            .summary = summary,
+            .meta = self.sess.meta,
+            .model = model_dup,
+            .session_dir = dir_dup,
+        };
+    }
+};
+
+/// Drives `core.harness.Session` against real disk, HTTP/TLS/`AF_UNIX`, WebSocket, EnginePlugin, `bash`, auth, and hooks.
+pub fn runSession(allocator: Allocator, io: Io, opts: RunOptions) !RunOutcome {
+    var rt = SessionRuntime.init(allocator, io, opts);
+    defer rt.deinit();
+
+    try rt.initAndRestore();
+    try rt.applyCrossProviderSwitch();
+    if (try rt.resolveInitialCreds()) |early_outcome| return early_outcome;
+    try rt.setupTransportsHooksAndKickoff();
+
+    var consecutive_internal_actions: u16 = 0;
+    while (true) {
+        try rt.checkCancelAndDrainSteers();
+        if (try rt.maybeRunPreTurnHook()) break;
+
+        const act = try rt.sess.step(store.nowMs(io));
+        try rt.flushLogs();
+
+        switch (act) {
+            .check_transcript_edit, .persist => {
+                consecutive_internal_actions += 1;
+                if (consecutive_internal_actions >= MAX_CONSECUTIVE_INTERNAL_ACTIONS) {
+                    return error.InternalActionLivelock;
+                }
+            },
+            else => consecutive_internal_actions = 0,
+        }
 
         switch (act) {
             .idle => break,
-
-            .check_transcript_edit => |when| {
-                const trust_recent = just_persisted_clean and
-                    when == .before_call and
-                    sess.phase == .before_call_check_edit;
-                just_persisted_clean = false;
-                _ = try config.checkTranscriptEditWithTrust(
-                    allocator,
-                    io,
-                    scfg.transcript_path,
-                    &sess,
-                    effective_persist_mode,
-                    &stat_cache,
-                    trust_recent,
-                );
-                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
-            },
-
-            .need_auth_refresh => {
-                just_persisted_clean = false;
-                pws.close(pws_alloc);
-                resetNetConnections(session_transport);
-                if (auth_store.accessToken(true)) |new_tok| {
-                    if (creds.token) |old| allocator.free(old);
-                    creds.token = new_tok;
-                    sess.feedAuthRefreshed(new_tok, "chatgpt");
-                } else |err| {
-                    if (err == error.OAuthDisabled) return err;
-                    const need_login = err == error.NeedLogin;
-                    const msg = if (need_login)
-                        "ChatGPT sign-in expired; run `hz login`."
-                    else
-                        "ChatGPT token refresh failed.";
-                    try sess.feedAuthError(msg, need_login, store.nowMs(io));
-                }
-            },
-
-            .persist => |p| {
-                just_persisted_clean = false;
-                if (pending_switch_commit) {
-                    if (sess.meta.model_calls > prior_model_calls) {
-                        try commitProviderSwitchFiles(
-                            allocator,
-                            io,
-                            opts.session_dir,
-                            &sess,
-                            &persist_state,
-                            switched_provider,
-                            effective_persist_mode,
-                            &stat_cache,
-                        );
-                        pending_switch_commit = false;
-                    }
-                }
-                if (!pending_switch_commit) {
-                    try config.persistSessionFiles(
-                        allocator,
-                        io,
-                        opts.session_dir,
-                        &sess,
-                        &persist_state,
-                        p.save_transcript,
-                        p.save_last_good,
-                        p.save_meta,
-                        effective_persist_mode,
-                        false,
-                        &stat_cache,
-                    );
-                    if (p.save_transcript and stat_cache.last_stat != null) {
-                        just_persisted_clean = true;
-                    }
-                }
-                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
-            },
-
-            .sleep => |sl| {
-                just_persisted_clean = false;
-                // Interruptible sleep in 25ms slices so cancel() returns immediately
-                var remaining: u64 = sl.wait_ms;
-                while (remaining > 0) {
-                    if (opts.control) |c| {
-                        if (c.isCancelled()) {
-                            pws.close(pws_alloc);
-                            resetNetConnections(session_transport);
-                            sess.cancel();
-                            break;
-                        }
-                    }
-                    const step_ms = @min(remaining, 25);
-                    // Interruptible retry backoff slice; early wakeups re-check cancellation next loop.
-                    io.sleep(.fromMilliseconds(@intCast(step_ms)), .awake) catch {};
-                    remaining -= step_ms;
-                }
-                if (!sess.cancelled) {
-                    sess.feedSleepDone();
-                }
-            },
-
-            .http_request => |req| {
-                just_persisted_clean = false;
-                if (active_eng) |eng| {
-                    const built_req_ptr: ?*const pmod.BuiltRequest = if (sess.built_req) |*br| br else null;
-                    try transports.executeEnginePluginRequest(
-                        allocator,
-                        io,
-                        eng,
-                        transport_ctx,
-                        &sess,
-                        built_req_ptr,
-                        req.body_json,
-                        trace_dir,
-                        effective_persist_mode,
-                        log_handles,
-                    );
-                } else if (comptime !build_options.enable_net) {
-                    return error.NetworkDisabled;
-                } else if (req.use_ws) {
-                    try transports.executeWsRequest(
-                        pws_alloc,
-                        io,
-                        pws,
-                        transport_ctx,
-                        &sess,
-                        guard,
-                        req.url,
-                        req.headers,
-                        req.ws_create_frame.?,
-                        clampIdleTimeoutMs(req.idle_timeout_ms),
-                        trace_dir,
-                        effective_persist_mode,
-                        log_handles,
-                    );
-                } else {
-                    try transports.executeHttpRequest(
-                        allocator,
-                        io,
-                        session_transport,
-                        transport_ctx,
-                        &sess,
-                        guard,
-                        req.url,
-                        req.headers,
-                        req.body_json,
-                        req.is_stream,
-                        clampIdleTimeoutMs(req.idle_timeout_ms),
-                        trace_dir,
-                        effective_persist_mode,
-                        log_handles,
-                    );
-                }
-                if (sess.cancelled or (opts.control != null and opts.control.?.isCancelled())) {
-                    pws.close(pws_alloc);
-                    resetNetConnections(session_transport);
-                }
-                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
-            },
-
-            .tool_exec => |t| {
-                just_persisted_clean = false;
-                if (parallel_tools > 1 and scfg.shell_mode != .persistent) {
-                    const batch_n = sess.peekExecutableBashCount(parallel_tools);
-                    if (batch_n > 1) {
-                        try executeParallelBashBatch(
-                            allocator,
-                            io,
-                            opts,
-                            scfg,
-                            loaded.env_policy,
-                            &hook_cfg,
-                            out_dir_opt,
-                            trace_dir,
-                            effective_persist_mode,
-                            log_handles,
-                            &sess,
-                            pws,
-                            session_transport,
-                            &last_tool_exit,
-                            child_handz_depth,
-                            batch_n,
-                        );
-                        continue;
-                    }
-                }
-                try executeToolAction(
-                    allocator,
-                    io,
-                    opts,
-                    scfg,
-                    loaded.env_policy,
-                    &hook_cfg,
-                    out_dir_opt,
-                    trace_dir,
-                    effective_persist_mode,
-                    log_handles,
-                    &sess,
-                    aproc,
-                    persistent_shell,
-                    pws,
-                    session_transport,
-                    &last_tool_exit,
-                    child_handz_depth,
-                    t,
-                );
-            },
-
-            .done => |d| {
-                just_persisted_clean = false;
-                if (pending_switch_commit and d.status != .@"error" and sess.meta.model_calls > prior_model_calls) {
-                    try commitProviderSwitchFiles(
-                        allocator,
-                        io,
-                        opts.session_dir,
-                        &sess,
-                        &persist_state,
-                        switched_provider,
-                        effective_persist_mode,
-                        &stat_cache,
-                    );
-                    pending_switch_commit = false;
-                }
-                if (hook_cfg.post_turn.len > 0) {
-                    // Flush state before invoking `post_turn` so external evaluators see fresh disk files.
-                    if (!pending_switch_commit) {
-                        try config.persistSessionFiles(
-                            allocator,
-                            io,
-                            opts.session_dir,
-                            &sess,
-                            &persist_state,
-                            true,
-                            true,
-                            true,
-                            effective_persist_mode,
-                            false,
-                            &stat_cache,
-                        );
-                    }
-                    try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
-
-                    var post_dec = runPostTurnHook(
-                        allocator,
-                        io,
-                        &hook_cfg,
-                        opts.session_dir,
-                        scfg.workdir,
-                        scfg.ephemeral,
-                        d.status,
-                        sess.meta.turn,
-                        d.summary,
-                        session_transport,
-                        hook_ctx,
-                    ) catch |err| blk: {
-                        config.warnRunner(io, "post_turn hook failed", err);
-                        break :blk exec.HookDecision{};
-                    };
-                    defer post_dec.deinit(allocator);
-
-                    if ((d.status == .done or d.status == .replied) and
-                        hook_continuations < MAX_HOOK_CONTINUATIONS and
-                        (post_dec.kind == .@"continue" or post_dec.continue_requested) and
-                        post_dec.message != null and
-                        post_dec.message.?.len > 0)
-                    {
-                        hook_continuations += 1;
-                        if (post_dec.note) |note| {
-                            try sess.injectHarnessNote(note);
-                        }
-                        try sess.submit(post_dec.message.?, null, store.nowMs(io));
-                        continue;
-                    }
-                }
-
-                final_status = d.status;
-                final_summary = try allocator.dupe(u8, d.summary);
-                if (!opts.interactive) {
-                    config.writeResultMarkdown(allocator, io, opts.session_dir, d.status, d.summary, effective_persist_mode);
-                }
-                if (!pending_switch_commit) {
-                    try config.persistSessionFiles(
-                        allocator,
-                        io,
-                        opts.session_dir,
-                        &sess,
-                        &persist_state,
-                        true,
-                        true,
-                        true,
-                        effective_persist_mode,
-                        true,
-                        &stat_cache,
-                    );
-                }
-                try config.flushEventsAndLogs(allocator, io, opts.session_dir, trace_dir, &sess, opts.sink, effective_persist_mode, log_handles);
-                break;
-            },
+            .check_transcript_edit => |when| try rt.handleCheckTranscriptEdit(when),
+            .need_auth_refresh => try rt.handleAuthRefresh(),
+            .persist => |p| try rt.handlePersistAction(p),
+            .sleep => |sl| rt.handleSleepAction(sl),
+            .http_request => |req| try rt.handleHttpAction(req),
+            .tool_exec => |t| try rt.handleToolAction(t),
+            .done => |d| if (try rt.handleDoneAction(d)) break,
         }
     }
 
-    return .{
-        .status = final_status,
-        .summary = final_summary,
-        .meta = sess.meta,
-        .model = try allocator.dupe(u8, sess.cfg.model),
-        .session_dir = try allocator.dupe(u8, opts.session_dir),
-    };
+    return rt.finishOutcome();
 }
 
 // =============================================================================
@@ -2066,15 +2158,17 @@ test {
 }
 
 fn testWsReadHttpHead(allocator: Allocator, r: *Io.Reader) ![]u8 {
+    if (comptime !builtin.is_test) @compileError("test-only helper");
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    while (true) {
+    for (0..64 * 1024) |_| {
         const b = try r.takeByte();
         try out.append(allocator, b);
         if (out.items.len >= 4 and std.mem.eql(u8, out.items[out.items.len - 4 ..], "\r\n\r\n")) {
             return out.toOwnedSlice(allocator);
         }
     }
+    return error.HttpHeadersOversize;
 }
 
 fn testWsFindHeader(head: []const u8, name: []const u8) ?[]const u8 {
@@ -2152,7 +2246,8 @@ fn testWsWriteTextFrame(w: *Io.Writer, payload: []const u8) !void {
 }
 
 fn stepUntilHttpOrDone(sess: *harness.Session, now_ms: i64) !harness.Action {
-    while (true) {
+    if (comptime !builtin.is_test) @compileError("test-only helper");
+    for (0..10_000) |_| {
         const act = try sess.step(now_ms);
         switch (act) {
             .check_transcript_edit => try sess.feedTranscriptDisk(null, now_ms),
@@ -2161,6 +2256,7 @@ fn stepUntilHttpOrDone(sess: *harness.Session, now_ms: i64) !harness.Action {
             else => return act,
         }
     }
+    return error.TooManyTestSteps;
 }
 
 test "PersistentWs reuses 1 WebSocket across 2 turns and transparently reconnects after idle close" {

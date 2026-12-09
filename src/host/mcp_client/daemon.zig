@@ -121,14 +121,13 @@ pub fn sockCall(
     io: Io,
     sock_path: []const u8,
     payload_json: []const u8,
-    timeout_s: f64,
+    timeout_ms: u32,
     err_detail: ?*?[]u8,
 ) !std.json.Parsed(Value) {
     const ua = try Io.net.UnixAddress.init(sock_path);
     const stream = try ua.connect(io);
     defer stream.close(io);
 
-    const timeout_ms = native.net_util.timeoutSecondsToMs(timeout_s);
     var deadline_io: native.net_util.DeadlineIo = undefined;
     const conn_io: Io = if (timeout_ms > 0) blk: {
         deadline_io = native.net_util.DeadlineIo.init(io, timeout_ms);
@@ -206,7 +205,8 @@ const DaemonServeState = struct {
                 slot.thread.?.join();
                 slot.thread = null;
                 slot.finished.store(false, .monotonic);
-                if (self.active_workers > 0) self.active_workers -= 1;
+                std.debug.assert(self.active_workers > 0);
+                self.active_workers -= 1;
                 last_active.* = Io.Clock.awake.now(self.io);
             }
         }
@@ -317,7 +317,7 @@ fn unlinkSocketIfSameInode(io: Io, sock_path: []const u8, expected_inode: ?u64) 
 
 /// Runs a persistent multiplexed `AF_UNIX` daemon (`0600`) keeping one MCP server
 /// (stdio OR Streamable HTTP) warm across concurrent client calls until idle for
-/// `idle_s` seconds (default 300s) or until `{"op":"stop"}` / `SIGINT` / `SIGTERM` is received.
+/// `idle_ms` milliseconds (default 300s) or until `{"op":"stop"}` / `SIGINT` / `SIGTERM` is received.
 pub fn serveDaemon(
     allocator: Allocator,
     io: Io,
@@ -325,7 +325,7 @@ pub fn serveDaemon(
     name: []const u8,
     spec: *const ServerSpec,
     environ_map: ?*const std.process.Environ.Map,
-    idle_s: f64,
+    idle_ms: u32,
 ) !u8 {
     // Ignore SIGPIPE via an exec-safe caught no-op handler so client disconnects / child exits
     // never kill the daemon while spawned stdio MCP servers still start with SIG_DFL.
@@ -359,7 +359,7 @@ pub fn serveDaemon(
     };
 
     // If another daemon is already serving this socket (e.g. lockfile unavailable), exit cleanly.
-    if (sockCall(allocator, io, sock_path, "{\"op\":\"ping\"}", 1.0, null)) |p_val| {
+    if (sockCall(allocator, io, sock_path, "{\"op\":\"ping\"}", 1_000, null)) |p_val| {
         var p = p_val;
         p.deinit();
         return 0;
@@ -367,7 +367,7 @@ pub fn serveDaemon(
         // Expected when no existing daemon is listening on `sock_path`.
     }
 
-    const mux = try DaemonMux.create(allocator, io, name, spec, environ_map, config.DEFAULT_TIMEOUT_S, null);
+    const mux = try DaemonMux.create(allocator, io, name, spec, environ_map, config.DEFAULT_TIMEOUT_MS, null);
     defer mux.destroy();
 
     var server = try http_server.bindUnixSocket0600(io, sock_path, 64);
@@ -425,7 +425,7 @@ pub fn serveDaemon(
     sig_guard.install();
     defer sig_guard.deinit();
 
-    const idle_ns: i96 = @intFromFloat(@max(0.05, idle_s) * @as(f64, @floatFromInt(std.time.ns_per_s)));
+    const idle_ns: i96 = @as(i96, @max(@as(u32, 50), idle_ms)) * std.time.ns_per_ms;
     var last_active = Io.Clock.awake.now(io);
 
     while (true) {
@@ -518,11 +518,12 @@ pub fn serveDaemon(
 }
 
 fn handleDaemonConnection(allocator: Allocator, io: Io, conn: Io.net.Stream, mux: *DaemonMux) bool {
-    var read_dl = native.net_util.DeadlineIo.init(io, native.net_util.timeoutSecondsToMs(config.DEFAULT_TIMEOUT_S));
+    var read_dl = native.net_util.DeadlineIo.init(io, config.DEFAULT_TIMEOUT_MS);
     var rbuf: [8192]u8 = undefined;
     var sr = conn.reader(read_dl.io(), &rbuf);
     const r = &sr.interface;
 
+    // Immediately abort on oversized AF_UNIX requests rather than draining to '\n'.
     var req_buf: std.ArrayList(u8) = .empty;
     defer req_buf.deinit(allocator);
     while (true) {
@@ -555,20 +556,7 @@ fn handleDaemonConnection(allocator: Allocator, io: Io, conn: Io.net.Stream, mux
     };
     defer parsed.deinit();
 
-    var req_timeout: f64 = config.DEFAULT_TIMEOUT_S;
-    if (parsed.value == .object) {
-        if (parsed.value.object.get("timeout")) |tv| {
-            switch (tv) {
-                .float => |f| if (std.math.isFinite(f) and f > 0) {
-                    req_timeout = f;
-                },
-                .integer => |n| if (n > 0) {
-                    req_timeout = @floatFromInt(n);
-                },
-                else => {},
-            }
-        }
-    }
+    const req_timeout_ms = config.parseJsonTimeoutMs(parsed.value, config.DEFAULT_TIMEOUT_MS);
 
     const op = json_util.getString(parsed.value, "op") orelse "";
     if (std.mem.eql(u8, op, "ping")) {
@@ -587,7 +575,7 @@ fn handleDaemonConnection(allocator: Allocator, io: Io, conn: Io.net.Stream, mux
         var err_detail: ?[]u8 = null;
         defer if (err_detail) |d| allocator.free(d);
 
-        var tools = mux.listTools(allocator, req_timeout, &err_detail) catch |err| {
+        var tools = mux.listTools(allocator, req_timeout_ms, &err_detail) catch |err| {
             const owned = encodeDaemonError(allocator, err_detail orelse @errorName(err)) catch null;
             defer if (owned) |o| allocator.free(o);
             writeSocketLine(io, conn, owned orelse "{\"error\":\"tools failed\"}");
@@ -609,23 +597,15 @@ fn handleDaemonConnection(allocator: Allocator, io: Io, conn: Io.net.Stream, mux
             writeSocketLine(io, conn, "{\"error\":\"missing tool name\"}");
             return false;
         }
-        const raw_args = if (parsed.value == .object)
-            (parsed.value.object.get("arguments") orelse parsed.value.object.get("args"))
-        else
-            null;
-        const args_val: Value = if (raw_args) |rv| blk: {
-            if (rv == .null) break :blk json_util.newObject();
-            if (rv != .object) {
-                writeSocketLine(io, conn, "{\"error\":\"arguments must be a JSON object\"}");
-                return false;
-            }
-            break :blk rv;
-        } else json_util.newObject();
+        const args_val = config.extractToolArgs(parsed.value) orelse {
+            writeSocketLine(io, conn, "{\"error\":\"arguments must be a JSON object\"}");
+            return false;
+        };
 
         var err_detail: ?[]u8 = null;
         defer if (err_detail) |d| allocator.free(d);
 
-        var res = mux.callTool(allocator, tool_name, args_val, req_timeout, &err_detail) catch |err| {
+        var res = mux.callTool(allocator, tool_name, args_val, req_timeout_ms, &err_detail) catch |err| {
             const owned = encodeDaemonError(allocator, err_detail orelse @errorName(err)) catch null;
             defer if (owned) |o| allocator.free(o);
             writeSocketLine(io, conn, owned orelse "{\"error\":\"call failed\"}");
@@ -649,7 +629,7 @@ fn handleDaemonConnection(allocator: Allocator, io: Io, conn: Io.net.Stream, mux
 }
 
 fn writeSocketLine(io: Io, conn: Io.net.Stream, line: []const u8) void {
-    var write_dl = native.net_util.DeadlineIo.init(io, native.net_util.timeoutSecondsToMs(config.DEFAULT_TIMEOUT_S));
+    var write_dl = native.net_util.DeadlineIo.init(io, config.DEFAULT_TIMEOUT_MS);
     var wbuf: [4096]u8 = undefined;
     var sw = conn.writer(write_dl.io(), &wbuf);
     sw.interface.writeAll(line) catch return;
@@ -676,13 +656,42 @@ fn encodeWrappedField(allocator: Allocator, field: []const u8, val: Value) ![]u8
     return out.toOwnedSlice();
 }
 
+/// Sends a `tools/call` request to a persistent AF_UNIX daemon socket and returns the unwrapped `"result"` object.
+pub fn sockCallTool(
+    allocator: Allocator,
+    io: Io,
+    sock_path: []const u8,
+    tool_name: []const u8,
+    arguments: Value,
+    timeout_ms: u32,
+    err_detail: ?*?[]u8,
+) !std.json.Parsed(Value) {
+    var payload_buf: Io.Writer.Allocating = .init(allocator);
+    defer payload_buf.deinit();
+    try payload_buf.writer.writeAll("{\"op\":\"call\",\"tool\":");
+    try std.json.Stringify.value(tool_name, .{}, &payload_buf.writer);
+    try payload_buf.writer.writeAll(",\"arguments\":");
+    try std.json.Stringify.value(arguments, .{}, &payload_buf.writer);
+    try payload_buf.writer.writeAll(",\"timeout\":");
+    try json_util.writeCompactFloat(&payload_buf.writer, @as(f64, @floatFromInt(timeout_ms)) / 1000.0);
+    try payload_buf.writer.writeByte('}');
+
+    var resp = try sockCall(allocator, io, sock_path, payload_buf.written(), timeout_ms +| 2_000, err_detail);
+    const res_opt: ?Value = if (resp.value == .object) resp.value.object.get("result") else null;
+    resp.value = if (res_opt != null and res_opt.? == .object)
+        res_opt.?
+    else
+        json_util.newObject();
+    return resp;
+}
+
 pub const PersistentClient = struct {
     allocator: Allocator,
     io: Io,
     name: []u8,
     sock_path: []u8,
     environ_map: ?*const std.process.Environ.Map,
-    timeout_s: f64,
+    timeout_ms: u32,
     last_error: ?[]u8 = null,
 
     pub fn init(
@@ -692,7 +701,7 @@ pub const PersistentClient = struct {
         name: []const u8,
         spec: *const ServerSpec,
         environ_map: ?*const std.process.Environ.Map,
-        timeout_s: f64,
+        timeout_ms: u32,
     ) !PersistentClient {
         const owned_name = try allocator.dupe(u8, name);
         errdefer allocator.free(owned_name);
@@ -705,7 +714,7 @@ pub const PersistentClient = struct {
             .name = owned_name,
             .sock_path = sp,
             .environ_map = environ_map,
-            .timeout_s = timeout_s,
+            .timeout_ms = timeout_ms,
         };
     }
 
@@ -781,8 +790,8 @@ pub const PersistentClient = struct {
             }
         }
 
-        const wait_s = @min(15.0, self.timeout_s);
-        const wait_ns: i96 = @intFromFloat(@max(0.1, wait_s) * @as(f64, @floatFromInt(std.time.ns_per_s)));
+        const wait_ms: u32 = @max(@as(u32, 100), @min(@as(u32, 15_000), self.timeout_ms));
+        const wait_ns: i96 = @as(i96, wait_ms) * std.time.ns_per_ms;
         const start_ts = Io.Clock.awake.now(self.io);
 
         while (start_ts.untilNow(self.io, .awake).nanoseconds < wait_ns) {
@@ -805,19 +814,22 @@ pub const PersistentClient = struct {
     }
 
     fn pingDaemon(self: *PersistentClient) bool {
-        var resp = sockCall(self.allocator, self.io, self.sock_path, "{\"op\":\"ping\"}", 2.0, null) catch return false;
+        var resp = sockCall(self.allocator, self.io, self.sock_path, "{\"op\":\"ping\"}", 2_000, null) catch return false;
         resp.deinit();
         return true;
     }
 
     pub fn listTools(self: *PersistentClient, allocator: Allocator) !std.json.Parsed(Value) {
-        const payload = try std.fmt.allocPrint(self.allocator, "{{\"op\":\"tools\",\"timeout\":{d}}}", .{self.timeout_s});
-        defer self.allocator.free(payload);
+        var payload_buf: Io.Writer.Allocating = .init(self.allocator);
+        defer payload_buf.deinit();
+        try payload_buf.writer.writeAll("{\"op\":\"tools\",\"timeout\":");
+        try json_util.writeCompactFloat(&payload_buf.writer, @as(f64, @floatFromInt(self.timeout_ms)) / 1000.0);
+        try payload_buf.writer.writeByte('}');
 
         var err_msg: ?[]u8 = null;
         defer if (err_msg) |e| allocator.free(e);
 
-        var resp = sockCall(allocator, self.io, self.sock_path, payload, self.timeout_s + 2.0, &err_msg) catch |err| {
+        var resp = sockCall(allocator, self.io, self.sock_path, payload_buf.written(), self.timeout_ms +| 2_000, &err_msg) catch |err| {
             if (err_msg) |e| self.setError(try self.allocator.dupe(u8, e));
             return err;
         };
@@ -836,28 +848,13 @@ pub const PersistentClient = struct {
         tool_name: []const u8,
         arguments: Value,
     ) !std.json.Parsed(Value) {
-        var payload_buf: Io.Writer.Allocating = .init(self.allocator);
-        defer payload_buf.deinit();
-        try payload_buf.writer.writeAll("{\"op\":\"call\",\"tool\":");
-        try std.json.Stringify.value(tool_name, .{}, &payload_buf.writer);
-        try payload_buf.writer.writeAll(",\"arguments\":");
-        try std.json.Stringify.value(arguments, .{}, &payload_buf.writer);
-        try payload_buf.writer.print(",\"timeout\":{d}}}", .{self.timeout_s});
-
         var err_msg: ?[]u8 = null;
         defer if (err_msg) |e| allocator.free(e);
 
-        var resp = sockCall(allocator, self.io, self.sock_path, payload_buf.written(), self.timeout_s + 2.0, &err_msg) catch |err| {
+        return sockCallTool(allocator, self.io, self.sock_path, tool_name, arguments, self.timeout_ms, &err_msg) catch |err| {
             if (err_msg) |e| self.setError(try self.allocator.dupe(u8, e));
             return err;
         };
-
-        const res_opt: ?Value = if (resp.value == .object) resp.value.object.get("result") else null;
-        resp.value = if (res_opt != null and res_opt.? == .object)
-            res_opt.?
-        else
-            json_util.newObject();
-        return resp;
     }
 };
 
@@ -932,7 +929,7 @@ test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 s
         env: *const std.process.Environ.Map,
 
         fn run(self: *@This()) !u8 {
-            return serveDaemon(self.alloc, self.io, self.home, "warm", self.spec, self.env, 10.0);
+            return serveDaemon(self.alloc, self.io, self.home, "warm", self.spec, self.env, 10_000);
         }
     };
 
@@ -949,7 +946,7 @@ test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 s
     var ready = false;
     var tries: usize = 0;
     while (tries < 60) : (tries += 1) {
-        if (sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2.0, null)) |p_val| {
+        if (sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2_000, null)) |p_val| {
             var p = p_val;
             p.deinit();
             ready = true;
@@ -965,7 +962,7 @@ test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 s
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 
     // Use PersistentClient to call tools/list and two tools/call invocations verifying warm state (count=1 then count=2)
-    var pc = try PersistentClient.init(gpa, io, tmp_home, "warm", &spec, &env_map, 10.0);
+    var pc = try PersistentClient.init(gpa, io, tmp_home, "warm", &spec, &env_map, 10_000);
     defer pc.deinit();
 
     var tools = try pc.listTools(gpa);
@@ -989,7 +986,7 @@ test "Persistent AF_UNIX daemon keeps stdio server warm across calls with 0600 s
     try std.testing.expectEqualStrings("count=2", t2);
 
     // Stop daemon cleanly
-    var stop_resp = try sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2.0, null);
+    var stop_resp = try sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2_000, null);
     stop_resp.deinit();
 
     const rc = try future.await(io);
@@ -1026,6 +1023,6 @@ test "sockCall times out cleanly via DeadlineIo without panicking on stalled AF_
     var fut = try io.concurrent(SilentServer.run, .{&ss});
     defer fut.await(io);
 
-    const res = sockCall(gpa, io, sock_path, "{\"op\":\"ping\"}", 0.06, null);
+    const res = sockCall(gpa, io, sock_path, "{\"op\":\"ping\"}", 60, null);
     try std.testing.expectError(error.ConnectionTimedOut, res);
 }

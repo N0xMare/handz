@@ -153,115 +153,79 @@ fn cmdList(allocator: Allocator, io: Io, home: []const u8, args: []const []const
     return 0;
 }
 
-fn cmdAdd(allocator: Allocator, io: Io, home: []const u8, args: []const []const u8) !u8 {
-    var name_opt: ?[]const u8 = null;
-    var url_opt: ?[]const u8 = null;
-    var cwd_opt: ?[]const u8 = null;
-    var persistent = false;
-    var env_pairs: std.ArrayList(RawKV) = .empty;
-    defer env_pairs.deinit(allocator);
-    var header_pairs: std.ArrayList(RawKV) = .empty;
-    defer header_pairs.deinit(allocator);
-    var cmd_argv: []const []const u8 = &.{};
+const FlagMatch = enum { none, ok, invalid };
 
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--")) {
-            cmd_argv = args[i + 1 ..];
-            break;
-        } else if (std.mem.eql(u8, a, "--url")) {
-            if (i + 1 >= args.len) {
-                config.writeStderr(io, "--url requires a value.\n");
-                return 2;
-            }
-            i += 1;
-            url_opt = args[i];
-        } else if (std.mem.startsWith(u8, a, "--url=")) {
-            url_opt = a["--url=".len..];
-        } else if (std.mem.eql(u8, a, "--cwd")) {
-            if (i + 1 >= args.len) {
-                config.writeStderr(io, "--cwd requires a value.\n");
-                return 2;
-            }
-            i += 1;
-            cwd_opt = args[i];
-        } else if (std.mem.startsWith(u8, a, "--cwd=")) {
-            cwd_opt = a["--cwd=".len..];
-        } else if (std.mem.eql(u8, a, "--header")) {
-            if (i + 1 >= args.len) {
-                config.writeStderr(io, "--header requires NAME=VALUE.\n");
-                return 2;
-            }
-            i += 1;
-            const kv = config.parseKvArg(args[i]) orelse {
-                const msg = try std.fmt.allocPrint(allocator, "'{s}' is not NAME=VALUE.\n", .{args[i]});
-                defer allocator.free(msg);
-                config.writeStderr(io, msg);
-                return 2;
-            };
-            try header_pairs.append(allocator, kv);
-        } else if (std.mem.startsWith(u8, a, "--header=")) {
-            const raw_kv = a["--header=".len..];
-            const kv = config.parseKvArg(raw_kv) orelse {
-                const msg = try std.fmt.allocPrint(allocator, "'{s}' is not NAME=VALUE.\n", .{raw_kv});
-                defer allocator.free(msg);
-                config.writeStderr(io, msg);
-                return 2;
-            };
-            try header_pairs.append(allocator, kv);
-        } else if (std.mem.eql(u8, a, "--env")) {
-            if (i + 1 >= args.len) {
-                config.writeStderr(io, "--env requires NAME=VALUE.\n");
-                return 2;
-            }
-            i += 1;
-            const kv = config.parseKvArg(args[i]) orelse {
-                const msg = try std.fmt.allocPrint(allocator, "'{s}' is not NAME=VALUE.\n", .{args[i]});
-                defer allocator.free(msg);
-                config.writeStderr(io, msg);
-                return 2;
-            };
-            try env_pairs.append(allocator, kv);
-        } else if (std.mem.startsWith(u8, a, "--env=")) {
-            const raw_kv = a["--env=".len..];
-            const kv = config.parseKvArg(raw_kv) orelse {
-                const msg = try std.fmt.allocPrint(allocator, "'{s}' is not NAME=VALUE.\n", .{raw_kv});
-                defer allocator.free(msg);
-                config.writeStderr(io, msg);
-                return 2;
-            };
-            try env_pairs.append(allocator, kv);
-        } else if (std.mem.eql(u8, a, "--persistent")) {
-            persistent = true;
-        } else if (!std.mem.startsWith(u8, a, "-") and name_opt == null) {
-            name_opt = a;
-        } else {
-            const msg = try std.fmt.allocPrint(allocator, "Unexpected argument '{s}'.\n", .{a});
-            defer allocator.free(msg);
-            config.writeStderr(io, msg);
-            return 2;
+fn tryParseFlagValue(
+    io: Io,
+    args: []const []const u8,
+    idx: *usize,
+    flag: []const u8,
+    missing_msg: []const u8,
+    out_val: *[]const u8,
+) FlagMatch {
+    const a = args[idx.*];
+    if (std.mem.eql(u8, a, flag)) {
+        if (idx.* + 1 >= args.len) {
+            config.writeStderr(io, missing_msg);
+            return .invalid;
         }
+        idx.* += 1;
+        out_val.* = args[idx.*];
+        return .ok;
     }
+    if (a.len > flag.len and std.mem.startsWith(u8, a, flag) and a[flag.len] == '=') {
+        out_val.* = a[flag.len + 1 ..];
+        return .ok;
+    }
+    return .none;
+}
 
-    const name = name_opt orelse {
-        config.writeStderr(io, "Usage: hz mcp add NAME [--url URL | -- COMMAND [ARGS...]]\n");
-        return 2;
+fn tryParseKvFlag(
+    allocator: Allocator,
+    io: Io,
+    args: []const []const u8,
+    idx: *usize,
+    flag: []const u8,
+    missing_msg: []const u8,
+    list: *std.ArrayList(RawKV),
+) !FlagMatch {
+    var raw: []const u8 = undefined;
+    switch (tryParseFlagValue(io, args, idx, flag, missing_msg, &raw)) {
+        .none => return .none,
+        .invalid => return .invalid,
+        .ok => {},
+    }
+    const kv = config.parseKvArg(raw) orelse {
+        const msg = try std.fmt.allocPrint(allocator, "'{s}' is not NAME=VALUE.\n", .{raw});
+        defer allocator.free(msg);
+        config.writeStderr(io, msg);
+        return .invalid;
     };
+    try list.append(allocator, kv);
+    return .ok;
+}
 
-    if (!config.isValidServerName(name)) {
-        config.writeStderr(io, "A server's name is letters, digits, `_`, `.` and `-`.\n");
-        return 2;
+fn tryParseTimeoutFlag(io: Io, args: []const []const u8, idx: *usize, out_ms: *u32) FlagMatch {
+    var raw: []const u8 = undefined;
+    switch (tryParseFlagValue(io, args, idx, "--timeout", "--timeout requires seconds.\n", &raw)) {
+        .none => return .none,
+        .invalid => return .invalid,
+        .ok => {},
     }
+    out_ms.* = config.parseTimeoutMs(raw) orelse {
+        config.writeStderr(io, "Invalid --timeout value.\n");
+        return .invalid;
+    };
+    return .ok;
+}
 
-    const has_url = url_opt != null and url_opt.?.len > 0;
-    const has_cmd = cmd_argv.len > 0;
-    if (has_url == has_cmd) {
-        config.writeStderr(io, "Give either --url URL or, after `--`, the command that starts the server.\n");
-        return 2;
-    }
-
-    // Lock config.lock, read config.json, update mcp_servers[name], write atomically.
+fn updateMcpServers(
+    allocator: Allocator,
+    io: Io,
+    home: []const u8,
+    ctx: anytype,
+    comptime mutate_fn: fn (@TypeOf(ctx), Allocator, *json_util.ObjectMap) anyerror!u8,
+) !u8 {
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/config.lock", .{std.mem.trimEnd(u8, home, "/")});
     defer allocator.free(lock_path);
     var lk = try store.FileLock.acquire(io, lock_path);
@@ -272,70 +236,169 @@ fn cmdAdd(allocator: Allocator, io: Io, home: []const u8, args: []const []const 
     const aa = arena.allocator();
 
     var root_obj = (try loadConfigRootForWrite(aa, io, home)) orelse return 1;
+    var servers_obj: json_util.ObjectMap = if (root_obj.get("mcp_servers")) |e| (if (e == .object) e.object else .empty) else .empty;
 
-    var servers_obj: json_util.ObjectMap = .empty;
-    if (root_obj.get("mcp_servers")) |existing| {
-        if (existing == .object) servers_obj = existing.object;
-    }
+    const rc = try mutate_fn(ctx, aa, &servers_obj);
+    if (rc != 0) return rc;
 
-    var spec_obj: json_util.ObjectMap = .empty;
-    if (has_url) {
-        try json_util.putString(aa, &spec_obj, "url", url_opt.?);
-        if (header_pairs.items.len > 0) {
-            var hdrs_obj: json_util.ObjectMap = .empty;
-            for (header_pairs.items) |kv| {
-                try json_util.putString(aa, &hdrs_obj, kv.key, kv.value);
-            }
-            try json_util.putValue(aa, &spec_obj, "headers", .{ .object = hdrs_obj });
-        }
-    } else {
-        try json_util.putString(aa, &spec_obj, "command", cmd_argv[0]);
-        var args_arr = json_util.Array.init(aa);
-        for (cmd_argv[1..]) |ca| {
-            try args_arr.append(.{ .string = try aa.dupe(u8, ca) });
-        }
-        try json_util.putValue(aa, &spec_obj, "args", .{ .array = args_arr });
-        if (cwd_opt) |c| {
-            if (c.len > 0) try json_util.putString(aa, &spec_obj, "cwd", c);
-        }
-        if (env_pairs.items.len > 0) {
-            var env_obj: json_util.ObjectMap = .empty;
-            for (env_pairs.items) |kv| {
-                try json_util.putString(aa, &env_obj, kv.key, kv.value);
-            }
-            try json_util.putValue(aa, &spec_obj, "env", .{ .object = env_obj });
-        }
-        if (persistent) {
-            try json_util.putBool(aa, &spec_obj, "persistent", true);
-        }
-    }
-
-    try json_util.putValue(aa, &servers_obj, name, .{ .object = spec_obj });
     try json_util.putValue(aa, &root_obj, "mcp_servers", .{ .object = servers_obj });
-
     const encoded = try json_util.stringifyPretty(aa, Value{ .object = root_obj });
     const with_nl = try std.fmt.allocPrint(aa, "{s}\n", .{encoded});
     const cfg_path = try store.settingsPath(allocator, home);
     defer allocator.free(cfg_path);
     try store.writeFileAtomic(allocator, io, cfg_path, with_nl, false);
+    return 0;
+}
 
-    // Format confirmation summary
+const AddOptions = struct {
+    name: []const u8,
+    url_opt: ?[]const u8 = null,
+    cwd_opt: ?[]const u8 = null,
+    persistent: bool = false,
+    env_pairs: std.ArrayList(RawKV) = .empty,
+    header_pairs: std.ArrayList(RawKV) = .empty,
+    cmd_argv: []const []const u8 = &.{},
+
+    fn deinit(self: *AddOptions, allocator: Allocator) void {
+        self.env_pairs.deinit(allocator);
+        self.header_pairs.deinit(allocator);
+    }
+
+    fn hasUrl(self: *const AddOptions) bool {
+        return self.url_opt != null and self.url_opt.?.len > 0;
+    }
+};
+
+fn parseAddArgs(allocator: Allocator, io: Io, args: []const []const u8) !?AddOptions {
+    var name_opt: ?[]const u8 = null;
+    var opts = AddOptions{ .name = "" };
+    var keep = false;
+    defer if (!keep) opts.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--")) {
+            opts.cmd_argv = args[i + 1 ..];
+            break;
+        }
+        var val: []const u8 = undefined;
+        switch (tryParseFlagValue(io, args, &i, "--url", "--url requires a value.\n", &val)) {
+            .ok => {
+                opts.url_opt = val;
+                continue;
+            },
+            .invalid => return null,
+            .none => {},
+        }
+        switch (tryParseFlagValue(io, args, &i, "--cwd", "--cwd requires a value.\n", &val)) {
+            .ok => {
+                opts.cwd_opt = val;
+                continue;
+            },
+            .invalid => return null,
+            .none => {},
+        }
+        switch (try tryParseKvFlag(allocator, io, args, &i, "--header", "--header requires NAME=VALUE.\n", &opts.header_pairs)) {
+            .ok => continue,
+            .invalid => return null,
+            .none => {},
+        }
+        switch (try tryParseKvFlag(allocator, io, args, &i, "--env", "--env requires NAME=VALUE.\n", &opts.env_pairs)) {
+            .ok => continue,
+            .invalid => return null,
+            .none => {},
+        }
+        if (std.mem.eql(u8, a, "--persistent")) {
+            opts.persistent = true;
+        } else if (!std.mem.startsWith(u8, a, "-") and name_opt == null) {
+            name_opt = a;
+        } else {
+            const msg = try std.fmt.allocPrint(allocator, "Unexpected argument '{s}'.\n", .{a});
+            defer allocator.free(msg);
+            config.writeStderr(io, msg);
+            return null;
+        }
+    }
+
+    const name = name_opt orelse {
+        config.writeStderr(io, "Usage: hz mcp add NAME [--url URL | -- COMMAND [ARGS...]]\n");
+        return null;
+    };
+    if (!config.isValidServerName(name)) {
+        config.writeStderr(io, "A server's name is letters, digits, `_`, `.` and `-`.\n");
+        return null;
+    }
+    if (opts.hasUrl() == (opts.cmd_argv.len > 0)) {
+        config.writeStderr(io, "Give either --url URL or, after `--`, the command that starts the server.\n");
+        return null;
+    }
+    opts.name = name;
+    keep = true;
+    return opts;
+}
+
+fn buildAddSpecObject(aa: Allocator, opts: *const AddOptions) !json_util.ObjectMap {
+    var spec_obj: json_util.ObjectMap = .empty;
+    if (opts.hasUrl()) {
+        try json_util.putString(aa, &spec_obj, "url", opts.url_opt.?);
+        if (opts.header_pairs.items.len > 0) {
+            var hdrs_obj: json_util.ObjectMap = .empty;
+            for (opts.header_pairs.items) |kv| try json_util.putString(aa, &hdrs_obj, kv.key, kv.value);
+            try json_util.putValue(aa, &spec_obj, "headers", .{ .object = hdrs_obj });
+        }
+        return spec_obj;
+    }
+
+    try json_util.putString(aa, &spec_obj, "command", opts.cmd_argv[0]);
+    var args_arr = json_util.Array.init(aa);
+    for (opts.cmd_argv[1..]) |ca| try args_arr.append(.{ .string = try aa.dupe(u8, ca) });
+    try json_util.putValue(aa, &spec_obj, "args", .{ .array = args_arr });
+    if (opts.cwd_opt) |c| {
+        if (c.len > 0) try json_util.putString(aa, &spec_obj, "cwd", c);
+    }
+    if (opts.env_pairs.items.len > 0) {
+        var env_obj: json_util.ObjectMap = .empty;
+        for (opts.env_pairs.items) |kv| try json_util.putString(aa, &env_obj, kv.key, kv.value);
+        try json_util.putValue(aa, &spec_obj, "env", .{ .object = env_obj });
+    }
+    if (opts.persistent) try json_util.putBool(aa, &spec_obj, "persistent", true);
+    return spec_obj;
+}
+
+fn formatAddSummary(allocator: Allocator, opts: *const AddOptions) ![]u8 {
     var desc_buf: std.ArrayList(u8) = .empty;
     defer desc_buf.deinit(allocator);
-    if (has_url) {
-        try desc_buf.appendSlice(allocator, url_opt.?);
+    if (opts.hasUrl()) {
+        try desc_buf.appendSlice(allocator, opts.url_opt.?);
     } else {
-        for (cmd_argv, 0..) |tok, idx| {
+        for (opts.cmd_argv, 0..) |tok, idx| {
             if (idx > 0) try desc_buf.append(allocator, ' ');
             try desc_buf.appendSlice(allocator, tok);
         }
     }
-
-    const msg = try std.fmt.allocPrint(
+    return std.fmt.allocPrint(
         allocator,
         "Added {s}: {s}\nNew sessions are told about it; `hz mcp tools {s}` checks that it answers.\n",
-        .{ name, desc_buf.items, name },
+        .{ opts.name, desc_buf.items, opts.name },
     );
+}
+
+fn cmdAdd(allocator: Allocator, io: Io, home: []const u8, args: []const []const u8) !u8 {
+    var opts = (try parseAddArgs(allocator, io, args)) orelse return 2;
+    defer opts.deinit(allocator);
+
+    const Mutator = struct {
+        fn apply(o: *const AddOptions, aa: Allocator, servers_obj: *json_util.ObjectMap) !u8 {
+            const spec_obj = try buildAddSpecObject(aa, o);
+            try json_util.putValue(aa, servers_obj, o.name, .{ .object = spec_obj });
+            return 0;
+        }
+    };
+    const rc = try updateMcpServers(allocator, io, home, &opts, Mutator.apply);
+    if (rc != 0) return rc;
+
+    const msg = try formatAddSummary(allocator, &opts);
     defer allocator.free(msg);
     config.writeStdout(io, msg);
     return 0;
@@ -348,42 +411,34 @@ fn cmdRemove(allocator: Allocator, io: Io, home: []const u8, args: []const []con
     }
     const name = args[0];
 
-    const lock_path = try std.fmt.allocPrint(allocator, "{s}/config.lock", .{std.mem.trimEnd(u8, home, "/")});
-    defer allocator.free(lock_path);
-    var lk = try store.FileLock.acquire(io, lock_path);
-    defer lk.release();
+    const RemoveCtx = struct {
+        allocator: Allocator,
+        io: Io,
+        name: []const u8,
 
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-
-    var root_obj = (try loadConfigRootForWrite(aa, io, home)) orelse return 1;
-
-    var servers_obj: json_util.ObjectMap = .empty;
-    if (root_obj.get("mcp_servers")) |existing| {
-        if (existing == .object) servers_obj = existing.object;
-    }
-
-    if (!servers_obj.contains(name)) {
-        const msg = try std.fmt.allocPrint(allocator, "No MCP server is called '{s}'.\n", .{name});
-        defer allocator.free(msg);
-        config.writeStderr(io, msg);
-        return 1;
-    }
-
-    var next_servers: json_util.ObjectMap = .empty;
-    var it = servers_obj.iterator();
-    while (it.next()) |e| {
-        if (std.mem.eql(u8, e.key_ptr.*, name)) continue;
-        try next_servers.put(aa, e.key_ptr.*, e.value_ptr.*);
-    }
-    try json_util.putValue(aa, &root_obj, "mcp_servers", .{ .object = next_servers });
-
-    const encoded = try json_util.stringifyPretty(aa, Value{ .object = root_obj });
-    const with_nl = try std.fmt.allocPrint(aa, "{s}\n", .{encoded});
-    const cfg_path = try store.settingsPath(allocator, home);
-    defer allocator.free(cfg_path);
-    try store.writeFileAtomic(allocator, io, cfg_path, with_nl, false);
+        fn apply(ctx: @This(), aa: Allocator, servers_obj: *json_util.ObjectMap) !u8 {
+            if (!servers_obj.contains(ctx.name)) {
+                const msg = try std.fmt.allocPrint(ctx.allocator, "No MCP server is called '{s}'.\n", .{ctx.name});
+                defer ctx.allocator.free(msg);
+                config.writeStderr(ctx.io, msg);
+                return 1;
+            }
+            var next_servers: json_util.ObjectMap = .empty;
+            var it = servers_obj.iterator();
+            while (it.next()) |e| {
+                if (std.mem.eql(u8, e.key_ptr.*, ctx.name)) continue;
+                try next_servers.put(aa, e.key_ptr.*, e.value_ptr.*);
+            }
+            servers_obj.* = next_servers;
+            return 0;
+        }
+    };
+    const rc = try updateMcpServers(allocator, io, home, RemoveCtx{
+        .allocator = allocator,
+        .io = io,
+        .name = name,
+    }, RemoveCtx.apply);
+    if (rc != 0) return rc;
 
     const msg = try std.fmt.allocPrint(allocator, "Removed {s}.\n", .{name});
     defer allocator.free(msg);
@@ -401,29 +456,21 @@ fn cmdTools(
     var server_opt: ?[]const u8 = null;
     var tool_opt: ?[]const u8 = null;
     var as_json = false;
-    var timeout_s: f64 = config.DEFAULT_TIMEOUT_S;
+    var timeout_ms: u32 = config.DEFAULT_TIMEOUT_MS;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--json")) {
             as_json = true;
-        } else if (std.mem.eql(u8, a, "--timeout")) {
-            if (i + 1 >= args.len) {
-                config.writeStderr(io, "--timeout requires seconds.\n");
-                return 2;
-            }
-            i += 1;
-            timeout_s = config.parseTimeout(args[i]) orelse {
-                config.writeStderr(io, "Invalid --timeout value.\n");
-                return 2;
-            };
-        } else if (std.mem.startsWith(u8, a, "--timeout=")) {
-            timeout_s = config.parseTimeout(a["--timeout=".len..]) orelse {
-                config.writeStderr(io, "Invalid --timeout value.\n");
-                return 2;
-            };
-        } else if (std.mem.startsWith(u8, a, "-")) {
+            continue;
+        }
+        switch (tryParseTimeoutFlag(io, args, &i, &timeout_ms)) {
+            .ok => continue,
+            .invalid => return 2,
+            .none => {},
+        }
+        if (std.mem.startsWith(u8, a, "-")) {
             const msg = try std.fmt.allocPrint(allocator, "Unknown option '{s}'.\n", .{a});
             defer allocator.free(msg);
             config.writeStderr(io, msg);
@@ -454,7 +501,7 @@ fn cmdTools(
     var err_detail: ?[]u8 = null;
     defer if (err_detail) |d| allocator.free(d);
 
-    var tools_parsed = fetchToolsForSpec(allocator, io, home, server_name, spec, environ_map, timeout_s, &err_detail) catch |err| {
+    var tools_parsed = execForSpec(allocator, io, home, server_name, spec, environ_map, timeout_ms, .list_tools, &err_detail) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "{s}: {s}\n", .{ server_name, err_detail orelse @errorName(err) });
         defer allocator.free(msg);
         config.writeStderr(io, msg);
@@ -539,27 +586,17 @@ fn cmdCall(
     var server_opt: ?[]const u8 = null;
     var tool_opt: ?[]const u8 = null;
     var raw_args_opt: ?[]const u8 = null;
-    var timeout_s: f64 = config.DEFAULT_TIMEOUT_S;
+    var timeout_ms: u32 = config.DEFAULT_TIMEOUT_MS;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--timeout")) {
-            if (i + 1 >= args.len) {
-                config.writeStderr(io, "--timeout requires seconds.\n");
-                return 2;
-            }
-            i += 1;
-            timeout_s = config.parseTimeout(args[i]) orelse {
-                config.writeStderr(io, "Invalid --timeout value.\n");
-                return 2;
-            };
-        } else if (std.mem.startsWith(u8, a, "--timeout=")) {
-            timeout_s = config.parseTimeout(a["--timeout=".len..]) orelse {
-                config.writeStderr(io, "Invalid --timeout value.\n");
-                return 2;
-            };
-        } else if (std.mem.startsWith(u8, a, "--")) {
+        switch (tryParseTimeoutFlag(io, args, &i, &timeout_ms)) {
+            .ok => continue,
+            .invalid => return 2,
+            .none => {},
+        }
+        if (std.mem.startsWith(u8, a, "--")) {
             const msg = try std.fmt.allocPrint(allocator, "Unknown option '{s}'.\n", .{a});
             defer allocator.free(msg);
             config.writeStderr(io, msg);
@@ -626,16 +663,15 @@ fn cmdCall(
     var err_detail: ?[]u8 = null;
     defer if (err_detail) |d| allocator.free(d);
 
-    var result_parsed = callToolForSpec(
+    var result_parsed = execForSpec(
         allocator,
         io,
         home,
         server_name,
         spec,
         environ_map,
-        timeout_s,
-        tool_name,
-        parsed_args.value,
+        timeout_ms,
+        .{ .call_tool = .{ .name = tool_name, .arguments = parsed_args.value } },
         &err_detail,
     ) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "{s}: {s}\n", .{ server_name, err_detail orelse @errorName(err) });
@@ -663,27 +699,17 @@ fn cmdSocket(
     args: []const []const u8,
 ) !u8 {
     var server_opt: ?[]const u8 = null;
-    var timeout_s: f64 = config.DEFAULT_TIMEOUT_S;
+    var timeout_ms: u32 = config.DEFAULT_TIMEOUT_MS;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--timeout")) {
-            if (i + 1 >= args.len) {
-                config.writeStderr(io, "--timeout requires seconds.\n");
-                return 2;
-            }
-            i += 1;
-            timeout_s = config.parseTimeout(args[i]) orelse {
-                config.writeStderr(io, "Invalid --timeout value.\n");
-                return 2;
-            };
-        } else if (std.mem.startsWith(u8, a, "--timeout=")) {
-            timeout_s = config.parseTimeout(a["--timeout=".len..]) orelse {
-                config.writeStderr(io, "Invalid --timeout value.\n");
-                return 2;
-            };
-        } else if (std.mem.startsWith(u8, a, "-")) {
+        switch (tryParseTimeoutFlag(io, args, &i, &timeout_ms)) {
+            .ok => continue,
+            .invalid => return 2,
+            .none => {},
+        }
+        if (std.mem.startsWith(u8, a, "-")) {
             const msg = try std.fmt.allocPrint(allocator, "Unknown option '{s}'.\n", .{a});
             defer allocator.free(msg);
             config.writeStderr(io, msg);
@@ -709,7 +735,7 @@ fn cmdSocket(
         return 2;
     };
 
-    var pc = try PersistentClient.init(allocator, io, home, server_name, spec, environ_map, timeout_s);
+    var pc = try PersistentClient.init(allocator, io, home, server_name, spec, environ_map, timeout_ms);
     defer pc.deinit();
 
     pc.ensureDaemon() catch |err| {
@@ -734,45 +760,31 @@ fn cmdBatch(
 ) !u8 {
     var server_opt: ?[]const u8 = null;
     var concurrency: usize = config.DEFAULT_BATCH_CONCURRENCY;
-    var timeout_s: f64 = config.DEFAULT_TIMEOUT_S;
+    var timeout_ms: u32 = config.DEFAULT_TIMEOUT_MS;
     var use_daemon = true;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--concurrency")) {
-            if (i + 1 >= args.len) {
-                config.writeStderr(io, "--concurrency requires an integer.\n");
-                return 2;
-            }
-            i += 1;
-            const raw_n = std.fmt.parseInt(i64, args[i], 10) catch {
-                config.writeStderr(io, "Invalid --concurrency value.\n");
-                return 2;
-            };
-            concurrency = @intCast(std.math.clamp(raw_n, 1, @as(i64, @intCast(config.MAX_BATCH_CONCURRENCY))));
-        } else if (std.mem.startsWith(u8, a, "--concurrency=")) {
-            const raw_n = std.fmt.parseInt(i64, a["--concurrency=".len..], 10) catch {
-                config.writeStderr(io, "Invalid --concurrency value.\n");
-                return 2;
-            };
-            concurrency = @intCast(std.math.clamp(raw_n, 1, @as(i64, @intCast(config.MAX_BATCH_CONCURRENCY))));
-        } else if (std.mem.eql(u8, a, "--timeout")) {
-            if (i + 1 >= args.len) {
-                config.writeStderr(io, "--timeout requires seconds.\n");
-                return 2;
-            }
-            i += 1;
-            timeout_s = config.parseTimeout(args[i]) orelse {
-                config.writeStderr(io, "Invalid --timeout value.\n");
-                return 2;
-            };
-        } else if (std.mem.startsWith(u8, a, "--timeout=")) {
-            timeout_s = config.parseTimeout(a["--timeout=".len..]) orelse {
-                config.writeStderr(io, "Invalid --timeout value.\n");
-                return 2;
-            };
-        } else if (std.mem.eql(u8, a, "--no-daemon")) {
+        var conc_raw: []const u8 = undefined;
+        switch (tryParseFlagValue(io, args, &i, "--concurrency", "--concurrency requires an integer.\n", &conc_raw)) {
+            .ok => {
+                const raw_n = std.fmt.parseInt(i64, conc_raw, 10) catch {
+                    config.writeStderr(io, "Invalid --concurrency value.\n");
+                    return 2;
+                };
+                concurrency = @intCast(std.math.clamp(raw_n, 1, @as(i64, @intCast(config.MAX_BATCH_CONCURRENCY))));
+                continue;
+            },
+            .invalid => return 2,
+            .none => {},
+        }
+        switch (tryParseTimeoutFlag(io, args, &i, &timeout_ms)) {
+            .ok => continue,
+            .invalid => return 2,
+            .none => {},
+        }
+        if (std.mem.eql(u8, a, "--no-daemon")) {
             use_daemon = false;
         } else if (std.mem.startsWith(u8, a, "-")) {
             const msg = try std.fmt.allocPrint(allocator, "Unknown option '{s}'.\n", .{a});
@@ -803,7 +815,7 @@ fn cmdBatch(
     const input_override: ?[]const u8 = if (builtin.is_test) config.test_stdin_data else null;
 
     if (use_daemon) {
-        var pc = try PersistentClient.init(allocator, io, home, server_name, spec, environ_map, timeout_s);
+        var pc = try PersistentClient.init(allocator, io, home, server_name, spec, environ_map, timeout_ms);
         defer pc.deinit();
 
         pc.ensureDaemon() catch |err| {
@@ -813,7 +825,7 @@ fn cmdBatch(
             return 1;
         };
 
-        batch.runBatch(allocator, io, .{ .socket = pc.sock_path }, input_override, concurrency, timeout_s, null) catch |err| {
+        batch.runBatch(allocator, io, .{ .socket = pc.sock_path }, input_override, concurrency, timeout_ms, null) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "{s}: batch failed ({s})\n", .{ server_name, @errorName(err) });
             defer allocator.free(msg);
             config.writeStderr(io, msg);
@@ -825,7 +837,7 @@ fn cmdBatch(
     var err_detail: ?[]u8 = null;
     defer if (err_detail) |d| allocator.free(d);
 
-    const mux = DaemonMux.create(allocator, io, server_name, spec, environ_map, timeout_s, &err_detail) catch |err| {
+    const mux = DaemonMux.create(allocator, io, server_name, spec, environ_map, timeout_ms, &err_detail) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "{s}: {s}\n", .{ server_name, err_detail orelse @errorName(err) });
         defer allocator.free(msg);
         config.writeStderr(io, msg);
@@ -833,7 +845,7 @@ fn cmdBatch(
     };
     defer mux.destroy();
 
-    batch.runBatch(allocator, io, .{ .direct = mux }, input_override, concurrency, timeout_s, null) catch |err| {
+    batch.runBatch(allocator, io, .{ .direct = mux }, input_override, concurrency, timeout_ms, null) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "{s}: batch failed ({s})\n", .{ server_name, @errorName(err) });
         defer allocator.free(msg);
         config.writeStderr(io, msg);
@@ -850,16 +862,16 @@ fn cmdDaemon(
     args: []const []const u8,
 ) !u8 {
     var server_opt: ?[]const u8 = null;
-    var idle_s: f64 = config.DAEMON_IDLE_S;
+    var idle_ms: u32 = config.DAEMON_IDLE_MS;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--idle") and i + 1 < args.len) {
             i += 1;
-            idle_s = config.parseTimeout(args[i]) orelse config.DAEMON_IDLE_S;
+            idle_ms = config.parseTimeoutMs(args[i]) orelse config.DAEMON_IDLE_MS;
         } else if (std.mem.startsWith(u8, a, "--idle=")) {
-            idle_s = config.parseTimeout(a["--idle=".len..]) orelse config.DAEMON_IDLE_S;
+            idle_ms = config.parseTimeoutMs(a["--idle=".len..]) orelse config.DAEMON_IDLE_MS;
         } else if (server_opt == null) {
             server_opt = a;
         }
@@ -882,7 +894,7 @@ fn cmdDaemon(
         return 2;
     }
 
-    return daemon.serveDaemon(allocator, io, home, server_name, spec, environ_map, idle_s);
+    return daemon.serveDaemon(allocator, io, home, server_name, spec, environ_map, idle_ms);
 }
 
 fn printUnknownServerError(allocator: Allocator, io: Io, name: []const u8, servers: []const NamedServer) !void {
@@ -911,30 +923,42 @@ fn printUnknownServerError(allocator: Allocator, io: Io, name: []const u8, serve
     config.writeStderr(io, msg);
 }
 
-fn fetchToolsForSpec(
+const SpecOp = union(enum) {
+    list_tools,
+    call_tool: struct {
+        name: []const u8,
+        arguments: Value,
+    },
+};
+
+fn execForSpec(
     allocator: Allocator,
     io: Io,
     home: []const u8,
     server_name: []const u8,
     spec: *const ServerSpec,
     environ_map: ?*const std.process.Environ.Map,
-    timeout_s: f64,
+    timeout_ms: u32,
+    op: SpecOp,
     err_detail: *?[]u8,
 ) !std.json.Parsed(Value) {
     if (spec.persistent and spec.url == null) {
-        var pc = try PersistentClient.init(allocator, io, home, server_name, spec, environ_map, timeout_s);
+        var pc = try PersistentClient.init(allocator, io, home, server_name, spec, environ_map, timeout_ms);
         defer pc.deinit();
         pc.ensureDaemon() catch |err| {
             if (pc.last_error) |e| err_detail.* = allocator.dupe(u8, e) catch null;
             return err;
         };
-        return pc.listTools(allocator) catch |err| {
+        return (switch (op) {
+            .list_tools => pc.listTools(allocator),
+            .call_tool => |c| pc.callTool(allocator, c.name, c.arguments),
+        }) catch |err| {
             if (pc.last_error) |e| err_detail.* = allocator.dupe(u8, e) catch null;
             return err;
         };
     }
 
-    var client = McpClient.init(allocator, io, server_name, spec, environ_map, timeout_s) catch |err| {
+    var client = McpClient.init(allocator, io, server_name, spec, environ_map, timeout_ms) catch |err| {
         const desc = spec.describeAlloc(allocator) catch null;
         defer if (desc) |d| allocator.free(d);
         if (desc) |d| {
@@ -947,51 +971,10 @@ fn fetchToolsForSpec(
         if (client.last_error) |e| err_detail.* = allocator.dupe(u8, e) catch null;
         return err;
     };
-    return client.listTools(allocator) catch |err| {
-        if (client.last_error) |e| err_detail.* = allocator.dupe(u8, e) catch null;
-        return err;
-    };
-}
-
-fn callToolForSpec(
-    allocator: Allocator,
-    io: Io,
-    home: []const u8,
-    server_name: []const u8,
-    spec: *const ServerSpec,
-    environ_map: ?*const std.process.Environ.Map,
-    timeout_s: f64,
-    tool_name: []const u8,
-    arguments: Value,
-    err_detail: *?[]u8,
-) !std.json.Parsed(Value) {
-    if (spec.persistent and spec.url == null) {
-        var pc = try PersistentClient.init(allocator, io, home, server_name, spec, environ_map, timeout_s);
-        defer pc.deinit();
-        pc.ensureDaemon() catch |err| {
-            if (pc.last_error) |e| err_detail.* = allocator.dupe(u8, e) catch null;
-            return err;
-        };
-        return pc.callTool(allocator, tool_name, arguments) catch |err| {
-            if (pc.last_error) |e| err_detail.* = allocator.dupe(u8, e) catch null;
-            return err;
-        };
-    }
-
-    var client = McpClient.init(allocator, io, server_name, spec, environ_map, timeout_s) catch |err| {
-        const desc = spec.describeAlloc(allocator) catch null;
-        defer if (desc) |d| allocator.free(d);
-        if (desc) |d| {
-            err_detail.* = std.fmt.allocPrint(allocator, "could not start `{s}` ({s})", .{ d, @errorName(err) }) catch null;
-        }
-        return err;
-    };
-    defer client.deinit();
-    client.initialize() catch |err| {
-        if (client.last_error) |e| err_detail.* = allocator.dupe(u8, e) catch null;
-        return err;
-    };
-    return client.callTool(allocator, tool_name, arguments) catch |err| {
+    return (switch (op) {
+        .list_tools => client.listTools(allocator),
+        .call_tool => |c| client.callTool(allocator, c.name, c.arguments),
+    }) catch |err| {
         if (client.last_error) |e| err_detail.* = allocator.dupe(u8, e) catch null;
         return err;
     };
@@ -1210,7 +1193,7 @@ test "hz mcp socket warms 0600 AF_UNIX daemon, prints socket path, and serves di
     var sock_path_owned: ?[]u8 = null;
     defer {
         if (sock_path_owned) |sp| {
-            if (daemon.sockCall(gpa, io, sp, "{\"op\":\"stop\"}", 2.0, null)) |r_val| {
+            if (daemon.sockCall(gpa, io, sp, "{\"op\":\"stop\"}", 2_000, null)) |r_val| {
                 var r = r_val;
                 r.deinit();
             } else |_| {}
@@ -1244,7 +1227,7 @@ test "hz mcp socket warms 0600 AF_UNIX daemon, prints socket path, and serves di
             io,
             printed_path,
             "{\"op\":\"call\",\"tool\":\"greet\",\"args\":{\"who\":\"codemode\"}}",
-            5.0,
+            5_000,
             null,
         );
         defer call_resp.deinit();

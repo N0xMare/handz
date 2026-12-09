@@ -195,6 +195,8 @@ pub fn utf8FloorBoundary(s: []const u8, idx: usize) usize {
     if (idx >= s.len) return s.len;
     var p = idx;
     while (p > 0 and (s[p] & 0xC0) == 0x80) : (p -= 1) {}
+    std.debug.assert(p <= s.len);
+    if (p > 0 and p < s.len) std.debug.assert((s[p] & 0xC0) != 0x80);
     return p;
 }
 
@@ -203,6 +205,8 @@ pub fn utf8CeilBoundary(s: []const u8, idx: usize) usize {
     if (idx >= s.len) return s.len;
     var p = idx;
     while (p < s.len and (s[p] & 0xC0) == 0x80) : (p += 1) {}
+    std.debug.assert(p <= s.len);
+    if (p < s.len) std.debug.assert((s[p] & 0xC0) != 0x80);
     return p;
 }
 
@@ -236,13 +240,17 @@ pub fn truncateTailBiased(
     if (tail_start > 0 and text[tail_start - 1] != '\n') {
         const search_end = @min(text.len, tail_start + tail_target / 2);
         if (std.mem.indexOfScalar(u8, text[tail_start..search_end], '\n')) |rel_nl| {
-            tail_start = tail_start + rel_nl + 1;
+            tail_start = utf8CeilBoundary(text, tail_start + rel_nl + 1);
         }
     }
 
     if (head_end >= tail_start) {
         return allocator.dupe(u8, text);
     }
+
+    std.debug.assert(head_end < tail_start and tail_start <= text.len);
+    if (head_end > 0 and head_end < text.len) std.debug.assert((text[head_end] & 0xC0) != 0x80);
+    if (tail_start < text.len) std.debug.assert((text[tail_start] & 0xC0) != 0x80);
 
     const removed = tail_start - head_end;
     if (full_path) |p| {

@@ -274,10 +274,15 @@ pub const AcpServer = struct {
         }
     }
 
-    /// Zero-allocation join loop matching `DaemonHub.joinAllWorkers()` so OOM can never skip joins.
+    /// Zero-allocation bounded join loop matching `DaemonHub.joinAllWorkers()` so OOM can never skip joins.
     fn joinAllWorkers(self: *AcpServer) void {
-        while (true) {
-            var next_worker: ?std.Thread = null;
+        self.sessions_mutex.lockUncancelable(self.io);
+        const max_sessions = self.sessions.count();
+        self.sessions_mutex.unlock(self.io);
+
+        var next_worker: ?std.Thread = null;
+        for (0..max_sessions + 1) |_| {
+            next_worker = null;
             {
                 self.sessions_mutex.lockUncancelable(self.io);
                 defer self.sessions_mutex.unlock(self.io);
@@ -300,6 +305,7 @@ pub const AcpServer = struct {
                 break;
             }
         }
+        std.debug.assert(next_worker == null);
     }
 
     /// Cancels and joins all active session worker threads. Safe to call multiple times.

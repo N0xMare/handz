@@ -88,9 +88,48 @@ pub fn anthropicId(
     const h = json_util.sha256Hex(raw);
     const full = try std.fmt.allocPrint(allocator, "{s}_{s}", .{ stem, h[0..12] });
     const cand = if (full.len > 64) full[0..64] else full;
+    std.debug.assert(isValidAnthropicId(cand));
     try mapping.put(try allocator.dupe(u8, raw), cand);
     try used.put(cand, {});
     return cand;
+}
+
+fn assertValidConvertedItems(dst: mod.ProviderKind, items: []const Value) void {
+    if (comptime std.debug.runtime_safety) {
+        for (items) |it| {
+            std.debug.assert(it == .object);
+            switch (dst) {
+                .openai_responses => {
+                    const t = json_util.getString(it, "type") orelse unreachable;
+                    const valid_t = std.mem.eql(u8, t, "message") or
+                        std.mem.eql(u8, t, "function_call") or
+                        std.mem.eql(u8, t, "function_call_output");
+                    std.debug.assert(valid_t);
+                    if (std.mem.eql(u8, t, "message")) {
+                        const role = json_util.getString(it, "role") orelse unreachable;
+                        std.debug.assert(std.mem.eql(u8, role, "user") or
+                            std.mem.eql(u8, role, "assistant") or
+                            std.mem.eql(u8, role, "developer") or
+                            std.mem.eql(u8, role, "system"));
+                    }
+                },
+                .anthropic => {
+                    const role = json_util.getString(it, "role") orelse unreachable;
+                    std.debug.assert(std.mem.eql(u8, role, "system") or
+                        std.mem.eql(u8, role, "user") or
+                        std.mem.eql(u8, role, "assistant"));
+                    std.debug.assert(it.object.contains("content"));
+                },
+                .openai_chat => {
+                    const role = json_util.getString(it, "role") orelse unreachable;
+                    std.debug.assert(std.mem.eql(u8, role, "user") or
+                        std.mem.eql(u8, role, "assistant") or
+                        std.mem.eql(u8, role, "tool"));
+                    std.debug.assert(it.object.contains("content"));
+                },
+            }
+        }
+    }
 }
 
 fn clonePathImagePart(allocator: Allocator, src: Value) !?Value {
@@ -332,6 +371,7 @@ pub fn responsesToAnthropic(allocator: Allocator, items: []const Value) !json_ut
             try pushAnthropicMsg(allocator, &out, role, parts.items);
         }
     }
+    assertValidConvertedItems(.anthropic, out.items);
     return out;
 }
 
@@ -462,6 +502,7 @@ pub fn anthropicToResponses(allocator: Allocator, items: []const Value) !json_ut
             }
         }
     }
+    assertValidConvertedItems(.openai_responses, out.items);
     return out;
 }
 
@@ -594,6 +635,7 @@ pub fn responsesToChat(allocator: Allocator, items: []const Value) !json_util.Ar
             }
         }
     }
+    assertValidConvertedItems(.openai_chat, out.items);
     return out;
 }
 
@@ -668,6 +710,7 @@ pub fn chatToResponses(allocator: Allocator, items: []const Value) !json_util.Ar
             try out.append(.{ .object = fco });
         }
     }
+    assertValidConvertedItems(.openai_responses, out.items);
     return out;
 }
 

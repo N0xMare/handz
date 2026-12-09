@@ -5,6 +5,25 @@ const mod = @import("mod.zig");
 
 pub const Value = json_util.Value;
 
+/// Maximum JSON object fields scanned by provider fast-path SSE/WS scanners before bailing out
+/// to the full DOM parser, bounding work on deeply-padded or hostile JSON objects.
+pub const MAX_FAST_SCAN_FIELDS: u32 = 64;
+
+pub const AuthHeaderMode = enum {
+    bearer,
+    x_api_key,
+};
+
+pub const HeaderKV = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+pub const PathImagePolicy = enum {
+    anthropic,
+    responses,
+};
+
 pub const startsWithIgnoreCase = json_util.startsWithIgnoreCase;
 pub const endsWithIgnoreCase = json_util.endsWithIgnoreCase;
 pub const indexOfIgnoreCase = json_util.indexOfIgnoreCase;
@@ -81,6 +100,73 @@ pub fn upsertHeader(
         .name = name_dup,
         .value = val_dup,
     });
+}
+
+/// Builds base JSON request headers (`Content-Type`, `User-Agent`, optional auth header,
+/// provider-specific headers, and `ctx.extra_headers` applied last as overrides).
+pub fn buildBaseHeaders(
+    allocator: Allocator,
+    ctx: mod.RequestContext,
+    auth_mode: AuthHeaderMode,
+    provider_headers: []const HeaderKV,
+) Allocator.Error![]mod.Header {
+    var hdrs: std.ArrayList(mod.Header) = .empty;
+    errdefer {
+        for (hdrs.items) |h| h.deinit(allocator);
+        hdrs.deinit(allocator);
+    }
+    try upsertHeader(allocator, &hdrs, "Content-Type", "application/json");
+    try upsertHeader(allocator, &hdrs, "User-Agent", ctx.user_agent);
+    if (nonEmpty(ctx.token)) |tok| {
+        switch (auth_mode) {
+            .bearer => {
+                const auth_val = try std.fmt.allocPrint(allocator, "Bearer {s}", .{tok});
+                defer allocator.free(auth_val);
+                try upsertHeader(allocator, &hdrs, "Authorization", auth_val);
+            },
+            .x_api_key => try upsertHeader(allocator, &hdrs, "x-api-key", tok),
+        }
+    }
+    for (provider_headers) |ph| {
+        try upsertHeader(allocator, &hdrs, ph.name, ph.value);
+    }
+    for (ctx.extra_headers) |eh| {
+        try upsertHeader(allocator, &hdrs, eh.name, eh.value);
+    }
+    return hdrs.toOwnedSlice(allocator);
+}
+
+pub fn extractInlineImageUrl(part: Value) ?[]const u8 {
+    if (part != .object) return null;
+    const iu = part.object.get("image_url") orelse return null;
+    const url: []const u8 = switch (iu) {
+        .string => |s| s,
+        .object => json_util.getString(iu, "url") orelse return null,
+        else => return null,
+    };
+    return if (url.len > 0) url else null;
+}
+
+/// Returns true when a content part represents a local path-backed image requiring wire materialization.
+pub fn isPathImagePart(part: Value, comptime policy: PathImagePolicy) bool {
+    if (part != .object) return false;
+    const t = json_util.getString(part, "type") orelse return false;
+    if (std.mem.eql(u8, t, "image")) {
+        return switch (policy) {
+            .anthropic => !validImageSource(part.object.get("source")),
+            .responses => part.object.contains("path") or part.object.get("source") == null,
+        };
+    }
+    if (std.mem.eql(u8, t, "input_image") or std.mem.eql(u8, t, "image_url")) {
+        if (extractInlineImageUrl(part)) |url| {
+            switch (policy) {
+                .anthropic => if (mod.parseDataUrl(url) != null) return false,
+                .responses => return false,
+            }
+        }
+        return part.object.contains("path");
+    }
+    return false;
 }
 
 pub fn extraOverridesKey(extra_opt: ?Value, key: []const u8) bool {

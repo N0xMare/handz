@@ -327,33 +327,9 @@ pub fn steerable(ctx: mod.RequestContext, interface_steerable: bool, ws_off: boo
     return isGpt6OrHigher(slug);
 }
 
-fn hasInlineImageUrl(part: Value) bool {
-    if (part != .object) return false;
-    const iu = part.object.get("image_url") orelse return false;
-    const url: []const u8 = switch (iu) {
-        .string => |s| s,
-        .object => json_util.getString(iu, "url") orelse return false,
-        else => return false,
-    };
-    return url.len > 0;
-}
-
-fn isPathImagePart(part: Value) bool {
-    if (part != .object) return false;
-    const t = json_util.getString(part, "type") orelse return false;
-    if (std.mem.eql(u8, t, "image")) {
-        return part.object.contains("path") or part.object.get("source") == null;
-    }
-    if (std.mem.eql(u8, t, "input_image") or std.mem.eql(u8, t, "image_url")) {
-        if (hasInlineImageUrl(part)) return false;
-        return part.object.contains("path");
-    }
-    return false;
-}
-
 fn partsNeedImageMaterialization(parts: []const Value) bool {
     for (parts) |p| {
-        if (isPathImagePart(p)) return true;
+        if (common.isPathImagePart(p, .responses)) return true;
     }
     return false;
 }
@@ -400,7 +376,7 @@ fn materializeParts(
     var out = json_util.Array.init(allocator);
     try out.ensureTotalCapacity(parts.len);
     for (parts) |p| {
-        if (isPathImagePart(p)) {
+        if (common.isPathImagePart(p, .responses)) {
             try out.append(try materializeImagePart(allocator, p, ctx, all_blobs_immutable));
         } else {
             try out.append(try json_util.clone(allocator, p));
@@ -435,106 +411,122 @@ fn materializeItemForWire(
     return .{ .object = out };
 }
 
-/// Builds an OpenAI Responses API HTTP request (URL, headers, wire JSON body, and trace metadata).
-pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const aa = arena.allocator();
+const PreparedMessages = struct {
+    wire_message_count: usize,
+    wire_slices: []const []const u8 = &.{},
+    wire_hashes: []const [64]u8 = &.{},
+    input_val: Value,
+};
 
+fn prepareWireMessagesFast(gpa: Allocator, aa: Allocator, ctx: mod.RequestContext) Allocator.Error!PreparedMessages {
+    const wc = ctx.wire_cache.?;
+    try wc.prepare(.responses, ctx.items.len);
+    const slices_buf = try aa.alloc([]const u8, ctx.items.len);
+    const hashes_buf = try aa.alloc([64]u8, ctx.items.len);
+    var wire_count: usize = 0;
+
+    for (ctx.items, 0..) |it, i| {
+        if (wc.entries.items[i]) |cached| {
+            if (cached.bytes.len > 0) {
+                slices_buf[wire_count] = cached.bytes;
+                hashes_buf[wire_count] = cached.sha256;
+                wire_count += 1;
+            }
+            continue;
+        }
+
+        if (isUnsendableReasoning(it)) {
+            _ = wc.putSkipped(i);
+            continue;
+        }
+
+        const should_strip_id = it == .object and isUnsentIdType(json_util.getString(it, "type")) and it.object.contains("id");
+        if (itemNeedsImageMaterialization(it)) {
+            var item_tmp = std.heap.ArenaAllocator.init(gpa);
+            defer item_tmp.deinit();
+            var all_blobs_immutable = true;
+            const mat_val = try materializeItemForWire(item_tmp.allocator(), it, should_strip_id, ctx, &all_blobs_immutable);
+            if (all_blobs_immutable) {
+                const raw_bytes = try json_util.stringify(wc.gpa, mat_val);
+                const entry = wc.put(i, raw_bytes);
+                slices_buf[wire_count] = entry.bytes;
+                hashes_buf[wire_count] = entry.sha256;
+                wire_count += 1;
+            } else {
+                const raw_bytes = try json_util.stringify(aa, mat_val);
+                slices_buf[wire_count] = raw_bytes;
+                hashes_buf[wire_count] = json_util.sha256Hex(raw_bytes);
+                wire_count += 1;
+            }
+        } else {
+            const raw_bytes = if (should_strip_id)
+                try json_util.stringifyObjectExcludingKey(wc.gpa, it.object, "id")
+            else
+                try json_util.stringify(wc.gpa, it);
+            const entry = wc.put(i, raw_bytes);
+            if (entry.bytes.len > 0) {
+                slices_buf[wire_count] = entry.bytes;
+                hashes_buf[wire_count] = entry.sha256;
+                wire_count += 1;
+            }
+        }
+    }
+
+    const wire_slices = slices_buf[0..wire_count];
+    const wire_hashes = hashes_buf[0..wire_count];
+    std.debug.assert(wire_slices.len == wire_hashes.len);
+    std.debug.assert(wire_slices.len == wire_count);
+    return .{
+        .wire_message_count = wire_count,
+        .wire_slices = wire_slices,
+        .wire_hashes = wire_hashes,
+        .input_val = .{ .string = "<items>" },
+    };
+}
+
+fn prepareWireMessagesDom(aa: Allocator, ctx: mod.RequestContext) Allocator.Error!PreparedMessages {
+    // Filter unsendable reasoning, strip `id` on message/reasoning/function_call (store=false),
+    // and materialize any local path-based image parts.
+    var wire_items = json_util.Array.init(aa);
+    try wire_items.ensureTotalCapacity(ctx.items.len);
+    for (ctx.items) |it| {
+        if (isUnsendableReasoning(it)) continue;
+        const should_strip_id = it == .object and isUnsentIdType(json_util.getString(it, "type")) and it.object.contains("id");
+        if (itemNeedsImageMaterialization(it)) {
+            var all_blobs_immutable = true;
+            try wire_items.append(try materializeItemForWire(aa, it, should_strip_id, ctx, &all_blobs_immutable));
+        } else if (should_strip_id) {
+            var filtered: json_util.ObjectMap = .empty;
+            try filtered.ensureTotalCapacity(aa, it.object.count() - 1);
+            var map_it = it.object.iterator();
+            while (map_it.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, "id")) continue;
+                try filtered.put(
+                    aa,
+                    try aa.dupe(u8, entry.key_ptr.*),
+                    try json_util.clone(aa, entry.value_ptr.*),
+                );
+            }
+            try wire_items.append(.{ .object = filtered });
+        } else {
+            try wire_items.append(try json_util.clone(aa, it));
+        }
+    }
+    return .{
+        .wire_message_count = wire_items.items.len,
+        .input_val = .{ .array = wire_items },
+    };
+}
+
+fn buildRequestBodyParams(
+    aa: Allocator,
+    ctx: mod.RequestContext,
+    want_stream: bool,
+    use_cached_tools: bool,
+    input_val: Value,
+) !json_util.ObjectMap {
     const dep = try meter.deployment(aa, ctx.model, ctx.accounts);
     const effort = common.nonEmpty(ctx.reasoning_effort) orelse "medium";
-    const want_stream = ctx.stream or ctx.is_chatgpt_plan;
-
-    const use_fast = ctx.wire_cache != null and !common.extraOverridesKey(ctx.request_extra, "input");
-    var wire_slices: []const []const u8 = &.{};
-    var wire_hashes: []const [64]u8 = &.{};
-    var wire_count: usize = 0;
-    var input_val: Value = .{ .string = "<items>" };
-
-    if (use_fast) {
-        const wc = ctx.wire_cache.?;
-        try wc.prepare(.responses, ctx.items.len);
-        const slices_buf = try aa.alloc([]const u8, ctx.items.len);
-        const hashes_buf = try aa.alloc([64]u8, ctx.items.len);
-        for (ctx.items, 0..) |it, i| {
-            if (wc.entries.items[i]) |cached| {
-                if (cached.bytes.len > 0) {
-                    slices_buf[wire_count] = cached.bytes;
-                    hashes_buf[wire_count] = cached.sha256;
-                    wire_count += 1;
-                }
-                continue;
-            }
-
-            if (isUnsendableReasoning(it)) {
-                _ = wc.putSkipped(i);
-                continue;
-            }
-
-            const should_strip_id = it == .object and isUnsentIdType(json_util.getString(it, "type")) and it.object.contains("id");
-            if (itemNeedsImageMaterialization(it)) {
-                var item_tmp = std.heap.ArenaAllocator.init(gpa);
-                defer item_tmp.deinit();
-                var all_blobs_immutable = true;
-                const mat_val = try materializeItemForWire(item_tmp.allocator(), it, should_strip_id, ctx, &all_blobs_immutable);
-                if (all_blobs_immutable) {
-                    const raw_bytes = try json_util.stringify(wc.gpa, mat_val);
-                    const entry = wc.put(i, raw_bytes);
-                    slices_buf[wire_count] = entry.bytes;
-                    hashes_buf[wire_count] = entry.sha256;
-                    wire_count += 1;
-                } else {
-                    const raw_bytes = try json_util.stringify(aa, mat_val);
-                    slices_buf[wire_count] = raw_bytes;
-                    hashes_buf[wire_count] = json_util.sha256Hex(raw_bytes);
-                    wire_count += 1;
-                }
-            } else {
-                const raw_bytes = if (should_strip_id)
-                    try json_util.stringifyObjectExcludingKey(wc.gpa, it.object, "id")
-                else
-                    try json_util.stringify(wc.gpa, it);
-                const entry = wc.put(i, raw_bytes);
-                if (entry.bytes.len > 0) {
-                    slices_buf[wire_count] = entry.bytes;
-                    hashes_buf[wire_count] = entry.sha256;
-                    wire_count += 1;
-                }
-            }
-        }
-        wire_slices = slices_buf[0..wire_count];
-        wire_hashes = hashes_buf[0..wire_count];
-    } else {
-        // Filter unsendable reasoning, strip `id` on message/reasoning/function_call (store=false),
-        // and materialize any local path-based image parts.
-        var wire_items = json_util.Array.init(aa);
-        try wire_items.ensureTotalCapacity(ctx.items.len);
-        for (ctx.items) |it| {
-            if (isUnsendableReasoning(it)) continue;
-            const should_strip_id = it == .object and isUnsentIdType(json_util.getString(it, "type")) and it.object.contains("id");
-            if (itemNeedsImageMaterialization(it)) {
-                var all_blobs_immutable = true;
-                try wire_items.append(try materializeItemForWire(aa, it, should_strip_id, ctx, &all_blobs_immutable));
-            } else if (should_strip_id) {
-                var filtered: json_util.ObjectMap = .empty;
-                try filtered.ensureTotalCapacity(aa, it.object.count() - 1);
-                var map_it = it.object.iterator();
-                while (map_it.next()) |entry| {
-                    if (std.mem.eql(u8, entry.key_ptr.*, "id")) continue;
-                    try filtered.put(
-                        aa,
-                        try aa.dupe(u8, entry.key_ptr.*),
-                        try json_util.clone(aa, entry.value_ptr.*),
-                    );
-                }
-                try wire_items.append(.{ .object = filtered });
-            } else {
-                try wire_items.append(try json_util.clone(aa, it));
-            }
-        }
-        wire_count = wire_items.items.len;
-        input_val = .{ .array = wire_items };
-    }
 
     var reasoning_obj: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &reasoning_obj, "effort", effort);
@@ -544,9 +536,6 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     var include_arr = json_util.Array.init(aa);
     try include_arr.append(.{ .string = try aa.dupe(u8, "reasoning.encrypted_content") });
-
-    const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
-    const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
 
     var body_obj: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &body_obj, "model", dep);
@@ -587,6 +576,25 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     }
 
     try common.applyRequestExtra(aa, &body_obj, ctx.request_extra);
+    return body_obj;
+}
+
+/// Builds an OpenAI Responses API HTTP request (URL, headers, wire JSON body, and trace metadata).
+pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    const want_stream = ctx.stream or ctx.is_chatgpt_plan;
+    const use_fast = ctx.wire_cache != null and !common.extraOverridesKey(ctx.request_extra, "input");
+    const prep = if (use_fast)
+        try prepareWireMessagesFast(gpa, aa, ctx)
+    else
+        try prepareWireMessagesDom(aa, ctx);
+
+    const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
+    const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
+    const body_obj = try buildRequestBodyParams(aa, ctx, want_stream, use_cached_tools, prep.input_val);
 
     const body_val: Value = .{ .object = body_obj };
     const effective_stream = json_util.getBool(body_val, "stream") orelse want_stream;
@@ -604,32 +612,31 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
             aa,
             body_obj,
             "input",
-            wire_slices,
+            prep.wire_slices,
             if (tools_json != null) "tools" else null,
             tools_json,
         )
     else
         try json_util.stringify(aa, trace_body);
 
-    var headers: std.ArrayList(mod.Header) = .empty;
-    try common.upsertHeader(aa, &headers, "Content-Type", "application/json");
-    try common.upsertHeader(aa, &headers, "User-Agent", ctx.user_agent);
-    if (common.nonEmpty(ctx.token)) |tok| {
-        const auth_val = try std.fmt.allocPrint(aa, "Bearer {s}", .{tok});
-        try common.upsertHeader(aa, &headers, "Authorization", auth_val);
-    }
-    if (ctx.prompt_cache_key) {
-        const uuid36 = json_util.formatUuid36(ctx.session_id);
-        try common.upsertHeader(aa, &headers, "session_id", &uuid36);
-    }
-    for (ctx.extra_headers) |eh| {
-        try common.upsertHeader(aa, &headers, eh.name, eh.value);
-    }
+    var uuid36: [36]u8 = undefined;
+    var extra_hdr_buf: [1]common.HeaderKV = undefined;
+    const provider_headers: []const common.HeaderKV = if (ctx.prompt_cache_key) blk: {
+        uuid36 = json_util.formatUuid36(ctx.session_id);
+        extra_hdr_buf[0] = .{ .name = "session_id", .value = &uuid36 };
+        break :blk extra_hdr_buf[0..1];
+    } else &.{};
+    const headers_slice = try common.buildBaseHeaders(aa, ctx, .bearer, provider_headers);
 
     const base = std.mem.trimEnd(u8, ctx.api_base, "/");
     const url = try std.fmt.allocPrint(aa, "{s}/responses", .{base});
 
-    const headers_slice = try headers.toOwnedSlice(aa);
+    std.debug.assert(body_json.len > 0);
+    if (use_fast) {
+        std.debug.assert(prep.wire_slices.len == prep.wire_hashes.len);
+        std.debug.assert(prep.wire_slices.len == prep.wire_message_count);
+    }
+
     return .{
         .arena = arena,
         .url = url,
@@ -637,13 +644,13 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         .body_json = body_json,
         .trace_body = trace_body,
         .trace_frame = trace_frame,
-        .wire_items_json = wire_slices,
-        .wire_item_hashes = wire_hashes,
+        .wire_items_json = prep.wire_slices,
+        .wire_item_hashes = prep.wire_hashes,
         .tools_json = tools_json,
         .system_prompt = wire_sys_prompt,
         .trace_key = "input",
         .cache_points = &.{},
-        .wire_message_count = wire_count,
+        .wire_message_count = prep.wire_message_count,
         .stream = effective_stream,
     };
 }
@@ -1052,12 +1059,15 @@ fn tryScanFastDelta(raw: []const u8, sse_event: ?[]const u8, delta_buf: []u8) ?F
     var out_idx_opt: ?i64 = null;
     var call_id_opt: ?[]const u8 = null;
 
-    while (true) {
+    var closed = false;
+    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |field_idx| {
         const peek = scanner.peekNextTokenType() catch return null;
         if (peek == .object_end) {
             _ = scanner.next() catch return null;
+            closed = true;
             break;
         }
+        if (field_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
         const key = json_util.scanSimpleKey(&scanner) orelse return null;
         if (std.mem.eql(u8, key, "type")) {
             const vpeek = scanner.peekNextTokenType() catch return null;
@@ -1106,6 +1116,7 @@ fn tryScanFastDelta(raw: []const u8, sse_event: ?[]const u8, delta_buf: []u8) ?F
             scanner.skipValue() catch return null;
         }
     }
+    if (!closed) return null;
 
     const end_tok = scanner.next() catch return null;
     if (end_tok != .end_of_document) return null;
@@ -1485,8 +1496,133 @@ pub const WsChain = struct {
         };
     }
 
+    fn assertInvariants(self: *const WsChain) void {
+        std.debug.assert(self.output.items.len >= self.consumed.items.len);
+        if (!self.open) std.debug.assert(!self.streaming);
+    }
+
+    fn onResponseCreated(
+        self: *WsChain,
+        d: Value,
+        frames_to_send: *std.ArrayList([]u8),
+    ) Allocator.Error!void {
+        const aa = self.arena.allocator();
+        if (self.current_id != null) {
+            // Continuation response: splice all accepted steered texts as user messages.
+            for (self.accepted.items) |text| {
+                var part: json_util.ObjectMap = .empty;
+                try json_util.putString(aa, &part, "type", "input_text");
+                try json_util.putString(aa, &part, "text", text);
+                const msg = try user(aa, &.{.{ .object = part }});
+                const dup = try self.gpa.dupe(u8, text);
+                errdefer self.gpa.free(dup);
+                try self.output.ensureUnusedCapacity(self.gpa, 1);
+                try self.consumed.ensureUnusedCapacity(self.gpa, 1);
+                self.output.appendAssumeCapacity(msg);
+                self.consumed.appendAssumeCapacity(dup);
+            }
+            for (self.accepted.items) |s| self.gpa.free(s);
+            self.accepted.clearRetainingCapacity();
+            std.debug.assert(self.accepted.items.len == 0);
+        }
+
+        if (self.current_id) |old_id| {
+            self.gpa.free(old_id);
+            self.current_id = null;
+        }
+        if (d.object.get("response")) |rv| {
+            if (rv == .object) {
+                if (json_util.getString(rv, "id")) |id_s| {
+                    self.current_id = try self.gpa.dupe(u8, id_s);
+                }
+            }
+        }
+
+        // Flush any early steers buffered before response.created arrived.
+        if (self.early.items.len > 0) {
+            var flushed = self.early;
+            self.early = .empty;
+            defer {
+                for (flushed.items) |s| self.gpa.free(s);
+                flushed.deinit(self.gpa);
+            }
+            for (flushed.items) |text| {
+                const frame = try makeSteerFrame(self.gpa, self.current_id, text);
+                errdefer self.gpa.free(frame);
+                const dup = try self.gpa.dupe(u8, text);
+                errdefer self.gpa.free(dup);
+                try frames_to_send.ensureUnusedCapacity(self.gpa, 1);
+                try self.pending.ensureUnusedCapacity(self.gpa, 1);
+                frames_to_send.appendAssumeCapacity(frame);
+                self.pending.appendAssumeCapacity(dup);
+            }
+        }
+
+        self.items.clearRetainingCapacity();
+        self.streaming = true;
+    }
+
+    fn onResponseEnded(self: *WsChain, kind: []const u8, d: Value) Allocator.Error!void {
+        const aa = self.arena.allocator();
+        const resp_val: Value = if (d.object.get("response")) |rv|
+            (if (rv == .object) try json_util.clone(aa, rv) else .{ .object = .empty })
+        else
+            .{ .object = .empty };
+
+        var had_calls = false;
+        if (self.items.items.len > 0) {
+            std.sort.heap(IndexedItem, self.items.items, {}, IndexedItem.lessThan);
+            for (self.items.items) |entry| {
+                if (json_util.getString(entry.item, "type")) |t| {
+                    if (std.mem.eql(u8, t, "function_call")) had_calls = true;
+                }
+                try self.output.append(self.gpa, entry.item);
+            }
+            self.items.clearRetainingCapacity();
+        } else if (resp_val == .object) {
+            if (resp_val.object.get("output")) |ov| {
+                if (ov == .array) {
+                    for (ov.array.items) |item| {
+                        if (json_util.getString(item, "type")) |t| {
+                            if (std.mem.eql(u8, t, "function_call")) had_calls = true;
+                        }
+                        try self.output.append(self.gpa, item);
+                    }
+                }
+            }
+        }
+
+        const this_usage = if (resp_val == .object) parseUsage(resp_val.object.get("usage")) else meter.Usage{};
+        if (self.has_last) {
+            try self.earlier_usages.append(self.gpa, self.last_usage);
+        }
+        self.last_usage = this_usage;
+        self.last_response = resp_val;
+        self.last_status = if (std.mem.eql(u8, kind, "response.incomplete")) .incomplete else .completed;
+        self.last_had_calls = had_calls;
+        self.has_last = true;
+        self.streaming = false;
+    }
+
+    fn maybeCompleteChain(self: *WsChain) Allocator.Error!?WsStep {
+        if (self.last_had_calls or (self.pending.items.len == 0 and self.accepted.items.len == 0)) {
+            if (self.current_id) |old_id| {
+                self.gpa.free(old_id);
+                self.current_id = null;
+            }
+            self.open = false;
+            self.streaming = false;
+            return .{ .completed = try self.buildCompleted() };
+        }
+        return null;
+    }
+
     /// Process one JSON text frame received from the Responses WebSocket server.
     pub fn feedServerJson(self: *WsChain, raw_json: []const u8, cb: ?mod.StreamCallback) !WsStep {
+        self.assertInvariants();
+        defer self.assertInvariants();
+        if (!self.open) return .keep_going;
+
         // Zero-alloc fast path for high-frequency token delta frames.
         var delta_buf: [1024]u8 = undefined;
         if (tryScanFastDelta(raw_json, null, &delta_buf)) |fast| {
@@ -1530,59 +1666,7 @@ pub const WsChain = struct {
             }
         } else {
             if (std.mem.eql(u8, kind, "response.created")) {
-                const aa = self.arena.allocator();
-                if (self.current_id != null) {
-                    // Continuation response: splice all accepted steered texts as user messages.
-                    for (self.accepted.items) |text| {
-                        var part: json_util.ObjectMap = .empty;
-                        try json_util.putString(aa, &part, "type", "input_text");
-                        try json_util.putString(aa, &part, "text", text);
-                        const msg = try user(aa, &.{.{ .object = part }});
-                        const dup = try self.gpa.dupe(u8, text);
-                        errdefer self.gpa.free(dup);
-                        try self.output.ensureUnusedCapacity(self.gpa, 1);
-                        try self.consumed.ensureUnusedCapacity(self.gpa, 1);
-                        self.output.appendAssumeCapacity(msg);
-                        self.consumed.appendAssumeCapacity(dup);
-                    }
-                    for (self.accepted.items) |s| self.gpa.free(s);
-                    self.accepted.clearRetainingCapacity();
-                }
-
-                if (self.current_id) |old_id| {
-                    self.gpa.free(old_id);
-                    self.current_id = null;
-                }
-                if (d.object.get("response")) |rv| {
-                    if (rv == .object) {
-                        if (json_util.getString(rv, "id")) |id_s| {
-                            self.current_id = try self.gpa.dupe(u8, id_s);
-                        }
-                    }
-                }
-
-                // Flush any early steers buffered before response.created arrived.
-                if (self.early.items.len > 0) {
-                    var flushed = self.early;
-                    self.early = .empty;
-                    defer {
-                        for (flushed.items) |s| self.gpa.free(s);
-                        flushed.deinit(self.gpa);
-                    }
-                    for (flushed.items) |text| {
-                        const frame = try makeSteerFrame(self.gpa, self.current_id, text);
-                        errdefer self.gpa.free(frame);
-                        const dup = try self.gpa.dupe(u8, text);
-                        errdefer self.gpa.free(dup);
-                        try frames_to_send.ensureUnusedCapacity(self.gpa, 1);
-                        try self.pending.ensureUnusedCapacity(self.gpa, 1);
-                        frames_to_send.appendAssumeCapacity(frame);
-                        self.pending.appendAssumeCapacity(dup);
-                    }
-                }
-
-                self.items.clearRetainingCapacity();
-                self.streaming = true;
+                try self.onResponseCreated(d, &frames_to_send);
             }
 
             if (cb) |callback| {
@@ -1606,66 +1690,23 @@ pub const WsChain = struct {
                     }
                 }
             } else if (std.mem.eql(u8, kind, "response.completed") or std.mem.eql(u8, kind, "response.incomplete")) {
-                const aa = self.arena.allocator();
-                const resp_val: Value = if (d.object.get("response")) |rv|
-                    (if (rv == .object) try json_util.clone(aa, rv) else .{ .object = .empty })
-                else
-                    .{ .object = .empty };
-
-                var had_calls = false;
-                if (self.items.items.len > 0) {
-                    std.sort.heap(IndexedItem, self.items.items, {}, IndexedItem.lessThan);
-                    for (self.items.items) |entry| {
-                        if (json_util.getString(entry.item, "type")) |t| {
-                            if (std.mem.eql(u8, t, "function_call")) had_calls = true;
-                        }
-                        try self.output.append(self.gpa, entry.item);
-                    }
-                    self.items.clearRetainingCapacity();
-                } else if (resp_val == .object) {
-                    if (resp_val.object.get("output")) |ov| {
-                        if (ov == .array) {
-                            for (ov.array.items) |item| {
-                                if (json_util.getString(item, "type")) |t| {
-                                    if (std.mem.eql(u8, t, "function_call")) had_calls = true;
-                                }
-                                try self.output.append(self.gpa, item);
-                            }
-                        }
-                    }
-                }
-
-                const this_usage = if (resp_val == .object) parseUsage(resp_val.object.get("usage")) else meter.Usage{};
-                if (self.has_last) {
-                    try self.earlier_usages.append(self.gpa, self.last_usage);
-                }
-                self.last_usage = this_usage;
-                self.last_response = resp_val;
-                self.last_status = if (std.mem.eql(u8, kind, "response.incomplete")) .incomplete else .completed;
-                self.last_had_calls = had_calls;
-                self.has_last = true;
-                self.streaming = false;
+                try self.onResponseEnded(kind, d);
                 ended = true;
             } else if (std.mem.eql(u8, kind, "response.failed")) {
                 self.open = false;
+                self.streaming = false;
                 const info = try extractResponseFailedInfo(self.gpa, d);
                 return .{ .failed = info };
             } else if (std.mem.eql(u8, kind, "error")) {
                 self.open = false;
+                self.streaming = false;
                 const info = try extractErrorEventInfo(self.gpa, d, raw_json);
                 return .{ .failed = info };
             }
         }
 
         if (!self.streaming and (ended or std.mem.startsWith(u8, kind, "response.steer."))) {
-            if (self.last_had_calls or (self.pending.items.len == 0 and self.accepted.items.len == 0)) {
-                if (self.current_id) |old_id| {
-                    self.gpa.free(old_id);
-                    self.current_id = null;
-                }
-                self.open = false;
-                return .{ .completed = try self.buildCompleted() };
-            }
+            if (try self.maybeCompleteChain()) |step| return step;
         }
 
         if (frames_to_send.items.len > 0) {

@@ -162,6 +162,7 @@ pub const WsClient = struct {
 
         fn releaseFd(self: *State) void {
             const prev = self.fd_state.fetchSub(1, .acq_rel);
+            std.debug.assert((prev & ~closed_bit) > 0);
             const remaining = (prev - 1) & ~closed_bit;
             if (remaining == 0) {
                 self.stream.close(self.io);
@@ -564,7 +565,7 @@ pub const WsClient = struct {
         var msg_opcode: u4 = 0;
         var frame_count: u32 = 0;
 
-        while (true) {
+        while (frame_count < max_frames_per_message) : (frame_count += 1) {
             var head2: [2]u8 = undefined;
             try self.readExactWakeable(&head2, wakeup_fd, idle_timeout_ms, &deadline_ns, on_wakeup);
 
@@ -603,9 +604,6 @@ pub const WsClient = struct {
                     if (masked) unmaskInPlace(ctrl, mask_key);
                 }
 
-                frame_count += 1;
-                if (frame_count > max_frames_per_message) return error.ProtocolError;
-
                 switch (op) {
                     0x9 => {
                         // Ping: reply with Pong carrying identical payload and continue reading.
@@ -641,9 +639,6 @@ pub const WsClient = struct {
                 else => return error.ProtocolError,
             }
 
-            frame_count += 1;
-            if (frame_count > max_frames_per_message) return error.ProtocolError;
-
             if (msg_opcode == 0x1) {
                 if (frame_len > max_message_bytes -| out_buf.items.len) return error.FrameTooLarge;
                 const start = out_buf.items.len;
@@ -667,6 +662,7 @@ pub const WsClient = struct {
                 }
             }
         }
+        return error.ProtocolError;
     }
 
     fn refreshDeadline(state: *State, idle_timeout_ms: u32, deadline_ns: *?i96) void {
@@ -971,6 +967,7 @@ pub fn resolveProxyUrl(
         getNonEmptyEnv(em, &.{ "http_proxy", "HTTP_PROXY" });
 
     const url = proxy orelse return null;
+    const startsWithIgnoreCase = net_util.startsWithIgnoreCase;
     if (startsWithIgnoreCase(url, "http://") or startsWithIgnoreCase(url, "https://")) {
         return url;
     }
@@ -985,11 +982,6 @@ fn getNonEmptyEnv(em: *const std.process.Environ.Map, names: []const []const u8)
         }
     }
     return null;
-}
-
-fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
-    if (haystack.len < prefix.len) return false;
-    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
 }
 
 fn connectTcp(io: Io, host: []const u8, port: u16, timeout_ms: u32) !Io.net.Stream {
@@ -1125,21 +1117,6 @@ fn sendConnectTunnel(
     }
 }
 
-fn isValidWsHeaderName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    for (name) |c| {
-        if (c == ':' or c == '\r' or c == '\n' or c == 0) return false;
-    }
-    return true;
-}
-
-fn isValidWsHeaderValue(value: []const u8) bool {
-    for (value) |c| {
-        if (c == '\r' or c == '\n' or c == 0) return false;
-    }
-    return true;
-}
-
 fn performWebSocketHandshake(
     state: *WsClient.State,
     target: *const ParsedUrl,
@@ -1150,7 +1127,7 @@ fn performWebSocketHandshake(
     const io = state.io;
 
     for (headers) |h| {
-        if (!isValidWsHeaderName(h.name) or !isValidWsHeaderValue(h.value)) {
+        if (!net_util.isValidHeaderName(h.name) or !net_util.isValidHeaderValue(h.value)) {
             return error.InvalidHandshake;
         }
     }

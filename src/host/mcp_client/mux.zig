@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
 const config = @import("config.zig");
@@ -52,51 +51,26 @@ const HttpMuxState = struct {
         const url = try allocator.dupe(u8, raw_url);
         errdefer allocator.free(url);
 
-        var hdrs: std.ArrayList(KV) = .empty;
-        errdefer {
-            for (hdrs.items) |*kv| kv.deinit(allocator);
-            hdrs.deinit(allocator);
-        }
-        for (spec.headers) |kv| {
-            try hdrs.ensureUnusedCapacity(allocator, 1);
-            const k = try allocator.dupe(u8, kv.key);
-            errdefer allocator.free(k);
-            const v = try config.expandEnvVars(allocator, kv.value, environ_map);
-            hdrs.appendAssumeCapacity(.{ .key = k, .value = v });
-        }
+        const hdrs = try config.copyHeaders(allocator, spec.headers, environ_map, true);
+        errdefer config.freeHeaders(allocator, hdrs);
 
-        const shared_http: ?*http_mod.SharedSessionTransport = if (comptime build_options.enable_net) blk: {
-            const tr = try allocator.create(http_mod.SharedSessionTransport);
-            tr.* = http_mod.SharedSessionTransport.init(allocator, io, environ_map);
-            break :blk tr;
-        } else null;
-        errdefer if (comptime build_options.enable_net) {
-            if (shared_http) |tr| {
-                tr.deinit();
-                allocator.destroy(tr);
-            }
-        };
+        const shared_http = try HttpTransport.createSharedHttp(allocator, io, environ_map);
+        errdefer HttpTransport.destroySharedHttp(allocator, shared_http);
 
         return .{
             .url = url,
-            .headers = try hdrs.toOwnedSlice(allocator),
+            .headers = hdrs,
             .environ_map = environ_map,
             .shared_http = shared_http,
         };
     }
 
     fn deinit(self: *HttpMuxState, allocator: Allocator) void {
-        if (comptime build_options.enable_net) {
-            if (self.shared_http) |tr| {
-                tr.deinit();
-                allocator.destroy(tr);
-                self.shared_http = null;
-            }
-        }
+        HttpTransport.destroySharedHttp(allocator, self.shared_http);
+        self.shared_http = null;
         self.active_guards.deinit(allocator);
         allocator.free(self.url);
-        for (self.headers) |*kv| kv.deinit(allocator);
-        if (self.headers.len > 0) allocator.free(self.headers);
+        config.freeHeaders(allocator, self.headers);
         if (self.session_id) |s| allocator.free(s);
         if (self.protocol_version) |v| allocator.free(v);
         self.* = undefined;
@@ -157,7 +131,7 @@ const HttpMuxState = struct {
         self.protocol_version = dup;
     }
 
-    fn createTransport(self: *HttpMuxState, allocator: Allocator, io: Io, timeout_s: f64) !HttpTransport {
+    fn createTransport(self: *HttpMuxState, allocator: Allocator, io: Io, timeout_ms: u32) !HttpTransport {
         self.state_mutex.lockUncancelable(io);
         const sid_copy: ?[]u8 = if (self.session_id) |s| allocator.dupe(u8, s) catch {
             self.state_mutex.unlock(io);
@@ -181,7 +155,7 @@ const HttpMuxState = struct {
             self.environ_map,
             sid_copy,
             pv_copy,
-            timeout_s,
+            timeout_ms,
             self.shared_http,
         );
     }
@@ -225,7 +199,7 @@ pub const DaemonMux = struct {
         name: []const u8,
         spec: *const ServerSpec,
         environ_map: ?*const std.process.Environ.Map,
-        timeout_s: f64,
+        timeout_ms: u32,
         err_detail: ?*?[]u8,
     ) !*DaemonMux {
         var transferred_to_destroy = false;
@@ -272,7 +246,7 @@ pub const DaemonMux = struct {
             self.reader_thread = try std.Thread.spawn(.{}, readerThreadMain, .{self});
         }
 
-        try self.initialize(timeout_s, err_detail);
+        try self.initialize(timeout_ms, err_detail);
 
         return self;
     }
@@ -322,6 +296,7 @@ pub const DaemonMux = struct {
             th.join();
             self.reader_thread = null;
         }
+        std.debug.assert(self.reader_thread == null);
 
         // Defensively free any remaining queued/in-flight server replies and pending slot buffers
         // (reader thread and all workers are already joined).
@@ -355,34 +330,40 @@ pub const DaemonMux = struct {
         self.allocator.destroy(self);
     }
 
-    fn initialize(self: *DaemonMux, timeout_s: f64, err_detail: ?*?[]u8) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
+    const MuxRequester = struct {
+        mux: *DaemonMux,
+        err_alloc: Allocator,
+        timeout_ms: u32,
+        err_detail: ?*?[]u8,
 
-        var client_info: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &client_info, "name", config.CLIENT_NAME);
-        try json_util.putString(aa, &client_info, "version", config.CLIENT_VERSION);
-
-        var params: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &params, "protocolVersion", config.PROTOCOL_VERSION);
-        try json_util.putValue(aa, &params, "capabilities", json_util.newObject());
-        try json_util.putValue(aa, &params, "clientInfo", .{ .object = client_info });
-
-        var hello = try self.request(self.allocator, "initialize", .{ .object = params }, timeout_s, err_detail);
-        defer hello.deinit();
-
-        const init_notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
-        switch (self.upstream) {
-            .http => |*hs| {
-                const pv = json_util.getString(hello.value, "protocolVersion") orelse config.PROTOCOL_VERSION;
-                try hs.setProtocolVersion(self.allocator, self.io, if (pv.len > 0) pv else config.PROTOCOL_VERSION);
-                try self.notifyHttp(self.allocator, init_notif, timeout_s, err_detail);
-            },
-            .stdio => {
-                try self.sendStdioRaw(init_notif);
-            },
+        pub fn rpcRequest(self: MuxRequester, allocator: Allocator, method: []const u8, params: ?Value) !std.json.Parsed(Value) {
+            return self.mux.request(allocator, method, params, self.timeout_ms, self.err_detail);
         }
+
+        pub fn setProtocolError(self: MuxRequester, msg: []const u8) void {
+            config.setErrDetail(self.err_alloc, self.err_detail, msg);
+        }
+
+        pub fn finishInitialize(self: MuxRequester, protocol_version: []const u8) !void {
+            switch (self.mux.upstream) {
+                .http => |*hs| {
+                    try hs.setProtocolVersion(self.mux.allocator, self.mux.io, protocol_version);
+                    try self.mux.notifyHttp(self.err_alloc, config.protocol.INITIALIZED_NOTIFICATION, self.timeout_ms, self.err_detail);
+                },
+                .stdio => {
+                    try self.mux.sendStdioRaw(config.protocol.INITIALIZED_NOTIFICATION);
+                },
+            }
+        }
+    };
+
+    fn initialize(self: *DaemonMux, timeout_ms: u32, err_detail: ?*?[]u8) !void {
+        return config.protocol.initialize(MuxRequester{
+            .mux = self,
+            .err_alloc = self.allocator,
+            .timeout_ms = timeout_ms,
+            .err_detail = err_detail,
+        }, self.allocator);
     }
 
     pub fn request(
@@ -390,87 +371,27 @@ pub const DaemonMux = struct {
         allocator: Allocator,
         method: []const u8,
         params: ?Value,
-        timeout_s: f64,
+        timeout_ms: u32,
         err_detail: ?*?[]u8,
     ) !std.json.Parsed(Value) {
         return switch (self.upstream) {
-            .stdio => self.requestStdio(allocator, method, params, timeout_s, err_detail),
-            .http => self.requestHttp(allocator, method, params, timeout_s, err_detail),
+            .stdio => self.requestStdio(allocator, method, params, timeout_ms, err_detail),
+            .http => self.requestHttp(allocator, method, params, timeout_ms, err_detail),
         };
     }
 
     pub fn listTools(
         self: *DaemonMux,
         allocator: Allocator,
-        timeout_s: f64,
+        timeout_ms: u32,
         err_detail: ?*?[]u8,
     ) !std.json.Parsed(Value) {
-        const out_arena = try allocator.create(std.heap.ArenaAllocator);
-        out_arena.* = std.heap.ArenaAllocator.init(allocator);
-        errdefer {
-            out_arena.deinit();
-            allocator.destroy(out_arena);
-        }
-        const out_a = out_arena.allocator();
-
-        var scratch = std.heap.ArenaAllocator.init(allocator);
-        defer scratch.deinit();
-        const sa = scratch.allocator();
-
-        var all_tools = json_util.Array.init(out_a);
-        var seen_cursors = std.StringHashMap(void).init(sa);
-        var cursor: ?[]u8 = null;
-
-        var page_idx: usize = 0;
-        while (page_idx < config.MAX_TOOLS_PAGES) : (page_idx += 1) {
-            var params_val: ?Value = null;
-            if (cursor) |c| {
-                var p: json_util.ObjectMap = .empty;
-                try json_util.putString(sa, &p, "cursor", c);
-                params_val = .{ .object = p };
-            }
-
-            var page = try self.request(allocator, "tools/list", params_val, timeout_s, err_detail);
-            defer page.deinit();
-
-            if (json_util.getArray(page.value, "tools")) |tools_slice| {
-                for (tools_slice) |t| {
-                    if (t != .object) continue;
-                    const tname = json_util.getString(t, "name") orelse continue;
-                    if (tname.len == 0) continue;
-                    try all_tools.append(try json_util.clone(out_a, t));
-                }
-            }
-
-            const next_val = if (page.value == .object) page.value.object.get("nextCursor") else null;
-            if (next_val == null or next_val.? == .null) {
-                return .{
-                    .arena = out_arena,
-                    .value = .{ .array = all_tools },
-                };
-            }
-            if (next_val.? != .string) {
-                config.setErrDetail(allocator, err_detail, "the server returned an invalid or repeated tools/list cursor");
-                return error.McpProtocolError;
-            }
-            const next_cursor = next_val.?.string;
-            if (next_cursor.len == 0) {
-                return .{
-                    .arena = out_arena,
-                    .value = .{ .array = all_tools },
-                };
-            }
-            if (seen_cursors.contains(next_cursor)) {
-                config.setErrDetail(allocator, err_detail, "the server returned an invalid or repeated tools/list cursor");
-                return error.McpProtocolError;
-            }
-            const owned_cursor = try sa.dupe(u8, next_cursor);
-            try seen_cursors.put(owned_cursor, {});
-            cursor = owned_cursor;
-        }
-
-        config.setErrDetail(allocator, err_detail, "the server's tool list exceeded 50 pages; the list is incomplete");
-        return error.McpProtocolError;
+        return config.protocol.listTools(MuxRequester{
+            .mux = self,
+            .err_alloc = allocator,
+            .timeout_ms = timeout_ms,
+            .err_detail = err_detail,
+        }, allocator);
     }
 
     pub fn callTool(
@@ -478,18 +399,15 @@ pub const DaemonMux = struct {
         allocator: Allocator,
         tool_name: []const u8,
         arguments: Value,
-        timeout_s: f64,
+        timeout_ms: u32,
         err_detail: ?*?[]u8,
     ) !std.json.Parsed(Value) {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
-
-        var params: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &params, "name", tool_name);
-        try json_util.putValue(aa, &params, "arguments", try json_util.clone(aa, arguments));
-
-        return self.request(allocator, "tools/call", .{ .object = params }, timeout_s, err_detail);
+        return config.protocol.callTool(MuxRequester{
+            .mux = self,
+            .err_alloc = allocator,
+            .timeout_ms = timeout_ms,
+            .err_detail = err_detail,
+        }, allocator, tool_name, arguments);
     }
 
     const NonBlockWriteResult = union(enum) {
@@ -687,6 +605,7 @@ pub const DaemonMux = struct {
         self.pending_mutex.lockUncancelable(self.io);
         defer self.pending_mutex.unlock(self.io);
         const slot = &self.slots[slot_idx];
+        std.debug.assert(slot.in_use);
         if (slot.response_json) |r| self.allocator.free(r);
         if (slot.err_msg) |e| self.allocator.free(e);
         slot.response_json = null;
@@ -701,7 +620,7 @@ pub const DaemonMux = struct {
         allocator: Allocator,
         method: []const u8,
         params: ?Value,
-        timeout_s: f64,
+        timeout_ms: u32,
         err_detail: ?*?[]u8,
     ) !std.json.Parsed(Value) {
         const wanted_id = self.next_id.fetchAdd(1, .monotonic) + 1;
@@ -747,7 +666,7 @@ pub const DaemonMux = struct {
         };
 
         const start_ts = Io.Clock.awake.now(self.io);
-        const timeout_ns: i96 = @intFromFloat(@max(0.01, timeout_s) * @as(f64, @floatFromInt(std.time.ns_per_s)));
+        const timeout_ns = config.timeoutMsToNs(timeout_ms);
 
         var resp_json: ?[]u8 = null;
         var slot_err: ?[]u8 = null;
@@ -766,7 +685,8 @@ pub const DaemonMux = struct {
                 }
                 const elapsed_ns = start_ts.untilNow(self.io, .awake).nanoseconds;
                 if (elapsed_ns >= timeout_ns) {
-                    if (std.fmt.allocPrint(allocator, "no answer from the server in {d:.1} seconds", .{timeout_s})) |m| {
+                    const secs = @as(f64, @floatFromInt(timeout_ms)) / 1000.0;
+                    if (std.fmt.allocPrint(allocator, "no answer from the server in {d:.1} seconds", .{secs})) |m| {
                         config.setErrDetailOwned(allocator, err_detail, m);
                     } else |_| {
                         // OOM formatting timeout message; caller falls back to @errorName(error.Timeout).
@@ -799,7 +719,51 @@ pub const DaemonMux = struct {
         return config.parseJsonRpcResult(allocator, raw, err_detail);
     }
 
-    fn notifyHttp(self: *DaemonMux, allocator: Allocator, notif_json: []const u8, timeout_s: f64, err_detail: ?*?[]u8) !void {
+    const HttpExchange = struct {
+        mux: *DaemonMux,
+        ht: *HttpTransport,
+        err_alloc: Allocator,
+        err_detail: ?*?[]u8,
+
+        pub fn send(self: HttpExchange, msg_json: []const u8, wanted_id: ?i64, timeout_ms: u32) !void {
+            self.ht.timeout_ms = timeout_ms;
+            self.ht.send(msg_json, wanted_id) catch |err| {
+                if (self.ht.last_error) |e| config.setErrDetail(self.err_alloc, self.err_detail, e);
+                return err;
+            };
+            if (self.ht.session_id) |sid| {
+                self.mux.upstream.http.updateSessionId(self.mux.allocator, self.mux.io, sid);
+            }
+        }
+
+        pub fn receive(self: HttpExchange, allocator: Allocator, _: u32) !std.json.Parsed(Value) {
+            return self.ht.receive(allocator) catch |err| {
+                if (self.ht.last_error) |e| config.setErrDetail(self.err_alloc, self.err_detail, e);
+                return err;
+            };
+        }
+
+        pub fn checkCancelled(self: HttpExchange) !void {
+            if (self.mux.shutting_down.load(.seq_cst)) {
+                config.setErrDetail(self.err_alloc, self.err_detail, "daemon shutting down");
+                return error.Cancelled;
+            }
+        }
+
+        pub fn setTimeoutError(self: HttpExchange, _: u32) void {
+            config.setErrDetail(self.err_alloc, self.err_detail, "no answer from the server before deadline");
+        }
+
+        pub fn setProtocolError(self: HttpExchange, msg: []const u8) void {
+            config.setErrDetail(self.err_alloc, self.err_detail, msg);
+        }
+
+        pub fn unwrapResult(self: HttpExchange, msg: *std.json.Parsed(Value)) !std.json.Parsed(Value) {
+            return config.unwrapJsonRpcResult(self.err_alloc, msg, self.err_detail);
+        }
+    };
+
+    fn notifyHttp(self: *DaemonMux, allocator: Allocator, notif_json: []const u8, timeout_ms: u32, err_detail: ?*?[]u8) !void {
         var guard: http_mod.SocketGuard = .{};
         self.upstream.http.registerGuard(self.allocator, self.io, &guard) catch |err| {
             if (err == error.ServerExited) config.setErrDetail(allocator, err_detail, "daemon shutting down");
@@ -807,17 +771,12 @@ pub const DaemonMux = struct {
         };
         defer self.upstream.http.unregisterGuard(self.io, &guard);
 
-        var ht = try self.upstream.http.createTransport(self.allocator, self.io, timeout_s);
+        var ht = try self.upstream.http.createTransport(self.allocator, self.io, timeout_ms);
         defer ht.deinit();
         ht.socket_guard = &guard;
 
-        ht.send(notif_json, null) catch |err| {
-            if (ht.last_error) |e| config.setErrDetail(allocator, err_detail, e);
-            return err;
-        };
-        if (ht.session_id) |sid| {
-            self.upstream.http.updateSessionId(self.allocator, self.io, sid);
-        }
+        const ex = HttpExchange{ .mux = self, .ht = &ht, .err_alloc = allocator, .err_detail = err_detail };
+        try ex.send(notif_json, null, timeout_ms);
     }
 
     fn requestHttp(
@@ -825,12 +784,9 @@ pub const DaemonMux = struct {
         allocator: Allocator,
         method: []const u8,
         params: ?Value,
-        timeout_s: f64,
+        timeout_ms: u32,
         err_detail: ?*?[]u8,
     ) !std.json.Parsed(Value) {
-        const start_ts = Io.Clock.awake.now(self.io);
-        const timeout_ns: i96 = @intFromFloat(@max(0.01, timeout_s) * @as(f64, @floatFromInt(std.time.ns_per_s)));
-
         const wanted_id = self.next_id.fetchAdd(1, .monotonic) + 1;
         const req_json = try config.encodeJsonRpcRequest(allocator, wanted_id, method, params);
         defer allocator.free(req_json);
@@ -842,66 +798,12 @@ pub const DaemonMux = struct {
         };
         defer self.upstream.http.unregisterGuard(self.io, &guard);
 
-        var ht = try self.upstream.http.createTransport(self.allocator, self.io, timeout_s);
+        var ht = try self.upstream.http.createTransport(self.allocator, self.io, timeout_ms);
         defer ht.deinit();
         ht.socket_guard = &guard;
 
-        ht.send(req_json, wanted_id) catch |err| {
-            if (ht.last_error) |e| config.setErrDetail(allocator, err_detail, e);
-            return err;
-        };
-        if (ht.session_id) |sid| {
-            self.upstream.http.updateSessionId(self.allocator, self.io, sid);
-        }
-
-        var skipped: usize = 0;
-        while (true) {
-            if (self.shutting_down.load(.seq_cst)) {
-                config.setErrDetail(allocator, err_detail, "daemon shutting down");
-                return error.Cancelled;
-            }
-            if (start_ts.untilNow(self.io, .awake).nanoseconds >= timeout_ns) {
-                config.setErrDetail(allocator, err_detail, "no answer from the server before deadline");
-                return error.Timeout;
-            }
-            var msg = ht.receive(allocator) catch |err| {
-                if (ht.last_error) |e| config.setErrDetail(allocator, err_detail, e);
-                return err;
-            };
-            var keep_msg = false;
-            defer if (!keep_msg) msg.deinit();
-
-            if (msg.value == .object) {
-                if (msg.value.object.get("method")) |mval| {
-                    if (msg.value.object.get("id")) |srv_id| {
-                        if (srv_id != .null) {
-                            const srv_method = if (mval == .string) mval.string else "";
-                            const reply_json = try config.encodeServerReply(allocator, srv_id, std.mem.eql(u8, srv_method, "ping"));
-                            defer allocator.free(reply_json);
-                            ht.send(reply_json, null) catch |err| {
-                                if (ht.last_error) |e| config.setErrDetail(allocator, err_detail, e);
-                                return err;
-                            };
-                            if (ht.session_id) |sid| {
-                                self.upstream.http.updateSessionId(self.allocator, self.io, sid);
-                            }
-                        }
-                    }
-                } else if (msg.value.object.get("id")) |id_val| {
-                    if (id_val == .integer and id_val.integer == wanted_id) {
-                        const out = try config.unwrapJsonRpcResult(allocator, &msg, err_detail);
-                        keep_msg = true;
-                        return out;
-                    }
-                }
-            }
-
-            skipped += 1;
-            if (skipped >= config.MAX_SKIPPED_MESSAGES) {
-                config.setErrDetail(allocator, err_detail, "server sent too many unrelated messages before replying");
-                return error.McpProtocolError;
-            }
-        }
+        const ex = HttpExchange{ .mux = self, .ht = &ht, .err_alloc = allocator, .err_detail = err_detail };
+        return config.protocol.exchangeJsonRpc(ex, allocator, self.io, wanted_id, req_json, timeout_ms);
     }
 
     fn readerThreadMain(self: *DaemonMux) void {
@@ -914,74 +816,20 @@ pub const DaemonMux = struct {
             }
             if (st.stdout_eof) break;
 
-            const stdout_file = st.child.stdout orelse {
-                st.stdout_eof = true;
-                break;
-            };
-
-            var fds: [2]std.posix.pollfd = undefined;
-            var nfds: usize = 0;
-            fds[nfds] = .{
-                .fd = stdout_file.handle,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            };
-            nfds += 1;
-
-            var stderr_idx: ?usize = null;
-            if (!st.stderr_eof) {
-                if (st.child.stderr) |se| {
-                    stderr_idx = nfds;
-                    fds[nfds] = .{
-                        .fd = se.handle,
-                        .events = std.posix.POLL.IN,
-                        .revents = 0,
-                    };
-                    nfds += 1;
-                }
-            }
-
             const poll_ms: i32 = if (self.hasPendingReplies()) 2 else 25;
-            const ready = std.posix.poll(fds[0..nfds], poll_ms) catch 0;
-            if (ready == 0) continue;
-
-            if (stderr_idx) |si| {
-                const rev = fds[si].revents;
-                if ((rev & std.posix.POLL.NVAL) != 0) {
-                    st.stderr_eof = true;
-                } else if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                    var tmp: [4096]u8 = undefined;
-                    const n = std.posix.read(fds[si].fd, &tmp) catch 0;
-                    if (n == 0) {
-                        st.stderr_eof = true;
-                    } else {
-                        st.appendErrTail(tmp[0..n]);
-                    }
-                }
-            }
-
-            const out_rev = fds[0].revents;
-            if ((out_rev & std.posix.POLL.NVAL) != 0) {
+            const step = st.pollReadStep(poll_ms) catch {
                 st.stdout_eof = true;
                 break;
-            }
-            if ((out_rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                var tmp: [8192]u8 = undefined;
-                const n = std.posix.read(fds[0].fd, &tmp) catch 0;
-                if (n == 0) {
-                    st.stdout_eof = true;
-                    break;
-                }
-                if (st.read_buf.items.len + n > config.MAX_LINE_BYTES) {
+            };
+            switch (step) {
+                .timeout => {},
+                .data_read => self.drainStdioBufferedLines(),
+                .stdout_eof => break,
+                .line_too_long => {
                     line_overflow = true;
                     st.stdout_eof = true;
                     break;
-                }
-                st.read_buf.appendSlice(self.allocator, tmp[0..n]) catch {
-                    st.stdout_eof = true;
-                    break;
-                };
-                self.drainStdioBufferedLines();
+                },
             }
         }
 
@@ -996,34 +844,10 @@ pub const DaemonMux = struct {
                 }
             }
 
-            st.drainStderrBriefly();
-            const said = st.saidSuffix(self.allocator);
-            defer self.allocator.free(said);
-
-            var close_msg: ?[]u8 = null;
-            if (line_overflow) {
-                close_msg = self.allocator.dupe(u8, "server output line exceeded maximum length") catch null;
-            } else if (st.child.id) |pid| {
-                var tries: usize = 0;
-                while (tries < 5) : (tries += 1) {
-                    if (config.tryWaitChildPosix(pid)) |raw_status| {
-                        // Record reap without touching child.stdin (owned by send_mutex/shutdown).
-                        st.child.id = null;
-                        if (std.posix.W.IFEXITED(raw_status)) {
-                            const code = std.posix.W.EXITSTATUS(raw_status);
-                            close_msg = std.fmt.allocPrint(self.allocator, "the server stopped (exit status {d}){s}", .{ code, said }) catch null;
-                        } else {
-                            close_msg = std.fmt.allocPrint(self.allocator, "the server stopped unexpectedly{s}", .{said}) catch null;
-                        }
-                        break;
-                    }
-                    // Best-effort short poll sleep while checking child exit status.
-                    self.io.sleep(.fromMilliseconds(15), .awake) catch {};
-                }
-            }
-            if (close_msg == null) {
-                close_msg = std.fmt.allocPrint(self.allocator, "the server closed its output before replying{s}", .{said}) catch null;
-            }
+            const close_msg: ?[]u8 = if (line_overflow)
+                self.allocator.dupe(u8, "server output line exceeded maximum length") catch null
+            else
+                st.reapAndFormatExit(self.allocator, false) catch null;
             defer if (close_msg) |m| self.allocator.free(m);
 
             self.markUpstreamClosed(close_msg orelse "the server closed its output before replying");
@@ -1033,16 +857,8 @@ pub const DaemonMux = struct {
 
     fn drainStdioBufferedLines(self: *DaemonMux) void {
         const st = &self.upstream.stdio;
-        while (std.mem.indexOfScalar(u8, st.read_buf.items, '\n')) |nl| {
-            const raw_line = self.allocator.dupe(u8, st.read_buf.items[0..nl]) catch return;
+        while (st.popRawLine(self.allocator) catch return) |raw_line| {
             defer self.allocator.free(raw_line);
-
-            const rest_len = st.read_buf.items.len - (nl + 1);
-            if (rest_len > 0) {
-                std.mem.copyForwards(u8, st.read_buf.items[0..rest_len], st.read_buf.items[nl + 1 ..]);
-            }
-            st.read_buf.items.len = rest_len;
-
             self.dispatchStdioLine(raw_line);
         }
     }

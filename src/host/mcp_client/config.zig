@@ -13,19 +13,19 @@ const store = native.store;
 pub const PROTOCOL_VERSION = "2025-06-18";
 pub const CLIENT_NAME = "handz";
 pub const CLIENT_VERSION = core.version;
-pub const DEFAULT_TIMEOUT_S: f64 = 120.0;
-pub const DAEMON_IDLE_S: f64 = 300.0;
-pub const MAX_TOOLS_PAGES: usize = 50;
-pub const MAX_CONCURRENT_CLIENTS: usize = 32;
-pub const DEFAULT_BATCH_CONCURRENCY: usize = 8;
-pub const MAX_BATCH_CONCURRENCY: usize = 32;
+pub const DEFAULT_TIMEOUT_MS: u32 = 120_000;
+pub const DAEMON_IDLE_MS: u32 = 300_000;
+pub const MAX_TOOLS_PAGES: u16 = 50;
+pub const MAX_CONCURRENT_CLIENTS: u16 = 32;
+pub const DEFAULT_BATCH_CONCURRENCY: u16 = 8;
+pub const MAX_BATCH_CONCURRENCY: u16 = 32;
 
-pub const MAX_PENDING_SLOTS: usize = 64;
-pub const MAX_PENDING_SERVER_REPLIES: usize = 64;
-pub const MAX_SKIPPED_MESSAGES: usize = 10_000;
-pub const MAX_HTTP_INBOX_ITEMS: usize = 256;
+pub const MAX_PENDING_SLOTS: u16 = 64;
+pub const MAX_PENDING_SERVER_REPLIES: u16 = 64;
+pub const MAX_SKIPPED_MESSAGES: u32 = 10_000;
+pub const MAX_HTTP_INBOX_ITEMS: u16 = 256;
 pub const MAX_HTTP_INBOX_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_ERR_TAIL_BYTES: usize = 2048;
+pub const MAX_ERR_TAIL_BYTES: u16 = 2048;
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SOCKET_RESP_BYTES: usize = 64 * 1024 * 1024;
@@ -70,10 +70,70 @@ pub fn parseKvArg(raw: []const u8) ?RawKV {
     return .{ .key = raw[0..eq], .value = raw[eq + 1 ..] };
 }
 
-pub fn parseTimeout(s: []const u8) ?f64 {
+pub fn parseTimeoutMs(s: []const u8) ?u32 {
     const v = std.fmt.parseFloat(f64, s) catch return null;
-    if (!std.math.isFinite(v) or v <= 0) return null;
-    return v;
+    const ms = native.net_util.timeoutSecondsToMs(v);
+    return if (ms > 0) ms else null;
+}
+
+pub fn parseJsonTimeoutMs(obj_val: Value, default_ms: u32) u32 {
+    if (obj_val != .object) return default_ms;
+    const tv = obj_val.object.get("timeout") orelse return default_ms;
+    const secs: f64 = switch (tv) {
+        .float => |f| f,
+        .integer => |n| if (n > 0) @floatFromInt(n) else return default_ms,
+        else => return default_ms,
+    };
+    const ms = native.net_util.timeoutSecondsToMs(secs);
+    return if (ms > 0) ms else default_ms;
+}
+
+pub fn timeoutMsToNs(timeout_ms: u32) i96 {
+    return @as(i96, @max(@as(u32, 10), timeout_ms)) * std.time.ns_per_ms;
+}
+
+/// Extracts optional `arguments` or `args` JSON object from a daemon/batch request object.
+/// Treats absent or `null` as an empty JSON object; returns `null` if present and non-object.
+pub fn extractToolArgs(obj_val: Value) ?Value {
+    const raw = if (obj_val == .object)
+        (obj_val.object.get("arguments") orelse obj_val.object.get("args"))
+    else
+        null;
+    const rv = raw orelse return json_util.newObject();
+    if (rv == .null) return json_util.newObject();
+    if (rv != .object) return null;
+    return rv;
+}
+
+/// Copies a slice of `KV` headers, optionally expanding `${VAR}` placeholders in values.
+pub fn copyHeaders(
+    allocator: Allocator,
+    src: []const KV,
+    environ_map: ?*const std.process.Environ.Map,
+    expand: bool,
+) ![]KV {
+    if (src.len == 0) return &.{};
+    var hdrs: std.ArrayList(KV) = .empty;
+    errdefer {
+        for (hdrs.items) |*kv| kv.deinit(allocator);
+        hdrs.deinit(allocator);
+    }
+    try hdrs.ensureTotalCapacity(allocator, src.len);
+    for (src) |kv| {
+        const k = try allocator.dupe(u8, kv.key);
+        errdefer allocator.free(k);
+        const v = if (expand)
+            try expandEnvVars(allocator, kv.value, environ_map)
+        else
+            try allocator.dupe(u8, kv.value);
+        hdrs.appendAssumeCapacity(.{ .key = k, .value = v });
+    }
+    return hdrs.toOwnedSlice(allocator);
+}
+
+pub fn freeHeaders(allocator: Allocator, headers: []KV) void {
+    for (headers) |*kv| kv.deinit(allocator);
+    if (headers.len > 0) allocator.free(headers);
 }
 
 pub const ServerSpec = struct {
@@ -398,34 +458,165 @@ pub fn unwrapJsonRpcResult(
     return out;
 }
 
-pub fn extractJsonRpcResult(allocator: Allocator, msg_val: Value, err_detail: ?*?[]u8) !std.json.Parsed(Value) {
-    if (msg_val.object.get("error")) |err_val| {
-        if (err_val != .null) {
-            const err_msg = if (err_val == .object and json_util.getString(err_val, "message") != null)
-                try allocator.dupe(u8, json_util.getString(err_val, "message").?)
-            else
-                try json_util.stringify(allocator, err_val);
-            setErrDetailOwned(allocator, err_detail, err_msg);
-            return error.McpServerError;
-        }
+/// Comptime-generic MCP JSON-RPC 2.0 protocol helpers shared between single-shot
+/// `McpClient` (`transport.zig`) and multiplexed `DaemonMux` (`mux.zig`).
+pub const protocol = struct {
+    pub const INITIALIZED_NOTIFICATION = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+
+    pub fn initialize(requester: anytype, allocator: Allocator) !void {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var client_info: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &client_info, "name", CLIENT_NAME);
+        try json_util.putString(aa, &client_info, "version", CLIENT_VERSION);
+
+        var params: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &params, "protocolVersion", PROTOCOL_VERSION);
+        try json_util.putValue(aa, &params, "capabilities", json_util.newObject());
+        try json_util.putValue(aa, &params, "clientInfo", .{ .object = client_info });
+
+        var hello = try requester.rpcRequest(allocator, "initialize", .{ .object = params });
+        defer hello.deinit();
+
+        const pv = json_util.getString(hello.value, "protocolVersion") orelse PROTOCOL_VERSION;
+        try requester.finishInitialize(if (pv.len > 0) pv else PROTOCOL_VERSION);
     }
 
-    const out_arena = try allocator.create(std.heap.ArenaAllocator);
-    out_arena.* = std.heap.ArenaAllocator.init(allocator);
-    errdefer {
-        out_arena.deinit();
-        allocator.destroy(out_arena);
+    pub fn listTools(requester: anytype, allocator: Allocator) !std.json.Parsed(Value) {
+        const out_arena = try allocator.create(std.heap.ArenaAllocator);
+        out_arena.* = std.heap.ArenaAllocator.init(allocator);
+        errdefer {
+            out_arena.deinit();
+            allocator.destroy(out_arena);
+        }
+        const out_a = out_arena.allocator();
+
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+
+        var all_tools = json_util.Array.init(out_a);
+        var seen_cursors = std.StringHashMap(void).init(sa);
+        var cursor: ?[]u8 = null;
+
+        var page_idx: u16 = 0;
+        while (page_idx < MAX_TOOLS_PAGES) : (page_idx += 1) {
+            var params_val: ?Value = null;
+            if (cursor) |c| {
+                var p: json_util.ObjectMap = .empty;
+                try json_util.putString(sa, &p, "cursor", c);
+                params_val = .{ .object = p };
+            }
+
+            var page = try requester.rpcRequest(allocator, "tools/list", params_val);
+            defer page.deinit();
+
+            if (json_util.getArray(page.value, "tools")) |tools_slice| {
+                for (tools_slice) |t| {
+                    if (t != .object) continue;
+                    const tname = json_util.getString(t, "name") orelse continue;
+                    if (tname.len == 0) continue;
+                    try all_tools.append(try json_util.clone(out_a, t));
+                }
+            }
+
+            const next_val = if (page.value == .object) page.value.object.get("nextCursor") else null;
+            if (next_val == null or next_val.? == .null) {
+                return .{ .arena = out_arena, .value = .{ .array = all_tools } };
+            }
+            if (next_val.? != .string) {
+                requester.setProtocolError("the server returned an invalid or repeated tools/list cursor");
+                return error.McpProtocolError;
+            }
+            const next_cursor = next_val.?.string;
+            if (next_cursor.len == 0) {
+                return .{ .arena = out_arena, .value = .{ .array = all_tools } };
+            }
+            if (seen_cursors.contains(next_cursor)) {
+                requester.setProtocolError("the server returned an invalid or repeated tools/list cursor");
+                return error.McpProtocolError;
+            }
+            const owned_cursor = try sa.dupe(u8, next_cursor);
+            try seen_cursors.put(owned_cursor, {});
+            cursor = owned_cursor;
+        }
+
+        requester.setProtocolError("the server's tool list exceeded 50 pages; the list is incomplete");
+        return error.McpProtocolError;
     }
-    const res_val = msg_val.object.get("result") orelse json_util.newObject();
-    const cloned = if (res_val == .object)
-        try json_util.clone(out_arena.allocator(), res_val)
-    else
-        json_util.newObject();
-    return .{
-        .arena = out_arena,
-        .value = cloned,
-    };
-}
+
+    pub fn callTool(
+        requester: anytype,
+        allocator: Allocator,
+        tool_name: []const u8,
+        arguments: Value,
+    ) !std.json.Parsed(Value) {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var params: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &params, "name", tool_name);
+        try json_util.putValue(aa, &params, "arguments", arguments);
+
+        return requester.rpcRequest(allocator, "tools/call", .{ .object = params });
+    }
+
+    pub fn exchangeJsonRpc(
+        exchange: anytype,
+        allocator: Allocator,
+        io: Io,
+        wanted_id: i64,
+        req_json: []const u8,
+        timeout_ms: u32,
+    ) !std.json.Parsed(Value) {
+        try exchange.send(req_json, wanted_id, timeout_ms);
+
+        const start_ts = Io.Clock.awake.now(io);
+        const timeout_ns = timeoutMsToNs(timeout_ms);
+
+        var skipped: u32 = 0;
+        while (skipped < MAX_SKIPPED_MESSAGES) : (skipped += 1) {
+            try exchange.checkCancelled();
+
+            const elapsed_ns = start_ts.untilNow(io, .awake).nanoseconds;
+            if (elapsed_ns >= timeout_ns) {
+                exchange.setTimeoutError(timeout_ms);
+                return error.Timeout;
+            }
+            const rem_ms_i96 = @divTrunc(timeout_ns - elapsed_ns, std.time.ns_per_ms);
+            const rem_ms: u32 = @intCast(@max(@as(i96, 10), @min(rem_ms_i96, @as(i96, std.math.maxInt(u32)))));
+
+            var msg = try exchange.receive(allocator, rem_ms);
+            var keep_msg = false;
+            defer if (!keep_msg) msg.deinit();
+
+            if (msg.value == .object) {
+                if (msg.value.object.get("method")) |mval| {
+                    if (msg.value.object.get("id")) |srv_id| {
+                        if (srv_id != .null) {
+                            const srv_method = if (mval == .string) mval.string else "";
+                            const reply_json = try encodeServerReply(allocator, srv_id, std.mem.eql(u8, srv_method, "ping"));
+                            defer allocator.free(reply_json);
+                            try exchange.send(reply_json, null, rem_ms);
+                        }
+                    }
+                } else if (msg.value.object.get("id")) |id_val| {
+                    if (id_val == .integer and id_val.integer == wanted_id) {
+                        const out = try exchange.unwrapResult(&msg);
+                        keep_msg = true;
+                        return out;
+                    }
+                }
+            }
+        }
+
+        exchange.setProtocolError("server sent too many unrelated messages before replying");
+        return error.McpProtocolError;
+    }
+};
 
 // =============================================================================
 // Cross-Platform POSIX & I/O Helpers (aarch64-macos + x86_64-linux-none)
@@ -500,21 +691,7 @@ pub fn writeStderr(io: Io, text: []const u8) void {
 }
 
 pub fn readStdinAll(allocator: Allocator, io: Io) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    const f = Io.File.stdin();
-    var tmp: [4096]u8 = undefined;
-    while (true) {
-        var slices = [_][]u8{&tmp};
-        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
-        if (n == 0) break;
-        if (out.items.len + n > MAX_LINE_BYTES) return error.StreamTooLong;
-        try out.appendSlice(allocator, tmp[0..n]);
-    }
-    return out.toOwnedSlice(allocator);
+    return store.readStreamingBounded(allocator, io, Io.File.stdin(), MAX_LINE_BYTES);
 }
 
 // =============================================================================

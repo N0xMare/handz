@@ -1711,6 +1711,115 @@ pub const Session = struct {
         }
     }
 
+    fn applyCompactionRequestOverrides(
+        self: *Session,
+        aa: Allocator,
+        req_ctx: *pmod.RequestContext,
+        comp_items_arr: *[1]Value,
+        now_ms: i64,
+    ) !bool {
+        const ptxt = if (self.compaction.stage == 0)
+            (self.compaction.history_prompt orelse "")
+        else
+            (self.compaction.prefix_prompt orelse "");
+        var part: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &part, "type", "input_text");
+        try json_util.putString(aa, &part, "text", ptxt);
+        comp_items_arr[0] = try self.providerUser(aa, &.{.{ .object = part }});
+
+        req_ctx.system_prompt = compaction_mod.SYSTEM;
+        req_ctx.tools_spec = json_util.newArray(aa);
+        req_ctx.items = comp_items_arr;
+        req_ctx.wire_cache = null;
+        req_ctx.mid_turn_steering = .off;
+        req_ctx.parallel_tool_calls = true;
+        req_ctx.request_ends = &.{};
+
+        var cap: u64 = self.cfg.max_output_tokens orelse 16_384;
+        if (self.cfg.context_window) |w| {
+            const used = compaction_mod.estimateItems(comp_items_arr) + compaction_mod.estimateText(compaction_mod.SYSTEM) + 1024;
+            if (w <= used or (w - used) < 256) {
+                try self.abortCompactionAndResume("not enough context space to generate a summary", now_ms);
+                return false;
+            }
+            cap = @min(cap, w - used);
+        }
+        req_ctx.max_output_tokens = cap;
+
+        // Strip forbidden keys from request_extra
+        if (req_ctx.request_extra) |re| {
+            if (re == .object) {
+                var clean: json_util.ObjectMap = .empty;
+                var it = re.object.iterator();
+                while (it.next()) |e| {
+                    if (!isCompactionForbiddenExtraKey(e.key_ptr.*)) {
+                        try clean.put(aa, e.key_ptr.*, e.value_ptr.*);
+                    }
+                }
+                req_ctx.request_extra = .{ .object = clean };
+            }
+        }
+        return true;
+    }
+
+    fn startRequestTransport(self: *Session, req_ctx: pmod.RequestContext, now_ms: i64) !Action {
+        const use_ws = self.shouldUseWebsocket(req_ctx);
+        self.active_last_transport_ws = use_ws;
+
+        const ts_s = @as(f64, @floatFromInt(now_ms)) / 1000.0;
+        const br = &self.built_req.?;
+        const req_n = if (br.trace_body == .object)
+            try self.trace.recordRequest(
+                br.trace_body,
+                br.trace_key,
+                self.meta.turn,
+                ts_s,
+                br.cache_points,
+                br.body_json,
+            )
+        else
+            try self.trace.recordRequestFastWithRawTools(
+                br.trace_frame,
+                br.trace_key,
+                br.wire_items_json,
+                br.wire_item_hashes,
+                br.tools_json,
+                self.meta.turn,
+                ts_s,
+                br.cache_points,
+                br.body_json,
+            );
+        self.active_req_num = req_n;
+        self.active_req_start_ms = now_ms;
+        self.active_response_started = false;
+
+        if (use_ws) {
+            if (comptime build_options.enable_responses) {
+                self.ws_create_frame = try responses.WsChain.buildCreateFrame(self.gpa, br);
+                self.active_stream = .{ .ws = responses.WsChain.init(self.gpa) };
+            } else {
+                return error.ProviderDisabled;
+            }
+        } else if (br.stream) {
+            self.active_stream = try StreamUnion.initStream(self.cfg.provider, self.gpa);
+        } else {
+            self.active_stream = .none;
+        }
+
+        self.phase = .awaiting_http;
+        return .{ .http_request = .{
+            .url = br.url,
+            .headers = br.headers,
+            .body_json = br.body_json,
+            .is_stream = br.stream,
+            .use_ws = use_ws,
+            .ws_create_frame = self.ws_create_frame,
+            .idle_timeout_ms = self.cfg.stream_idle_timeout_ms,
+            .request_num = req_n,
+            .is_compaction = self.compaction.active,
+        } };
+    }
+
     fn buildAndStartModelRequest(self: *Session, now_ms: i64) !?Action {
         self.clearActiveRequest();
         self.active_summary_buf.clearRetainingCapacity();
@@ -1767,107 +1876,13 @@ pub const Session = struct {
         // Compaction summary request override (isolated prompt, no tools, no steering, capped max_output_tokens)
         var comp_items_arr: [1]Value = undefined;
         if (self.compaction.active) {
-            const ptxt = if (self.compaction.stage == 0)
-                (self.compaction.history_prompt orelse "")
-            else
-                (self.compaction.prefix_prompt orelse "");
-            var part: json_util.ObjectMap = .empty;
-            try json_util.putString(aa, &part, "type", "input_text");
-            try json_util.putString(aa, &part, "text", ptxt);
-            comp_items_arr[0] = try self.providerUser(aa, &.{.{ .object = part }});
-
-            req_ctx.system_prompt = compaction_mod.SYSTEM;
-            req_ctx.tools_spec = json_util.newArray(aa);
-            req_ctx.items = &comp_items_arr;
-            req_ctx.wire_cache = null;
-            req_ctx.mid_turn_steering = .off;
-            req_ctx.parallel_tool_calls = true;
-            req_ctx.request_ends = &.{};
-
-            var cap: u64 = self.cfg.max_output_tokens orelse 16_384;
-            if (self.cfg.context_window) |w| {
-                const used = compaction_mod.estimateItems(&comp_items_arr) + compaction_mod.estimateText(compaction_mod.SYSTEM) + 1024;
-                if (w <= used or (w - used) < 256) {
-                    try self.abortCompactionAndResume("not enough context space to generate a summary", now_ms);
-                    return null;
-                }
-                cap = @min(cap, w - used);
-            }
-            req_ctx.max_output_tokens = cap;
-
-            // Strip forbidden keys from request_extra
-            if (req_ctx.request_extra) |re| {
-                if (re == .object) {
-                    var clean: json_util.ObjectMap = .empty;
-                    var it = re.object.iterator();
-                    while (it.next()) |e| {
-                        if (!isCompactionForbiddenExtraKey(e.key_ptr.*)) {
-                            try clean.put(aa, e.key_ptr.*, e.value_ptr.*);
-                        }
-                    }
-                    req_ctx.request_extra = .{ .object = clean };
-                }
+            if (!try self.applyCompactionRequestOverrides(aa, &req_ctx, &comp_items_arr, now_ms)) {
+                return null;
             }
         }
 
-        const built = try provider_dispatch.buildRequest(self.cfg.provider, self.gpa, req_ctx);
-        self.built_req = built;
-
-        const use_ws = self.shouldUseWebsocket(req_ctx);
-        self.active_last_transport_ws = use_ws;
-
-        const ts_s = @as(f64, @floatFromInt(now_ms)) / 1000.0;
-        const br = &self.built_req.?;
-        const req_n = if (br.trace_body == .object)
-            try self.trace.recordRequest(
-                br.trace_body,
-                br.trace_key,
-                self.meta.turn,
-                ts_s,
-                br.cache_points,
-                br.body_json,
-            )
-        else
-            try self.trace.recordRequestFastWithRawTools(
-                br.trace_frame,
-                br.trace_key,
-                br.wire_items_json,
-                br.wire_item_hashes,
-                br.tools_json,
-                self.meta.turn,
-                ts_s,
-                br.cache_points,
-                br.body_json,
-            );
-        self.active_req_num = req_n;
-        self.active_req_start_ms = now_ms;
-        self.active_response_started = false;
-
-        if (use_ws) {
-            if (comptime build_options.enable_responses) {
-                self.ws_create_frame = try responses.WsChain.buildCreateFrame(self.gpa, br);
-                self.active_stream = .{ .ws = responses.WsChain.init(self.gpa) };
-            } else {
-                return error.ProviderDisabled;
-            }
-        } else if (br.stream) {
-            self.active_stream = try StreamUnion.initStream(self.cfg.provider, self.gpa);
-        } else {
-            self.active_stream = .none;
-        }
-
-        self.phase = .awaiting_http;
-        return .{ .http_request = .{
-            .url = br.url,
-            .headers = br.headers,
-            .body_json = br.body_json,
-            .is_stream = br.stream,
-            .use_ws = use_ws,
-            .ws_create_frame = self.ws_create_frame,
-            .idle_timeout_ms = self.cfg.stream_idle_timeout_ms,
-            .request_num = req_n,
-            .is_compaction = self.compaction.active,
-        } };
+        self.built_req = try provider_dispatch.buildRequest(self.cfg.provider, self.gpa, req_ctx);
+        return try self.startRequestTransport(req_ctx, now_ms);
     }
 
     fn isCompactionForbiddenExtraKey(k: []const u8) bool {
@@ -1945,6 +1960,122 @@ pub const Session = struct {
         }
     }
 
+    const Tier1Outcome = enum {
+        handled,
+        exhausted_local,
+        exhausted_non_local,
+        fallthrough,
+    };
+
+    /// Tier-1 request retries: HTTP 5xx and pre-header network/connection errors.
+    fn tryTier1RequestRetry(self: *Session, fail: *const ModelCallFailure, req_limit: u32) !Tier1Outcome {
+        if (fail.status >= 500 and !errors.isNonRetryableCode(fail.code) and self.req_retries < req_limit) {
+            const wait_ms = if (fail.retry_after_s) |ra| retryAfterToMs(ra) else self.backoffDelayMs(self.req_retries);
+            if (!self.canWaitBudget(wait_ms)) return .exhausted_non_local;
+            const detail = try errors.errorDetail(self.gpa, fail.body);
+            defer self.gpa.free(detail);
+            const reason = try std.fmt.allocPrint(self.gpa, "HTTP {d}", .{fail.status});
+            defer self.gpa.free(reason);
+            try self.scheduleSleep(wait_ms, reason, .request, self.req_retries, req_limit, fail.status, detail, .prepare_call);
+            self.req_retries += 1;
+            return .handled;
+        }
+
+        if (fail.is_network and !fail.response_started) {
+            if (fail.net_kind == .tls_cert_error) return .exhausted_non_local;
+            const local = fail.net_kind == .connection_refused and errors.isLocalHost(self.cfg.effectiveApiBase());
+            if (local and self.req_retries >= 2) return .exhausted_local;
+            if (self.req_retries < req_limit) {
+                const wait_ms = self.backoffDelayMs(self.req_retries);
+                if (!self.canWaitBudget(wait_ms)) return if (local) .exhausted_local else .exhausted_non_local;
+                const max_r: u32 = if (local) @min(req_limit, 2) else req_limit;
+                try self.scheduleSleep(wait_ms, fail.body, .request, self.req_retries, max_r, null, fail.body, .prepare_call);
+                self.req_retries += 1;
+                return .handled;
+            }
+            if (local) return .exhausted_local;
+            if ((fail.net_kind == .connection_refused or fail.net_kind == .dns_error or fail.net_kind == .connection_reset) and
+                self.cfg.unbounded_connection_retries)
+            {
+                const shift: u6 = @intCast(@min(self.conn_retries, MAX_CONN_BACKOFF_SHIFT));
+                const wait_ms = @min(self.cfg.connection_retry_base_ms <<| shift, MAX_CONN_RETRY_CAP_MS);
+                if (!self.canWaitBudget(wait_ms)) return .exhausted_non_local;
+                try self.scheduleSleep(wait_ms, fail.body, .connection, self.conn_retries, null, null, fail.body, .prepare_call);
+                self.conn_retries +|= 1;
+                return .handled;
+            }
+        }
+        return .fallthrough;
+    }
+
+    /// Tier-2 stream/outer retries (unreadable JSON, stream failures, rate limits, WS -> HTTP fallback).
+    fn tryTier2StreamRetry(self: *Session, fail: *const ModelCallFailure, stream_limit: u32) !bool {
+        var should_retry = false;
+        var reason_buf: [128]u8 = undefined;
+        var reason_slice: []const u8 = fail.body;
+        var status_for_event: ?u16 = if (fail.status != 0) fail.status else null;
+
+        if (fail.is_json_decode) {
+            self.unreadable_retries += 1;
+            if (self.unreadable_retries <= 1) {
+                should_retry = true;
+                reason_slice = "the response could not be read";
+            }
+        } else if (fail.is_stream_failure) {
+            const non_ret = errors.isNonRetryableCode(fail.code) or
+                errors.isImageInputError(fail.body) or
+                (self.transcript.hasPendingEdit() and errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body)) or
+                ((fail.code != null and (std.mem.eql(u8, fail.code.?, "server_overloaded") or
+                    std.mem.eql(u8, fail.code.?, "policy_capacity_unavailable"))) and fail.retry_after_s == null);
+            if (!non_ret) {
+                should_retry = true;
+                reason_slice = std.fmt.bufPrint(&reason_buf, "the stream failed ({s})", .{fail.code orelse "error"}) catch "the stream failed";
+            }
+        } else if (fail.is_stream_interrupted or fail.is_network) {
+            should_retry = true;
+            reason_slice = fail.body;
+            status_for_event = null;
+        } else if (fail.status >= 400 and !errors.isNonRetryableCode(fail.code)) {
+            const rate_limit = fail.code != null and
+                (std.mem.eql(u8, fail.code.?, "rate_limit_exceeded") or
+                    std.mem.eql(u8, fail.code.?, "rate_limit_error") or
+                    std.mem.eql(u8, fail.code.?, "request_quota_exceeded") or
+                    std.mem.eql(u8, fail.code.?, "token_quota_exceeded"));
+            if (fail.status == 408 or fail.status == 409 or
+                (fail.status == 429 and rate_limit) or
+                ((fail.status == 429 or fail.status >= 500) and fail.retry_after_s != null))
+            {
+                should_retry = true;
+                reason_slice = std.fmt.bufPrint(&reason_buf, "HTTP {d}", .{fail.status}) catch "HTTP error";
+            }
+        }
+
+        if (!should_retry) return false;
+        if (self.stream_retries >= stream_limit) {
+            // One-shot WS -> HTTP fallback when WS exhausts stream retries
+            if (self.active_last_transport_ws and !self.ws_off) {
+                const detail = try errors.errorDetail(self.gpa, fail.body);
+                defer self.gpa.free(detail);
+                try self.fallbackHttp(detail);
+                self.stream_retries = 0;
+                self.req_retries = 0;
+                self.clearActiveRequest();
+                self.phase = .prepare_call;
+                return true;
+            }
+            return false;
+        }
+
+        const wait_ms = if (fail.retry_after_s) |ra| retryAfterToMs(ra) else self.backoffDelayMs(self.stream_retries);
+        if (!self.canWaitBudget(wait_ms)) return false;
+
+        const detail = if (fail.status != 0) try errors.errorDetail(self.gpa, fail.body) else try self.gpa.dupe(u8, fail.body);
+        defer self.gpa.free(detail);
+        try self.scheduleSleep(wait_ms, reason_slice, .stream, self.stream_retries, stream_limit, status_for_event, detail, .prepare_call);
+        self.stream_retries += 1;
+        return true;
+    }
+
     /// Two-tier retry engine (request-level + stream/connection backoff) and failure recovery dispatch.
     fn handleCallFailure(self: *Session, fail: *const ModelCallFailure, now_ms: i64) !void {
         // Special Chat `stream_options` fallback on HTTP 400
@@ -1971,133 +2102,134 @@ pub const Session = struct {
         const req_limit = @min(@as(u32, 100), self.cfg.request_max_retries);
         const stream_limit = @min(@as(u32, 100), self.cfg.stream_max_retries);
 
-        // ---- TIER 1: Request retries (HTTP 5xx or pre-header network error) ----
-        if (fail.status >= 500 and !errors.isNonRetryableCode(fail.code) and self.req_retries < req_limit) {
-            const wait_ms = if (fail.retry_after_s) |ra| retryAfterToMs(ra) else self.backoffDelayMs(self.req_retries);
-            if (self.canWaitBudget(wait_ms)) {
-                const detail = try errors.errorDetail(self.gpa, fail.body);
-                defer self.gpa.free(detail);
-                const reason = try std.fmt.allocPrint(self.gpa, "HTTP {d}", .{fail.status});
-                defer self.gpa.free(reason);
-                try self.scheduleSleep(wait_ms, reason, .request, self.req_retries, req_limit, fail.status, detail, .prepare_call);
-                self.req_retries += 1;
-                return;
-            }
-            try self.onModelCallExhausted(fail, false, now_ms);
-            return;
-        }
-
-        if (fail.is_network and !fail.response_started) {
-            if (fail.net_kind == .tls_cert_error) {
-                try self.onModelCallExhausted(fail, false, now_ms);
-                return;
-            }
-            const local = fail.net_kind == .connection_refused and errors.isLocalHost(self.cfg.effectiveApiBase());
-            if (local and self.req_retries >= 2) {
+        switch (try self.tryTier1RequestRetry(fail, req_limit)) {
+            .handled => return,
+            .exhausted_local => {
                 try self.onModelCallExhausted(fail, true, now_ms);
                 return;
-            }
-            if (self.req_retries < req_limit) {
-                const wait_ms = self.backoffDelayMs(self.req_retries);
-                if (self.canWaitBudget(wait_ms)) {
-                    const max_r: u32 = if (local) @min(req_limit, 2) else req_limit;
-                    try self.scheduleSleep(wait_ms, fail.body, .request, self.req_retries, max_r, null, fail.body, .prepare_call);
-                    self.req_retries += 1;
-                    return;
-                }
-                try self.onModelCallExhausted(fail, local, now_ms);
-                return;
-            }
-            // Request retries exhausted -> fall through to Tier 2 (unbounded connection retries or stream retries)
-            if (local) {
-                try self.onModelCallExhausted(fail, true, now_ms);
-                return;
-            }
-            if ((fail.net_kind == .connection_refused or fail.net_kind == .dns_error or fail.net_kind == .connection_reset) and
-                self.cfg.unbounded_connection_retries)
-            {
-                const shift: u6 = @intCast(@min(self.conn_retries, MAX_CONN_BACKOFF_SHIFT));
-                const wait_ms = @min(self.cfg.connection_retry_base_ms <<| shift, MAX_CONN_RETRY_CAP_MS);
-                if (self.canWaitBudget(wait_ms)) {
-                    try self.scheduleSleep(wait_ms, fail.body, .connection, self.conn_retries, null, null, fail.body, .prepare_call);
-                    self.conn_retries +|= 1;
-                    return;
-                }
+            },
+            .exhausted_non_local => {
                 try self.onModelCallExhausted(fail, false, now_ms);
                 return;
-            }
+            },
+            .fallthrough => {},
         }
 
-        // ---- TIER 2: Stream / outer retries ----
-        var should_retry = false;
-        var reason_buf: [128]u8 = undefined;
-        var reason_slice: []const u8 = fail.body;
-        var status_for_event: ?u16 = if (fail.status != 0) fail.status else null;
-
-        if (fail.is_json_decode) {
-            self.unreadable_retries += 1;
-            if (self.unreadable_retries <= 1) {
-                should_retry = true;
-                reason_slice = "the response could not be read";
-            }
-        } else if (fail.is_stream_failure) {
-            const non_ret = errors.isNonRetryableCode(fail.code) or
-                errors.isImageInputError(fail.body) or
-                (self.transcript.hasPendingEdit() and errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body)) or
-                ((fail.code != null and (std.mem.eql(u8, fail.code.?, "server_overloaded") or
-                    std.mem.eql(u8, fail.code.?, "policy_capacity_unavailable"))) and fail.retry_after_s == null);
-            if (!non_ret) {
-                should_retry = true;
-                reason_slice = std.fmt.bufPrint(&reason_buf, "the stream failed ({s})", .{fail.code orelse "error"}) catch "the stream failed";
-            }
-        } else if (fail.is_stream_interrupted or fail.is_network) {
-            should_retry = true;
-            reason_slice = fail.body;
-            status_for_event = null;
-        } else if (fail.status >= 400) {
-            if (!errors.isNonRetryableCode(fail.code)) {
-                const rate_limit = fail.code != null and
-                    (std.mem.eql(u8, fail.code.?, "rate_limit_exceeded") or
-                        std.mem.eql(u8, fail.code.?, "rate_limit_error") or
-                        std.mem.eql(u8, fail.code.?, "request_quota_exceeded") or
-                        std.mem.eql(u8, fail.code.?, "token_quota_exceeded"));
-                if (fail.status == 408 or fail.status == 409 or
-                    (fail.status == 429 and rate_limit) or
-                    ((fail.status == 429 or fail.status >= 500) and fail.retry_after_s != null))
-                {
-                    should_retry = true;
-                    reason_slice = std.fmt.bufPrint(&reason_buf, "HTTP {d}", .{fail.status}) catch "HTTP error";
-                }
-            }
-        }
-
-        if (should_retry) {
-            if (self.stream_retries >= stream_limit) {
-                // One-shot WS -> HTTP fallback when WS exhausts stream retries
-                if (self.active_last_transport_ws and !self.ws_off) {
-                    const detail = try errors.errorDetail(self.gpa, fail.body);
-                    defer self.gpa.free(detail);
-                    try self.fallbackHttp(detail);
-                    self.stream_retries = 0;
-                    self.req_retries = 0;
-                    self.clearActiveRequest();
-                    self.phase = .prepare_call;
-                    return;
-                }
-                try self.onModelCallExhausted(fail, false, now_ms);
-                return;
-            }
-            const wait_ms = if (fail.retry_after_s) |ra| retryAfterToMs(ra) else self.backoffDelayMs(self.stream_retries);
-            if (self.canWaitBudget(wait_ms)) {
-                const detail = if (fail.status != 0) try errors.errorDetail(self.gpa, fail.body) else try self.gpa.dupe(u8, fail.body);
-                defer self.gpa.free(detail);
-                try self.scheduleSleep(wait_ms, reason_slice, .stream, self.stream_retries, stream_limit, status_for_event, detail, .prepare_call);
-                self.stream_retries += 1;
-                return;
-            }
-        }
-
+        if (try self.tryTier2StreamRetry(fail, stream_limit)) return;
         try self.onModelCallExhausted(fail, false, now_ms);
+    }
+
+    fn revertTranscriptWithNote(
+        self: *Session,
+        fail: *const ModelCallFailure,
+        rejected_label: []const u8,
+        restored_label: []const u8,
+        journal_kind: []const u8,
+        now_ms: i64,
+    ) !bool {
+        if (!try self.transcript.revertToLastGood()) return false;
+        var rbuf: [32]u8 = undefined;
+        const reason = if (fail.status == 400 or fail.status == 422)
+            std.fmt.bufPrint(&rbuf, "HTTP {d}", .{fail.status}) catch "HTTP error"
+        else
+            "stream validation";
+        const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1500)];
+        const note = try std.fmt.allocPrint(
+            self.gpa,
+            "[harness] the API rejected {s} ({s}); {s} was restored. Error: {s}",
+            .{ rejected_label, reason, restored_label, body_trunc },
+        );
+        defer self.gpa.free(note);
+        try self.providerAddNote(note);
+        try self.appendJournalError(now_ms, journal_kind, body_trunc);
+        self.schedulePersist(.turn_start, true, true, true);
+        self.phase = .turn_start;
+        return true;
+    }
+
+    /// Ordered transcript recovery ladder (steps 3-6b): edit rollback, tool-pair repair,
+    /// image stripping, reasoning stripping, and compaction rollback.
+    fn tryTranscriptRecovery(self: *Session, fail: *const ModelCallFailure, now_ms: i64) !bool {
+        // 3. Edited transcript rollback to last_good
+        if (self.transcript.edited_pending and
+            errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body) and
+            self.transcript.last_good_json != null)
+        {
+            if (try self.revertTranscriptWithNote(
+                fail,
+                "your edited transcript",
+                "the last accepted transcript",
+                "transcript_revert",
+                now_ms,
+            )) return true;
+        }
+
+        // 4. Unpaired tool call repair
+        if (fail.status == 400 and errors.isUnpairedToolError(fail.body)) {
+            if ((try self.repairToolPairs(now_ms)) > 0) {
+                self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
+                self.phase = .turn_start;
+                return true;
+            }
+        }
+
+        // 5. Image rejection recovery
+        if (errors.isImageRejection(fail.status, fail.body)) {
+            if ((try self.providerStripImages()) > 0) {
+                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1000)];
+                if (fail.status == 400 or fail.status == 422) {
+                    const note = try std.fmt.allocPrint(
+                        self.gpa,
+                        "[harness] the API rejected an attached image (HTTP {d}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: {s}",
+                        .{ fail.status, body_trunc },
+                    );
+                    defer self.gpa.free(note);
+                    try self.providerAddNote(note);
+                }
+                try self.appendJournalError(now_ms, "image_strip", body_trunc);
+                self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
+                self.phase = .turn_start;
+                return true;
+            }
+        }
+
+        // 6. Reasoning / thinking signature rejection recovery
+        if (errors.isReasoningRejection(fail.status, fail.body)) {
+            if ((try self.providerStripReasoning()) > 0) {
+                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1000)];
+                const note = try std.fmt.allocPrint(
+                    self.gpa,
+                    "[harness] the API rejected earlier reasoning items (HTTP 400), so they were removed from your transcript. Error: {s}",
+                    .{body_trunc},
+                );
+                defer self.gpa.free(note);
+                try self.providerAddNote(note);
+                try self.appendJournalError(now_ms, "reasoning_strip", body_trunc);
+                self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
+                self.phase = .turn_start;
+                return true;
+            }
+        }
+
+        // 6b. Compaction rollback to last_good (runs after Steps 4-6 so repairable items in the
+        // kept tail are fixed without reverting compaction; marks overflow_compacted to avoid re-compacting).
+        if (self.transcript.compacted_pending and
+            errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body) and
+            self.transcript.last_good_json != null)
+        {
+            if (try self.revertTranscriptWithNote(
+                fail,
+                "the compacted transcript",
+                "the pre-compaction transcript",
+                "compaction_revert",
+                now_ms,
+            )) {
+                self.overflow_compacted = true;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// Invoked once a model call has permanently failed; applies compaction abort or the ordered
@@ -2166,106 +2298,8 @@ pub const Session = struct {
             return;
         }
 
-        // 3. Edited transcript rollback to last_good
-        if (self.transcript.edited_pending and
-            errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body) and
-            self.transcript.last_good_json != null)
-        {
-            if (try self.transcript.revertToLastGood()) {
-                var rbuf: [32]u8 = undefined;
-                const reason = if (fail.status == 400 or fail.status == 422)
-                    std.fmt.bufPrint(&rbuf, "HTTP {d}", .{fail.status}) catch "HTTP error"
-                else
-                    "stream validation";
-                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1500)];
-                const note = try std.fmt.allocPrint(
-                    self.gpa,
-                    "[harness] the API rejected your edited transcript ({s}); the last accepted transcript was restored. Error: {s}",
-                    .{ reason, body_trunc },
-                );
-                defer self.gpa.free(note);
-                try self.providerAddNote(note);
-                try self.appendJournalError(now_ms, "transcript_revert", body_trunc);
-                self.schedulePersist(.turn_start, true, true, true);
-                self.phase = .turn_start;
-                return;
-            }
-        }
-
-        // 4. Unpaired tool call repair
-        if (fail.status == 400 and errors.isUnpairedToolError(fail.body)) {
-            if ((try self.repairToolPairs(now_ms)) > 0) {
-                self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
-                self.phase = .turn_start;
-                return;
-            }
-        }
-
-        // 5. Image rejection recovery
-        if (errors.isImageRejection(fail.status, fail.body)) {
-            if ((try self.providerStripImages()) > 0) {
-                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1000)];
-                if (fail.status == 400 or fail.status == 422) {
-                    const note = try std.fmt.allocPrint(
-                        self.gpa,
-                        "[harness] the API rejected an attached image (HTTP {d}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: {s}",
-                        .{ fail.status, body_trunc },
-                    );
-                    defer self.gpa.free(note);
-                    try self.providerAddNote(note);
-                }
-                try self.appendJournalError(now_ms, "image_strip", body_trunc);
-                self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
-                self.phase = .turn_start;
-                return;
-            }
-        }
-
-        // 6. Reasoning / thinking signature rejection recovery
-        if (errors.isReasoningRejection(fail.status, fail.body)) {
-            if ((try self.providerStripReasoning()) > 0) {
-                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1000)];
-                const note = try std.fmt.allocPrint(
-                    self.gpa,
-                    "[harness] the API rejected earlier reasoning items (HTTP 400), so they were removed from your transcript. Error: {s}",
-                    .{body_trunc},
-                );
-                defer self.gpa.free(note);
-                try self.providerAddNote(note);
-                try self.appendJournalError(now_ms, "reasoning_strip", body_trunc);
-                self.schedulePersist(.turn_start, true, !self.transcript.hasPendingEdit(), true);
-                self.phase = .turn_start;
-                return;
-            }
-        }
-
-        // 6b. Compaction rollback to last_good (runs after Steps 4-6 so repairable items in the
-        // kept tail are fixed without reverting compaction; marks overflow_compacted to avoid re-compacting).
-        if (self.transcript.compacted_pending and
-            errors.rejectsTranscriptEdit(self.gpa, fail.status, fail.code, fail.body) and
-            self.transcript.last_good_json != null)
-        {
-            if (try self.transcript.revertToLastGood()) {
-                self.overflow_compacted = true;
-                var rbuf: [32]u8 = undefined;
-                const reason = if (fail.status == 400 or fail.status == 422)
-                    std.fmt.bufPrint(&rbuf, "HTTP {d}", .{fail.status}) catch "HTTP error"
-                else
-                    "stream validation";
-                const body_trunc = fail.body[0..prompt_mod.utf8FloorBoundary(fail.body, 1500)];
-                const note = try std.fmt.allocPrint(
-                    self.gpa,
-                    "[harness] the API rejected the compacted transcript ({s}); the pre-compaction transcript was restored. Error: {s}",
-                    .{ reason, body_trunc },
-                );
-                defer self.gpa.free(note);
-                try self.providerAddNote(note);
-                try self.appendJournalError(now_ms, "compaction_revert", body_trunc);
-                self.schedulePersist(.turn_start, true, true, true);
-                self.phase = .turn_start;
-                return;
-            }
-        }
+        // 3-6b. Transcript rollback & structural repair ladder
+        if (try self.tryTranscriptRecovery(fail, now_ms)) return;
 
         // 7. ChatGPT usage limit
         if (fail.code != null and std.mem.eql(u8, fail.code.?, errors.USAGE_LIMIT_CODE)) {
@@ -3346,13 +3380,7 @@ pub const Session = struct {
         } else {
             try json_util.putValue(a, &m, "finish_summary", .null);
         }
-        try json_util.putInt(a, &m, "model_calls", clampI64(self.meta.model_calls));
-        try json_util.putInt(a, &m, "input_tokens", clampI64(self.meta.input_tokens));
-        try json_util.putInt(a, &m, "cached_tokens", clampI64(self.meta.cached_tokens));
-        try json_util.putInt(a, &m, "cache_write_tokens", clampI64(self.meta.cache_write_tokens));
-        try json_util.putInt(a, &m, "output_tokens", clampI64(self.meta.output_tokens));
-        try json_util.putInt(a, &m, "reasoning_tokens", clampI64(self.meta.reasoning_tokens));
-        try json_util.putFloat(a, &m, "cost_usd", self.meta.cost_usd);
+        try self.meta.putUsageFields(a, &m);
         try json_util.putBool(a, &m, "cost_known", self.meta.cost_known);
         try json_util.putInt(a, &m, "last_context_tokens", clampI64(self.meta.last_context_tokens));
         if (self.meta.last_cached_tokens) |lct| {
@@ -3361,7 +3389,6 @@ pub const Session = struct {
         try json_util.putFloat(a, &m, "model_latency_s", self.meta.model_latency_s);
         try json_util.putInt(a, &m, "throttle_waits", clampI64(self.meta.throttle_waits));
         try json_util.putFloat(a, &m, "throttle_wait_s", self.meta.throttle_wait_s);
-        try json_util.putInt(a, &m, "tool_calls", clampI64(self.meta.tool_calls));
         try json_util.putInt(a, &m, "bash_calls", clampI64(self.meta.bash_calls));
         try json_util.putInt(a, &m, "transcript_edits", clampI64(self.meta.transcript_edits));
         try json_util.putBool(a, &m, "transcript_edit_pending", self.transcript.edited_pending);

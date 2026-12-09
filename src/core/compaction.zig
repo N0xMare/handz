@@ -91,17 +91,11 @@ pub const ValidateError = error{
 const MAX_SAFE_INT: i64 = (1 << 53) - 1;
 const MAX_MASK_CHARS_INT: i64 = @intCast(@min(@as(u64, @intCast(MAX_SAFE_INT)), @as(u64, std.math.maxInt(usize))));
 
-/// Validates a `compaction` JSON config object and resolves provider/model overrides.
-pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const u8) ValidateError!Settings {
-    var out = Settings{};
-    const raw = raw_opt orelse return out;
-    if (raw == .null) return out;
-    if (raw != .object) return error.InvalidCompactionConfig;
-
+fn applyCompactionFields(obj: json_util.ObjectMap, out: *Settings, allow_overrides: bool) ValidateError!void {
     var explicit_mode: ?CompactionMode = null;
     var explicit_enabled: ?bool = null;
 
-    var it = raw.object.iterator();
+    var it = obj.iterator();
     while (it.next()) |entry| {
         const k = entry.key_ptr.*;
         const v = entry.value_ptr.*;
@@ -129,37 +123,8 @@ pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const 
             if (v == .integer and v.integer >= 0 and v.integer <= MAX_MASK_CHARS_INT) {
                 out.mask_min_chars = @intCast(v.integer);
             } else return error.InvalidCompactionConfig;
-        } else if (std.mem.eql(u8, k, "model_overrides")) {
+        } else if (allow_overrides and std.mem.eql(u8, k, "model_overrides")) {
             if (v != .object) return error.InvalidCompactionConfig;
-            var oit = v.object.iterator();
-            while (oit.next()) |oe| {
-                if (std.mem.indexOfScalar(u8, oe.key_ptr.*, '/') == null) return error.InvalidCompactionConfig;
-                if (oe.value_ptr.* != .object) return error.InvalidCompactionConfig;
-                var sub = oe.value_ptr.object.iterator();
-                while (sub.next()) |se| {
-                    const sk = se.key_ptr.*;
-                    const sv = se.value_ptr.*;
-                    if (std.mem.eql(u8, sk, "mode")) {
-                        if (sv != .string or CompactionMode.fromString(sv.string) == null) {
-                            return error.InvalidCompactionConfig;
-                        }
-                    } else if (std.mem.eql(u8, sk, "enabled")) {
-                        if (sv != .bool) return error.InvalidCompactionConfig;
-                    } else if (std.mem.eql(u8, sk, "threshold_tokens")) {
-                        if (sv != .null and !(sv == .integer and sv.integer >= 1 and sv.integer <= MAX_SAFE_INT)) {
-                            return error.InvalidCompactionConfig;
-                        }
-                    } else if (std.mem.eql(u8, sk, "reserve_tokens") or std.mem.eql(u8, sk, "keep_recent_tokens")) {
-                        if (!(sv == .integer and sv.integer >= 0 and sv.integer <= MAX_SAFE_INT)) {
-                            return error.InvalidCompactionConfig;
-                        }
-                    } else if (std.mem.eql(u8, sk, "mask_min_chars")) {
-                        if (!(sv == .integer and sv.integer >= 0 and sv.integer <= MAX_MASK_CHARS_INT)) {
-                            return error.InvalidCompactionConfig;
-                        }
-                    } else return error.InvalidCompactionConfig;
-                }
-            }
         } else {
             return error.InvalidCompactionConfig;
         }
@@ -177,51 +142,47 @@ pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const 
         out.enabled = en;
         out.mode = if (en) .auto else .off;
     }
+    std.debug.assert((out.mode == .off) == (!out.enabled));
+}
 
-    // Apply model override if `provider/model` matches
+/// Validates a `compaction` JSON config object and resolves provider/model overrides.
+pub fn parseSettings(raw_opt: ?Value, provider_name: []const u8, model: []const u8) ValidateError!Settings {
+    var out = Settings{};
+    const raw = raw_opt orelse {
+        std.debug.assert((out.mode == .off) == (!out.enabled));
+        return out;
+    };
+    if (raw == .null) {
+        std.debug.assert((out.mode == .off) == (!out.enabled));
+        return out;
+    }
+    if (raw != .object) return error.InvalidCompactionConfig;
+
+    try applyCompactionFields(raw.object, &out, true);
+
     if (raw.object.get("model_overrides")) |mo| {
-        if (mo == .object) {
-            var key_buf: [256]u8 = undefined;
-            if (std.fmt.bufPrint(&key_buf, "{s}/{s}", .{ provider_name, model })) |key| {
-                if (mo.object.get(key)) |entry| {
-                    if (entry == .object) {
-                        var ov_mode: ?CompactionMode = null;
-                        var ov_enabled: ?bool = null;
-                        if (entry.object.get("mode")) |mv| {
-                            if (mv == .string) ov_mode = CompactionMode.fromString(mv.string);
-                        }
-                        if (entry.object.get("enabled")) |ev| {
-                            if (ev == .bool) ov_enabled = ev.bool;
-                        }
-                        if (ov_mode) |m| {
-                            if (ov_enabled != null and ov_enabled.? == false) {
-                                out.mode = .off;
-                                out.enabled = false;
-                            } else {
-                                out.mode = m;
-                                out.enabled = (m != .off);
-                            }
-                        } else if (ov_enabled) |en| {
-                            out.enabled = en;
-                            out.mode = if (en) .auto else .off;
-                        }
-                        if (entry.object.get("threshold_tokens")) |tv| {
-                            out.threshold_tokens = if (tv == .integer) @intCast(tv.integer) else null;
-                        }
-                        if (entry.object.get("reserve_tokens")) |rv| {
-                            if (rv == .integer) out.reserve_tokens = @intCast(rv.integer);
-                        }
-                        if (entry.object.get("keep_recent_tokens")) |kv| {
-                            if (kv == .integer) out.keep_recent_tokens = @intCast(kv.integer);
-                        }
-                        if (entry.object.get("mask_min_chars")) |mmv| {
-                            if (mmv == .integer) out.mask_min_chars = @intCast(mmv.integer);
-                        }
-                    }
+        std.debug.assert(mo == .object);
+        var key_buf: [256]u8 = undefined;
+        const match_key: ?[]const u8 = std.fmt.bufPrint(&key_buf, "{s}/{s}", .{ provider_name, model }) catch null;
+        var matched: ?json_util.ObjectMap = null;
+        var oit = mo.object.iterator();
+        while (oit.next()) |oe| {
+            if (std.mem.indexOfScalar(u8, oe.key_ptr.*, '/') == null) return error.InvalidCompactionConfig;
+            if (oe.value_ptr.* != .object) return error.InvalidCompactionConfig;
+            if (match_key) |mk| {
+                if (std.mem.eql(u8, oe.key_ptr.*, mk)) {
+                    matched = oe.value_ptr.object;
+                    continue;
                 }
-            } else |_| {}
+            }
+            var scratch = Settings{};
+            try applyCompactionFields(oe.value_ptr.object, &scratch, false);
+        }
+        if (matched) |m_obj| {
+            try applyCompactionFields(m_obj, &out, false);
         }
     }
+    std.debug.assert((out.mode == .off) == (!out.enabled));
     return out;
 }
 
@@ -358,6 +319,7 @@ pub fn maskOldToolOutputs(
     prompt_and_tools_tokens: u64,
 ) !MaskResult {
     if (!provider.isEnabled()) return error.ProviderDisabled;
+    tr.assertValidItems();
 
     var result = MaskResult{};
     var hot_start: usize = tr.items.items.len;
@@ -375,6 +337,7 @@ pub fn maskOldToolOutputs(
             if (recent_tokens >= keep_recent_tokens) break;
         }
     }
+    std.debug.assert(hot_start <= tr.items.items.len);
 
     for (0..hot_start) |i| {
         const saved: usize = switch (provider) {
@@ -403,6 +366,8 @@ pub fn maskOldToolOutputs(
     }
 
     result.tokens_after_est = prompt_and_tools_tokens + try tr.estimateItemsCached(0);
+    std.debug.assert(result.masked_count <= hot_start);
+    tr.assertValidItems();
     return result;
 }
 
@@ -557,13 +522,81 @@ pub fn prepare(allocator: Allocator, items: []const Value, keep_tokens: u64) !?P
     const split = !(try isUserStart(allocator, items[cut])) and turn_start < cut;
 
     const prev_slice = if (has_prev) first_txt[PREFIX.len .. first_txt.len - SUFFIX.len] else "";
+    const history = items[start..if (split) turn_start else cut];
+    const prefix = if (split) items[turn_start..cut] else &.{};
+    const kept = items[cut..];
+
+    std.debug.assert(cut > start and cut <= items.len);
+    std.debug.assert(history.len + prefix.len + kept.len == items.len - start);
+    std.debug.assert(kept.len > 0);
+    std.debug.assert(pending.count() == 0);
+    if (comptime std.debug.runtime_safety) {
+        assertNoOrphanedResultsInKept(items, cut);
+    }
+
     return .{
         .cut = cut,
         .previous = try allocator.dupe(u8, prev_slice),
-        .history = items[start..if (split) turn_start else cut],
-        .prefix = if (split) items[turn_start..cut] else &.{},
-        .kept = items[cut..],
+        .history = history,
+        .prefix = prefix,
+        .kept = kept,
     };
+}
+
+fn itemHasCallId(item: Value, call_id: []const u8) bool {
+    if (item != .object) return false;
+    const t = json_util.getString(item, "type") orelse "";
+    if (std.mem.eql(u8, t, "function_call")) {
+        if (json_util.getString(item, "call_id")) |cid| if (std.mem.eql(u8, cid, call_id)) return true;
+    }
+    if (json_util.getArray(item, "tool_calls")) |tcs| {
+        for (tcs) |tc| {
+            if (json_util.getString(tc, "id")) |cid| if (std.mem.eql(u8, cid, call_id)) return true;
+        }
+    }
+    if (json_util.getArray(item, "content")) |blocks| {
+        for (blocks) |b| {
+            if (b != .object) continue;
+            const bt = json_util.getString(b, "type") orelse continue;
+            if (std.mem.eql(u8, bt, "tool_use")) {
+                if (json_util.getString(b, "id")) |cid| if (std.mem.eql(u8, cid, call_id)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn assertResultNotOrphaned(items: []const Value, cut: usize, kept_idx: usize, call_id: []const u8) void {
+    std.debug.assert(kept_idx > 0);
+    for (items[cut .. cut + kept_idx]) |prev| {
+        if (itemHasCallId(prev, call_id)) return;
+    }
+    for (items[0..cut]) |dropped| {
+        std.debug.assert(!itemHasCallId(dropped, call_id));
+    }
+}
+
+fn assertNoOrphanedResultsInKept(items: []const Value, cut: usize) void {
+    for (items[cut..], 0..) |item, ki| {
+        if (item != .object) continue;
+        const t = json_util.getString(item, "type") orelse "";
+        const role = json_util.getString(item, "role") orelse "";
+        if (std.mem.eql(u8, t, "function_call_output")) {
+            if (json_util.getString(item, "call_id")) |cid| assertResultNotOrphaned(items, cut, ki, cid);
+        }
+        if (std.mem.eql(u8, role, "tool")) {
+            if (json_util.getString(item, "tool_call_id")) |cid| assertResultNotOrphaned(items, cut, ki, cid);
+        }
+        if (json_util.getArray(item, "content")) |blocks| {
+            for (blocks) |b| {
+                if (b != .object) continue;
+                const bt = json_util.getString(b, "type") orelse continue;
+                if (std.mem.eql(u8, bt, "tool_result")) {
+                    if (json_util.getString(b, "tool_use_id")) |cid| assertResultNotOrphaned(items, cut, ki, cid);
+                }
+            }
+        }
+    }
 }
 
 /// Serializes items into a neutral human-readable conversation transcript for the summary model call.

@@ -486,30 +486,6 @@ pub fn sendable(allocator: Allocator, items: []const Value) !json_util.Array {
 /// Checks whether an Anthropic `image.source` object matches the API's schema (`url` or `base64` with allowed media type).
 pub const validImageSource = common.validImageSource;
 
-fn hasInlineDataUrl(block: Value) bool {
-    if (block != .object) return false;
-    const iu = block.object.get("image_url") orelse return false;
-    const url: []const u8 = switch (iu) {
-        .string => |s| s,
-        .object => json_util.getString(iu, "url") orelse return false,
-        else => return false,
-    };
-    return mod.parseDataUrl(url) != null;
-}
-
-fn isPathImagePart(block: Value) bool {
-    if (block != .object) return false;
-    const t = json_util.getString(block, "type") orelse return false;
-    if (std.mem.eql(u8, t, "image")) {
-        return !validImageSource(block.object.get("source"));
-    }
-    if (std.mem.eql(u8, t, "input_image") or std.mem.eql(u8, t, "image_url")) {
-        if (hasInlineDataUrl(block)) return false;
-        return block.object.contains("path");
-    }
-    return false;
-}
-
 fn materializeImageBlockTracked(
     allocator: Allocator,
     block: Value,
@@ -570,7 +546,7 @@ fn materializeBlocksDepthTracked(
     for (blocks) |b| {
         if (b == .object) {
             const t = json_util.getString(b, "type") orelse "";
-            if (std.mem.eql(u8, t, "image") or isPathImagePart(b)) {
+            if (std.mem.eql(u8, t, "image") or common.isPathImagePart(b, .anthropic)) {
                 try out.append(try materializeImageBlockTracked(allocator, b, ctx, all_blobs_immutable));
                 continue;
             }
@@ -683,6 +659,13 @@ fn selectCachePoints(
     }
 
     std.sort.heap(usize, points.items, {}, std.sort.asc(usize));
+    std.debug.assert(points.items.len <= CACHE_BREAKPOINTS);
+    if (comptime std.debug.runtime_safety) {
+        for (points.items, 0..) |p, idx_p| {
+            std.debug.assert(p < len);
+            if (idx_p > 0) std.debug.assert(points.items[idx_p - 1] < p);
+        }
+    }
     return points.toOwnedSlice(allocator);
 }
 
@@ -745,7 +728,7 @@ fn blocksNeedsImageMaterializationDepth(blocks: []const Value, depth: u16) bool 
     for (blocks) |b| {
         if (b != .object) continue;
         const t = json_util.getString(b, "type") orelse "";
-        if (isPathImagePart(b)) return true;
+        if (common.isPathImagePart(b, .anthropic)) return true;
         if (std.mem.eql(u8, t, "tool_result")) {
             if (b.object.get("content")) |sub| {
                 if (sub == .array and blocksNeedsImageMaterializationDepth(sub.array.items, depth + 1)) {
@@ -917,6 +900,260 @@ fn serializeDynamicWireMessage(
     };
 }
 
+const PreparedMessages = struct {
+    wire_message_count: usize,
+    points: []usize,
+    unmarked_slices: []const []const u8 = &.{},
+    unmarked_hashes: []const [64]u8 = &.{},
+    wire_slices: []const []const u8 = &.{},
+    messages_val: Value,
+    dom_messages: json_util.Array,
+};
+
+fn prepareWireMessagesFast(
+    gpa: Allocator,
+    aa: Allocator,
+    ctx: mod.RequestContext,
+    system: bool,
+) Allocator.Error!PreparedMessages {
+    const wc = ctx.wire_cache.?;
+    const wire_tag: transcript.WireCacheTag = if (system) .anthropic_system else .anthropic_plain;
+    try wc.prepare(wire_tag, ctx.items.len);
+
+    var sent: std.ArrayList(SentMeta) = .empty;
+    try sent.ensureTotalCapacity(aa, ctx.items.len);
+
+    for (ctx.items, 0..) |m, orig_idx| {
+        if (m != .object) continue;
+        const c = m.object.get("content") orelse continue;
+        const role = json_util.getString(m, "role") orelse "";
+        const is_system = std.mem.eql(u8, role, "system");
+
+        if (c == .array) {
+            var kept_count: usize = 0;
+            var cc_count: usize = 0;
+            var last_sendable: ?Value = null;
+            for (c.array.items) |b| {
+                if (isSendableBlock(b)) {
+                    kept_count += 1;
+                    last_sendable = b;
+                    if (b == .object and b.object.contains("cache_control")) {
+                        cc_count += 1;
+                    }
+                }
+            }
+            if (kept_count == 0) continue;
+            const last = last_sendable.?;
+            const tail_cacheable = blk: {
+                if (last != .object) break :blk false;
+                if (last.object.contains("cache_control")) break :blk false;
+                const t = json_util.getString(last, "type") orelse "";
+                if (std.mem.eql(u8, t, "thinking") or std.mem.eql(u8, t, "redacted_thinking")) break :blk false;
+                break :blk true;
+            };
+            const needs_mat = blocksNeedsImageMaterializationDepth(c.array.items, 0);
+            try sent.append(aa, .{
+                .orig_idx = orig_idx,
+                .is_system = is_system,
+                .needs_image_materialization = needs_mat,
+                .all_blocks_sendable = kept_count == c.array.items.len,
+                .cc_count = cc_count,
+                .tail_cacheable = tail_cacheable,
+            });
+        } else {
+            if (!common.isTruthy(c)) continue;
+            try sent.append(aa, .{
+                .orig_idx = orig_idx,
+                .is_system = is_system,
+                .needs_image_materialization = false,
+                .all_blocks_sendable = true,
+                .cc_count = 0,
+                .tail_cacheable = false,
+            });
+        }
+    }
+
+    const wire_message_count = sent.items.len;
+    const points = try cachePointsFromMeta(aa, ctx.request_ends, sent.items, system, ctx.items);
+
+    const unm_slices_buf = try aa.alloc([]const u8, wire_message_count);
+    const unm_hashes_buf = try aa.alloc([64]u8, wire_message_count);
+    const marked_buf: ?[][]const u8 = if (points.len > 0) try aa.alloc([]const u8, wire_message_count) else null;
+
+    for (sent.items, 0..) |meta, msg_idx| {
+        const orig_idx = meta.orig_idx;
+        const is_cp = points.len > 0 and isCachePoint(points, msg_idx);
+        const force_user = meta.is_system and !keepSystemAt(sent.items, msg_idx, system, ctx.items);
+        const expected_variant: u8 = if (force_user) 1 else 0;
+        // Cache non-final `role: "system"` items (wire role is fixed once another message follows);
+        // keep only a trailing `role: "system"` item dynamic so appending a later message cannot read stale role.
+        const can_cache_item = !meta.is_system or (msg_idx + 1 < sent.items.len);
+
+        if (can_cache_item) {
+            const cached_match: ?transcript.WireEntry = if (wc.entries.items[orig_idx]) |c|
+                (if (c.variant == expected_variant) c else null)
+            else
+                null;
+
+            if (cached_match) |cached| {
+                unm_slices_buf[msg_idx] = cached.bytes;
+                unm_hashes_buf[msg_idx] = cached.sha256;
+                if (marked_buf) |mb| {
+                    if (is_cp) {
+                        if (meta.needs_image_materialization) {
+                            mb[msg_idx] = try addCacheControlToWireJson(gpa, aa, cached.bytes);
+                        } else {
+                            const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, false, true);
+                            mb[msg_idx] = res.marked.?;
+                        }
+                    } else {
+                        mb[msg_idx] = cached.bytes;
+                    }
+                }
+            } else if (meta.needs_image_materialization) {
+                const res = try serializeDynamicWireMessage(gpa, wc.gpa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
+                if (res.all_blobs_immutable) {
+                    const entry = wc.putVariant(orig_idx, res.unmarked, expected_variant);
+                    unm_slices_buf[msg_idx] = entry.bytes;
+                    unm_hashes_buf[msg_idx] = entry.sha256;
+                    if (marked_buf) |mb| {
+                        mb[msg_idx] = res.marked orelse entry.bytes;
+                    }
+                } else {
+                    defer wc.gpa.free(res.unmarked);
+                    wc.invalidateItem(orig_idx);
+                    const unm_aa = try aa.dupe(u8, res.unmarked);
+                    unm_slices_buf[msg_idx] = unm_aa;
+                    unm_hashes_buf[msg_idx] = json_util.sha256Hex(unm_aa);
+                    if (marked_buf) |mb| {
+                        mb[msg_idx] = res.marked orelse unm_aa;
+                    }
+                }
+            } else {
+                const raw_bytes = if (!force_user and meta.all_blocks_sendable)
+                    try json_util.stringify(wc.gpa, ctx.items[orig_idx])
+                else
+                    try stringifySendableMessage(wc.gpa, ctx.items[orig_idx], force_user);
+                const entry = wc.putVariant(orig_idx, raw_bytes, expected_variant);
+                unm_slices_buf[msg_idx] = entry.bytes;
+                unm_hashes_buf[msg_idx] = entry.sha256;
+                if (marked_buf) |mb| {
+                    if (is_cp) {
+                        const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, false, true);
+                        mb[msg_idx] = res.marked.?;
+                    } else {
+                        mb[msg_idx] = entry.bytes;
+                    }
+                }
+            }
+        } else {
+            const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
+            unm_slices_buf[msg_idx] = res.unmarked;
+            unm_hashes_buf[msg_idx] = json_util.sha256Hex(res.unmarked);
+            if (marked_buf) |mb| {
+                mb[msg_idx] = res.marked orelse res.unmarked;
+            }
+        }
+    }
+
+    const wire_slices = marked_buf orelse unm_slices_buf;
+    std.debug.assert(unm_slices_buf.len == unm_hashes_buf.len);
+    std.debug.assert(unm_slices_buf.len == wire_message_count);
+    std.debug.assert(wire_slices.len == wire_message_count);
+    return .{
+        .wire_message_count = wire_message_count,
+        .points = points,
+        .unmarked_slices = unm_slices_buf,
+        .unmarked_hashes = unm_hashes_buf,
+        .wire_slices = wire_slices,
+        .messages_val = .{ .string = "<items>" },
+        .dom_messages = json_util.Array.init(aa),
+    };
+}
+
+fn prepareWireMessagesDom(
+    aa: Allocator,
+    ctx: mod.RequestContext,
+    system: bool,
+) !PreparedMessages {
+    const sendable_items = try sendable(aa, ctx.items);
+    const dom_messages = try materializeImages(aa, sendable_items.items, ctx);
+
+    // Mid-conversation system messages may only end the list or immediately precede an assistant message,
+    // and only on models that accept them. Everywhere else, emit as `role: "user"` on the wire only.
+    for (dom_messages.items, 0..) |*m, i| {
+        if (m.* != .object) continue;
+        const role = json_util.getString(m.*, "role") orelse continue;
+        if (!std.mem.eql(u8, role, "system")) continue;
+        const next_is_assistant = (i + 1 < dom_messages.items.len) and
+            std.mem.eql(u8, json_util.getString(dom_messages.items[i + 1], "role") orelse "", "assistant");
+        const keep_system = system and (i + 1 == dom_messages.items.len or next_is_assistant);
+        if (!keep_system) {
+            try json_util.putString(aa, &m.object, "role", "user");
+        }
+    }
+    const points = try cachePoints(aa, ctx.request_ends, dom_messages.items);
+    return .{
+        .wire_message_count = dom_messages.items.len,
+        .points = points,
+        .messages_val = .{ .array = dom_messages },
+        .dom_messages = dom_messages,
+    };
+}
+
+fn buildRequestBodyParams(
+    aa: Allocator,
+    ctx: mod.RequestContext,
+    old: bool,
+    max_tokens: u64,
+    use_cached_tools: bool,
+    messages_val: Value,
+) !json_util.ObjectMap {
+    const dep = try meter.deployment(aa, ctx.model, ctx.accounts);
+
+    var cc_top: json_util.ObjectMap = .empty;
+    try json_util.putString(aa, &cc_top, "type", "ephemeral");
+
+    var params: json_util.ObjectMap = .empty;
+    try json_util.putString(aa, &params, "model", dep);
+    try json_util.putInt(aa, &params, "max_tokens", @intCast(@min(max_tokens, @as(u64, std.math.maxInt(i64)))));
+    try json_util.putString(aa, &params, "system", ctx.system_prompt);
+    try json_util.putValue(aa, &params, "messages", messages_val);
+    if (use_cached_tools) {
+        try json_util.putString(aa, &params, "tools", "<tools>");
+    } else {
+        try json_util.putValue(aa, &params, "tools", try convertTools(aa, ctx.tools_spec));
+    }
+    try json_util.putValue(aa, &params, "cache_control", .{ .object = cc_top });
+    try json_util.putBool(aa, &params, "stream", ctx.stream);
+
+    if (!old) {
+        var thinking_obj: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &thinking_obj, "type", "adaptive");
+        if (ctx.reasoning_summary) |rs| {
+            if (rs.len > 0) try json_util.putString(aa, &thinking_obj, "display", "summarized");
+        }
+        try json_util.putValue(aa, &params, "thinking", .{ .object = thinking_obj });
+
+        const effort = if (ctx.reasoning_effort) |e| (if (e.len > 0) e else "medium") else "medium";
+        var output_cfg: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &output_cfg, "effort", effort);
+        try json_util.putValue(aa, &params, "output_config", .{ .object = output_cfg });
+    }
+    if (ctx.speed) |sp| {
+        if (sp.len > 0) try json_util.putString(aa, &params, "speed", sp);
+    }
+    if (!ctx.parallel_tool_calls) {
+        var tc: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &tc, "type", "auto");
+        try json_util.putBool(aa, &tc, "disable_parallel_tool_use", true);
+        try json_util.putValue(aa, &params, "tool_choice", .{ .object = tc });
+    }
+
+    try common.applyRequestExtra(aa, &params, ctx.request_extra);
+    return params;
+}
+
 /// Builds a complete raw HTTP request for the Anthropic Messages API (`POST .../v1/messages`).
 /// Applies mid-conversation `system` placement on the wire only, records unmarked `trace_body` +
 /// separate `cache_points` for calltrace, and marks wire `messages` with `calltrace.markCachePoints`.
@@ -932,230 +1169,17 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     const extra_overrides_messages = common.extraOverridesKey(ctx.request_extra, "messages");
     const use_fast = ctx.wire_cache != null and !extra_overrides_messages;
 
-    var wire_message_count: usize = 0;
-    var points: []usize = &.{};
-    var unmarked_slices: []const []const u8 = &.{};
-    var unmarked_hashes: []const [64]u8 = &.{};
-    var wire_slices: []const []const u8 = &.{};
-    var messages_val: Value = .{ .string = "<items>" };
-    var dom_messages: json_util.Array = json_util.Array.init(aa);
+    const prep = if (use_fast)
+        try prepareWireMessagesFast(gpa, aa, ctx, system)
+    else
+        try prepareWireMessagesDom(aa, ctx, system);
 
-    if (use_fast) {
-        const wc = ctx.wire_cache.?;
-        const wire_tag: transcript.WireCacheTag = if (system) .anthropic_system else .anthropic_plain;
-        try wc.prepare(wire_tag, ctx.items.len);
-
-        var sent: std.ArrayList(SentMeta) = .empty;
-        try sent.ensureTotalCapacity(aa, ctx.items.len);
-
-        for (ctx.items, 0..) |m, orig_idx| {
-            if (m != .object) continue;
-            const c = m.object.get("content") orelse continue;
-            const role = json_util.getString(m, "role") orelse "";
-            const is_system = std.mem.eql(u8, role, "system");
-
-            if (c == .array) {
-                var kept_count: usize = 0;
-                var cc_count: usize = 0;
-                var last_sendable: ?Value = null;
-                for (c.array.items) |b| {
-                    if (isSendableBlock(b)) {
-                        kept_count += 1;
-                        last_sendable = b;
-                        if (b == .object and b.object.contains("cache_control")) {
-                            cc_count += 1;
-                        }
-                    }
-                }
-                if (kept_count == 0) continue;
-                const last = last_sendable.?;
-                const tail_cacheable = blk: {
-                    if (last != .object) break :blk false;
-                    if (last.object.contains("cache_control")) break :blk false;
-                    const t = json_util.getString(last, "type") orelse "";
-                    if (std.mem.eql(u8, t, "thinking") or std.mem.eql(u8, t, "redacted_thinking")) break :blk false;
-                    break :blk true;
-                };
-                const needs_mat = blocksNeedsImageMaterializationDepth(c.array.items, 0);
-                try sent.append(aa, .{
-                    .orig_idx = orig_idx,
-                    .is_system = is_system,
-                    .needs_image_materialization = needs_mat,
-                    .all_blocks_sendable = kept_count == c.array.items.len,
-                    .cc_count = cc_count,
-                    .tail_cacheable = tail_cacheable,
-                });
-            } else {
-                if (!common.isTruthy(c)) continue;
-                try sent.append(aa, .{
-                    .orig_idx = orig_idx,
-                    .is_system = is_system,
-                    .needs_image_materialization = false,
-                    .all_blocks_sendable = true,
-                    .cc_count = 0,
-                    .tail_cacheable = false,
-                });
-            }
-        }
-
-        wire_message_count = sent.items.len;
-        points = try cachePointsFromMeta(aa, ctx.request_ends, sent.items, system, ctx.items);
-
-        const unm_slices_buf = try aa.alloc([]const u8, wire_message_count);
-        const unm_hashes_buf = try aa.alloc([64]u8, wire_message_count);
-        const marked_buf: ?[][]const u8 = if (points.len > 0) try aa.alloc([]const u8, wire_message_count) else null;
-
-        for (sent.items, 0..) |meta, msg_idx| {
-            const orig_idx = meta.orig_idx;
-            const is_cp = points.len > 0 and isCachePoint(points, msg_idx);
-            const force_user = meta.is_system and !keepSystemAt(sent.items, msg_idx, system, ctx.items);
-            const expected_variant: u8 = if (force_user) 1 else 0;
-            // Cache non-final `role: "system"` items (wire role is fixed once another message follows);
-            // keep only a trailing `role: "system"` item dynamic so appending a later message cannot read stale role.
-            const can_cache_item = !meta.is_system or (msg_idx + 1 < sent.items.len);
-
-            if (can_cache_item) {
-                const cached_match: ?transcript.WireEntry = if (wc.entries.items[orig_idx]) |c|
-                    (if (c.variant == expected_variant) c else null)
-                else
-                    null;
-
-                if (cached_match) |cached| {
-                    unm_slices_buf[msg_idx] = cached.bytes;
-                    unm_hashes_buf[msg_idx] = cached.sha256;
-                    if (marked_buf) |mb| {
-                        if (is_cp) {
-                            if (meta.needs_image_materialization) {
-                                mb[msg_idx] = try addCacheControlToWireJson(gpa, aa, cached.bytes);
-                            } else {
-                                const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, false, true);
-                                mb[msg_idx] = res.marked.?;
-                            }
-                        } else {
-                            mb[msg_idx] = cached.bytes;
-                        }
-                    }
-                } else if (meta.needs_image_materialization) {
-                    const res = try serializeDynamicWireMessage(gpa, wc.gpa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
-                    if (res.all_blobs_immutable) {
-                        const entry = wc.putVariant(orig_idx, res.unmarked, expected_variant);
-                        unm_slices_buf[msg_idx] = entry.bytes;
-                        unm_hashes_buf[msg_idx] = entry.sha256;
-                        if (marked_buf) |mb| {
-                            mb[msg_idx] = res.marked orelse entry.bytes;
-                        }
-                    } else {
-                        defer wc.gpa.free(res.unmarked);
-                        wc.invalidateItem(orig_idx);
-                        const unm_aa = try aa.dupe(u8, res.unmarked);
-                        unm_slices_buf[msg_idx] = unm_aa;
-                        unm_hashes_buf[msg_idx] = json_util.sha256Hex(unm_aa);
-                        if (marked_buf) |mb| {
-                            mb[msg_idx] = res.marked orelse unm_aa;
-                        }
-                    }
-                } else {
-                    const raw_bytes = if (!force_user and meta.all_blocks_sendable)
-                        try json_util.stringify(wc.gpa, ctx.items[orig_idx])
-                    else
-                        try stringifySendableMessage(wc.gpa, ctx.items[orig_idx], force_user);
-                    const entry = wc.putVariant(orig_idx, raw_bytes, expected_variant);
-                    unm_slices_buf[msg_idx] = entry.bytes;
-                    unm_hashes_buf[msg_idx] = entry.sha256;
-                    if (marked_buf) |mb| {
-                        if (is_cp) {
-                            const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, false, true);
-                            mb[msg_idx] = res.marked.?;
-                        } else {
-                            mb[msg_idx] = entry.bytes;
-                        }
-                    }
-                }
-            } else {
-                const res = try serializeDynamicWireMessage(gpa, aa, aa, ctx.items[orig_idx], ctx, force_user, true, is_cp);
-                unm_slices_buf[msg_idx] = res.unmarked;
-                unm_hashes_buf[msg_idx] = json_util.sha256Hex(res.unmarked);
-                if (marked_buf) |mb| {
-                    mb[msg_idx] = res.marked orelse res.unmarked;
-                }
-            }
-        }
-
-        unmarked_slices = unm_slices_buf;
-        unmarked_hashes = unm_hashes_buf;
-        wire_slices = marked_buf orelse unm_slices_buf;
-    } else {
-        const sendable_items = try sendable(aa, ctx.items);
-        dom_messages = try materializeImages(aa, sendable_items.items, ctx);
-
-        // Mid-conversation system messages may only end the list or immediately precede an assistant message,
-        // and only on models that accept them. Everywhere else, emit as `role: "user"` on the wire only.
-        for (dom_messages.items, 0..) |*m, i| {
-            if (m.* != .object) continue;
-            const role = json_util.getString(m.*, "role") orelse continue;
-            if (!std.mem.eql(u8, role, "system")) continue;
-            const next_is_assistant = (i + 1 < dom_messages.items.len) and
-                std.mem.eql(u8, json_util.getString(dom_messages.items[i + 1], "role") orelse "", "assistant");
-            const keep_system = system and (i + 1 == dom_messages.items.len or next_is_assistant);
-            if (!keep_system) {
-                try json_util.putString(aa, &m.object, "role", "user");
-            }
-        }
-        wire_message_count = dom_messages.items.len;
-        points = try cachePoints(aa, ctx.request_ends, dom_messages.items);
-        messages_val = .{ .array = dom_messages };
-    }
-
-    const dep = try meter.deployment(aa, ctx.model, ctx.accounts);
     const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
     const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
+    const params = try buildRequestBodyParams(aa, ctx, old, max_tokens, use_cached_tools, prep.messages_val);
 
-    var cc_top: json_util.ObjectMap = .empty;
-    try json_util.putString(aa, &cc_top, "type", "ephemeral");
-
-    var params: json_util.ObjectMap = .empty;
-    try json_util.putString(aa, &params, "model", dep);
-    try json_util.putInt(aa, &params, "max_tokens", @intCast(@min(max_tokens, @as(u64, std.math.maxInt(i64)))));
-    try json_util.putString(aa, &params, "system", ctx.system_prompt);
-    try json_util.putValue(aa, &params, "messages", messages_val);
-    if (use_cached_tools) {
-        try json_util.putString(aa, &params, "tools", "<tools>");
-    } else {
-        const tools = try convertTools(aa, ctx.tools_spec);
-        try json_util.putValue(aa, &params, "tools", tools);
-    }
-    try json_util.putValue(aa, &params, "cache_control", .{ .object = cc_top });
-    try json_util.putBool(aa, &params, "stream", ctx.stream);
-
-    if (!old) {
-        var thinking_obj: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &thinking_obj, "type", "adaptive");
-        if (ctx.reasoning_summary) |rs| {
-            if (rs.len > 0) {
-                try json_util.putString(aa, &thinking_obj, "display", "summarized");
-            }
-        }
-        try json_util.putValue(aa, &params, "thinking", .{ .object = thinking_obj });
-
-        const effort = if (ctx.reasoning_effort) |e| (if (e.len > 0) e else "medium") else "medium";
-        var output_cfg: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &output_cfg, "effort", effort);
-        try json_util.putValue(aa, &params, "output_config", .{ .object = output_cfg });
-    }
-    if (ctx.speed) |sp| {
-        if (sp.len > 0) {
-            try json_util.putString(aa, &params, "speed", sp);
-        }
-    }
-
-    if (!ctx.parallel_tool_calls) {
-        var tc: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &tc, "type", "auto");
-        try json_util.putBool(aa, &tc, "disable_parallel_tool_use", true);
-        try json_util.putValue(aa, &params, "tool_choice", .{ .object = tc });
-    }
-
-    try common.applyRequestExtra(aa, &params, ctx.request_extra);
+    var points = prep.points;
+    var wire_message_count = prep.wire_message_count;
     if (extra_overrides_messages) {
         points = &.{};
         if (json_util.getArray(.{ .object = params }, "messages")) |override_msgs| {
@@ -1180,12 +1204,12 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
             aa,
             params,
             "messages",
-            wire_slices,
+            prep.wire_slices,
             if (tools_json != null) "tools" else null,
             tools_json,
         )
     else if (points.len > 0 and !extra_overrides_messages) blk: {
-        const marked = try calltrace.markCachePoints(aa, dom_messages.items, points);
+        const marked = try calltrace.markCachePoints(aa, prep.dom_messages.items, points);
         // Preserve exact field order of `params` so `calltrace.TraceReader.verify` matches wire SHA bit-for-bit.
         var wire_obj: json_util.ObjectMap = .empty;
         try wire_obj.ensureTotalCapacity(aa, params.count());
@@ -1207,20 +1231,19 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     else
         try std.fmt.allocPrint(aa, "{s}/v1/messages", .{base});
 
-    var hdrs: std.ArrayList(mod.Header) = .empty;
-    try common.upsertHeader(aa, &hdrs, "Content-Type", "application/json");
-    try common.upsertHeader(aa, &hdrs, "User-Agent", ctx.user_agent);
-    if (ctx.token) |tok| {
-        if (tok.len > 0) {
-            try common.upsertHeader(aa, &hdrs, "x-api-key", tok);
-        }
-    }
-    try common.upsertHeader(aa, &hdrs, "anthropic-version", ANTHROPIC_VERSION);
-    for (ctx.extra_headers) |h| {
-        try common.upsertHeader(aa, &hdrs, h.name, h.value);
+    const headers_slice = try common.buildBaseHeaders(
+        aa,
+        ctx,
+        .x_api_key,
+        &.{.{ .name = "anthropic-version", .value = ANTHROPIC_VERSION }},
+    );
+
+    std.debug.assert(body_json.len > 0);
+    if (use_fast) {
+        std.debug.assert(prep.unmarked_slices.len == prep.unmarked_hashes.len);
+        std.debug.assert(prep.unmarked_slices.len == wire_message_count);
     }
 
-    const headers_slice = try hdrs.toOwnedSlice(aa);
     return .{
         .arena = arena,
         .url = url,
@@ -1228,8 +1251,8 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         .body_json = body_json,
         .trace_body = trace_body,
         .trace_frame = trace_frame,
-        .wire_items_json = unmarked_slices,
-        .wire_item_hashes = unmarked_hashes,
+        .wire_items_json = prep.unmarked_slices,
+        .wire_item_hashes = prep.unmarked_hashes,
         .tools_json = tools_json,
         .system_prompt = effective_system,
         .trace_key = "messages",
@@ -1351,12 +1374,15 @@ fn tryScanFastContentBlockDelta(raw: []const u8, sse_event: ?[]const u8, text_bu
     var val_field: FastDeltaKind = .none;
     var val_slice: []const u8 = "";
 
-    while (true) {
+    var outer_closed = false;
+    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |outer_idx| {
         const peek = scanner.peekNextTokenType() catch return null;
         if (peek == .object_end) {
             _ = scanner.next() catch return null;
+            outer_closed = true;
             break;
         }
+        if (outer_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
         const key = json_util.scanSimpleKey(&scanner) orelse return null;
         if (std.mem.eql(u8, key, "error")) {
             return null;
@@ -1375,12 +1401,15 @@ fn tryScanFastContentBlockDelta(raw: []const u8, sse_event: ?[]const u8, text_bu
             dkind = .none;
             val_field = .none;
             val_slice = "";
-            while (true) {
+            var inner_closed = false;
+            for (0..common.MAX_FAST_SCAN_FIELDS + 1) |inner_idx| {
                 const dp = scanner.peekNextTokenType() catch return null;
                 if (dp == .object_end) {
                     _ = scanner.next() catch return null;
+                    inner_closed = true;
                     break;
                 }
+                if (inner_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
                 const dkey = json_util.scanSimpleKey(&scanner) orelse return null;
                 if (std.mem.eql(u8, dkey, "type")) {
                     const dt = json_util.scanSimpleKey(&scanner) orelse return null;
@@ -1424,10 +1453,12 @@ fn tryScanFastContentBlockDelta(raw: []const u8, sse_event: ?[]const u8, text_bu
                     }
                 }
             }
+            if (!inner_closed) return null;
         } else {
             scanner.skipValue() catch return null;
         }
     }
+    if (!outer_closed) return null;
 
     const end_tok = scanner.next() catch return null;
     if (end_tok != .end_of_document) return null;
@@ -1555,6 +1586,163 @@ pub const StreamAssembler = struct {
         );
     }
 
+    fn applyBlockDelta(
+        self: *StreamAssembler,
+        cb: ?mod.StreamCallback,
+        idx_u64: u64,
+        kind: FastDeltaKind,
+        text: []const u8,
+        raw: []const u8,
+    ) anyerror!void {
+        const slot: ?*BlockState = if (idx_u64 < self.blocks.items.len and self.blocks.items[@intCast(idx_u64)].present)
+            &self.blocks.items[@intCast(idx_u64)]
+        else
+            null;
+        switch (kind) {
+            .text_delta => {
+                if (slot) |s| try s.text_buf.appendSlice(self.gpa, text);
+                if (cb) |c| {
+                    try c.emit(.{ .kind = "response.output_text.delta", .delta = text, .raw_json = raw });
+                }
+            },
+            .thinking_delta => {
+                if (slot) |s| try s.thinking_buf.appendSlice(self.gpa, text);
+                if (cb) |c| {
+                    try c.emit(.{ .kind = "response.reasoning_summary_text.delta", .delta = text, .raw_json = raw });
+                }
+            },
+            .signature_delta => {
+                if (slot) |s| try s.signature_buf.appendSlice(self.gpa, text);
+            },
+            .input_json_delta => {
+                if (slot) |s| {
+                    s.has_input_json_delta = true;
+                    try s.input_json_buf.appendSlice(self.gpa, text);
+                }
+            },
+            .none => unreachable,
+        }
+    }
+
+    fn onMessageStart(self: *StreamAssembler, aa: Allocator, payload: Value) Allocator.Error!void {
+        const msg = payload.object.get("message") orelse return;
+        if (msg != .object) return;
+        if (json_util.getString(msg, "model")) |m| {
+            self.model = try aa.dupe(u8, m);
+        }
+        if (json_util.getString(msg, "stop_reason")) |sr| {
+            if (sr.len > 0) self.stop_reason = try aa.dupe(u8, sr);
+        }
+        if (msg.object.get("stop_details")) |sd| {
+            if (common.isTruthy(sd)) self.stop_details = try json_util.clone(aa, sd);
+        }
+        if (msg.object.get("input_transformations")) |itf| {
+            if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
+        }
+        if (msg.object.get("usage")) |u| {
+            if (u == .object) {
+                self.raw_input_tokens = common.getU64(u, "input_tokens");
+                if (common.getOptU64(u, "cache_read_input_tokens")) |cr| {
+                    self.cache_read_tokens = cr;
+                }
+                self.cache_write_tokens = common.getU64(u, "cache_creation_input_tokens");
+                self.output_tokens = common.getU64(u, "output_tokens");
+            }
+        }
+    }
+
+    fn onContentBlockStart(self: *StreamAssembler, aa: Allocator, payload: Value, cb: ?mod.StreamCallback, raw: []const u8) anyerror!void {
+        const idx_i = json_util.getInt(payload, "index") orelse return;
+        if (idx_i < 0 or @as(u64, @intCast(idx_i)) >= MAX_CONTENT_BLOCKS) return;
+        const idx: usize = @intCast(idx_i);
+        const cb_val = payload.object.get("content_block") orelse return;
+        if (cb_val != .object) return;
+
+        while (self.blocks.items.len <= idx) {
+            try self.blocks.append(self.gpa, .{});
+        }
+        var slot = &self.blocks.items[idx];
+        slot.deinit(self.gpa);
+        slot.* = .{};
+        slot.present = true;
+        slot.base = try json_util.clone(aa, cb_val);
+        slot.kind = json_util.getString(slot.base, "type") orelse "";
+
+        if (std.mem.eql(u8, slot.kind, "text")) {
+            if (json_util.getString(cb_val, "text")) |t| {
+                try slot.text_buf.appendSlice(self.gpa, t);
+            }
+        } else if (std.mem.eql(u8, slot.kind, "thinking")) {
+            if (json_util.getString(cb_val, "thinking")) |t| {
+                try slot.thinking_buf.appendSlice(self.gpa, t);
+            }
+            if (json_util.getString(cb_val, "signature")) |s| {
+                try slot.signature_buf.appendSlice(self.gpa, s);
+            }
+            if (cb) |c| {
+                try c.emit(.{ .kind = "response.reasoning_summary_part.added", .raw_json = raw });
+            }
+        }
+    }
+
+    fn onContentBlockDelta(self: *StreamAssembler, payload: Value, cb: ?mod.StreamCallback, raw: []const u8) anyerror!void {
+        const idx_i = json_util.getInt(payload, "index") orelse return;
+        if (idx_i < 0) return;
+        const delta = payload.object.get("delta") orelse return;
+        if (delta != .object) return;
+        const dtype = json_util.getString(delta, "type") orelse "";
+
+        const parsed_delta: struct { kind: FastDeltaKind, text: []const u8 } = if (std.mem.eql(u8, dtype, "text_delta"))
+            .{ .kind = .text_delta, .text = json_util.getString(delta, "text") orelse "" }
+        else if (std.mem.eql(u8, dtype, "thinking_delta"))
+            .{ .kind = .thinking_delta, .text = json_util.getString(delta, "thinking") orelse "" }
+        else if (std.mem.eql(u8, dtype, "signature_delta"))
+            .{ .kind = .signature_delta, .text = json_util.getString(delta, "signature") orelse "" }
+        else if (std.mem.eql(u8, dtype, "input_json_delta"))
+            .{ .kind = .input_json_delta, .text = json_util.getString(delta, "partial_json") orelse "" }
+        else
+            return;
+
+        try self.applyBlockDelta(cb, @intCast(idx_i), parsed_delta.kind, parsed_delta.text, raw);
+    }
+
+    fn onMessageDelta(self: *StreamAssembler, aa: Allocator, payload: Value) Allocator.Error!void {
+        if (payload.object.get("delta")) |delta| {
+            if (delta == .object) {
+                if (json_util.getString(delta, "stop_reason")) |sr| {
+                    if (sr.len > 0) self.stop_reason = try aa.dupe(u8, sr);
+                }
+                if (delta.object.get("stop_details")) |sd| {
+                    if (common.isTruthy(sd)) self.stop_details = try json_util.clone(aa, sd);
+                }
+                if (delta.object.get("input_transformations")) |itf| {
+                    if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
+                }
+            }
+        }
+        if (payload.object.get("input_transformations")) |itf| {
+            if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
+        }
+        if (payload.object.get("usage")) |u| {
+            if (u == .object) {
+                if (json_util.getInt(u, "output_tokens")) |_| {
+                    self.output_tokens = common.getU64(u, "output_tokens");
+                }
+                if (json_util.getInt(u, "input_tokens")) |_| {
+                    const v = common.getU64(u, "input_tokens");
+                    if (v > 0 or self.raw_input_tokens == 0) self.raw_input_tokens = v;
+                }
+                if (common.getOptU64(u, "cache_read_input_tokens")) |v| {
+                    if (v > 0 or (self.cache_read_tokens orelse 0) == 0) self.cache_read_tokens = v;
+                }
+                if (json_util.getInt(u, "cache_creation_input_tokens")) |_| {
+                    const v = common.getU64(u, "cache_creation_input_tokens");
+                    if (v > 0 or self.cache_write_tokens == 0) self.cache_write_tokens = v;
+                }
+            }
+        }
+    }
+
     fn onSseEvent(ctx: *FeedCtx, ev: sse.Event) anyerror!void {
         const self = ctx.self;
         if (self.failed) return error.StreamFailure;
@@ -1566,34 +1754,7 @@ pub const StreamAssembler = struct {
         // Zero-alloc `std.json.Scanner` fast path for `content_block_delta` chunks.
         var text_buf: [2048]u8 = undefined;
         if (tryScanFastContentBlockDelta(raw, ev.event, &text_buf)) |fast| {
-            const slot: ?*BlockState = if (fast.index < self.blocks.items.len and self.blocks.items[fast.index].present)
-                &self.blocks.items[fast.index]
-            else
-                null;
-            switch (fast.kind) {
-                .text_delta => {
-                    if (slot) |s| try s.text_buf.appendSlice(self.gpa, fast.text);
-                    if (ctx.cb) |cb| {
-                        try cb.emit(.{ .kind = "response.output_text.delta", .delta = fast.text, .raw_json = raw });
-                    }
-                },
-                .thinking_delta => {
-                    if (slot) |s| try s.thinking_buf.appendSlice(self.gpa, fast.text);
-                    if (ctx.cb) |cb| {
-                        try cb.emit(.{ .kind = "response.reasoning_summary_text.delta", .delta = fast.text, .raw_json = raw });
-                    }
-                },
-                .signature_delta => {
-                    if (slot) |s| try s.signature_buf.appendSlice(self.gpa, fast.text);
-                },
-                .input_json_delta => {
-                    if (slot) |s| {
-                        s.has_input_json_delta = true;
-                        try s.input_json_buf.appendSlice(self.gpa, fast.text);
-                    }
-                },
-                .none => unreachable,
-            }
+            try self.applyBlockDelta(ctx.cb, fast.index, fast.kind, fast.text, raw);
             return;
         }
 
@@ -1620,117 +1781,16 @@ pub const StreamAssembler = struct {
             try self.recordFailure(payload, raw);
             return error.StreamFailure;
         }
-
-        if (std.mem.eql(u8, ev_type, "ping")) {
-            return;
-        }
+        if (std.mem.eql(u8, ev_type, "ping")) return;
 
         const aa = self.arena.allocator();
-
         if (std.mem.eql(u8, ev_type, "message_start")) {
-            if (payload.object.get("message")) |msg| {
-                if (msg == .object) {
-                    if (json_util.getString(msg, "model")) |m| {
-                        self.model = try aa.dupe(u8, m);
-                    }
-                    if (json_util.getString(msg, "stop_reason")) |sr| {
-                        if (sr.len > 0) self.stop_reason = try aa.dupe(u8, sr);
-                    }
-                    if (msg.object.get("stop_details")) |sd| {
-                        if (common.isTruthy(sd)) self.stop_details = try json_util.clone(aa, sd);
-                    }
-                    if (msg.object.get("input_transformations")) |itf| {
-                        if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
-                    }
-                    if (msg.object.get("usage")) |u| {
-                        if (u == .object) {
-                            self.raw_input_tokens = common.getU64(u, "input_tokens");
-                            if (common.getOptU64(u, "cache_read_input_tokens")) |cr| {
-                                self.cache_read_tokens = cr;
-                            }
-                            self.cache_write_tokens = common.getU64(u, "cache_creation_input_tokens");
-                            self.output_tokens = common.getU64(u, "output_tokens");
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        if (std.mem.eql(u8, ev_type, "content_block_start")) {
-            const idx_i = json_util.getInt(payload, "index") orelse return;
-            if (idx_i < 0 or @as(u64, @intCast(idx_i)) >= MAX_CONTENT_BLOCKS) return;
-            const idx: usize = @intCast(idx_i);
-            const cb_val = payload.object.get("content_block") orelse return;
-            if (cb_val != .object) return;
-
-            while (self.blocks.items.len <= idx) {
-                try self.blocks.append(self.gpa, .{});
-            }
-            var slot = &self.blocks.items[idx];
-            slot.deinit(self.gpa);
-            slot.* = .{};
-            slot.present = true;
-            slot.base = try json_util.clone(aa, cb_val);
-            slot.kind = json_util.getString(slot.base, "type") orelse "";
-
-            if (std.mem.eql(u8, slot.kind, "text")) {
-                if (json_util.getString(cb_val, "text")) |t| {
-                    try slot.text_buf.appendSlice(self.gpa, t);
-                }
-            } else if (std.mem.eql(u8, slot.kind, "thinking")) {
-                if (json_util.getString(cb_val, "thinking")) |t| {
-                    try slot.thinking_buf.appendSlice(self.gpa, t);
-                }
-                if (json_util.getString(cb_val, "signature")) |s| {
-                    try slot.signature_buf.appendSlice(self.gpa, s);
-                }
-                if (ctx.cb) |cb| {
-                    try cb.emit(.{ .kind = "response.reasoning_summary_part.added", .raw_json = raw });
-                }
-            }
-            return;
-        }
-
-        if (std.mem.eql(u8, ev_type, "content_block_delta")) {
-            const idx_i = json_util.getInt(payload, "index") orelse return;
-            if (idx_i < 0) return;
-            const idx_u64: u64 = @intCast(idx_i);
-            const delta = payload.object.get("delta") orelse return;
-            if (delta != .object) return;
-            const dtype = json_util.getString(delta, "type") orelse "";
-
-            const slot: ?*BlockState = if (idx_u64 < self.blocks.items.len and self.blocks.items[@intCast(idx_u64)].present)
-                &self.blocks.items[@intCast(idx_u64)]
-            else
-                null;
-
-            if (std.mem.eql(u8, dtype, "text_delta")) {
-                const txt = json_util.getString(delta, "text") orelse "";
-                if (slot) |s| try s.text_buf.appendSlice(self.gpa, txt);
-                if (ctx.cb) |cb| {
-                    try cb.emit(.{ .kind = "response.output_text.delta", .delta = txt, .raw_json = raw });
-                }
-            } else if (std.mem.eql(u8, dtype, "thinking_delta")) {
-                const txt = json_util.getString(delta, "thinking") orelse "";
-                if (slot) |s| try s.thinking_buf.appendSlice(self.gpa, txt);
-                if (ctx.cb) |cb| {
-                    try cb.emit(.{ .kind = "response.reasoning_summary_text.delta", .delta = txt, .raw_json = raw });
-                }
-            } else if (std.mem.eql(u8, dtype, "signature_delta")) {
-                const sig = json_util.getString(delta, "signature") orelse "";
-                if (slot) |s| try s.signature_buf.appendSlice(self.gpa, sig);
-            } else if (std.mem.eql(u8, dtype, "input_json_delta")) {
-                const pj = json_util.getString(delta, "partial_json") orelse "";
-                if (slot) |s| {
-                    s.has_input_json_delta = true;
-                    try s.input_json_buf.appendSlice(self.gpa, pj);
-                }
-            }
-            return;
-        }
-
-        if (std.mem.eql(u8, ev_type, "content_block_stop")) {
+            try self.onMessageStart(aa, payload);
+        } else if (std.mem.eql(u8, ev_type, "content_block_start")) {
+            try self.onContentBlockStart(aa, payload, ctx.cb, raw);
+        } else if (std.mem.eql(u8, ev_type, "content_block_delta")) {
+            try self.onContentBlockDelta(payload, ctx.cb, raw);
+        } else if (std.mem.eql(u8, ev_type, "content_block_stop")) {
             const idx_i = json_util.getInt(payload, "index") orelse return;
             if (idx_i < 0) return;
             const idx_u64: u64 = @intCast(idx_i);
@@ -1745,53 +1805,13 @@ pub const StreamAssembler = struct {
                     "response.output_item.done";
                 try cb.emit(.{ .kind = ev_kind, .raw_json = raw });
             }
-            return;
-        }
-
-        if (std.mem.eql(u8, ev_type, "message_delta")) {
-            if (payload.object.get("delta")) |delta| {
-                if (delta == .object) {
-                    if (json_util.getString(delta, "stop_reason")) |sr| {
-                        if (sr.len > 0) self.stop_reason = try aa.dupe(u8, sr);
-                    }
-                    if (delta.object.get("stop_details")) |sd| {
-                        if (common.isTruthy(sd)) self.stop_details = try json_util.clone(aa, sd);
-                    }
-                    if (delta.object.get("input_transformations")) |itf| {
-                        if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
-                    }
-                }
-            }
-            if (payload.object.get("input_transformations")) |itf| {
-                if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
-            }
-            if (payload.object.get("usage")) |u| {
-                if (u == .object) {
-                    if (json_util.getInt(u, "output_tokens")) |_| {
-                        self.output_tokens = common.getU64(u, "output_tokens");
-                    }
-                    if (json_util.getInt(u, "input_tokens")) |_| {
-                        const v = common.getU64(u, "input_tokens");
-                        if (v > 0 or self.raw_input_tokens == 0) self.raw_input_tokens = v;
-                    }
-                    if (common.getOptU64(u, "cache_read_input_tokens")) |v| {
-                        if (v > 0 or (self.cache_read_tokens orelse 0) == 0) self.cache_read_tokens = v;
-                    }
-                    if (json_util.getInt(u, "cache_creation_input_tokens")) |_| {
-                        const v = common.getU64(u, "cache_creation_input_tokens");
-                        if (v > 0 or self.cache_write_tokens == 0) self.cache_write_tokens = v;
-                    }
-                }
-            }
-            return;
-        }
-
-        if (std.mem.eql(u8, ev_type, "message_stop")) {
+        } else if (std.mem.eql(u8, ev_type, "message_delta")) {
+            try self.onMessageDelta(aa, payload);
+        } else if (std.mem.eql(u8, ev_type, "message_stop")) {
             self.done = true;
             if (ctx.cb) |cb| {
                 try cb.emit(.{ .kind = "response.completed", .raw_json = raw });
             }
-            return;
         }
     }
 

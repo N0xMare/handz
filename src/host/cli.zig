@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
+const http_server = @import("http_server.zig");
 const signal_guard = @import("signal_guard.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -18,6 +19,77 @@ pub const Value = json_util.Value;
 pub const HeaderKV = struct {
     name: []const u8,
     value: []const u8,
+};
+
+/// Borrowed per-turn override fields parsed from a JSON turn request (`hz serve`, `hz rpc`).
+pub const TurnOverrides = struct {
+    model: ?[]const u8 = null,
+    effort: ?[]const u8 = null,
+    speed: ?[]const u8 = null,
+    service_tier: ?[]const u8 = null,
+    shell_mode: ?core.prompt.ShellMode = null,
+    ws_mode: ?harness.WsMode = null,
+    persist_mode: ?store.PersistMode = null,
+    parallel_tools: ?u8 = null,
+
+    pub fn parseJson(obj: Value) TurnOverrides {
+        return .{
+            .model = json_util.getString(obj, "model"),
+            .effort = json_util.getString(obj, "effort") orelse json_util.getString(obj, "reasoning_effort"),
+            .speed = json_util.getString(obj, "speed"),
+            .service_tier = json_util.getString(obj, "service_tier"),
+            .shell_mode = if (json_util.getString(obj, "shell_mode")) |sm| core.prompt.ShellMode.fromString(sm) else null,
+            .ws_mode = if (json_util.getString(obj, "ws_mode")) |wm| harness.WsMode.fromString(wm) else null,
+            .persist_mode = if (json_util.getString(obj, "persist_mode")) |pm| store.PersistMode.fromString(pm) else null,
+            .parallel_tools = if (json_util.getInt(obj, "parallel_tools")) |pt| @as(u8, @intCast(std.math.clamp(pt, 1, 8))) else null,
+        };
+    }
+
+    pub fn dupeOwned(self: TurnOverrides, allocator: Allocator) !OwnedTurnOverrides {
+        var out = OwnedTurnOverrides{
+            .shell_mode = self.shell_mode,
+            .ws_mode = self.ws_mode,
+            .persist_mode = self.persist_mode,
+            .parallel_tools = self.parallel_tools,
+        };
+        errdefer out.deinit(allocator);
+        if (self.model) |m| out.model = try allocator.dupe(u8, m);
+        if (self.effort) |e| out.effort = try allocator.dupe(u8, e);
+        if (self.speed) |sp| out.speed = try allocator.dupe(u8, sp);
+        if (self.service_tier) |st| out.service_tier = try allocator.dupe(u8, st);
+        return out;
+    }
+};
+
+/// Heap-owned per-turn overrides carried across worker thread boundaries (`hz serve`, `hz rpc`).
+pub const OwnedTurnOverrides = struct {
+    model: ?[]u8 = null,
+    effort: ?[]u8 = null,
+    speed: ?[]u8 = null,
+    service_tier: ?[]u8 = null,
+    shell_mode: ?core.prompt.ShellMode = null,
+    ws_mode: ?harness.WsMode = null,
+    persist_mode: ?store.PersistMode = null,
+    parallel_tools: ?u8 = null,
+
+    pub fn deinit(self: *OwnedTurnOverrides, allocator: Allocator) void {
+        if (self.model) |m| allocator.free(m);
+        if (self.effort) |e| allocator.free(e);
+        if (self.speed) |sp| allocator.free(sp);
+        if (self.service_tier) |st| allocator.free(st);
+        self.* = .{};
+    }
+
+    pub fn applyToRunOptions(self: *const OwnedTurnOverrides, opts: *runner.RunOptions) void {
+        opts.model_override = self.model;
+        opts.effort_override = self.effort;
+        opts.persist_mode_override = self.persist_mode;
+        opts.ws_mode_override = self.ws_mode;
+        opts.shell_mode_override = self.shell_mode;
+        opts.parallel_tools_override = self.parallel_tools;
+        opts.speed_override = self.speed;
+        opts.service_tier_override = self.service_tier;
+    }
 };
 
 pub const CliOverrides = struct {
@@ -243,39 +315,15 @@ pub fn printUsage(w: *Io.Writer) !void {
     try writeBuildProfile(w);
 }
 
-fn writeStdout(io: Io, text: []const u8) void {
-    var buf: [4096]u8 = undefined;
-    var w: Io.File.Writer = .init(.stdout(), io, &buf);
-    w.interface.writeAll(text) catch return;
-    w.interface.flush() catch {};
-}
-
-fn writeStderr(io: Io, text: []const u8) void {
-    var buf: [4096]u8 = undefined;
-    var w: Io.File.Writer = .init(.stderr(), io, &buf);
-    w.interface.writeAll(text) catch return;
-    w.interface.flush() catch {};
-}
+const writeStdout = http_server.writeStdoutBestEffort;
+const writeStderr = http_server.writeStderrBestEffort;
 
 const MAX_STDIN_TASK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
+const MAX_EINTR_RETRIES: u8 = 64;
 
 fn readStdinAll(allocator: Allocator, io: Io) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    const f = Io.File.stdin();
-    var tmp: [4096]u8 = undefined;
-    while (true) {
-        var slices = [_][]u8{&tmp};
-        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
-        if (n == 0) break;
-        if (out.items.len + n > MAX_STDIN_TASK_BYTES) return error.StreamTooLong;
-        try out.appendSlice(allocator, tmp[0..n]);
-    }
-    return out.toOwnedSlice(allocator);
+    return store.readStreamingBounded(allocator, io, Io.File.stdin(), MAX_STDIN_TASK_BYTES);
 }
 
 const is_posix_tty = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
@@ -310,7 +358,7 @@ const TtyTermios = if (builtin.os.tag == .linux) std.os.linux.termios else std.p
 fn ttyGetAttr(fd: std.posix.fd_t) !TtyTermios {
     if (comptime builtin.os.tag == .linux) {
         var term: std.os.linux.termios = undefined;
-        while (true) {
+        for (0..MAX_EINTR_RETRIES) |_| {
             const rc = std.os.linux.tcgetattr(fd, &term);
             switch (std.os.linux.errno(rc)) {
                 .SUCCESS => return term,
@@ -318,6 +366,7 @@ fn ttyGetAttr(fd: std.posix.fd_t) !TtyTermios {
                 else => return error.NotATerminal,
             }
         }
+        return error.NotATerminal;
     } else {
         return std.posix.tcgetattr(fd);
     }
@@ -326,7 +375,7 @@ fn ttyGetAttr(fd: std.posix.fd_t) !TtyTermios {
 /// Async-signal-safe `tcsetattr(fd, TCSANOW, term)` without calling `unexpectedErrno`.
 fn ttySetAttrRaw(fd: std.posix.fd_t, term: *const TtyTermios) bool {
     if (comptime builtin.os.tag == .linux) {
-        while (true) {
+        for (0..MAX_EINTR_RETRIES) |_| {
             const rc = std.os.linux.tcsetattr(fd, .NOW, term);
             switch (std.os.linux.errno(rc)) {
                 .SUCCESS => return true,
@@ -334,8 +383,9 @@ fn ttySetAttrRaw(fd: std.posix.fd_t, term: *const TtyTermios) bool {
                 else => return false,
             }
         }
+        return false;
     } else {
-        while (true) {
+        for (0..MAX_EINTR_RETRIES) |_| {
             const rc = std.posix.system.tcsetattr(fd, .NOW, term);
             switch (std.posix.errno(rc)) {
                 .SUCCESS => return true,
@@ -343,6 +393,7 @@ fn ttySetAttrRaw(fd: std.posix.fd_t, term: *const TtyTermios) bool {
                 else => return false,
             }
         }
+        return false;
     }
 }
 
@@ -754,6 +805,162 @@ fn readExistingSessionEndpoint(allocator: Allocator, io: Io, session_dir: []cons
 
 // ---- Session Config Builder ----
 
+const SavedConfigEndpoint = struct {
+    provider: ?pmod.ProviderKind = null,
+    api_base: ?[]const u8 = null,
+};
+
+fn loadGlobalDefaults(a: Allocator, io: Io, home: []const u8, cfg: *json_util.ObjectMap) !SavedConfigEndpoint {
+    var saved: SavedConfigEndpoint = .{};
+    const raw = (try store.loadSettingsRaw(a, io, home)) orelse return saved;
+    const v = json_util.parseLeaky(a, raw) catch return saved;
+    if (v != .object) return saved;
+
+    if (json_util.getString(v, "provider")) |sp| {
+        saved.provider = if (store.findServicePreset(sp)) |preset| preset.provider else parseProviderKind(sp);
+    }
+    if (json_util.getString(v, "api_base")) |ab| {
+        if (ab.len > 0) saved.api_base = ab;
+    }
+    var it = v.object.iterator();
+    while (it.next()) |e| {
+        // Copy session-relevant settings (skip hooks/mcp_servers)
+        if (std.mem.eql(u8, e.key_ptr.*, "hooks") or std.mem.eql(u8, e.key_ptr.*, "mcp_servers")) continue;
+        try cfg.put(a, e.key_ptr.*, e.value_ptr.*);
+    }
+    return saved;
+}
+
+fn applyEnvAndCliOverrides(
+    a: Allocator,
+    cfg: *json_util.ObjectMap,
+    environ_map: ?*const std.process.Environ.Map,
+    overrides: CliOverrides,
+) !void {
+    if (environ_map) |em| {
+        if (em.get("HANDZ_PROVIDER")) |v| if (v.len > 0) try json_util.putString(a, cfg, "provider", v);
+        if (em.get("HANDZ_MODEL")) |v| if (v.len > 0) try json_util.putString(a, cfg, "model", v);
+        if (em.get("HANDZ_API_BASE")) |v| if (v.len > 0) try json_util.putString(a, cfg, "api_base", v);
+        if (em.get("HANDZ_API_KEY_ENV")) |v| if (v.len > 0) try json_util.putString(a, cfg, "api_key_env", v);
+        if (em.get("HANDZ_SHELL_MODE")) |v| if (v.len > 0) try json_util.putString(a, cfg, "shell_mode", v);
+    }
+
+    if (overrides.provider) |p| try json_util.putString(a, cfg, "provider", p);
+    if (overrides.model) |m| try json_util.putString(a, cfg, "model", m);
+    if (overrides.api_base) |u| try json_util.putString(a, cfg, "api_base", u);
+    if (overrides.api_key_env) |k| try json_util.putString(a, cfg, "api_key_env", k);
+    if (overrides.effort) |e| try json_util.putString(a, cfg, "reasoning_effort", e);
+    if (overrides.speed) |sp| try json_util.putString(a, cfg, "speed", sp);
+    if (overrides.service_tier) |st| try json_util.putString(a, cfg, "service_tier", st);
+    if (overrides.auth_mode) |am| try json_util.putString(a, cfg, "auth", am);
+    if (overrides.shell_mode) |sm| try json_util.putString(a, cfg, "shell_mode", sm);
+    if (overrides.persist_mode) |pm| try json_util.putString(a, cfg, "persist_mode", pm);
+    if (overrides.ws_mode) |wm| try json_util.putString(a, cfg, "ws_mode", wm);
+    if (overrides.parallel_tools) |pt| try json_util.putInt(a, cfg, "parallel_tools", @intCast(std.math.clamp(pt, 1, 8)));
+    if (overrides.max_output_tokens) |mt| if (mt > 0) try json_util.putInt(a, cfg, "max_output_tokens", @intCast(@min(mt, @as(u64, std.math.maxInt(i64)))));
+    if (overrides.max_turns) |mt| if (mt > 0) try json_util.putInt(a, cfg, "max_turns", @intCast(@min(mt, @as(u64, std.math.maxInt(i64)))));
+    if (overrides.max_cost_usd) |mc| if (std.math.isFinite(mc) and mc > 0.0) try json_util.putFloat(a, cfg, "max_cost_usd", mc);
+    if (overrides.bash_timeout_s) |bt| try json_util.putInt(a, cfg, "bash_timeout_s", @intCast(std.math.clamp(bt, 1, 86_400)));
+    if (overrides.context_window) |cw| if (cw > 0) try json_util.putInt(a, cfg, "context_window", @intCast(@min(cw, @as(u64, std.math.maxInt(i64)))));
+    if (overrides.compaction_mode != null or overrides.compaction_threshold != null) {
+        var comp_obj: json_util.ObjectMap = if (cfg.get("compaction")) |cv| (if (cv == .object) cv.object else .empty) else .empty;
+        if (overrides.compaction_mode) |cm| {
+            try json_util.putString(a, &comp_obj, "mode", cm.toString());
+            try json_util.putBool(a, &comp_obj, "enabled", cm != .off);
+        }
+        if (overrides.compaction_threshold) |ct| {
+            if (ct > 0) try json_util.putInt(a, &comp_obj, "threshold_tokens", @intCast(@min(ct, @as(u64, std.math.maxInt(i64)))));
+        }
+        try json_util.putValue(a, cfg, "compaction", .{ .object = comp_obj });
+    }
+    if (overrides.raw_output) try json_util.putBool(a, cfg, "raw_output", true);
+    if (overrides.engine_plugin) |ep| try json_util.putString(a, cfg, "engine_plugin", ep);
+    if (overrides.engine_config) |ec| try json_util.putString(a, cfg, "engine_config", ec);
+    if (overrides.no_stream) try json_util.putBool(a, cfg, "stream", false);
+
+    // When `--engine-plugin` is passed and `--provider`/`--auth` weren't explicitly set,
+    // default to `openai-chat` (or the build's enabled provider) and `none`.
+    if (overrides.engine_plugin != null) {
+        const default_plugin_prov = if (comptime build_options.enable_chat)
+            "openai-chat"
+        else
+            pmod.defaultEnabledProvider().toString();
+        if (overrides.provider == null) try json_util.putString(a, cfg, "provider", default_plugin_prov);
+        if (overrides.auth_mode == null) try json_util.putString(a, cfg, "auth", "none");
+    }
+}
+
+fn hasNonEmptyEnv(environ_map: ?*const std.process.Environ.Map, key: []const u8) bool {
+    const em = environ_map orelse return false;
+    const v = em.get(key) orelse return false;
+    return v.len > 0;
+}
+
+fn resolveEndpointDefaults(
+    a: Allocator,
+    cfg: *json_util.ObjectMap,
+    environ_map: ?*const std.process.Environ.Map,
+    overrides: CliOverrides,
+    saved: SavedConfigEndpoint,
+) !void {
+    const default_prov_name = pmod.defaultEnabledProvider().toString();
+    const raw_prov = if (cfg.get("provider")) |v| (if (v == .string) v.string else default_prov_name) else default_prov_name;
+    const preset = store.findServicePreset(raw_prov);
+
+    const has_explicit_provider = overrides.provider != null or hasNonEmptyEnv(environ_map, "HANDZ_PROVIDER");
+    const has_explicit_api_base = overrides.api_base != null or hasNonEmptyEnv(environ_map, "HANDZ_API_BASE");
+    const has_explicit_key_env = overrides.api_key_env != null or hasNonEmptyEnv(environ_map, "HANDZ_API_KEY_ENV");
+    const has_explicit_model = overrides.model != null or hasNonEmptyEnv(environ_map, "HANDZ_MODEL");
+
+    const prov: pmod.ProviderKind = if (preset) |p|
+        p.provider
+    else
+        parseProviderKind(raw_prov) orelse return error.UnknownProvider;
+    try json_util.putString(a, cfg, "provider", prov.toString());
+
+    const switched_from_saved = blk: {
+        if (!has_explicit_provider) break :blk false;
+        if (preset) |p| {
+            const sp = saved.provider orelse break :blk true;
+            if (sp != p.provider) break :blk true;
+            if (saved.api_base) |sb| {
+                const sb_clean = std.mem.trimEnd(u8, sb, "/");
+                const pb_clean = std.mem.trimEnd(u8, p.api_base, "/");
+                if (!std.ascii.eqlIgnoreCase(sb_clean, pb_clean)) break :blk true;
+            } else if (p.provider == .openai_chat) {
+                break :blk true;
+            }
+            break :blk false;
+        }
+        break :blk saved.provider != null and saved.provider.? != prov;
+    };
+
+    if (!cfg.contains("api_base") or (switched_from_saved and !has_explicit_api_base)) {
+        if (preset) |p| {
+            try json_util.putString(a, cfg, "api_base", p.api_base);
+        } else if (prov.defaultApiBase().len > 0) {
+            try json_util.putString(a, cfg, "api_base", prov.defaultApiBase());
+        } else if (switched_from_saved) {
+            _ = cfg.orderedRemove("api_base");
+        }
+    }
+    if (!cfg.contains("api_key_env") or (switched_from_saved and !has_explicit_key_env)) {
+        const key_env = if (preset) |p| p.api_key_env else prov.defaultApiKeyEnv();
+        try json_util.putString(a, cfg, "api_key_env", key_env);
+    }
+    if (!cfg.contains("model") or (switched_from_saved and !has_explicit_model)) {
+        const def_model = if (preset) |p| p.default_model else defaultModelForProvider(prov);
+        try json_util.putString(a, cfg, "model", def_model);
+    }
+    if (switched_from_saved and overrides.auth_mode == null and overrides.engine_plugin == null) {
+        _ = cfg.orderedRemove("auth");
+        _ = cfg.orderedRemove("auth_mode");
+    }
+    if (!cfg.contains("reasoning_effort")) {
+        try json_util.putString(a, cfg, "reasoning_effort", "high");
+    }
+}
+
 pub fn buildSessionConfigJson(
     allocator: Allocator,
     io: Io,
@@ -767,156 +974,9 @@ pub fn buildSessionConfigJson(
     const a = aa.allocator();
 
     var cfg: json_util.ObjectMap = .empty;
-    var saved_provider: ?pmod.ProviderKind = null;
-    var saved_api_base: ?[]const u8 = null;
-
-    // Load global defaults from `~/.handz/config.json`
-    if (try store.loadSettingsRaw(a, io, home)) |raw| {
-        if (json_util.parseLeaky(a, raw)) |v| {
-            if (v == .object) {
-                if (json_util.getString(v, "provider")) |sp| {
-                    if (store.findServicePreset(sp)) |preset| {
-                        saved_provider = preset.provider;
-                    } else {
-                        saved_provider = parseProviderKind(sp);
-                    }
-                }
-                if (json_util.getString(v, "api_base")) |ab| {
-                    if (ab.len > 0) saved_api_base = ab;
-                }
-                var it = v.object.iterator();
-                while (it.next()) |e| {
-                    // Copy session-relevant settings (skip hooks/mcp_servers)
-                    if (std.mem.eql(u8, e.key_ptr.*, "hooks") or std.mem.eql(u8, e.key_ptr.*, "mcp_servers")) continue;
-                    try cfg.put(a, e.key_ptr.*, e.value_ptr.*);
-                }
-            }
-        } else |_| {}
-    }
-
-    // Environment overrides (`HANDZ_PROVIDER`, `HANDZ_MODEL`, `HANDZ_API_BASE`, `HANDZ_API_KEY_ENV`)
-    if (environ_map) |em| {
-        if (em.get("HANDZ_PROVIDER")) |v| if (v.len > 0) try json_util.putString(a, &cfg, "provider", v);
-        if (em.get("HANDZ_MODEL")) |v| if (v.len > 0) try json_util.putString(a, &cfg, "model", v);
-        if (em.get("HANDZ_API_BASE")) |v| if (v.len > 0) try json_util.putString(a, &cfg, "api_base", v);
-        if (em.get("HANDZ_API_KEY_ENV")) |v| if (v.len > 0) try json_util.putString(a, &cfg, "api_key_env", v);
-        if (em.get("HANDZ_SHELL_MODE")) |v| if (v.len > 0) try json_util.putString(a, &cfg, "shell_mode", v);
-    }
-
-    // CLI flag overrides
-    if (overrides.provider) |p| try json_util.putString(a, &cfg, "provider", p);
-    if (overrides.model) |m| try json_util.putString(a, &cfg, "model", m);
-    if (overrides.api_base) |u| try json_util.putString(a, &cfg, "api_base", u);
-    if (overrides.api_key_env) |k| try json_util.putString(a, &cfg, "api_key_env", k);
-    if (overrides.effort) |e| try json_util.putString(a, &cfg, "reasoning_effort", e);
-    if (overrides.speed) |sp| try json_util.putString(a, &cfg, "speed", sp);
-    if (overrides.service_tier) |st| try json_util.putString(a, &cfg, "service_tier", st);
-    if (overrides.auth_mode) |am| try json_util.putString(a, &cfg, "auth", am);
-    if (overrides.shell_mode) |sm| try json_util.putString(a, &cfg, "shell_mode", sm);
-    if (overrides.persist_mode) |pm| try json_util.putString(a, &cfg, "persist_mode", pm);
-    if (overrides.ws_mode) |wm| try json_util.putString(a, &cfg, "ws_mode", wm);
-    if (overrides.parallel_tools) |pt| try json_util.putInt(a, &cfg, "parallel_tools", @intCast(std.math.clamp(pt, 1, 8)));
-    if (overrides.max_output_tokens) |mt| if (mt > 0) try json_util.putInt(a, &cfg, "max_output_tokens", @intCast(@min(mt, @as(u64, std.math.maxInt(i64)))));
-    if (overrides.max_turns) |mt| if (mt > 0) try json_util.putInt(a, &cfg, "max_turns", @intCast(@min(mt, @as(u64, std.math.maxInt(i64)))));
-    if (overrides.max_cost_usd) |mc| if (std.math.isFinite(mc) and mc > 0.0) try json_util.putFloat(a, &cfg, "max_cost_usd", mc);
-    if (overrides.bash_timeout_s) |bt| try json_util.putInt(a, &cfg, "bash_timeout_s", @intCast(std.math.clamp(bt, 1, 86_400)));
-    if (overrides.context_window) |cw| if (cw > 0) try json_util.putInt(a, &cfg, "context_window", @intCast(@min(cw, @as(u64, std.math.maxInt(i64)))));
-    if (overrides.compaction_mode != null or overrides.compaction_threshold != null) {
-        var comp_obj: json_util.ObjectMap = if (cfg.get("compaction")) |cv|
-            (if (cv == .object) cv.object else .empty)
-        else
-            .empty;
-        if (overrides.compaction_mode) |cm| {
-            try json_util.putString(a, &comp_obj, "mode", cm.toString());
-            try json_util.putBool(a, &comp_obj, "enabled", cm != .off);
-        }
-        if (overrides.compaction_threshold) |ct| {
-            if (ct > 0) try json_util.putInt(a, &comp_obj, "threshold_tokens", @intCast(@min(ct, @as(u64, std.math.maxInt(i64)))));
-        }
-        try json_util.putValue(a, &cfg, "compaction", .{ .object = comp_obj });
-    }
-    if (overrides.raw_output) try json_util.putBool(a, &cfg, "raw_output", true);
-    if (overrides.engine_plugin) |ep| try json_util.putString(a, &cfg, "engine_plugin", ep);
-    if (overrides.engine_config) |ec| try json_util.putString(a, &cfg, "engine_config", ec);
-    if (overrides.no_stream) try json_util.putBool(a, &cfg, "stream", false);
-
-    // When `--engine-plugin` is passed and `--provider`/`--auth` weren't explicitly set,
-    // default to `openai-chat` (or the build's enabled provider) and `none` so local plugins
-    // work out of the box with zero auth errors.
-    if (overrides.engine_plugin != null) {
-        const default_plugin_prov = if (comptime build_options.enable_chat)
-            "openai-chat"
-        else
-            pmod.defaultEnabledProvider().toString();
-        if (overrides.provider == null) try json_util.putString(a, &cfg, "provider", default_plugin_prov);
-        if (overrides.auth_mode == null) try json_util.putString(a, &cfg, "auth", "none");
-    }
-
-    // Resolve friendly service presets (`openai`, `anthropic`, `openrouter`, `gemini`/`google`, `cerebras`)
-    // via `native.store.findServicePreset` (single source of truth).
-    const default_prov_name = pmod.defaultEnabledProvider().toString();
-    const raw_prov = if (cfg.get("provider")) |v| (if (v == .string) v.string else default_prov_name) else default_prov_name;
-    const preset = store.findServicePreset(raw_prov);
-
-    const has_explicit_provider = overrides.provider != null or
-        (if (environ_map) |em| (if (em.get("HANDZ_PROVIDER")) |v| v.len > 0 else false) else false);
-    const has_explicit_api_base = overrides.api_base != null or
-        (if (environ_map) |em| (if (em.get("HANDZ_API_BASE")) |v| v.len > 0 else false) else false);
-    const has_explicit_key_env = overrides.api_key_env != null or
-        (if (environ_map) |em| (if (em.get("HANDZ_API_KEY_ENV")) |v| v.len > 0 else false) else false);
-    const has_explicit_model = overrides.model != null or
-        (if (environ_map) |em| (if (em.get("HANDZ_MODEL")) |v| v.len > 0 else false) else false);
-
-    const prov: pmod.ProviderKind = if (preset) |p|
-        p.provider
-    else
-        parseProviderKind(raw_prov) orelse return error.UnknownProvider;
-    try json_util.putString(a, &cfg, "provider", prov.toString());
-
-    const switched_from_saved = blk: {
-        if (!has_explicit_provider) break :blk false;
-        if (preset) |p| {
-            const sp = saved_provider orelse break :blk true;
-            if (sp != p.provider) break :blk true;
-            if (saved_api_base) |sb| {
-                const sb_clean = std.mem.trimEnd(u8, sb, "/");
-                const pb_clean = std.mem.trimEnd(u8, p.api_base, "/");
-                if (!std.ascii.eqlIgnoreCase(sb_clean, pb_clean)) break :blk true;
-            } else if (p.provider == .openai_chat) {
-                break :blk true;
-            }
-            break :blk false;
-        }
-        break :blk saved_provider != null and saved_provider.? != prov;
-    };
-
-    if (!cfg.contains("api_base") or (switched_from_saved and !has_explicit_api_base)) {
-        if (preset) |p| {
-            try json_util.putString(a, &cfg, "api_base", p.api_base);
-        } else if (prov.defaultApiBase().len > 0) {
-            try json_util.putString(a, &cfg, "api_base", prov.defaultApiBase());
-        } else if (switched_from_saved) {
-            _ = cfg.orderedRemove("api_base");
-        }
-    }
-    if (!cfg.contains("api_key_env") or (switched_from_saved and !has_explicit_key_env)) {
-        if (preset) |p| {
-            try json_util.putString(a, &cfg, "api_key_env", p.api_key_env);
-        } else {
-            try json_util.putString(a, &cfg, "api_key_env", prov.defaultApiKeyEnv());
-        }
-    }
-    if (!cfg.contains("model") or (switched_from_saved and !has_explicit_model)) {
-        const def_model = if (preset) |p| p.default_model else defaultModelForProvider(prov);
-        try json_util.putString(a, &cfg, "model", def_model);
-    }
-    if (switched_from_saved and overrides.auth_mode == null and overrides.engine_plugin == null) {
-        _ = cfg.orderedRemove("auth");
-        _ = cfg.orderedRemove("auth_mode");
-    }
-    if (!cfg.contains("reasoning_effort")) {
-        try json_util.putString(a, &cfg, "reasoning_effort", "high");
-    }
+    const saved = try loadGlobalDefaults(a, io, home, &cfg);
+    try applyEnvAndCliOverrides(a, &cfg, environ_map, overrides);
+    try resolveEndpointDefaults(a, &cfg, environ_map, overrides, saved);
     try json_util.putString(a, &cfg, "workdir", cwd);
 
     if (overrides.headers.len > 0) {
@@ -924,9 +984,7 @@ pub fn buildSessionConfigJson(
             (if (ev == .object) ev.object else .empty)
         else
             .empty;
-        for (overrides.headers) |h| {
-            try json_util.putString(a, &hdrs, h.name, h.value);
-        }
+        for (overrides.headers) |h| try json_util.putString(a, &hdrs, h.name, h.value);
         try json_util.putValue(a, &cfg, "extra_headers", .{ .object = hdrs });
     }
 
@@ -1093,6 +1151,95 @@ pub fn checkRecursionDepth(environ_map: ?*const std.process.Environ.Map) Recursi
 
 // ---- Subcommand Handlers ----
 
+const ResumeLookup = union(enum) {
+    none,
+    found: []u8,
+    not_found_error,
+};
+
+fn resolveResumedSessionDir(
+    allocator: Allocator,
+    io: Io,
+    home: []const u8,
+    cwd: []const u8,
+    flags: RunFlags,
+) !ResumeLookup {
+    var resumed_dir: ?[]u8 = null;
+    errdefer if (resumed_dir) |d| allocator.free(d);
+
+    if (flags.resume_id) |prefix| {
+        resumed_dir = try store.findSessionByPrefix(allocator, io, home, prefix);
+        if (resumed_dir == null) {
+            const msg = try std.fmt.allocPrint(allocator, "No unique session matches '{s}' (see `hz sessions --all`).\n", .{prefix});
+            defer allocator.free(msg);
+            writeStderr(io, msg);
+            return .not_found_error;
+        }
+    } else if (flags.cont or flags.resume_latest) {
+        const list = try store.listSessions(allocator, io, home, cwd);
+        defer {
+            for (list) |*s| s.deinit(allocator);
+            allocator.free(list);
+        }
+        if (list.len > 0) {
+            resumed_dir = try allocator.dupe(u8, list[0].path);
+        } else {
+            writeStderr(io, "No earlier session in this directory; starting a new one.\n");
+        }
+    }
+
+    const rdir = resumed_dir orelse return .none;
+    if (flags.fork) {
+        const forked = try store.forkSession(allocator, io, home, rdir);
+        allocator.free(rdir);
+        return .{ .found = forked };
+    }
+    return .{ .found = rdir };
+}
+
+fn runEphemeralTask(
+    allocator: Allocator,
+    io: Io,
+    home: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+    cfg_json: []const u8,
+    full_task: []const u8,
+    flags: RunFlags,
+) !u8 {
+    var r: [6]u8 = undefined;
+    io.random(&r);
+    const hex = std.fmt.bytesToHex(r, .lower);
+    const tmp_sdir = try std.fmt.allocPrint(allocator, "/tmp/hz-ephemeral-{s}", .{&hex});
+    defer allocator.free(tmp_sdir);
+    try Io.Dir.createDirAbsolute(io, tmp_sdir, Io.File.Permissions.fromMode(0o700));
+    defer store.deleteTreeAuto(io, tmp_sdir);
+    const tmp_trace = store.traceDir(allocator, tmp_sdir) catch null;
+    defer if (tmp_trace) |td| {
+        store.deleteTreeAuto(io, td);
+        allocator.free(td);
+    };
+    Io.Dir.cwd().setFilePermissions(io, tmp_sdir, Io.File.Permissions.fromMode(0o700), .{}) catch {};
+    const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{tmp_sdir});
+    defer allocator.free(cfg_path);
+    try store.writeFileAtomicOpts(allocator, io, cfg_path, cfg_json, true, false);
+
+    var eph_overrides = flags.overrides;
+    eph_overrides.persist_mode = "ephemeral";
+    return runExistingSessionDir(
+        allocator,
+        io,
+        home,
+        environ_map,
+        tmp_sdir,
+        full_task,
+        false,
+        false,
+        false,
+        flags.as_json,
+        eph_overrides,
+    );
+}
+
 pub fn cmdRunTask(
     allocator: Allocator,
     io: Io,
@@ -1167,49 +1314,25 @@ pub fn cmdRunTask(
     }
 
     // Resolve resumed session if `-c` / `--resume`
-    var resumed_dir: ?[]u8 = null;
-    defer if (resumed_dir) |d| allocator.free(d);
-
-    if (flags.resume_id) |prefix| {
-        resumed_dir = try store.findSessionByPrefix(allocator, io, home, prefix);
-        if (resumed_dir == null) {
-            const msg = try std.fmt.allocPrint(allocator, "No unique session matches '{s}' (see `hz sessions --all`).\n", .{prefix});
-            defer allocator.free(msg);
-            writeStderr(io, msg);
-            return 2;
-        }
-    } else if (flags.cont or flags.resume_latest) {
-        const list = try store.listSessions(allocator, io, home, cwd);
-        defer {
-            for (list) |*s| s.deinit(allocator);
-            allocator.free(list);
-        }
-        if (list.len > 0) {
-            resumed_dir = try allocator.dupe(u8, list[0].path);
-        } else {
-            writeStderr(io, "No earlier session in this directory; starting a new one.\n");
-        }
-    }
-
-    if (resumed_dir) |rdir| {
-        if (flags.fork) {
-            const forked = try store.forkSession(allocator, io, home, rdir);
-            allocator.free(rdir);
-            resumed_dir = forked;
-        }
-        return runExistingSessionDir(
-            allocator,
-            io,
-            home,
-            environ_map,
-            resumed_dir.?,
-            task_trimmed,
-            true,
-            true,
-            true,
-            flags.as_json,
-            flags.overrides,
-        );
+    switch (try resolveResumedSessionDir(allocator, io, home, cwd, flags)) {
+        .not_found_error => return 2,
+        .found => |rdir| {
+            defer allocator.free(rdir);
+            return runExistingSessionDir(
+                allocator,
+                io,
+                home,
+                environ_map,
+                rdir,
+                task_trimmed,
+                true,
+                true,
+                true,
+                flags.as_json,
+                flags.overrides,
+            );
+        },
+        .none => {},
     }
 
     // Build session config JSON
@@ -1252,42 +1375,8 @@ pub fn cmdRunTask(
     const full_task = try std.fmt.allocPrint(allocator, "{s}{s}\n", .{ ctx_block, task_trimmed });
     defer allocator.free(full_task);
 
-    // Ephemeral mode: NEVER create a session directory under `~/.handz/sessions` or `~/.handz/trace`.
-    // Stage only a temporary `/tmp/hz-ephemeral-<rand>/config.json` so `runner.runSession` reads
-    // all resolved provider/auth/model settings, then delete it immediately after the run.
     if (effective_persist == .ephemeral) {
-        var r: [6]u8 = undefined;
-        io.random(&r);
-        const hex = std.fmt.bytesToHex(r, .lower);
-        const tmp_sdir = try std.fmt.allocPrint(allocator, "/tmp/hz-ephemeral-{s}", .{&hex});
-        defer allocator.free(tmp_sdir);
-        try Io.Dir.createDirAbsolute(io, tmp_sdir, Io.File.Permissions.fromMode(0o700));
-        defer store.deleteTreeAuto(io, tmp_sdir);
-        const tmp_trace = store.traceDir(allocator, tmp_sdir) catch null;
-        defer if (tmp_trace) |td| {
-            store.deleteTreeAuto(io, td);
-            allocator.free(td);
-        };
-        Io.Dir.cwd().setFilePermissions(io, tmp_sdir, Io.File.Permissions.fromMode(0o700), .{}) catch {};
-        const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{tmp_sdir});
-        defer allocator.free(cfg_path);
-        try store.writeFileAtomicOpts(allocator, io, cfg_path, cfg_json, true, false);
-
-        var eph_overrides = flags.overrides;
-        eph_overrides.persist_mode = "ephemeral";
-        return runExistingSessionDir(
-            allocator,
-            io,
-            home,
-            environ_map,
-            tmp_sdir,
-            full_task,
-            false,
-            false,
-            false,
-            flags.as_json,
-            eph_overrides,
-        );
+        return runEphemeralTask(allocator, io, home, environ_map, cfg_json, full_task, flags);
     }
 
     // Create a persistent session directory under `~/.handz/sessions/<id>`
@@ -1311,6 +1400,53 @@ pub fn cmdRunTask(
         flags.as_json,
         flags.overrides,
     );
+}
+
+fn describeRunnerError(err: anyerror) []const u8 {
+    const ename = @errorName(err);
+    if (std.mem.eql(u8, ename, "ProviderDisabled"))
+        return "selected provider is disabled in this build (run `hz --help` to see enabled providers)";
+    if (std.mem.eql(u8, ename, "TlsDisabled"))
+        return "TLS (https:// / wss://) is disabled in this build (-Dno-tls=true); use http://, unix://, or --engine-plugin";
+    if (std.mem.eql(u8, ename, "NetworkDisabled"))
+        return "networking is disabled in this build (-Dno-net=true); pass --engine-plugin PATH to run locally";
+    if (std.mem.eql(u8, ename, "OAuthDisabled"))
+        return "ChatGPT OAuth is disabled in this build (-Dno-oauth=true); use --auth api_key or --auth none";
+    if (std.mem.eql(u8, ename, "StaticBuildCannotDlopen"))
+        return "--engine-plugin requires a dynamically linked libc build on Linux (build with `zig build -Dlink-libc=true` or `zig build linux-gnu`)";
+    return ename;
+}
+
+fn emitOutcomeJson(allocator: Allocator, json_sink: *JsonEventSink, outcome: *const runner.RunOutcome) !void {
+    var aa = std.heap.ArenaAllocator.init(allocator);
+    defer aa.deinit();
+    const a = aa.allocator();
+
+    var o: json_util.ObjectMap = .empty;
+    try json_util.putString(a, &o, "type", "result");
+    try json_util.putString(a, &o, "status", outcome.status.toString());
+    try json_util.putString(a, &o, "summary", outcome.summary);
+    try json_util.putString(a, &o, "session", outcome.session_dir);
+    try json_util.putString(a, &o, "model", outcome.model);
+    try json_util.putValue(a, &o, "usage", .{ .object = try outcome.meta.toUsageObject(a) });
+    json_sink.emitJsonLine(o);
+}
+
+fn emitOutcomeHuman(allocator: Allocator, io: Io, outcome: *const runner.RunOutcome, in_text: bool, rc: u8) !void {
+    if (in_text) writeStderr(io, "\n");
+    const footer = try std.fmt.allocPrint(
+        allocator,
+        "· {s} · {d} calls · {d} in / {d} out · ${d:.2} · session {s}\n",
+        .{ outcome.status.toString(), outcome.meta.model_calls, outcome.meta.input_tokens, outcome.meta.output_tokens, outcome.meta.cost_usd, outcome.session_dir },
+    );
+    defer allocator.free(footer);
+    writeStderr(io, footer);
+
+    if (outcome.summary.len > 0) {
+        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{outcome.summary});
+        defer allocator.free(line);
+        if (rc == 0) writeStdout(io, line) else writeStderr(io, line);
+    }
 }
 
 fn runExistingSessionDir(
@@ -1358,7 +1494,6 @@ fn runExistingSessionDir(
 
     var json_sink = JsonEventSink{ .allocator = allocator, .io = io };
     var scroll_sink = ScrollbackSink{ .io = io };
-
     const sink = if (as_json)
         runner.EventSink{ .ctx = @ptrCast(&json_sink), .func = JsonEventSink.onEvent }
     else
@@ -1376,19 +1511,6 @@ fn runExistingSessionDir(
         try json_util.putBool(aa.allocator(), &o, "resumed", resumed);
         json_sink.emitJsonLine(o);
     }
-
-    const explicit_persist_mode: ?store.PersistMode = if (overrides.persist_mode) |pm|
-        store.PersistMode.fromString(pm)
-    else
-        null;
-    const ws_mode_override: ?harness.WsMode = if (overrides.ws_mode) |wm|
-        harness.WsMode.fromString(wm)
-    else
-        null;
-    const shell_mode_override: ?core.prompt.ShellMode = if (overrides.shell_mode) |sm|
-        core.prompt.ShellMode.fromString(sm)
-    else
-        null;
 
     var control = runner.RunControl.init(allocator, io);
     defer control.deinit();
@@ -1408,9 +1530,9 @@ fn runExistingSessionDir(
         .control = &control,
         .model_override = resolved_overrides.model_override,
         .effort_override = overrides.effort,
-        .persist_mode_override = explicit_persist_mode,
-        .ws_mode_override = ws_mode_override,
-        .shell_mode_override = shell_mode_override,
+        .persist_mode_override = if (overrides.persist_mode) |pm| store.PersistMode.fromString(pm) else null,
+        .ws_mode_override = if (overrides.ws_mode) |wm| harness.WsMode.fromString(wm) else null,
+        .shell_mode_override = if (overrides.shell_mode) |sm| core.prompt.ShellMode.fromString(sm) else null,
         .parallel_tools_override = overrides.parallel_tools,
         .speed_override = overrides.speed,
         .service_tier_override = overrides.service_tier,
@@ -1435,20 +1557,7 @@ fn runExistingSessionDir(
         sig_guard.deinit();
         const sig = sig_guard.triggeredSignal();
         if (sig != 0) return signal_guard.signalExitCode(sig);
-        const ename = @errorName(err);
-        const detail: []const u8 = if (std.mem.eql(u8, ename, "ProviderDisabled"))
-            "selected provider is disabled in this build (run `hz --help` to see enabled providers)"
-        else if (std.mem.eql(u8, ename, "TlsDisabled"))
-            "TLS (https:// / wss://) is disabled in this build (-Dno-tls=true); use http://, unix://, or --engine-plugin"
-        else if (std.mem.eql(u8, ename, "NetworkDisabled"))
-            "networking is disabled in this build (-Dno-net=true); pass --engine-plugin PATH to run locally"
-        else if (std.mem.eql(u8, ename, "OAuthDisabled"))
-            "ChatGPT OAuth is disabled in this build (-Dno-oauth=true); use --auth api_key or --auth none"
-        else if (std.mem.eql(u8, ename, "StaticBuildCannotDlopen"))
-            "--engine-plugin requires a dynamically linked libc build on Linux (build with `zig build -Dlink-libc=true` or `zig build linux-gnu`)"
-        else
-            ename;
-        const msg = try std.fmt.allocPrint(allocator, "hz error: {s}\n", .{detail});
+        const msg = try std.fmt.allocPrint(allocator, "hz error: {s}\n", .{describeRunnerError(err)});
         defer allocator.free(msg);
         writeStderr(io, msg);
         return 1;
@@ -1465,48 +1574,9 @@ fn runExistingSessionDir(
         0;
 
     if (as_json) {
-        var aa = std.heap.ArenaAllocator.init(allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-        var u: json_util.ObjectMap = .empty;
-        try json_util.putInt(a, &u, "model_calls", @intCast(outcome.meta.model_calls));
-        try json_util.putInt(a, &u, "tool_calls", @intCast(outcome.meta.tool_calls));
-        try json_util.putInt(a, &u, "input_tokens", @intCast(outcome.meta.input_tokens));
-        try json_util.putInt(a, &u, "cached_tokens", @intCast(outcome.meta.cached_tokens));
-        try json_util.putInt(a, &u, "cache_write_tokens", @intCast(outcome.meta.cache_write_tokens));
-        try json_util.putInt(a, &u, "output_tokens", @intCast(outcome.meta.output_tokens));
-        try json_util.putFloat(a, &u, "cost_usd", outcome.meta.cost_usd);
-
-        var o: json_util.ObjectMap = .empty;
-        try json_util.putString(a, &o, "type", "result");
-        try json_util.putString(a, &o, "status", outcome.status.toString());
-        try json_util.putString(a, &o, "summary", outcome.summary);
-        try json_util.putString(a, &o, "session", outcome.session_dir);
-        try json_util.putString(a, &o, "model", outcome.model);
-        try json_util.putValue(a, &o, "usage", .{ .object = u });
-        json_sink.emitJsonLine(o);
-        return rc;
-    }
-
-    if (scroll_sink.in_text) {
-        writeStderr(io, "\n");
-    }
-    const footer = try std.fmt.allocPrint(
-        allocator,
-        "· {s} · {d} calls · {d} in / {d} out · ${d:.2} · session {s}\n",
-        .{ outcome.status.toString(), outcome.meta.model_calls, outcome.meta.input_tokens, outcome.meta.output_tokens, outcome.meta.cost_usd, outcome.session_dir },
-    );
-    defer allocator.free(footer);
-    writeStderr(io, footer);
-
-    if (outcome.summary.len > 0) {
-        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{outcome.summary});
-        defer allocator.free(line);
-        if (rc == 0) {
-            writeStdout(io, line);
-        } else {
-            writeStderr(io, line);
-        }
+        try emitOutcomeJson(allocator, &json_sink, &outcome);
+    } else {
+        try emitOutcomeHuman(allocator, io, &outcome, scroll_sink.in_text, rc);
     }
     return rc;
 }

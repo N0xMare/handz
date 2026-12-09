@@ -1,15 +1,28 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("core");
+const store = @import("../store.zig");
 const nofork = @import("nofork.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 pub const MAX_OUTPUT_READ_BYTES: usize = 4_000_000;
 pub const HALF_OUTPUT_READ_BYTES: usize = 2_000_000;
+pub const MAX_EINTR_RETRIES: u8 = 64;
 
 const MAX_DIRECT_CMD_BYTES: usize = 8192;
 const MAX_DIRECT_ARGS: usize = 64;
+
+/// Invokes a POSIX syscall `func(args...)` retrying up to `MAX_EINTR_RETRIES` times on `EINTR`
+/// and returning the raw syscall result for the caller to inspect via `std.posix.errno`.
+pub inline fn retryEintr(comptime func: anytype, args: anytype) @typeInfo(@TypeOf(func)).@"fn".return_type.? {
+    var rc = @call(.auto, func, args);
+    for (0..MAX_EINTR_RETRIES) |_| {
+        if (std.posix.errno(rc) != .INTR) return rc;
+        rc = @call(.auto, func, args);
+    }
+    return rc;
+}
 
 /// Thread-safe cancellation handle for an active child process group.
 /// Uses an atomic `cancel_fd` (write end of a per-command non-blocking self-pipe)
@@ -40,6 +53,11 @@ pub const ActiveProcess = struct {
         if (self.cancelled.load(.seq_cst)) {
             writeCancelByte(fd_i32);
         }
+    }
+
+    pub fn setPid(self: *ActiveProcess, pid: i32) void {
+        std.debug.assert(pid > 0);
+        self.pid.store(pid, .seq_cst);
     }
 
     pub fn clearPid(self: *ActiveProcess) void {
@@ -85,6 +103,71 @@ pub const ActiveProcess = struct {
     pub fn isCancelled(self: *const ActiveProcess) bool {
         return self.cancelled.load(.seq_cst);
     }
+};
+
+/// RAII guard owning an optional per-command cancel self-pipe and binding/unbinding
+/// `ActiveProcess.{pid, cancel_fd}` in strict LIFO order (clear PID & cancel_fd BEFORE
+/// closing pipe fds; paired `assert(pid > 0)` on bind and `assert(ap.pid == 0)` on unbind).
+pub const ActiveProcGuard = struct {
+    active_proc: ?*ActiveProcess,
+    cancel_pipe: ?[2]std.posix.fd_t = null,
+
+    pub fn init(active_proc: ?*ActiveProcess) !ActiveProcGuard {
+        const cp: ?[2]std.posix.fd_t = if (active_proc != null and isPosixPlatform())
+            try createPipe(true, true)
+        else
+            null;
+        return .{
+            .active_proc = active_proc,
+            .cancel_pipe = cp,
+        };
+    }
+
+    pub fn cancelReadFd(self: *const ActiveProcGuard) ?std.posix.fd_t {
+        return if (self.cancel_pipe) |cp| cp[0] else null;
+    }
+
+    pub fn bindPid(self: *ActiveProcGuard, pid: i32) void {
+        std.debug.assert(pid > 0);
+        const ap = self.active_proc orelse return;
+        ap.setPid(pid);
+        if (self.cancel_pipe) |cp| {
+            ap.registerCancelFd(cp[1]);
+        }
+        if (ap.cancelled.load(.seq_cst)) {
+            sendTermProcessGroup(pid);
+        }
+    }
+
+    pub fn clearPid(self: *ActiveProcGuard) void {
+        if (self.active_proc) |ap| {
+            ap.clearPid();
+        }
+    }
+
+    pub fn unbind(self: *ActiveProcGuard) void {
+        if (self.active_proc) |ap| {
+            ap.clearPid();
+            ap.clearCancelFd();
+            std.debug.assert(ap.pid.load(.acquire) == 0);
+        }
+    }
+
+    pub fn deinit(self: *ActiveProcGuard) void {
+        self.unbind();
+        if (self.cancel_pipe) |cp| {
+            closePipe(cp);
+            self.cancel_pipe = null;
+        }
+    }
+};
+
+/// Unified execution completion outcome shared across process and persistent-shell runners.
+pub const ExecOutcome = union(enum) {
+    exited: i32,
+    timed_out,
+    cancelled,
+    eof,
 };
 
 pub const BashOptions = struct {
@@ -217,13 +300,9 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
     else
         .inherit;
 
-    // Declare cancel_pipe BEFORE registering on ActiveProcess so LIFO defer clears
-    // cancel_fd BEFORE closing the pipe fds.
-    const cancel_pipe: ?[2]std.posix.fd_t = if (opts.active_proc != null and isPosixPlatform())
-        try createPipe(true, true)
-    else
-        null;
-    defer if (cancel_pipe) |cp| closePipe(cp);
+    // Declare proc_guard BEFORE spawning so LIFO deinit clears pid/cancel_fd BEFORE closing pipe fds.
+    var proc_guard = try ActiveProcGuard.init(opts.active_proc);
+    defer proc_guard.deinit();
 
     const start_ts = Io.Clock.awake.now(io);
 
@@ -235,45 +314,10 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
     }
 
     // Tier 3: GNU Bash 5.x (or fallback `/bin/sh`) with SIGPIPE=SIG_DFL.
-    var child = if (maybe_child) |c| c else blk: {
-        var shell_arena = std.heap.ArenaAllocator.init(allocator);
-        defer shell_arena.deinit();
-        const sa = shell_arena.allocator();
-
-        const resolved = try resolveBashExecutable(sa, io, &env_map, opts.base_environ);
-        const exe_slice: []const u8 = resolved.exe_z;
-
-        const argv_login_bash = [_][]const u8{ exe_slice, "-lc", opts.command };
-        const argv_fast_bash = [_][]const u8{ exe_slice, "--norc", "--noprofile", "-c", opts.command };
-        const argv_sh = [_][]const u8{ "/bin/sh", "-c", opts.command };
-        const argv: []const []const u8 = if (resolved.is_bash) switch (opts.shell_mode) {
-            .login => &argv_login_bash,
-            else => &argv_fast_bash,
-        } else &argv_sh;
-
-        break :blk spawnWithSigPipeDefault(allocator, io, .{
-            .exe_path = if (resolved.is_bash) exe_slice else "/bin/sh",
-            .argv = argv,
-            .cwd = spawn_cwd,
-            .environ_map = &env_map,
-            .stdin_file = null,
-            .stdout_file = out_file,
-            .stderr_file = out_file,
-            .pgid = 0,
-        }) catch |err| switch (err) {
-            error.FileNotFound, error.AccessDenied => try spawnWithSigPipeDefault(allocator, io, .{
-                .exe_path = "/bin/sh",
-                .argv = &argv_sh,
-                .cwd = spawn_cwd,
-                .environ_map = &env_map,
-                .stdin_file = null,
-                .stdout_file = out_file,
-                .stderr_file = out_file,
-                .pgid = 0,
-            }),
-            else => |e| return e,
-        };
-    };
+    var child = if (maybe_child) |c|
+        c
+    else
+        try spawnTier3Bash(allocator, io, opts, spawn_cwd, &env_map, out_file);
 
     // Close parent's copy of the pipe write end immediately after spawn so EOF fires when child exits.
     if (use_mem_pipe) {
@@ -281,23 +325,9 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
     }
 
     const child_pid: i32 = @intCast(child.id.?);
-
-    if (opts.active_proc) |ap| {
-        ap.pid.store(child_pid, .seq_cst);
-        if (cancel_pipe) |cp| {
-            ap.registerCancelFd(cp[1]);
-        }
-        if (ap.cancelled.load(.seq_cst)) {
-            sendTermProcessGroup(child_pid);
-        }
-    }
-    defer if (opts.active_proc) |ap| {
-        ap.clearPid();
-        ap.clearCancelFd();
-    };
+    proc_guard.bindPid(child_pid);
 
     const timeout_ns: ?i96 = if (opts.timeout_s > 0) @as(i96, opts.timeout_s) * std.time.ns_per_s else null;
-    const cancel_rd: ?std.posix.fd_t = if (cancel_pipe) |cp| cp[0] else null;
 
     var mem_cap: CappedMemCapture = .{};
     defer mem_cap.deinit(allocator);
@@ -311,23 +341,17 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
         &child,
         start_ts,
         timeout_ns,
-        cancel_rd,
+        proc_guard.cancelReadFd(),
         opts.active_proc,
         if (use_mem_pipe) &pipe_cap else null,
     ) catch |err| {
-        if (opts.active_proc) |ap| {
-            ap.clearPid();
-            ap.clearCancelFd();
-        }
+        proc_guard.unbind();
         killProcessGroup(child_pid);
         child.kill(io);
         return err;
     };
 
-    if (opts.active_proc) |ap| {
-        ap.clearPid();
-        ap.clearCancelFd();
-    }
+    proc_guard.unbind();
 
     const elapsed_ns = start_ts.untilNow(io, .awake).nanoseconds;
     const duration_s: f64 = if (elapsed_ns > 0)
@@ -366,6 +390,53 @@ pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
         .timed_out = timed_out,
         .cancelled = was_cancelled,
         .duration_s = duration_s,
+    };
+}
+
+fn spawnTier3Bash(
+    allocator: Allocator,
+    io: Io,
+    opts: BashOptions,
+    spawn_cwd: std.process.Child.Cwd,
+    env_map: *const std.process.Environ.Map,
+    out_file: Io.File,
+) !std.process.Child {
+    var shell_arena = std.heap.ArenaAllocator.init(allocator);
+    defer shell_arena.deinit();
+    const sa = shell_arena.allocator();
+
+    const resolved = try resolveBashExecutable(sa, io, env_map, opts.base_environ);
+    const exe_slice: []const u8 = resolved.exe_z;
+
+    const argv_login_bash = [_][]const u8{ exe_slice, "-lc", opts.command };
+    const argv_fast_bash = [_][]const u8{ exe_slice, "--norc", "--noprofile", "-c", opts.command };
+    const argv_sh = [_][]const u8{ "/bin/sh", "-c", opts.command };
+    const argv: []const []const u8 = if (resolved.is_bash) switch (opts.shell_mode) {
+        .login => &argv_login_bash,
+        else => &argv_fast_bash,
+    } else &argv_sh;
+
+    return spawnWithSigPipeDefault(allocator, io, .{
+        .exe_path = if (resolved.is_bash) exe_slice else "/bin/sh",
+        .argv = argv,
+        .cwd = spawn_cwd,
+        .environ_map = env_map,
+        .stdin_file = null,
+        .stdout_file = out_file,
+        .stderr_file = out_file,
+        .pgid = 0,
+    }) catch |err| switch (err) {
+        error.FileNotFound, error.AccessDenied => try spawnWithSigPipeDefault(allocator, io, .{
+            .exe_path = "/bin/sh",
+            .argv = &argv_sh,
+            .cwd = spawn_cwd,
+            .environ_map = env_map,
+            .stdin_file = null,
+            .stdout_file = out_file,
+            .stderr_file = out_file,
+            .pgid = 0,
+        }),
+        else => |e| return e,
     };
 }
 
@@ -1146,7 +1217,7 @@ const PipeCapture = struct {
         if (self.eof) return;
         var tmp: [16384]u8 = undefined;
         while (true) {
-            const rc = std.posix.system.read(self.rd_fd, &tmp, tmp.len);
+            const rc = retryEintr(std.posix.system.read, .{ self.rd_fd, @as([*]u8, &tmp), tmp.len });
             switch (std.posix.errno(rc)) {
                 .SUCCESS => {
                     const n: usize = @intCast(rc);
@@ -1156,7 +1227,6 @@ const PipeCapture = struct {
                     }
                     try self.buf.append(self.allocator, tmp[0..n]);
                 },
-                .INTR => continue,
                 .AGAIN => return,
                 else => {
                     self.eof = true;
@@ -1278,38 +1348,41 @@ fn waitChildKqueue(
     var was_cancelled = false;
     var timed_out = false;
 
-    while (true) {
-        const reg_rc = std.c.kevent(kq, &changes, nchanges, &events, events.len, &ts_zero);
-        if (reg_rc < 0) {
-            if (std.posix.errno(reg_rc) == .INTR) continue;
-            return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
-        }
-        const count: usize = @intCast(reg_rc);
-        for (events[0..count]) |ev| {
-            if (ev.filter == std.c.EVFILT.READ) {
-                if (ev.udata == 2) {
-                    if (pipe_cap_opt) |pc| {
-                        try pc.drainNonBlocking();
-                        if (pc.eof or (ev.flags & (std.c.EV.EOF | std.c.EV.ERROR)) != 0) {
-                            pc.eof = true;
-                        }
+    const reg_rc = retryEintr(std.c.kevent, .{
+        kq,
+        @as([*]const std.c.Kevent, &changes),
+        nchanges,
+        @as([*]std.c.Kevent, &events),
+        @as(c_int, events.len),
+        &ts_zero,
+    });
+    if (reg_rc < 0) {
+        return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
+    }
+    const reg_count: usize = @intCast(reg_rc);
+    for (events[0..reg_count]) |ev| {
+        if (ev.filter == std.c.EVFILT.READ) {
+            if (ev.udata == 2) {
+                if (pipe_cap_opt) |pc| {
+                    try pc.drainNonBlocking();
+                    if (pc.eof or (ev.flags & (std.c.EV.EOF | std.c.EV.ERROR)) != 0) {
+                        pc.eof = true;
                     }
-                } else if ((ev.flags & std.c.EV.ERROR) == 0) {
-                    was_cancelled = true;
                 }
-            } else if (ev.filter == std.c.EVFILT.PROC) {
-                if ((ev.flags & std.c.EV.ERROR) != 0) {
-                    if (ev.data == @backingInt(std.posix.E.SRCH)) {
-                        exited = true;
-                    } else {
-                        return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
-                    }
-                } else {
+            } else if ((ev.flags & std.c.EV.ERROR) == 0) {
+                was_cancelled = true;
+            }
+        } else if (ev.filter == std.c.EVFILT.PROC) {
+            if ((ev.flags & std.c.EV.ERROR) != 0) {
+                if (ev.data == @backingInt(std.posix.E.SRCH)) {
                     exited = true;
+                } else {
+                    return waitChildPollFallback(io, child, start_ts, timeout_ns, cancel_rd_fd, active_proc, pipe_cap_opt);
                 }
+            } else {
+                exited = true;
             }
         }
-        break;
     }
 
     // Step 2: Block in kevent with exact remaining timespec until child exits, cancel fires, or timeout expires.
@@ -1693,13 +1766,14 @@ pub fn setNonBlocking(fd: std.posix.fd_t) !void {
 }
 
 pub fn dup2Fd(old_fd: std.posix.fd_t, new_fd: std.posix.fd_t) !void {
-    while (true) {
+    for (0..MAX_EINTR_RETRIES) |_| {
         switch (std.posix.errno(std.posix.system.dup2(old_fd, new_fd))) {
             .SUCCESS => return,
             .INTR, .BUSY => continue,
             else => |err| return std.posix.unexpectedErrno(err),
         }
     }
+    return error.SystemResources;
 }
 
 pub fn moveAboveMinFd(fd: std.posix.fd_t, min_fd: std.posix.fd_t) !std.posix.fd_t {
@@ -1727,14 +1801,11 @@ pub fn writeCancelByte(fd: i32) void {
 }
 
 pub fn readBlockingSingle(fd: std.posix.fd_t, buf: []u8) usize {
-    while (true) {
-        const rc = std.posix.system.read(fd, buf.ptr, buf.len);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => return @intCast(rc),
-            .INTR => continue,
-            else => return 0,
-        }
-    }
+    const rc = retryEintr(std.posix.system.read, .{ fd, buf.ptr, buf.len });
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => 0,
+    };
 }
 
 pub fn resetSigPipeDefault() void {
@@ -1769,18 +1840,15 @@ pub fn tryWaitChildPosix(pid: std.posix.pid_t) ?u32 {
     if (!isPosixPlatform()) return null;
     var status: if (builtin.link_libc) c_int else i32 = 0;
     const flags: if (builtin.link_libc) c_int else u32 = std.posix.system.W.NOHANG;
-    while (true) {
-        const rc = std.posix.system.waitpid(pid, &status, flags);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                const got: std.posix.pid_t = @intCast(rc);
-                if (got == 0) return null;
-                return @bitCast(@as(i32, @intCast(status)));
-            },
-            .INTR => continue,
-            else => return null,
-        }
-    }
+    const rc = retryEintr(std.posix.system.waitpid, .{ pid, &status, flags });
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => blk: {
+            const got: std.posix.pid_t = @intCast(rc);
+            if (got == 0) break :blk null;
+            break :blk @bitCast(@as(i32, @intCast(status)));
+        },
+        else => null,
+    };
 }
 
 pub fn waitpidNoHang(pid: std.posix.pid_t) ?std.process.Child.Term {
@@ -1792,18 +1860,15 @@ pub fn waitpidBlocking(pid: std.posix.pid_t) ?std.process.Child.Term {
     if (!isPosixPlatform()) return null;
     var status: if (builtin.link_libc) c_int else i32 = 0;
     const flags: if (builtin.link_libc) c_int else u32 = 0;
-    while (true) {
-        const rc = std.posix.system.waitpid(pid, &status, flags);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                const got: std.posix.pid_t = @intCast(rc);
-                if (got <= 0) return null;
-                return statusToTerm(@bitCast(@as(i32, @intCast(status))));
-            },
-            .INTR => continue,
-            else => return null,
-        }
-    }
+    const rc = retryEintr(std.posix.system.waitpid, .{ pid, &status, flags });
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => blk: {
+            const got: std.posix.pid_t = @intCast(rc);
+            if (got <= 0) break :blk null;
+            break :blk statusToTerm(@bitCast(@as(i32, @intCast(status))));
+        },
+        else => null,
+    };
 }
 
 pub fn statusToTerm(status: u32) std.process.Child.Term {
@@ -1831,18 +1896,15 @@ fn waitpidNoHangState(pid: std.posix.pid_t) WaitNoHangState {
     if (!isPosixPlatform()) return .no_child;
     var status: if (builtin.link_libc) c_int else i32 = 0;
     const flags: if (builtin.link_libc) c_int else u32 = std.posix.system.W.NOHANG;
-    while (true) {
-        const rc = std.posix.system.waitpid(pid, &status, flags);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                const got: std.posix.pid_t = @intCast(rc);
-                if (got == 0) return .running;
-                return .{ .exited = statusToTerm(@bitCast(@as(i32, @intCast(status)))) };
-            },
-            .INTR => continue,
-            else => return .no_child,
-        }
-    }
+    const rc = retryEintr(std.posix.system.waitpid, .{ pid, &status, flags });
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => blk: {
+            const got: std.posix.pid_t = @intCast(rc);
+            if (got == 0) break :blk .running;
+            break :blk .{ .exited = statusToTerm(@bitCast(@as(i32, @intCast(status)))) };
+        },
+        else => .no_child,
+    };
 }
 
 /// Sends `sig` to process group `-pid`, falling back to direct `pid` if the process is not a group leader.
@@ -1889,6 +1951,26 @@ fn sleepPollMs(ms: u32) void {
     _ = std.posix.poll(no_fds[0..0], @intCast(@min(ms, @as(u32, std.math.maxInt(i32))))) catch {};
 }
 
+fn probeLeaderReapAndGroupDone(
+    pid: std.posix.pid_t,
+    leader_gone: *bool,
+    reaped_term: *?std.process.Child.Term,
+) bool {
+    if (!leader_gone.*) {
+        switch (waitpidNoHangState(pid)) {
+            .exited => |t| {
+                reaped_term.* = t;
+                leader_gone.* = true;
+            },
+            .no_child => {
+                leader_gone.* = true;
+            },
+            .running => {},
+        }
+    }
+    return leader_gone.* and !isProcessGroupAliveOnly(pid);
+}
+
 /// Sends SIGTERM to process group `-pid`, waits up to `grace_ms` (polling every 10 ms and
 /// returning immediately once the entire process group exits), and escalates to SIGKILL if
 /// any member remains alive. Once the group leader is reaped (`leader_gone == true`), only
@@ -1903,30 +1985,19 @@ pub fn terminateProcessGroupGracefulReap(pid: std.posix.pid_t, grace_ms: u32) ?s
 
     var reaped_term: ?std.process.Child.Term = null;
     var leader_gone = false;
+    if (probeLeaderReapAndGroupDone(pid, &leader_gone, &reaped_term)) {
+        return reaped_term;
+    }
+
     var elapsed_ms: u32 = 0;
-
-    while (true) {
-        if (!leader_gone) {
-            switch (waitpidNoHangState(pid)) {
-                .exited => |t| {
-                    reaped_term = t;
-                    leader_gone = true;
-                },
-                .no_child => {
-                    leader_gone = true;
-                },
-                .running => {},
-            }
-        }
-
-        if (leader_gone and !isProcessGroupAliveOnly(pid)) {
-            return reaped_term;
-        }
-
-        if (elapsed_ms >= grace_ms) break;
+    while (elapsed_ms < grace_ms) {
         const step: u32 = @min(@as(u32, 10), grace_ms - elapsed_ms);
+        std.debug.assert(step > 0);
         sleepPollMs(step);
         elapsed_ms += step;
+        if (probeLeaderReapAndGroupDone(pid, &leader_gone, &reaped_term)) {
+            return reaped_term;
+        }
     }
 
     if (leader_gone) {
@@ -1950,13 +2021,14 @@ pub fn terminateProcessGroupGraceful(pid: std.posix.pid_t, grace_ms: u32) void {
         else => {},
     };
 
+    if (!isProcessGroupAliveOnly(pid)) return;
     var elapsed_ms: u32 = 0;
-    while (true) {
-        if (!isProcessGroupAliveOnly(pid)) return;
-        if (elapsed_ms >= grace_ms) break;
+    while (elapsed_ms < grace_ms) {
         const step: u32 = @min(@as(u32, 10), grace_ms - elapsed_ms);
+        std.debug.assert(step > 0);
         sleepPollMs(step);
         elapsed_ms += step;
+        if (!isProcessGroupAliveOnly(pid)) return;
     }
 
     killProcessGroupOnly(pid, .KILL);
@@ -1989,19 +2061,13 @@ pub fn termToExitCode(term: std.process.Child.Term) i32 {
 }
 
 pub fn truncateAndRewindFd(fd: std.posix.fd_t) !void {
-    while (true) {
-        switch (std.posix.errno(std.posix.system.ftruncate(fd, 0))) {
-            .SUCCESS => break,
-            .INTR => continue,
-            else => |err| return std.posix.unexpectedErrno(err),
-        }
+    switch (std.posix.errno(retryEintr(std.posix.system.ftruncate, .{ fd, @as(std.posix.off_t, 0) }))) {
+        .SUCCESS => {},
+        else => |err| return std.posix.unexpectedErrno(err),
     }
-    while (true) {
-        switch (std.posix.errno(std.posix.system.lseek(fd, 0, std.posix.SEEK.SET))) {
-            .SUCCESS => break,
-            .INTR => continue,
-            else => |err| return std.posix.unexpectedErrno(err),
-        }
+    switch (std.posix.errno(retryEintr(std.posix.system.lseek, .{ fd, @as(std.posix.off_t, 0), std.posix.SEEK.SET }))) {
+        .SUCCESS => {},
+        else => |err| return std.posix.unexpectedErrno(err),
     }
 }
 
@@ -2246,14 +2312,15 @@ pub fn utf8TakeCodepoints(s: []const u8, max_chars: usize) usize {
 }
 
 // ---------------------------------------------------------------------------
-// File & Directory Helpers
+// File & Directory Helpers (shared with `native.store`)
 // ---------------------------------------------------------------------------
 
-pub fn ensureDir(io: Io, path: []const u8) !void {
-    if (path.len == 0) return;
-    if (dirExists(io, path)) return;
-    try Io.Dir.cwd().createDirPath(io, path);
-}
+pub const ensureDir = store.ensureDir;
+pub const openFileAuto = store.openFileAuto;
+pub const createFileAuto = store.createFileAuto;
+pub const deleteFileAuto = store.deleteFileAuto;
+pub const deleteTreeAuto = store.deleteTreeAuto;
+pub const readFileUpTo = store.readFileUpTo;
 
 pub fn dirExists(io: Io, path: []const u8) bool {
     var d = (if (std.fs.path.isAbsolute(path))
@@ -2262,62 +2329,6 @@ pub fn dirExists(io: Io, path: []const u8) bool {
         Io.Dir.cwd().openDir(io, path, .{})) catch return false;
     d.close(io);
     return true;
-}
-
-pub fn openFileAuto(io: Io, path: []const u8, flags: Io.Dir.OpenFileOptions) !Io.File {
-    if (std.fs.path.isAbsolute(path)) {
-        return Io.Dir.openFileAbsolute(io, path, flags);
-    }
-    return Io.Dir.cwd().openFile(io, path, flags);
-}
-
-pub fn createFileAuto(io: Io, path: []const u8, flags: Io.Dir.CreateFileOptions) !Io.File {
-    if (std.fs.path.isAbsolute(path)) {
-        return Io.Dir.createFileAbsolute(io, path, flags);
-    }
-    return Io.Dir.cwd().createFile(io, path, flags);
-}
-
-pub fn deleteFileAuto(io: Io, path: []const u8) void {
-    if (std.fs.path.isAbsolute(path)) {
-        Io.Dir.deleteFileAbsolute(io, path) catch {};
-    } else {
-        Io.Dir.cwd().deleteFile(io, path) catch {};
-    }
-}
-
-pub fn deleteTreeAuto(io: Io, path: []const u8) void {
-    if (std.fs.path.isAbsolute(path)) {
-        if (std.fs.path.dirname(path)) |parent| {
-            var dir = Io.Dir.openDirAbsolute(io, parent, .{}) catch return;
-            defer dir.close(io);
-            dir.deleteTree(io, std.fs.path.basename(path)) catch {};
-        }
-    } else {
-        Io.Dir.cwd().deleteTree(io, path) catch {};
-    }
-}
-
-pub fn readFileUpTo(allocator: Allocator, io: Io, path: []const u8, max_bytes: usize) ![]u8 {
-    const f = try openFileAuto(io, path, .{ .mode = .read_only });
-    defer f.close(io);
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var chunk: [8192]u8 = undefined;
-    while (out.items.len < max_bytes) {
-        const remaining = max_bytes - out.items.len;
-        const want = @min(chunk.len, remaining);
-        var slices = [_][]u8{chunk[0..want]};
-        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
-        if (n == 0) break;
-        try out.appendSlice(allocator, chunk[0..n]);
-    }
-    return out.toOwnedSlice(allocator);
 }
 
 pub fn makeTestDir(allocator: Allocator, io: Io, tag: []const u8) ![]u8 {

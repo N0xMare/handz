@@ -129,23 +129,75 @@ pub fn createFileAuto(io: Io, path: []const u8, flags: Io.Dir.CreateFileOptions)
     return Io.Dir.cwd().createFile(io, path, flags);
 }
 
-pub fn readFileAllocAuto(allocator: Allocator, io: Io, path: []const u8, max_bytes: usize) ![]u8 {
+/// Reads a single streaming chunk from `f` into `buf`, returning `0` on EOF.
+pub fn readStreamingChunk(io: Io, f: Io.File, buf: []u8) !usize {
+    var slices = [_][]u8{buf};
+    return f.readStreaming(io, &slices) catch |err| switch (err) {
+        error.EndOfStream => return 0,
+        else => |e| return e,
+    };
+}
+
+fn appendStreamingLimit(
+    allocator: Allocator,
+    io: Io,
+    f: Io.File,
+    buf: *std.ArrayList(u8),
+    max_bytes: usize,
+    comptime fail_on_overflow: bool,
+) !void {
+    std.debug.assert(buf.items.len <= max_bytes);
+    var tmp: [8192]u8 = undefined;
+    while (true) {
+        const remaining = max_bytes - buf.items.len;
+        if (comptime !fail_on_overflow) {
+            if (remaining == 0) break;
+        }
+        const want = @min(tmp.len, if (comptime fail_on_overflow) (remaining +| 1) else remaining);
+        const n = try readStreamingChunk(io, f, tmp[0..want]);
+        if (n == 0) break;
+        if (comptime fail_on_overflow) {
+            if (n > remaining) return error.StreamTooLong;
+        }
+        try buf.appendSlice(allocator, tmp[0..n]);
+    }
+}
+
+/// Appends streaming reads from `f` into `buf` up to `max_bytes` total bytes in `buf`,
+/// returning `error.StreamTooLong` if more than `max_bytes` bytes are read.
+pub fn appendStreamingBounded(
+    allocator: Allocator,
+    io: Io,
+    f: Io.File,
+    buf: *std.ArrayList(u8),
+    max_bytes: usize,
+) !void {
+    try appendStreamingLimit(allocator, io, f, buf, max_bytes, true);
+}
+
+/// Reads streaming from `f` up to `max_bytes`, returning `error.StreamTooLong` if more than
+/// `max_bytes` are read.
+pub fn readStreamingBounded(allocator: Allocator, io: Io, f: Io.File, max_bytes: usize) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try appendStreamingBounded(allocator, io, f, &buf, max_bytes);
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Reads up to `max_bytes` from `path` (truncating cleanly at `max_bytes` without error).
+pub fn readFileUpTo(allocator: Allocator, io: Io, path: []const u8, max_bytes: usize) ![]u8 {
     const f = try openFileAuto(io, path, .{ .mode = .read_only });
     defer f.close(io);
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    var tmp: [8192]u8 = undefined;
-    while (true) {
-        var slices = [_][]u8{&tmp};
-        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
-        if (n == 0) break;
-        if (buf.items.len + n > max_bytes) return error.StreamTooLong;
-        try buf.appendSlice(allocator, tmp[0..n]);
-    }
+    try appendStreamingLimit(allocator, io, f, &buf, max_bytes, false);
     return buf.toOwnedSlice(allocator);
+}
+
+pub fn readFileAllocAuto(allocator: Allocator, io: Io, path: []const u8, max_bytes: usize) ![]u8 {
+    const f = try openFileAuto(io, path, .{ .mode = .read_only });
+    defer f.close(io);
+    return readStreamingBounded(allocator, io, f, max_bytes);
 }
 
 pub const PersistMode = enum {
@@ -212,21 +264,8 @@ pub fn readFileWithStatSig(allocator: Allocator, io: Io, path: []const u8, max_b
     const f = try openFileAuto(io, path, .{ .mode = .read_only });
     defer f.close(io);
     const sig = statFromFile(io, f);
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    var tmp: [8192]u8 = undefined;
-    while (true) {
-        var slices = [_][]u8{&tmp};
-        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
-        if (n == 0) break;
-        if (buf.items.len + n > max_bytes) return error.StreamTooLong;
-        try buf.appendSlice(allocator, tmp[0..n]);
-    }
     return .{
-        .bytes = try buf.toOwnedSlice(allocator),
+        .bytes = try readStreamingBounded(allocator, io, f, max_bytes),
         .stat = sig,
     };
 }
@@ -366,6 +405,7 @@ pub fn writeFileAtomicWithStat(
     private: bool,
     do_fsync: bool,
 ) !?FileStatSig {
+    std.debug.assert(path.len > 0 and !std.mem.endsWith(u8, path, "/"));
     if (std.fs.path.dirname(path)) |parent| {
         try ensureDir(io, parent);
     }
@@ -454,6 +494,7 @@ pub fn writeFileAtomicOpts(
     private: bool,
     do_fsync: bool,
 ) !void {
+    std.debug.assert(path.len > 0 and !std.mem.endsWith(u8, path, "/"));
     _ = try writeFileAtomicWithStat(allocator, io, path, data, private, do_fsync);
 }
 
@@ -675,6 +716,8 @@ fn hasGitMarker(io: Io, dir_path: []const u8) bool {
     return false;
 }
 
+const MAX_DIR_WALK_DEPTH: usize = 256;
+
 /// Pure-Zig upward directory walk to find the nearest enclosing git root (handling both `.git`
 /// directories and `.git` worktree/submodule files without spawning a `git` subprocess).
 pub fn gitRoot(allocator: Allocator, io: Io, cwd: []const u8) ?[]u8 {
@@ -689,7 +732,7 @@ pub fn gitRoot(allocator: Allocator, io: Io, cwd: []const u8) ?[]u8 {
     var cur: []const u8 = std.mem.trimEnd(u8, start, "/");
     if (cur.len == 0) cur = "/";
 
-    while (true) {
+    for (0..MAX_DIR_WALK_DEPTH) |_| {
         if (hasGitMarker(io, cur)) {
             return allocator.dupe(u8, cur) catch null;
         }
@@ -721,7 +764,7 @@ pub fn findProjectAgentsFiles(allocator: Allocator, io: Io, cwd: []const u8, git
             cur = std.mem.trimEnd(u8, r, "/");
         }
     }
-    while (true) {
+    for (0..MAX_DIR_WALK_DEPTH) |_| {
         try dirs.append(allocator, cur);
         if (std.mem.eql(u8, cur, root_clean)) break;
         const parent = std.fs.path.dirname(cur) orelse break;
@@ -1349,25 +1392,10 @@ fn copySessionBlobs(
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
         try buf.ensureTotalCapacity(allocator, @intCast(st.size));
-        var tmp: [8192]u8 = undefined;
-        var read_ok = true;
-        while (true) {
-            var slices = [_][]u8{&tmp};
-            const n = f.readStreaming(io, &slices) catch |err| switch (err) {
-                error.EndOfStream => break,
-                else => {
-                    read_ok = false;
-                    break;
-                },
-            };
-            if (n == 0) break;
-            if (buf.items.len + n > 64 * 1024 * 1024) {
-                read_ok = false;
-                break;
-            }
-            try buf.appendSlice(allocator, tmp[0..n]);
-        }
-        if (!read_ok) continue;
+        appendStreamingBounded(allocator, io, f, &buf, 64 * 1024 * 1024) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         // Only copy valid supported image blobs (never arbitrary non-image files).
         if (core.transcript.imageMime(buf.items) == null) continue;
 
@@ -1663,11 +1691,7 @@ fn readRegularImageFromFile(
     var head: [12]u8 = undefined;
     var head_len: usize = 0;
     while (head_len < head.len) {
-        var slices = [_][]u8{head[head_len..]};
-        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
+        const n = try readStreamingChunk(io, f, head[head_len..]);
         if (n == 0) break;
         head_len += n;
     }
@@ -1680,17 +1704,10 @@ fn readRegularImageFromFile(
     try buf.ensureTotalCapacity(allocator, @max(hint, head_len));
     try buf.appendSlice(allocator, head[0..head_len]);
 
-    var tmp: [8192]u8 = undefined;
-    while (true) {
-        var slices = [_][]u8{&tmp};
-        const n = f.readStreaming(io, &slices) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
-        if (n == 0) break;
-        if (n > max_bytes - buf.items.len) return error.ImageTooLarge;
-        try buf.appendSlice(allocator, tmp[0..n]);
-    }
+    appendStreamingBounded(allocator, io, f, &buf, max_bytes) catch |err| switch (err) {
+        error.StreamTooLong => return error.ImageTooLarge,
+        else => |e| return e,
+    };
 
     return .{
         .media_type = media_type,
@@ -3172,5 +3189,51 @@ test "forkSession propagates non-FileNotFound transcript errors, writeFileAtomic
         const res_leaf_sym = loadImageBlob(@ptrCast(&ctx), arena.allocator(), "alias.png");
         try std.testing.expect(res_leaf_sym == .unavailable);
         try std.testing.expect(std.mem.indexOf(u8, res_leaf_sym.unavailable, "outside workdir") != null);
+    }
+}
+
+test "store readStreamingBounded enforces exact max_bytes limit and StreamTooLong" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = generateUuidHex32(io);
+    const tmp = try std.fmt.allocPrint(gpa, "/tmp/hz-test-rsb-{s}", .{&tag});
+    defer {
+        deleteTreeAuto(io, tmp);
+        gpa.free(tmp);
+    }
+    try ensureDir(io, tmp);
+
+    const fpath = try std.fmt.allocPrint(gpa, "{s}/sample.txt", .{tmp});
+    defer gpa.free(fpath);
+    try writeFileAtomicOpts(gpa, io, fpath, "0123456789", false, false);
+
+    {
+        const f = try openFileAuto(io, fpath, .{ .mode = .read_only });
+        defer f.close(io);
+        const exact = try readStreamingBounded(gpa, io, f, 10);
+        defer gpa.free(exact);
+        try std.testing.expectEqualStrings("0123456789", exact);
+    }
+    {
+        const f = try openFileAuto(io, fpath, .{ .mode = .read_only });
+        defer f.close(io);
+        try std.testing.expectError(error.StreamTooLong, readStreamingBounded(gpa, io, f, 9));
+    }
+    {
+        const f = try openFileAuto(io, fpath, .{ .mode = .read_only });
+        defer f.close(io);
+        try std.testing.expectError(error.StreamTooLong, readStreamingBounded(gpa, io, f, 0));
+    }
+
+    const empty_path = try std.fmt.allocPrint(gpa, "{s}/empty.txt", .{tmp});
+    defer gpa.free(empty_path);
+    try writeFileAtomicOpts(gpa, io, empty_path, "", false, false);
+    {
+        const f = try openFileAuto(io, empty_path, .{ .mode = .read_only });
+        defer f.close(io);
+        const empty = try readStreamingBounded(gpa, io, f, 0);
+        defer gpa.free(empty);
+        try std.testing.expectEqualStrings("", empty);
     }
 }

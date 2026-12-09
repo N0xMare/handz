@@ -11,6 +11,18 @@ pub const Header = std.http.Header;
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_HEADERS: usize = 128;
+pub const MAX_CONCURRENT_CONNS: usize = 64;
+pub const SOCKET_RECV_TIMEOUT_MS: u32 = 30_000;
+
+pub const SERVER_BUSY_BODY = "{\"error\":\"server_busy\"}\n";
+pub const SERVER_BUSY_HTTP_RESPONSE = std.fmt.comptimePrint(
+    "HTTP/1.1 503 Service Unavailable\r\n" ++
+        "Content-Type: application/json\r\n" ++
+        "Content-Length: {d}\r\n" ++
+        "Connection: close\r\n\r\n" ++
+        "{s}",
+    .{ SERVER_BUSY_BODY.len, SERVER_BUSY_BODY },
+);
 
 pub const TargetParts = struct {
     path: []const u8,
@@ -403,6 +415,110 @@ pub fn endSseStream(sse: *SseStream) !void {
     try sse.bw.flush();
 }
 
+/// Constant-time (SHA-256 hashed) `Authorization: Bearer <token>` check shared by
+/// `hz serve` and `hz mcp-serve`. Returns `true` when `expected_token` is `null`.
+pub fn verifyBearerToken(expected_token: ?[]const u8, auth_header: ?[]const u8) bool {
+    const expected = expected_token orelse return true;
+    const raw = auth_header orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len < 7) return false;
+    if (!std.ascii.eqlIgnoreCase(trimmed[0..7], "Bearer ")) return false;
+    const provided = std.mem.trim(u8, trimmed[7..], " \t");
+    var h_expected: [32]u8 = undefined;
+    var h_provided: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(expected, &h_expected, .{});
+    std.crypto.hash.sha2.Sha256.hash(provided, &h_provided, .{});
+    return std.crypto.timing_safe.eql([32]u8, h_expected, h_provided);
+}
+
+/// Thread-safe registry of live accepted client socket fds so HTTP daemon shutdown
+/// can `shutdown(.both)` in-flight sockets without touching closed/reused fds.
+pub const OpenFdTracker = struct {
+    mutex: Io.Mutex = .init,
+    fds: std.ArrayList(std.posix.fd_t) = .empty,
+
+    pub fn deinit(self: *OpenFdTracker, allocator: Allocator, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        std.debug.assert(self.fds.items.len == 0);
+        self.fds.deinit(allocator);
+        self.mutex.unlock(io);
+    }
+
+    /// Registers `fd` unless `stop_flag` is already set. Returns `false` if stopping.
+    pub fn register(
+        self: *OpenFdTracker,
+        allocator: Allocator,
+        io: Io,
+        fd: std.posix.fd_t,
+        stop_flag: *const std.atomic.Value(bool),
+        warn_prefix: []const u8,
+    ) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (stop_flag.load(.seq_cst)) return false;
+        self.fds.append(allocator, fd) catch |err| {
+            var wbuf: [192]u8 = undefined;
+            if (std.fmt.bufPrint(&wbuf, "{s}: warning: failed to track open connection fd ({s})\n", .{ warn_prefix, @errorName(err) })) |msg| {
+                writeStderrBestEffort(io, msg);
+            } else |_| {}
+        };
+        return true;
+    }
+
+    /// Unregisters `fd` (MUST be called before `stream.close(io)`).
+    pub fn unregister(self: *OpenFdTracker, io: Io, fd: std.posix.fd_t) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.fds.items, 0..) |item, idx| {
+            if (item == fd) {
+                _ = self.fds.swapRemove(idx);
+                break;
+            }
+        }
+    }
+
+    pub fn contains(self: *OpenFdTracker, io: Io, fd: std.posix.fd_t) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return std.mem.indexOfScalar(std.posix.fd_t, self.fds.items, fd) != null;
+    }
+
+    pub fn shutdownAll(self: *OpenFdTracker, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.fds.items) |fd| {
+            const s: Io.net.Stream = .{ .socket = .{ .handle = fd, .address = undefined } };
+            // Best-effort shutdown; peer may have already closed the socket.
+            s.shutdown(io, .both) catch {};
+        }
+    }
+};
+
+pub const PollAcceptResult = enum { ready, timeout, error_backoff };
+
+/// Polls a listening socket up to `timeout_ms` on POSIX so accept loops can periodically
+/// reap finished workers / sweep idle sessions without blocking indefinitely.
+pub fn pollListenerReadable(fd: std.posix.fd_t, timeout_ms: i32) PollAcceptResult {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) {
+        return .ready;
+    }
+    var pfd = [_]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&pfd, timeout_ms) catch return .timeout;
+    if (ready == 0) return .timeout;
+    if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return .error_backoff;
+    return .ready;
+}
+
+/// Sends a static `503 Service Unavailable` JSON response and closes `stream`.
+pub fn rejectServerBusy(io: Io, stream: Io.net.Stream) void {
+    writeStreamBestEffort(io, stream, SERVER_BUSY_HTTP_RESPONSE);
+    stream.close(io);
+}
+
 // =============================================================================
 // Shared Socket Lifecycle Helpers (TCP_NODELAY, AF_UNIX 0600 Bind, Wakeup)
 // =============================================================================
@@ -598,5 +714,31 @@ test "http_server: beginSseStream omits Transfer-Encoding: chunked on HTTP/1.0" 
         const wire = out_w.written();
         try std.testing.expect(std.mem.indexOf(u8, wire, "transfer-encoding: chunked\r\n") != null);
         try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\na\r\ndata: hi\n\n\r\n0\r\n\r\n"));
+    }
+}
+
+test "http_server: verifyBearerToken and OpenFdTracker invariants" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(verifyBearerToken(null, null));
+    try std.testing.expect(!verifyBearerToken("secret-tok", null));
+    try std.testing.expect(!verifyBearerToken("secret-tok", "Basic abc"));
+    try std.testing.expect(!verifyBearerToken("secret-tok", "Bearer wrong"));
+    try std.testing.expect(verifyBearerToken("secret-tok", "Bearer secret-tok"));
+    try std.testing.expect(verifyBearerToken("secret-tok", "  bearer   secret-tok  "));
+
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
+        var tracker = OpenFdTracker{};
+        defer tracker.deinit(gpa, io);
+        var stop = std.atomic.Value(bool).init(false);
+
+        try std.testing.expect(tracker.register(gpa, io, 42, &stop, "test"));
+        try std.testing.expect(tracker.contains(io, 42));
+        tracker.unregister(io, 42);
+        try std.testing.expect(!tracker.contains(io, 42));
+
+        stop.store(true, .seq_cst);
+        try std.testing.expect(!tracker.register(gpa, io, 43, &stop, "test"));
     }
 }

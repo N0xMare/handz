@@ -3,6 +3,7 @@ const core = @import("core");
 const config = @import("config.zig");
 const mux_mod = @import("mux.zig");
 const daemon = @import("daemon.zig");
+const stdio_rpc = @import("../stdio_rpc.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -19,7 +20,7 @@ const BatchQueue = struct {
     allocator: Allocator,
     io: Io,
     target: BatchTarget,
-    timeout_s: f64,
+    timeout_ms: u32,
     out_buf: ?*std.ArrayList(u8),
 
     mutex: Io.Mutex = .init,
@@ -89,7 +90,7 @@ fn batchWorkerMain(q: *BatchQueue) void {
 
         defer q.allocator.free(line);
 
-        const out_opt: ?[]u8 = processBatchLine(q.allocator, q.io, q.target, q.timeout_s, line) catch null;
+        const out_opt: ?[]u8 = processBatchLine(q.allocator, q.io, q.target, q.timeout_ms, line) catch null;
         if (out_opt) |out_line| {
             defer q.allocator.free(out_line);
             q.emitLine(out_line);
@@ -109,16 +110,16 @@ pub fn runBatch(
     target: BatchTarget,
     input_override: ?[]const u8,
     concurrency_raw: usize,
-    timeout_s: f64,
+    timeout_ms: u32,
     out_buf: ?*std.ArrayList(u8),
 ) !void {
-    const concurrency: usize = std.math.clamp(concurrency_raw, 1, config.MAX_BATCH_CONCURRENCY);
+    const concurrency: usize = std.math.clamp(concurrency_raw, 1, @as(usize, config.MAX_BATCH_CONCURRENCY));
 
     var q = BatchQueue{
         .allocator = allocator,
         .io = io,
         .target = target,
-        .timeout_s = timeout_s,
+        .timeout_ms = timeout_ms,
         .out_buf = out_buf,
         .max_queued = concurrency * 4,
     };
@@ -165,59 +166,26 @@ pub fn runBatch(
         }
     };
 
-    if (input_override) |raw_input| {
-        var it = std.mem.splitScalar(u8, raw_input, '\n');
-        while (it.next()) |line| {
-            try EnqueueHelper.enqueue(allocator, &q, &threads, &spawned, concurrency, line);
-        }
-    } else {
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(allocator);
+
+    var fixed_reader: Io.Reader = undefined;
+    var stdin_rbuf: [4096]u8 = undefined;
+    var stdin_reader: Io.File.Reader = undefined;
+    const reader: *Io.Reader = if (input_override) |raw_input| blk: {
+        fixed_reader = Io.Reader.fixed(raw_input);
+        break :blk &fixed_reader;
+    } else blk: {
         // Stream incrementally from stdin so interactive / piped CodeMode scripts work without waiting for EOF.
-        const stdin_file = Io.File.stdin();
-        var line_buf: std.ArrayList(u8) = .empty;
-        defer line_buf.deinit(allocator);
-        var oversize = false;
-        var tmp: [4096]u8 = undefined;
+        stdin_reader = Io.File.stdin().readerStreaming(io, &stdin_rbuf);
+        break :blk &stdin_reader.interface;
+    };
 
-        while (true) {
-            var slices = [_][]u8{&tmp};
-            const n = stdin_file.readStreaming(io, &slices) catch |err| switch (err) {
-                error.EndOfStream => break,
-                else => |e| return e,
-            };
-            if (n == 0) break;
-
-            var chunk: []const u8 = tmp[0..n];
-            while (chunk.len > 0) {
-                if (std.mem.indexOfScalar(u8, chunk, '\n')) |nl| {
-                    const seg = chunk[0..nl];
-                    chunk = chunk[nl + 1 ..];
-                    if (oversize or line_buf.items.len + seg.len > config.MAX_LINE_BYTES) {
-                        line_buf.clearRetainingCapacity();
-                        oversize = false;
-                        q.emitLine("{\"id\":null,\"ok\":false,\"error\":\"request line exceeded maximum length\"}\n");
-                    } else {
-                        try line_buf.appendSlice(allocator, seg);
-                        try EnqueueHelper.enqueue(allocator, &q, &threads, &spawned, concurrency, line_buf.items);
-                        line_buf.clearRetainingCapacity();
-                    }
-                } else {
-                    if (!oversize) {
-                        if (line_buf.items.len + chunk.len > config.MAX_LINE_BYTES) {
-                            line_buf.clearRetainingCapacity();
-                            oversize = true;
-                        } else {
-                            try line_buf.appendSlice(allocator, chunk);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        if (oversize) {
-            q.emitLine("{\"id\":null,\"ok\":false,\"error\":\"request line exceeded maximum length\"}\n");
-        } else if (line_buf.items.len > 0) {
-            try EnqueueHelper.enqueue(allocator, &q, &threads, &spawned, concurrency, line_buf.items);
+    while (true) {
+        switch (try stdio_rpc.readLineBounded(allocator, reader, &line_buf, config.MAX_LINE_BYTES)) {
+            .line => |line| try EnqueueHelper.enqueue(allocator, &q, &threads, &spawned, concurrency, line),
+            .too_long => q.emitLine("{\"id\":null,\"ok\":false,\"error\":\"request line exceeded maximum length\"}\n"),
+            .eof => break,
         }
     }
 
@@ -239,7 +207,7 @@ fn processBatchLine(
     allocator: Allocator,
     io: Io,
     target: BatchTarget,
-    default_timeout_s: f64,
+    default_timeout_ms: u32,
     raw_line: []const u8,
 ) ![]u8 {
     var parsed = json_util.parse(allocator, raw_line) catch {
@@ -257,61 +225,24 @@ fn processBatchLine(
         return encodeBatchError(allocator, id_val, "missing or empty 'tool' field");
     }
 
-    const raw_args = parsed.value.object.get("args") orelse parsed.value.object.get("arguments");
-    const args_val: Value = if (raw_args) |rv| blk: {
-        if (rv == .null) break :blk json_util.newObject();
-        if (rv != .object) {
-            return encodeBatchError(allocator, id_val, "'args' must be a JSON object");
-        }
-        break :blk rv;
-    } else json_util.newObject();
-
-    var req_timeout: f64 = default_timeout_s;
-    if (parsed.value.object.get("timeout")) |tv| {
-        switch (tv) {
-            .float => |f| if (std.math.isFinite(f) and f > 0) {
-                req_timeout = f;
-            },
-            .integer => |n| if (n > 0) {
-                req_timeout = @floatFromInt(n);
-            },
-            else => {},
-        }
-    }
+    const args_val = config.extractToolArgs(parsed.value) orelse {
+        return encodeBatchError(allocator, id_val, "'args' must be a JSON object");
+    };
+    const req_timeout_ms = config.parseJsonTimeoutMs(parsed.value, default_timeout_ms);
 
     var err_msg: ?[]u8 = null;
     defer if (err_msg) |e| allocator.free(e);
 
-    switch (target) {
-        .socket => |sock_path| {
-            var payload_buf: Io.Writer.Allocating = .init(allocator);
-            defer payload_buf.deinit();
-            try payload_buf.writer.writeAll("{\"op\":\"call\",\"tool\":");
-            try std.json.Stringify.value(tool_name, .{}, &payload_buf.writer);
-            try payload_buf.writer.writeAll(",\"arguments\":");
-            try std.json.Stringify.value(args_val, .{}, &payload_buf.writer);
-            try payload_buf.writer.print(",\"timeout\":{d}}}", .{req_timeout});
-
-            var resp = daemon.sockCall(allocator, io, sock_path, payload_buf.written(), req_timeout + 2.0, &err_msg) catch |err| {
-                return encodeBatchError(allocator, id_val, err_msg orelse @errorName(err));
-            };
-            defer resp.deinit();
-
-            const res_val: Value = if (resp.value == .object)
-                (resp.value.object.get("result") orelse json_util.newObject())
-            else
-                json_util.newObject();
-            return encodeBatchOk(allocator, id_val, res_val);
+    var res = switch (target) {
+        .socket => |sock_path| daemon.sockCallTool(allocator, io, sock_path, tool_name, args_val, req_timeout_ms, &err_msg) catch |err| {
+            return encodeBatchError(allocator, id_val, err_msg orelse @errorName(err));
         },
-        .direct => |mux| {
-            var res = mux.callTool(allocator, tool_name, args_val, req_timeout, &err_msg) catch |err| {
-                return encodeBatchError(allocator, id_val, err_msg orelse @errorName(err));
-            };
-            defer res.deinit();
-
-            return encodeBatchOk(allocator, id_val, res.value);
+        .direct => |mux| mux.callTool(allocator, tool_name, args_val, req_timeout_ms, &err_msg) catch |err| {
+            return encodeBatchError(allocator, id_val, err_msg orelse @errorName(err));
         },
-    }
+    };
+    defer res.deinit();
+    return encodeBatchOk(allocator, id_val, res.value);
 }
 
 fn encodeBatchOk(allocator: Allocator, id_val: Value, result_val: Value) ![]u8 {

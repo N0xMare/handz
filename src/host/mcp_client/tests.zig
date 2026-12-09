@@ -105,7 +105,7 @@ test "Stdio McpClient initialize, server ping/-32601, paginated tools/list, tool
     };
     defer spec.deinit(gpa);
 
-    var client = try McpClient.init(gpa, io, "mock-stdio", &spec, &env_map, 10.0);
+    var client = try McpClient.init(gpa, io, "mock-stdio", &spec, &env_map, 10_000);
     defer client.deinit();
     try client.initialize();
 
@@ -159,7 +159,7 @@ test "Stdio McpClient initialize, server ping/-32601, paginated tools/list, tool
     };
     defer loop_spec.deinit(gpa);
 
-    var loop_client = try McpClient.init(gpa, io, "loop-stdio", &loop_spec, &env_map, 10.0);
+    var loop_client = try McpClient.init(gpa, io, "loop-stdio", &loop_spec, &env_map, 10_000);
     defer loop_client.deinit();
     try loop_client.initialize();
     try std.testing.expectError(error.McpProtocolError, loop_client.listTools(gpa));
@@ -288,7 +288,7 @@ test "Streamable HTTP McpClient handles application/json, text/event-stream SSE,
     };
     defer spec.deinit(gpa);
 
-    var client = try McpClient.init(gpa, io, "mock-http", &spec, &env_map, 10.0);
+    var client = try McpClient.init(gpa, io, "mock-http", &spec, &env_map, 10_000);
     defer client.deinit();
 
     try client.initialize();
@@ -385,7 +385,7 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     var dr = DaemonRunner{ .alloc = gpa, .io = io, .env = &env_map };
     const daemon_thread = try std.Thread.spawn(.{}, DaemonRunner.run, .{&dr});
     defer {
-        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2.0, null)) |r_val| {
+        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2_000, null)) |r_val| {
             var r = r_val;
             r.deinit();
         } else |_| {}
@@ -396,7 +396,7 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     var ready = false;
     var tries: usize = 0;
     while (tries < 80) : (tries += 1) {
-        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2.0, null)) |p_val| {
+        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2_000, null)) |p_val| {
             var p = p_val;
             p.deinit();
             ready = true;
@@ -424,7 +424,7 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     defer batch_out.deinit(gpa);
 
     const start_ts = Io.Clock.awake.now(io);
-    try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 6, 10.0, &batch_out);
+    try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 6, 10_000, &batch_out);
     const elapsed_ms: i64 = @intCast(@divTrunc(start_ts.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
 
     // Serial 6 x 120ms would be >= 720ms; parallel multiplexing must complete well under 450ms.
@@ -550,7 +550,7 @@ test "Multiplexed cmdDaemon + runBatch executes 6 async stdio calls in parallel 
     try std.testing.expectEqual(@as(usize, 4), direct_ok);
 
     // Explicit clean stop and exit code 0 check
-    var stop_resp = try daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2.0, null);
+    var stop_resp = try daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2_000, null);
     stop_resp.deinit();
     var wait_i: usize = 0;
     while (wait_i < 40 and dr.rc == 255) : (wait_i += 1) {
@@ -734,7 +734,7 @@ test "Multiplexed Streamable HTTP daemon executes concurrent batch calls in para
     var dr = DaemonRunner{ .alloc = gpa, .io = io, .env = &env_map };
     const daemon_thread = try std.Thread.spawn(.{}, DaemonRunner.run, .{&dr});
     defer {
-        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2.0, null)) |r_val| {
+        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2_000, null)) |r_val| {
             var r = r_val;
             r.deinit();
         } else |_| {}
@@ -744,7 +744,7 @@ test "Multiplexed Streamable HTTP daemon executes concurrent batch calls in para
     var ready = false;
     var tries: usize = 0;
     while (tries < 80) : (tries += 1) {
-        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2.0, null)) |p_val| {
+        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2_000, null)) |p_val| {
             var p = p_val;
             p.deinit();
             ready = true;
@@ -767,7 +767,7 @@ test "Multiplexed Streamable HTTP daemon executes concurrent batch calls in para
     defer batch_out.deinit(gpa);
 
     const start_ts = Io.Clock.awake.now(io);
-    try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 4, 10.0, &batch_out);
+    try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 4, 10_000, &batch_out);
     const elapsed_ms: i64 = @intCast(@divTrunc(start_ts.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
 
     // Serial 4 x 120ms = 480ms; parallel HTTP daemon must finish well under 450ms.
@@ -792,7 +792,7 @@ test "Multiplexed Streamable HTTP daemon executes concurrent batch calls in para
     }
     for (seen) |s| try std.testing.expect(s);
 
-    var stop_resp = try daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2.0, null);
+    var stop_resp = try daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2_000, null);
     stop_resp.deinit();
     var wait_i: usize = 0;
     while (wait_i < 40 and dr.rc == 255) : (wait_i += 1) {
@@ -860,7 +860,7 @@ test "DaemonMux wakes all concurrent pending waiters cleanly when stdio child cr
         rc: u8 = 255,
 
         fn run(self: *@This()) void {
-            self.rc = daemon.serveDaemon(self.alloc, self.io, self.home, "crashy", self.spec, self.env, 10.0) catch 254;
+            self.rc = daemon.serveDaemon(self.alloc, self.io, self.home, "crashy", self.spec, self.env, 10_000) catch 254;
         }
     };
 
@@ -871,7 +871,7 @@ test "DaemonMux wakes all concurrent pending waiters cleanly when stdio child cr
     var ready = false;
     var tries: usize = 0;
     while (tries < 60) : (tries += 1) {
-        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2.0, null)) |p_val| {
+        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2_000, null)) |p_val| {
             var p = p_val;
             p.deinit();
             ready = true;
@@ -895,7 +895,7 @@ test "DaemonMux wakes all concurrent pending waiters cleanly when stdio child cr
     defer out.deinit(gpa);
 
     const start_ts = Io.Clock.awake.now(io);
-    try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 3, 10.0, &out);
+    try batch.runBatch(gpa, io, .{ .socket = spath }, batch_input, 3, 10_000, &out);
     const elapsed_ms: i64 = @intCast(@divTrunc(start_ts.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
     try std.testing.expect(elapsed_ms < 2000);
 
@@ -975,7 +975,7 @@ test "HttpTransport rejects CRLF header injection and answers mid-SSE server-ini
         };
         defer spec.deinit(gpa);
 
-        var ht = try transport.HttpTransport.init(gpa, io, &spec, null, 2.0);
+        var ht = try transport.HttpTransport.init(gpa, io, &spec, null, 2_000);
         defer ht.deinit();
         try std.testing.expectError(error.InvalidHeader, ht.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", 1));
     }
@@ -1037,7 +1037,7 @@ test "HttpTransport rejects CRLF header injection and answers mid-SSE server-ini
     const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/mcp", .{port});
     defer gpa.free(url);
     const spec = ServerSpec{ .url = url };
-    var ht = try transport.HttpTransport.init(gpa, io, &spec, null, 5.0);
+    var ht = try transport.HttpTransport.init(gpa, io, &spec, null, 5_000);
     defer ht.deinit();
 
     try ht.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}", 7);
@@ -1098,7 +1098,7 @@ test "serveDaemon lifetime exclusive lock prevents concurrent second daemon from
         spec: *const ServerSpec,
         env: *const std.process.Environ.Map,
         fn run(self: *@This()) !u8 {
-            return daemon.serveDaemon(self.alloc, self.io, self.home, "locktest", self.spec, self.env, 10.0);
+            return daemon.serveDaemon(self.alloc, self.io, self.home, "locktest", self.spec, self.env, 10_000);
         }
     };
 
@@ -1108,7 +1108,7 @@ test "serveDaemon lifetime exclusive lock prevents concurrent second daemon from
     var ready = false;
     var tries: usize = 0;
     while (tries < 60) : (tries += 1) {
-        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2.0, null)) |p_val| {
+        if (daemon.sockCall(gpa, io, spath, "{\"op\":\"ping\"}", 2_000, null)) |p_val| {
             var p = p_val;
             p.deinit();
             ready = true;
@@ -1122,13 +1122,13 @@ test "serveDaemon lifetime exclusive lock prevents concurrent second daemon from
     const ino_before = (try Io.Dir.cwd().statFile(io, spath, .{})).inode;
 
     // Starting a second daemon for the same server must exit 0 immediately without touching the live socket.
-    const rc2 = try daemon.serveDaemon(gpa, io, tmp_home, "locktest", &spec, &env_map, 10.0);
+    const rc2 = try daemon.serveDaemon(gpa, io, tmp_home, "locktest", &spec, &env_map, 10_000);
     try std.testing.expectEqual(@as(u8, 0), rc2);
 
     const ino_after = (try Io.Dir.cwd().statFile(io, spath, .{})).inode;
     try std.testing.expectEqual(ino_before, ino_after);
 
-    var stop_resp = try daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2.0, null);
+    var stop_resp = try daemon.sockCall(gpa, io, spath, "{\"op\":\"stop\"}", 2_000, null);
     stop_resp.deinit();
     try std.testing.expectEqual(@as(u8, 0), try f1.await(io));
 }

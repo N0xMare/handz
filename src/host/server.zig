@@ -19,7 +19,7 @@ pub const Value = json_util.Value;
 pub const DEFAULT_HOST = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 7842;
 pub const MAX_SESSION_EVENTS: usize = 4096;
-pub const MAX_CONCURRENT_CONNS: usize = 64;
+pub const MAX_CONCURRENT_CONNS: usize = http_server.MAX_CONCURRENT_CONNS;
 pub const DEFAULT_WARM_IDLE_TTL_MS: u64 = 5 * 60 * 1000;
 pub const DEFAULT_MAX_IDLE_SESSIONS: usize = 256;
 
@@ -27,17 +27,6 @@ const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SSE_WAIT_TIMEOUT_MS: i64 = 100;
 const SSE_KEEPALIVE_INTERVAL_MS: i64 = 15_000;
 const SWEEP_INTERVAL_MS: i64 = 1_000;
-const SOCKET_RECV_TIMEOUT_S: f64 = 30.0;
-const is_posix_server = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
-const SERVER_BUSY_BODY = "{\"error\":\"server_busy\"}\n";
-const SERVER_BUSY_HTTP_RESPONSE = std.fmt.comptimePrint(
-    "HTTP/1.1 503 Service Unavailable\r\n" ++
-        "Content-Type: application/json\r\n" ++
-        "Content-Length: {d}\r\n" ++
-        "Connection: close\r\n\r\n" ++
-        "{s}",
-    .{ SERVER_BUSY_BODY.len, SERVER_BUSY_BODY },
-);
 
 pub const ServeFlags = struct {
     host: []const u8 = DEFAULT_HOST,
@@ -555,7 +544,7 @@ pub const ManagedSession = struct {
             err_name: ?[]const u8,
         };
         const Fill = struct {
-            fn write(_: Allocator, w: *Io.Writer, c: EndCtx) !void {
+            fn write(alloc: Allocator, w: *Io.Writer, c: EndCtx) !void {
                 try w.writeAll(",\"session_id\":");
                 try std.json.Stringify.value(c.session_id, .{}, w);
                 try w.writeAll(",\"status\":");
@@ -570,24 +559,11 @@ pub const ManagedSession = struct {
                     try w.writeAll(",\"error\":");
                     try std.json.Stringify.value(en, .{}, w);
                 }
-                try w.print(
-                    ",\"usage\":{{\"turn\":{d},\"model_calls\":{d},\"tool_calls\":{d},\"bash_calls\":{d}," ++
-                        "\"input_tokens\":{d},\"cached_tokens\":{d},\"cache_write_tokens\":{d}," ++
-                        "\"output_tokens\":{d},\"reasoning_tokens\":{d},\"cost_usd\":",
-                    .{
-                        c.meta.turn,
-                        c.meta.model_calls,
-                        c.meta.tool_calls,
-                        c.meta.bash_calls,
-                        c.meta.input_tokens,
-                        c.meta.cached_tokens,
-                        c.meta.cache_write_tokens,
-                        c.meta.output_tokens,
-                        c.meta.reasoning_tokens,
-                    },
-                );
-                try json_util.writeCompactFloat(w, c.meta.cost_usd);
-                try w.writeByte('}');
+                var aa = std.heap.ArenaAllocator.init(alloc);
+                defer aa.deinit();
+                const usage_obj = try c.meta.toUsageObject(aa.allocator());
+                try w.writeAll(",\"usage\":");
+                try json_util.writeJsonValue(w, .{ .object = usage_obj }, false, 0, 0);
             }
         };
 
@@ -699,8 +675,10 @@ pub const DaemonHub = struct {
         }
 
         // Pass 2: join every session's worker thread without holding `self.mutex` across `join()`.
-        while (true) {
-            var next_worker: ?std.Thread = null;
+        const max_sessions = self.sessionCount();
+        var next_worker: ?std.Thread = null;
+        for (0..max_sessions + 1) |_| {
+            next_worker = null;
             {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
@@ -724,20 +702,11 @@ pub const DaemonHub = struct {
                 break;
             }
         }
+        std.debug.assert(next_worker == null);
     }
 
     pub fn isAuthorized(self: *const DaemonHub, auth_header: ?[]const u8) bool {
-        const expected = self.token orelse return true;
-        const raw = auth_header orelse return false;
-        const trimmed = std.mem.trim(u8, raw, " \t");
-        if (trimmed.len < 7) return false;
-        if (!std.ascii.eqlIgnoreCase(trimmed[0..7], "Bearer ")) return false;
-        const provided = std.mem.trim(u8, trimmed[7..], " \t");
-        var h_expected: [32]u8 = undefined;
-        var h_provided: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(expected, &h_expected, .{});
-        std.crypto.hash.sha2.Sha256.hash(provided, &h_provided, .{});
-        return std.crypto.timing_safe.eql([32]u8, h_expected, h_provided);
+        return http_server.verifyBearerToken(self.token, auth_header);
     }
 
     fn touchSession(self: *DaemonHub, sess: *ManagedSession) void {
@@ -1031,22 +1000,12 @@ pub const DaemonHub = struct {
         text: []u8,
         images_json: ?[]u8,
         steerable: bool,
-        model_override: ?[]u8,
-        effort_override: ?[]u8,
-        speed_override: ?[]u8,
-        service_tier_override: ?[]u8,
-        shell_mode_override: ?core.prompt.ShellMode,
-        ws_mode_override: ?harness.WsMode,
-        persist_mode_override: ?store.PersistMode,
-        parallel_tools_override: ?u8,
+        overrides: cli.OwnedTurnOverrides = .{},
 
         fn deinit(self: *TurnWorkerCtx, allocator: Allocator) void {
             allocator.free(self.text);
             if (self.images_json) |im| allocator.free(im);
-            if (self.model_override) |m| allocator.free(m);
-            if (self.effort_override) |e| allocator.free(e);
-            if (self.speed_override) |sp| allocator.free(sp);
-            if (self.service_tier_override) |st| allocator.free(st);
+            self.overrides.deinit(allocator);
             allocator.destroy(self);
         }
     };
@@ -1109,7 +1068,7 @@ pub const DaemonHub = struct {
             .func = SessionSinkBridge.onEvent,
         };
 
-        const res = runner.runSession(hub.allocator, hub.io, .{
+        var run_opts: runner.RunOptions = .{
             .session_dir = sess.dir,
             .home_dir = hub.home,
             .environ_map = hub.environ_map,
@@ -1119,17 +1078,11 @@ pub const DaemonHub = struct {
             .steerable = wctx.steerable,
             .sink = sink,
             .control = &sess.control,
-            .model_override = wctx.model_override,
-            .effort_override = wctx.effort_override,
-            .persist_mode_override = wctx.persist_mode_override,
-            .ws_mode_override = wctx.ws_mode_override,
-            .shell_mode_override = wctx.shell_mode_override,
-            .parallel_tools_override = wctx.parallel_tools_override,
-            .speed_override = wctx.speed_override,
-            .service_tier_override = wctx.service_tier_override,
             .shared_engine = hub.shared_engine,
             .warm = warm_ptr,
-        });
+        };
+        wctx.overrides.applyToRunOptions(&run_opts);
+        const res = runner.runSession(hub.allocator, hub.io, run_opts);
 
         if (res) |out_val| {
             var out = out_val;
@@ -1145,14 +1098,7 @@ pub const DaemonHub = struct {
         text: []const u8,
         images_json: ?[]const u8 = null,
         steerable: bool = false,
-        model_override: ?[]const u8 = null,
-        effort_override: ?[]const u8 = null,
-        speed_override: ?[]const u8 = null,
-        service_tier_override: ?[]const u8 = null,
-        shell_mode_override: ?core.prompt.ShellMode = null,
-        ws_mode_override: ?harness.WsMode = null,
-        persist_mode_override: ?store.PersistMode = null,
-        parallel_tools_override: ?u8 = null,
+        overrides: cli.TurnOverrides = .{},
     };
 
     pub const StartTurnError = error{
@@ -1211,23 +1157,12 @@ pub const DaemonHub = struct {
             .text = &.{},
             .images_json = null,
             .steerable = opts.steerable,
-            .model_override = null,
-            .effort_override = null,
-            .speed_override = null,
-            .service_tier_override = null,
-            .shell_mode_override = opts.shell_mode_override,
-            .ws_mode_override = opts.ws_mode_override,
-            .persist_mode_override = opts.persist_mode_override,
-            .parallel_tools_override = opts.parallel_tools_override,
         };
         errdefer if (wctx_owned) wctx.deinit(self.allocator);
 
         wctx.text = try self.allocator.dupe(u8, opts.text);
         if (opts.images_json) |im| wctx.images_json = try self.allocator.dupe(u8, im);
-        if (opts.model_override) |m| wctx.model_override = try self.allocator.dupe(u8, m);
-        if (opts.effort_override) |e| wctx.effort_override = try self.allocator.dupe(u8, e);
-        if (opts.speed_override) |sp| wctx.speed_override = try self.allocator.dupe(u8, sp);
-        if (opts.service_tier_override) |st| wctx.service_tier_override = try self.allocator.dupe(u8, st);
+        wctx.overrides = try opts.overrides.dupeOwned(self.allocator);
 
         // Hold `sess.mutex` while spawning & storing `sess.worker` so the worker thread
         // cannot clear `sess.running` before `sess.worker` is stored.
@@ -1739,35 +1674,11 @@ pub const DaemonHub = struct {
             }
         }
 
-        const shell_mode_override: ?core.prompt.ShellMode = if (json_util.getString(parsed, "shell_mode")) |sm|
-            core.prompt.ShellMode.fromString(sm)
-        else
-            null;
-        const ws_mode_override: ?harness.WsMode = if (json_util.getString(parsed, "ws_mode")) |wm|
-            harness.WsMode.fromString(wm)
-        else
-            null;
-        const persist_mode_override: ?store.PersistMode = if (json_util.getString(parsed, "persist_mode")) |pm|
-            store.PersistMode.fromString(pm)
-        else
-            null;
-        const parallel_tools_override: ?u8 = if (json_util.getInt(parsed, "parallel_tools")) |pt|
-            @as(u8, @intCast(std.math.clamp(pt, 1, 8)))
-        else
-            null;
-
         _ = self.startTurn(sess, .{
             .text = text,
             .images_json = images_json,
             .steerable = json_util.getBool(parsed, "steerable") orelse false,
-            .model_override = json_util.getString(parsed, "model"),
-            .effort_override = json_util.getString(parsed, "effort") orelse json_util.getString(parsed, "reasoning_effort"),
-            .speed_override = json_util.getString(parsed, "speed"),
-            .service_tier_override = json_util.getString(parsed, "service_tier"),
-            .shell_mode_override = shell_mode_override,
-            .ws_mode_override = ws_mode_override,
-            .persist_mode_override = persist_mode_override,
-            .parallel_tools_override = parallel_tools_override,
+            .overrides = cli.TurnOverrides.parseJson(parsed),
         }) catch |err| switch (err) {
             error.AlreadyRunning => {
                 http_server.respondJsonBestEffort(req, .conflict, keep_alive, "{\"error\":\"session is already running a turn\"}");
@@ -2181,7 +2092,7 @@ pub const DaemonServer = struct {
     max_concurrent_conns: usize = MAX_CONCURRENT_CONNS,
     conn_mutex: Io.Mutex = .init,
     conn_cond: Io.Condition = .init,
-    open_fds: std.ArrayList(std.posix.fd_t) = .empty,
+    open_fds: http_server.OpenFdTracker = .{},
 
     pub fn init(allocator: Allocator, io: Io, hub: *DaemonHub, bind: ListenBind) !*DaemonServer {
         signal_guard.ignoreSigPipe();
@@ -2262,22 +2173,20 @@ pub const DaemonServer = struct {
     /// Runs the accept loop synchronously on the current thread until `stop()` is called.
     pub fn serveLoop(self: *DaemonServer) void {
         while (!self.stopping.load(.seq_cst)) {
-            if (comptime is_posix_server) {
-                var pfd = [_]std.posix.pollfd{.{
-                    .fd = self.listener.socket.handle,
-                    .events = std.posix.POLL.IN,
-                    .revents = 0,
-                }};
-                const ready = std.posix.poll(&pfd, 1_000) catch 0;
-                if (self.stopping.load(.seq_cst)) break;
-                if (ready == 0) {
+            switch (http_server.pollListenerReadable(self.listener.socket.handle, 1_000)) {
+                .timeout => {
+                    if (self.stopping.load(.seq_cst)) break;
                     self.hub.maybePeriodicSweep();
                     continue;
-                }
-                if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                },
+                .error_backoff => {
+                    if (self.stopping.load(.seq_cst)) break;
                     self.io.sleep(.fromMilliseconds(10), .awake) catch {};
                     continue;
-                }
+                },
+                .ready => {
+                    if (self.stopping.load(.seq_cst)) break;
+                },
             }
             const stream = self.listener.accept(self.io) catch |err| switch (err) {
                 error.ConnectionAborted => continue,
@@ -2295,14 +2204,12 @@ pub const DaemonServer = struct {
             }
 
             if (self.active_conns.load(.seq_cst) >= self.max_concurrent_conns) {
-                http_server.writeStreamBestEffort(self.io, stream, SERVER_BUSY_HTTP_RESPONSE);
-                stream.close(self.io);
+                http_server.rejectServerBusy(self.io, stream);
                 continue;
             }
 
             const ctx = self.allocator.create(ConnCtx) catch {
-                http_server.writeStreamBestEffort(self.io, stream, SERVER_BUSY_HTTP_RESPONSE);
-                stream.close(self.io);
+                http_server.rejectServerBusy(self.io, stream);
                 continue;
             };
             ctx.* = .{
@@ -2313,16 +2220,21 @@ pub const DaemonServer = struct {
             _ = self.active_conns.fetchAdd(1, .seq_cst);
             const th = std.Thread.spawn(.{}, handleConnThread, .{ctx}) catch {
                 self.allocator.destroy(ctx);
-                http_server.writeStreamBestEffort(self.io, stream, SERVER_BUSY_HTTP_RESPONSE);
-                stream.close(self.io);
-                self.conn_mutex.lockUncancelable(self.io);
-                const prev = self.active_conns.fetchSub(1, .seq_cst);
-                if (prev == 1) self.conn_cond.broadcast(self.io);
-                self.conn_mutex.unlock(self.io);
+                http_server.rejectServerBusy(self.io, stream);
+                self.releaseActiveConn();
                 continue;
             };
             th.detach();
         }
+    }
+
+    fn releaseActiveConn(self: *DaemonServer) void {
+        self.conn_mutex.lockUncancelable(self.io);
+        std.debug.assert(self.active_conns.load(.acquire) > 0);
+        const prev = self.active_conns.fetchSub(1, .seq_cst);
+        std.debug.assert(prev > 0);
+        if (prev == 1) self.conn_cond.broadcast(self.io);
+        self.conn_mutex.unlock(self.io);
     }
 
     /// Spawns `serveLoop` in a background thread (convenient for unit tests and in-process daemons).
@@ -2339,15 +2251,7 @@ pub const DaemonServer = struct {
         self.hub.wakeAllSubscribers();
 
         // Wake any keep-alive or stalled connection handlers cleanly.
-        {
-            self.conn_mutex.lockUncancelable(self.io);
-            for (self.open_fds.items) |fd| {
-                const s: Io.net.Stream = .{ .socket = .{ .handle = fd, .address = undefined } };
-                // Best-effort shutdown; peer may have already closed the socket.
-                s.shutdown(self.io, .both) catch {};
-            }
-            self.conn_mutex.unlock(self.io);
-        }
+        self.open_fds.shutdownAll(self.io);
 
         // Unblock `listener.accept()` reliably across macOS and Linux via self-connect.
         self.pokeListener();
@@ -2377,8 +2281,8 @@ pub const DaemonServer = struct {
                 .duration = .{ .raw = .fromMilliseconds(25), .clock = .awake },
             }) catch {};
         }
-        self.open_fds.deinit(self.allocator);
         self.conn_mutex.unlock(self.io);
+        self.open_fds.deinit(self.allocator, self.io);
 
         self.hub.joinAllWorkers();
         if (self.shared_engine) |*eng| {
@@ -2401,25 +2305,6 @@ pub const DaemonServer = struct {
         stream: Io.net.Stream,
     };
 
-    fn registerOpenFd(self: *DaemonServer, fd: std.posix.fd_t) void {
-        self.conn_mutex.lockUncancelable(self.io);
-        self.open_fds.append(self.allocator, fd) catch |err| {
-            logServeWarning(self.io, "failed to track open connection fd ({s})\n", .{@errorName(err)});
-        };
-        self.conn_mutex.unlock(self.io);
-    }
-
-    fn unregisterOpenFd(self: *DaemonServer, fd: std.posix.fd_t) void {
-        self.conn_mutex.lockUncancelable(self.io);
-        for (self.open_fds.items, 0..) |item, idx| {
-            if (item == fd) {
-                _ = self.open_fds.swapRemove(idx);
-                break;
-            }
-        }
-        self.conn_mutex.unlock(self.io);
-    }
-
     fn handleConnThread(ctx: *ConnCtx) void {
         const srv = ctx.server;
         const io = srv.io;
@@ -2430,34 +2315,31 @@ pub const DaemonServer = struct {
             http_server.setTcpNoDelay(fd);
         }
 
-        srv.registerOpenFd(fd);
+        if (!srv.open_fds.register(srv.allocator, io, fd, &srv.stopping, "hz serve")) {
+            stream.close(io);
+            srv.allocator.destroy(ctx);
+            srv.releaseActiveConn();
+            return;
+        }
 
         defer {
             // Unregister BEFORE closing fd so `stop()` can never shutdown a closed/reused fd.
-            srv.unregisterOpenFd(fd);
+            srv.open_fds.unregister(io, fd);
+            std.debug.assert(!srv.open_fds.contains(io, fd));
             stream.close(io);
             srv.allocator.destroy(ctx);
-
-            srv.conn_mutex.lockUncancelable(io);
-            const prev = srv.active_conns.fetchSub(1, .seq_cst);
-            if (prev == 1) {
-                srv.conn_cond.broadcast(io);
-            }
-            srv.conn_mutex.unlock(io);
+            srv.releaseActiveConn();
         }
-
-        if (srv.stopping.load(.seq_cst)) return;
 
         var read_buf: [16 * 1024]u8 = undefined;
         var write_buf: [16 * 1024]u8 = undefined;
-        const read_timeout_ms = native.net_util.timeoutSecondsToMs(SOCKET_RECV_TIMEOUT_S);
-        var read_deadline = native.net_util.DeadlineIo.init(io, read_timeout_ms);
+        var read_deadline = native.net_util.DeadlineIo.init(io, http_server.SOCKET_RECV_TIMEOUT_MS);
         var sr = stream.reader(read_deadline.io(), &read_buf);
         var sw = stream.writer(io, &write_buf);
         var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
 
         while (!srv.stopping.load(.seq_cst)) {
-            read_deadline.reset(read_timeout_ms);
+            read_deadline.reset(http_server.SOCKET_RECV_TIMEOUT_MS);
             var req = http_srv.receiveHead() catch break;
             srv.hub.handleHttpRequestWithFd(&req, fd);
             if (http_srv.reader.state != .ready) break;

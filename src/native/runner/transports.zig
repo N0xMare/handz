@@ -786,6 +786,43 @@ fn openFreshWsInto(
     return true;
 }
 
+const WsSendTarget = struct {
+    url: []const u8,
+    headers: []const pmod.Header,
+    hhash: [32]u8,
+    connect_timeout_ms: u32,
+    create_frame: []const u8,
+    idle_timeout_ms: u32,
+};
+
+fn reconnectAndSendStaleWs(
+    allocator: Allocator,
+    io: Io,
+    pws: *PersistentWs,
+    tctx: TransportContext,
+    sess: *harness.Session,
+    guard: *http.SocketGuard,
+    target: WsSendTarget,
+) !bool {
+    if (detachWsControl(io, tctx.control, guard)) {
+        sess.cancel();
+        return false;
+    }
+    pws.close(allocator);
+    if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, target.url, target.headers, target.hhash, target.connect_timeout_ms)) {
+        return false;
+    }
+    pws.client.?.sendTextWithTimeout(target.create_frame, target.idle_timeout_ms) catch |send_err| {
+        if (isWsCancelled(tctx.control, guard)) {
+            sess.cancel();
+            return false;
+        }
+        try sess.feedNetworkError(http.classifyNetworkError(send_err), @errorName(send_err), store.nowMs(io));
+        return false;
+    };
+    return true;
+}
+
 pub fn executeWsRequest(
     allocator: Allocator,
     io: Io,
@@ -825,11 +862,17 @@ pub fn executeWsRequest(
         }
     }
 
-    const connect_timeout_ms: u32 = if (idle_timeout_ms > 0) @min(idle_timeout_ms, 30_000) else 0;
+    const send_target: WsSendTarget = .{
+        .url = url,
+        .headers = headers,
+        .hhash = hashHeaders(headers),
+        .connect_timeout_ms = if (idle_timeout_ms > 0) @min(idle_timeout_ms, 30_000) else 0,
+        .create_frame = create_frame,
+        .idle_timeout_ms = idle_timeout_ms,
+    };
 
-    const hhash = hashHeaders(headers);
     var reused = false;
-    if (pws.matches(url, hhash)) {
+    if (pws.matches(url, send_target.hhash)) {
         reused = true;
         guard.track(io, pws.client.?.socketHandle()) catch {
             sess.cancel();
@@ -849,7 +892,7 @@ pub fn executeWsRequest(
         }
     } else {
         pws.close(allocator);
-        if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, hhash, connect_timeout_ms)) return;
+        if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, send_target.hhash, send_target.connect_timeout_ms)) return;
     }
 
     if (pws.client.?.sendTextWithTimeout(create_frame, idle_timeout_ms)) |_| {} else |err| {
@@ -858,21 +901,8 @@ pub fn executeWsRequest(
             return;
         }
         if (reused) {
-            if (detachWsControl(io, tctx.control, guard)) {
-                sess.cancel();
-                return;
-            }
-            pws.close(allocator);
             reused = false;
-            if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, hhash, connect_timeout_ms)) return;
-            pws.client.?.sendTextWithTimeout(create_frame, idle_timeout_ms) catch |err2| {
-                if (isWsCancelled(tctx.control, guard)) {
-                    sess.cancel();
-                    return;
-                }
-                try sess.feedNetworkError(http.classifyNetworkError(err2), @errorName(err2), store.nowMs(io));
-                return;
-            };
+            if (!try reconnectAndSendStaleWs(allocator, io, pws, tctx, sess, guard, send_target)) return;
         } else {
             try sess.feedNetworkError(http.classifyNetworkError(err), @errorName(err), store.nowMs(io));
             return;
@@ -924,21 +954,8 @@ pub fn executeWsRequest(
                 return;
             }
             if (reused and !saw_server_event and err != error.ConnectionTimedOut) {
-                if (detachWsControl(io, tctx.control, guard)) {
-                    sess.cancel();
-                    return;
-                }
-                pws.close(allocator);
                 reused = false;
-                if (!try openFreshWsInto(allocator, io, pws, tctx, sess, guard, url, headers, hhash, connect_timeout_ms)) return;
-                pws.client.?.sendTextWithTimeout(create_frame, idle_timeout_ms) catch |send_err| {
-                    if (isWsCancelled(tctx.control, guard)) {
-                        sess.cancel();
-                        return;
-                    }
-                    try sess.feedNetworkError(http.classifyNetworkError(send_err), @errorName(send_err), store.nowMs(io));
-                    return;
-                };
+                if (!try reconnectAndSendStaleWs(allocator, io, pws, tctx, sess, guard, send_target)) return;
                 if (tctx.control) |ctrl| {
                     ctrl.mutex.lockUncancelable(io);
                     ctrl.ws_in_recv = true;

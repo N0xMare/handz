@@ -22,6 +22,26 @@ pub fn setTcpNoDelay(fd: std.posix.fd_t) void {
     );
 }
 
+pub fn isValidHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (c == ':' or c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
+pub fn isValidHeaderValue(value: []const u8) bool {
+    for (value) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
+pub fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
 /// Converts a timeout in seconds (`f64`) to clamped milliseconds (`u32`), returning `0`
 /// for non-positive or non-finite values. Positive values clamp to `[1, 3_600_000]` ms.
 pub fn timeoutSecondsToMs(timeout_s: f64) u32 {

@@ -528,24 +528,20 @@ fn openRegularFile(io: Io, cwd: []const u8, path: []const u8) ?OpenedRegularFile
 
         if (st.size == 0) {
             var probe: [1]u8 = undefined;
-            while (true) {
-                const rrc = std.posix.system.read(fd, &probe, 1);
-                switch (std.posix.errno(rrc)) {
-                    .SUCCESS => {
-                        const n: usize = @intCast(rrc);
-                        if (n > 0) {
-                            // Zero-size regular pseudo-file with generated content (e.g. symlink to /proc/*).
-                            f.close(io);
-                            return null;
-                        }
-                        break; // Genuine 0-byte empty regular file.
-                    },
-                    .INTR => continue,
-                    else => {
+            const rrc = process.retryEintr(std.posix.system.read, .{ fd, @as([*]u8, &probe), @as(usize, 1) });
+            switch (std.posix.errno(rrc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rrc);
+                    if (n > 0) {
+                        // Zero-size regular pseudo-file with generated content (e.g. symlink to /proc/*).
                         f.close(io);
                         return null;
-                    },
-                }
+                    }
+                },
+                else => {
+                    f.close(io);
+                    return null;
+                },
             }
         }
         return .{ .file = f, .size = st.size };

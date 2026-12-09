@@ -177,6 +177,12 @@ pub fn chatSendsReasoning(
     return .{ .send = false, .fill_empty = fill_empty };
 }
 
+fn putThinkingType(allocator: Allocator, out: *json_util.ObjectMap, kind: []const u8) Allocator.Error!void {
+    var th: json_util.ObjectMap = .empty;
+    try json_util.putString(allocator, &th, "type", kind);
+    try json_util.putValue(allocator, out, "thinking", .{ .object = th });
+}
+
 /// Maps `reasoning_effort` to vendor-native Chat Completions request fields.
 pub fn chatEffortFields(
     allocator: Allocator,
@@ -201,9 +207,7 @@ pub fn chatEffortFields(
     if (hostMatchesSuffix(host, "deepseek.com") or
         startsWithAnyIgnoreCase(slug, &.{ "deepseek-reasoner", "deepseek-v3.2", "deepseek-v4" }))
     {
-        var th: json_util.ObjectMap = .empty;
-        try json_util.putString(allocator, &th, "type", if (off) "disabled" else "enabled");
-        try json_util.putValue(allocator, &out, "thinking", .{ .object = th });
+        try putThinkingType(allocator, &out, if (off) "disabled" else "enabled");
         if (!off and startsWithAnyIgnoreCase(slug, &.{ "deepseek-v4", "deepseek-flash" })) {
             try json_util.putString(allocator, &out, "reasoning_effort", eff);
         }
@@ -215,19 +219,10 @@ pub fn chatEffortFields(
     {
         if (startsWithIgnoreCase(slug, "kimi-k3")) {
             if (!off) try json_util.putString(allocator, &out, "reasoning_effort", eff);
-            return out;
-        }
-        if (startsWithIgnoreCase(slug, "kimi-k2.7")) {
-            var th: json_util.ObjectMap = .empty;
-            try json_util.putString(allocator, &th, "type", "enabled");
-            try json_util.putValue(allocator, &out, "thinking", .{ .object = th });
-            return out;
-        }
-        if (startsWithAnyIgnoreCase(slug, &.{ "kimi-k2.5", "kimi-k2.6" })) {
-            var th: json_util.ObjectMap = .empty;
-            try json_util.putString(allocator, &th, "type", if (off) "disabled" else "enabled");
-            try json_util.putValue(allocator, &out, "thinking", .{ .object = th });
-            return out;
+        } else if (startsWithIgnoreCase(slug, "kimi-k2.7")) {
+            try putThinkingType(allocator, &out, "enabled");
+        } else if (startsWithAnyIgnoreCase(slug, &.{ "kimi-k2.5", "kimi-k2.6" })) {
+            try putThinkingType(allocator, &out, if (off) "disabled" else "enabled");
         }
         return out;
     }
@@ -236,42 +231,26 @@ pub fn chatEffortFields(
         startsWithAnyIgnoreCase(slug, &.{ "glm-4.5", "glm-4.6", "glm-4.7", "glm-5" }))
     {
         if (startsWithIgnoreCase(slug, "glm-5.3")) {
-            var th: json_util.ObjectMap = .empty;
-            try json_util.putString(allocator, &th, "type", "enabled");
-            try json_util.putValue(allocator, &out, "thinking", .{ .object = th });
-            if (!off) {
-                try json_util.putString(allocator, &out, "reasoning_effort", eff);
-            }
+            try putThinkingType(allocator, &out, "enabled");
+            if (!off) try json_util.putString(allocator, &out, "reasoning_effort", eff);
             return out;
         }
-        var th: json_util.ObjectMap = .empty;
-        try json_util.putString(allocator, &th, "type", if (off) "disabled" else "enabled");
-        try json_util.putValue(allocator, &out, "thinking", .{ .object = th });
+        try putThinkingType(allocator, &out, if (off) "disabled" else "enabled");
         return out;
     }
 
     if (hostMatchesAnySuffix(host, &.{ "minimax.io", "minimax.cn", "minimaxi.com" }) or
         startsWithAnyIgnoreCase(slug, &.{ "minimax-m2", "minimax-m3" }))
     {
-        if (startsWithIgnoreCase(slug, "minimax-m3.1")) {
-            return out; // MiniMax-M3.1-Flash always thinks; disabled/none -> 400
+        if (!startsWithIgnoreCase(slug, "minimax-m3.1") and startsWithIgnoreCase(slug, "minimax-m3")) {
+            try putThinkingType(allocator, &out, if (off) "disabled" else "adaptive");
         }
-        if (startsWithIgnoreCase(slug, "minimax-m3")) {
-            var th: json_util.ObjectMap = .empty;
-            try json_util.putString(allocator, &th, "type", if (off) "disabled" else "adaptive");
-            try json_util.putValue(allocator, &out, "thinking", .{ .object = th });
-            return out;
-        }
-        return out; // MiniMax-M2.x always thinks
+        return out; // MiniMax-M2.x and MiniMax-M3.1-Flash always think; disabled/none -> 400
     }
 
     if (hostMatchesAnySuffix(host, &.{ "aliyuncs.com", "qwencloud.com" })) {
-        if (off) {
-            try json_util.putBool(allocator, &out, "enable_thinking", false);
-            return out;
-        }
-        try json_util.putBool(allocator, &out, "enable_thinking", true);
-        if (startsWithAnyIgnoreCase(slug, &.{ "qwen3.8", "qwen4" })) {
+        try json_util.putBool(allocator, &out, "enable_thinking", !off);
+        if (!off and startsWithAnyIgnoreCase(slug, &.{ "qwen3.8", "qwen4" })) {
             try json_util.putString(allocator, &out, "reasoning_effort", eff);
         }
         return out;
@@ -282,43 +261,28 @@ pub fn chatEffortFields(
     {
         if (startsWithIgnoreCase(slug, "mistral-large-4")) {
             if (!off) try json_util.putString(allocator, &out, "reasoning_effort", eff);
-            return out;
-        }
-        if (startsWithAnyIgnoreCase(slug, &.{ "mistral-medium-26", "mistral-medium-3" })) {
+        } else if (startsWithAnyIgnoreCase(slug, &.{ "mistral-medium-26", "mistral-medium-3" })) {
             try json_util.putString(allocator, &out, "reasoning_effort", if (off) "none" else eff);
-            return out;
         }
         return out;
     }
 
     if (hostMatchesSuffix(host, "cerebras.ai")) {
+        const clamped = if (std.mem.eql(u8, eff, "xhigh") or std.mem.eql(u8, eff, "max")) "high" else eff;
         if (startsWithIgnoreCase(slug, "gpt-oss")) {
-            if (off) return out; // gpt-oss-120b always reasons; supports low|medium|high
-            const clamped = if (std.mem.eql(u8, eff, "xhigh") or std.mem.eql(u8, eff, "max")) "high" else eff;
-            try json_util.putString(allocator, &out, "reasoning_effort", clamped);
-            return out;
-        }
-        if (startsWithIgnoreCase(slug, "qwen")) {
-            const mapped = if (off)
-                "none"
-            else if (std.mem.eql(u8, eff, "xhigh") or std.mem.eql(u8, eff, "max"))
-                "high"
-            else
-                eff;
-            try json_util.putString(allocator, &out, "reasoning_effort", mapped);
-            return out;
+            if (!off) try json_util.putString(allocator, &out, "reasoning_effort", clamped);
+        } else if (startsWithIgnoreCase(slug, "qwen")) {
+            try json_util.putString(allocator, &out, "reasoning_effort", if (off) "none" else clamped);
         }
         return out;
     }
 
     if (hostMatchesSuffix(host, "groq.com") and startsWithAnyIgnoreCase(slug, &.{ "gpt-oss", "qwen3" })) {
-        if (off) {
-            if (startsWithIgnoreCase(slug, "qwen3")) {
-                try json_util.putString(allocator, &out, "reasoning_effort", "none");
-            }
-            return out;
+        if (!off) {
+            try json_util.putString(allocator, &out, "reasoning_effort", eff);
+        } else if (startsWithIgnoreCase(slug, "qwen3")) {
+            try json_util.putString(allocator, &out, "reasoning_effort", "none");
         }
-        try json_util.putString(allocator, &out, "reasoning_effort", eff);
         return out;
     }
 
@@ -340,10 +304,9 @@ pub fn chatEffortFields(
             "qwen-4",
         }))
     {
-        if (off and hostMatchesSuffix(host, "generativelanguage.googleapis.com")) {
-            return out;
+        if (!(off and hostMatchesSuffix(host, "generativelanguage.googleapis.com"))) {
+            try json_util.putString(allocator, &out, "reasoning_effort", eff);
         }
-        try json_util.putString(allocator, &out, "reasoning_effort", eff);
         return out;
     }
 
@@ -1045,178 +1008,194 @@ fn transformOneChatItem(
 }
 
 /// Builds a complete wire HTTP request (`url`, `headers`, `body_json`, `trace_body`) for Chat Completions.
-pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod.BuiltRequest {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const aa = arena.allocator();
+const PreparedMessages = struct {
+    wire_message_count: usize,
+    wire_slices: []const []const u8 = &.{},
+    wire_hashes: []const [64]u8 = &.{},
+    messages_val: Value,
+};
 
-    const target = chatTarget(ctx.api_base, ctx.model);
-    const host = target.host;
-    const raw = target.raw;
-    const slug = target.slug;
+fn prepareWireMessagesFast(
+    gpa: Allocator,
+    aa: Allocator,
+    ctx: mod.RequestContext,
+    send_reasoning: bool,
+    fill_empty: bool,
+    use_reasoning_key: bool,
+    openrouter_ant_cache: bool,
+) Allocator.Error!PreparedMessages {
+    const wc = ctx.wire_cache.?;
+    const wire_tag: transcript.WireCacheTag = if (!send_reasoning)
+        .chat_no_reasoning
+    else if (use_reasoning_key)
+        .chat_reasoning_key_reasoning
+    else if (fill_empty)
+        .chat_reasoning_fill_empty
+    else
+        .chat_reasoning;
+    try wc.prepare(wire_tag, ctx.items.len);
 
-    const policy = chatSendsReasoning(ctx.send_reasoning, host, slug, ctx.items);
-    const send_reasoning = policy.send;
-    const fill_empty = policy.fill_empty;
-    const is_cerebras = hostMatchesSuffix(host, "cerebras.ai");
-    const use_reasoning_key = is_cerebras;
-    const mistral = hostMatchesSuffix(host, "mistral.ai") or startsWithAnyIgnoreCase(slug, &MISTRAL_MODELS);
-    const openrouter_ant_cache = hostMatchesSuffix(host, "openrouter.ai") and
-        (errors.containsIgnoreCase(raw, "anthropic/") or startsWithIgnoreCase(slug, "claude-"));
+    const slices_buf = try aa.alloc([]const u8, ctx.items.len + 1);
+    const hashes_buf = try aa.alloc([64]u8, ctx.items.len + 1);
 
-    const use_fast = ctx.wire_cache != null and !mistral and !common.extraOverridesKey(ctx.request_extra, "messages");
-
-    var wire_message_count: usize = 0;
-    var wire_slices: []const []const u8 = &.{};
-    var wire_hashes: []const [64]u8 = &.{};
-    var messages_val: Value = .{ .string = "<items>" };
-
-    if (use_fast) {
-        const wc = ctx.wire_cache.?;
-        const wire_tag: transcript.WireCacheTag = if (!send_reasoning)
-            .chat_no_reasoning
-        else if (use_reasoning_key)
-            .chat_reasoning_key_reasoning
-        else if (fill_empty)
-            .chat_reasoning_fill_empty
-        else
-            .chat_reasoning;
-        try wc.prepare(wire_tag, ctx.items.len);
-
-        const slices_buf = try aa.alloc([]const u8, ctx.items.len + 1);
-        const hashes_buf = try aa.alloc([64]u8, ctx.items.len + 1);
-
-        // Slot 0: system prompt (with OpenRouter Anthropic cache_control if applicable).
-        {
-            var sys_tmp = std.heap.ArenaAllocator.init(gpa);
-            defer sys_tmp.deinit();
-            const sta = sys_tmp.allocator();
-            var sys_msg: json_util.ObjectMap = .empty;
-            try json_util.putString(sta, &sys_msg, "role", "system");
-            try json_util.putString(sta, &sys_msg, "content", ctx.system_prompt);
-            var sys_arr = json_util.Array.init(sta);
-            try sys_arr.append(.{ .object = sys_msg });
-            if (openrouter_ant_cache) {
-                try markOpenRouterAnthropicCache(sta, &sys_arr);
-            }
-            const sys_json = try json_util.stringify(aa, sys_arr.items[0]);
-            slices_buf[0] = sys_json;
-            hashes_buf[0] = json_util.sha256Hex(sys_json);
-        }
-        wire_message_count = 1;
-
-        for (ctx.items, 0..) |it, i| {
-            if (wc.entries.items[i]) |cached| {
-                if (cached.bytes.len > 0) {
-                    slices_buf[wire_message_count] = cached.bytes;
-                    hashes_buf[wire_message_count] = cached.sha256;
-                    wire_message_count += 1;
-                }
-                continue;
-            }
-
-            var item_tmp = std.heap.ArenaAllocator.init(gpa);
-            defer item_tmp.deinit();
-            var all_blobs_immutable = true;
-            const transformed = try transformOneChatItem(
-                item_tmp.allocator(),
-                it,
-                ctx,
-                send_reasoning,
-                fill_empty,
-                use_reasoning_key,
-                null,
-                false,
-                &all_blobs_immutable,
-            );
-            if (transformed) |val| {
-                if (all_blobs_immutable) {
-                    const raw_bytes = try json_util.stringify(wc.gpa, val);
-                    const entry = wc.put(i, raw_bytes);
-                    slices_buf[wire_message_count] = entry.bytes;
-                    hashes_buf[wire_message_count] = entry.sha256;
-                    wire_message_count += 1;
-                } else {
-                    const raw_bytes = try json_util.stringify(aa, val);
-                    slices_buf[wire_message_count] = raw_bytes;
-                    hashes_buf[wire_message_count] = json_util.sha256Hex(raw_bytes);
-                    wire_message_count += 1;
-                }
-            } else {
-                _ = wc.putSkipped(i);
-            }
-        }
-
-        // OpenRouter Anthropic cache marks the final wire message in-place (leaving cache entry unmarked
-        // and reusing already-materialized wire JSON without re-invoking image_loader_fn!).
-        if (openrouter_ant_cache and wire_message_count > 1) {
-            var last_tmp = std.heap.ArenaAllocator.init(gpa);
-            defer last_tmp.deinit();
-            const lta = last_tmp.allocator();
-            const parsed_last = json_util.parseLeaky(lta, slices_buf[wire_message_count - 1]) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            };
-            if (parsed_last) |pl| {
-                var arr = json_util.Array.init(lta);
-                try arr.append(pl);
-                try markOpenRouterAnthropicCache(lta, &arr);
-                const marked_json = try json_util.stringify(aa, arr.items[0]);
-                slices_buf[wire_message_count - 1] = marked_json;
-                hashes_buf[wire_message_count - 1] = json_util.sha256Hex(marked_json);
-            }
-        }
-
-        wire_slices = slices_buf[0..wire_message_count];
-        wire_hashes = hashes_buf[0..wire_message_count];
-    } else {
-        var id_map = std.StringHashMap([]u8).init(aa);
-        var messages = json_util.Array.init(aa);
-
+    // Slot 0: system prompt (with OpenRouter Anthropic cache_control if applicable).
+    {
+        var sys_tmp = std.heap.ArenaAllocator.init(gpa);
+        defer sys_tmp.deinit();
+        const sta = sys_tmp.allocator();
         var sys_msg: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &sys_msg, "role", "system");
-        try json_util.putString(aa, &sys_msg, "content", ctx.system_prompt);
-        try messages.append(.{ .object = sys_msg });
-
-        for (ctx.items) |raw_it| {
-            const val = (try transformOneChatItem(
-                aa,
-                raw_it,
-                ctx,
-                send_reasoning,
-                fill_empty,
-                use_reasoning_key,
-                if (mistral) &id_map else null,
-                true,
-                null,
-            )) orelse continue;
-
-            if (mistral and val == .object and messages.items.len > 0) {
-                const role = json_util.getString(val, "role") orelse "";
-                if (std.mem.eql(u8, role, "user")) {
-                    const prev_role = json_util.getString(messages.items[messages.items.len - 1], "role") orelse "";
-                    if (std.mem.eql(u8, prev_role, "tool")) {
-                        var bridge: json_util.ObjectMap = .empty;
-                        try json_util.putString(aa, &bridge, "role", "assistant");
-                        try json_util.putString(aa, &bridge, "content", "Done.");
-                        try messages.append(.{ .object = bridge });
-                    }
-                }
-            }
-            try messages.append(val);
-        }
-
+        try json_util.putString(sta, &sys_msg, "role", "system");
+        try json_util.putString(sta, &sys_msg, "content", ctx.system_prompt);
+        var sys_arr = json_util.Array.init(sta);
+        try sys_arr.append(.{ .object = sys_msg });
         if (openrouter_ant_cache) {
-            try markOpenRouterAnthropicCache(aa, &messages);
+            try markOpenRouterAnthropicCache(sta, &sys_arr);
+        }
+        const sys_json = try json_util.stringify(aa, sys_arr.items[0]);
+        slices_buf[0] = sys_json;
+        hashes_buf[0] = json_util.sha256Hex(sys_json);
+    }
+    var wire_message_count: usize = 1;
+
+    for (ctx.items, 0..) |it, i| {
+        if (wc.entries.items[i]) |cached| {
+            if (cached.bytes.len > 0) {
+                slices_buf[wire_message_count] = cached.bytes;
+                hashes_buf[wire_message_count] = cached.sha256;
+                wire_message_count += 1;
+            }
+            continue;
         }
 
-        wire_message_count = messages.items.len;
-        messages_val = .{ .array = messages };
+        var item_tmp = std.heap.ArenaAllocator.init(gpa);
+        defer item_tmp.deinit();
+        var all_blobs_immutable = true;
+        const transformed = try transformOneChatItem(
+            item_tmp.allocator(),
+            it,
+            ctx,
+            send_reasoning,
+            fill_empty,
+            use_reasoning_key,
+            null,
+            false,
+            &all_blobs_immutable,
+        );
+        if (transformed) |val| {
+            if (all_blobs_immutable) {
+                const raw_bytes = try json_util.stringify(wc.gpa, val);
+                const entry = wc.put(i, raw_bytes);
+                slices_buf[wire_message_count] = entry.bytes;
+                hashes_buf[wire_message_count] = entry.sha256;
+                wire_message_count += 1;
+            } else {
+                const raw_bytes = try json_util.stringify(aa, val);
+                slices_buf[wire_message_count] = raw_bytes;
+                hashes_buf[wire_message_count] = json_util.sha256Hex(raw_bytes);
+                wire_message_count += 1;
+            }
+        } else {
+            _ = wc.putSkipped(i);
+        }
     }
 
+    // OpenRouter Anthropic cache marks the final wire message in-place (leaving cache entry unmarked
+    // and reusing already-materialized wire JSON without re-invoking image_loader_fn!).
+    if (openrouter_ant_cache and wire_message_count > 1) {
+        var last_tmp = std.heap.ArenaAllocator.init(gpa);
+        defer last_tmp.deinit();
+        const lta = last_tmp.allocator();
+        const parsed_last = json_util.parseLeaky(lta, slices_buf[wire_message_count - 1]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (parsed_last) |pl| {
+            var arr = json_util.Array.init(lta);
+            try arr.append(pl);
+            try markOpenRouterAnthropicCache(lta, &arr);
+            const marked_json = try json_util.stringify(aa, arr.items[0]);
+            slices_buf[wire_message_count - 1] = marked_json;
+            hashes_buf[wire_message_count - 1] = json_util.sha256Hex(marked_json);
+        }
+    }
+
+    const wire_slices = slices_buf[0..wire_message_count];
+    const wire_hashes = hashes_buf[0..wire_message_count];
+    std.debug.assert(wire_slices.len == wire_hashes.len);
+    std.debug.assert(wire_slices.len == wire_message_count);
+    return .{
+        .wire_message_count = wire_message_count,
+        .wire_slices = wire_slices,
+        .wire_hashes = wire_hashes,
+        .messages_val = .{ .string = "<items>" },
+    };
+}
+
+fn prepareWireMessagesDom(
+    aa: Allocator,
+    ctx: mod.RequestContext,
+    send_reasoning: bool,
+    fill_empty: bool,
+    use_reasoning_key: bool,
+    mistral: bool,
+    openrouter_ant_cache: bool,
+) Allocator.Error!PreparedMessages {
+    var id_map = std.StringHashMap([]u8).init(aa);
+    var messages = json_util.Array.init(aa);
+
+    var sys_msg: json_util.ObjectMap = .empty;
+    try json_util.putString(aa, &sys_msg, "role", "system");
+    try json_util.putString(aa, &sys_msg, "content", ctx.system_prompt);
+    try messages.append(.{ .object = sys_msg });
+
+    for (ctx.items) |raw_it| {
+        const val = (try transformOneChatItem(
+            aa,
+            raw_it,
+            ctx,
+            send_reasoning,
+            fill_empty,
+            use_reasoning_key,
+            if (mistral) &id_map else null,
+            true,
+            null,
+        )) orelse continue;
+
+        if (mistral and val == .object and messages.items.len > 0) {
+            const role = json_util.getString(val, "role") orelse "";
+            if (std.mem.eql(u8, role, "user")) {
+                const prev_role = json_util.getString(messages.items[messages.items.len - 1], "role") orelse "";
+                if (std.mem.eql(u8, prev_role, "tool")) {
+                    var bridge: json_util.ObjectMap = .empty;
+                    try json_util.putString(aa, &bridge, "role", "assistant");
+                    try json_util.putString(aa, &bridge, "content", "Done.");
+                    try messages.append(.{ .object = bridge });
+                }
+            }
+        }
+        try messages.append(val);
+    }
+
+    if (openrouter_ant_cache) {
+        try markOpenRouterAnthropicCache(aa, &messages);
+    }
+
+    return .{
+        .wire_message_count = messages.items.len,
+        .messages_val = .{ .array = messages },
+    };
+}
+
+fn buildRequestBodyParams(
+    aa: Allocator,
+    ctx: mod.RequestContext,
+    host: []const u8,
+    slug: []const u8,
+    is_cerebras: bool,
+    use_cached_tools: bool,
+    messages_val: Value,
+) Allocator.Error!json_util.ObjectMap {
     const deployed_model = try meter.deployment(aa, ctx.model, ctx.accounts);
-    const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
-    const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
 
     var body: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &body, "model", deployed_model);
@@ -1252,6 +1231,35 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
     }
 
     try common.applyRequestExtra(aa, &body, ctx.request_extra);
+    return body;
+}
+
+pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod.BuiltRequest {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    const target = chatTarget(ctx.api_base, ctx.model);
+    const host = target.host;
+    const raw = target.raw;
+    const slug = target.slug;
+
+    const policy = chatSendsReasoning(ctx.send_reasoning, host, slug, ctx.items);
+    const is_cerebras = hostMatchesSuffix(host, "cerebras.ai");
+    const mistral = hostMatchesSuffix(host, "mistral.ai") or startsWithAnyIgnoreCase(slug, &MISTRAL_MODELS);
+    const is_openrouter = hostMatchesSuffix(host, "openrouter.ai");
+    const openrouter_ant_cache = is_openrouter and
+        (errors.containsIgnoreCase(raw, "anthropic/") or startsWithIgnoreCase(slug, "claude-"));
+
+    const use_fast = ctx.wire_cache != null and !mistral and !common.extraOverridesKey(ctx.request_extra, "messages");
+    const prep = if (use_fast)
+        try prepareWireMessagesFast(gpa, aa, ctx, policy.send, policy.fill_empty, is_cerebras, openrouter_ant_cache)
+    else
+        try prepareWireMessagesDom(aa, ctx, policy.send, policy.fill_empty, is_cerebras, mistral, openrouter_ant_cache);
+
+    const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
+    const use_cached_tools = use_fast and !extra_overrides_tools and ctx.cached_tools_json != null;
+    const body = try buildRequestBodyParams(aa, ctx, host, slug, is_cerebras, use_cached_tools, prep.messages_val);
 
     const body_val: Value = .{ .object = body };
     const effective_stream = json_util.getBool(body_val, "stream") orelse ctx.stream;
@@ -1269,34 +1277,31 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
             aa,
             body,
             "messages",
-            wire_slices,
+            prep.wire_slices,
             if (tools_json != null) "tools" else null,
             tools_json,
         )
     else
         try json_util.stringify(aa, body_val);
 
-    var hdrs: std.ArrayList(mod.Header) = .empty;
-    try common.upsertHeader(aa, &hdrs, "Content-Type", "application/json");
-    try common.upsertHeader(aa, &hdrs, "User-Agent", ctx.user_agent);
-    if (ctx.token) |tok| {
-        if (tok.len > 0) {
-            const auth_val = try std.fmt.allocPrint(aa, "Bearer {s}", .{tok});
-            try common.upsertHeader(aa, &hdrs, "Authorization", auth_val);
-        }
-    }
-    if (hostMatchesSuffix(host, "openrouter.ai")) {
-        const uuid36 = json_util.formatUuid36(ctx.session_id);
-        try common.upsertHeader(aa, &hdrs, "x-session-id", &uuid36);
-    }
-    for (ctx.extra_headers) |eh| {
-        try common.upsertHeader(aa, &hdrs, eh.name, eh.value);
-    }
+    var uuid36: [36]u8 = undefined;
+    var extra_hdr_buf: [1]common.HeaderKV = undefined;
+    const provider_headers: []const common.HeaderKV = if (is_openrouter) blk: {
+        uuid36 = json_util.formatUuid36(ctx.session_id);
+        extra_hdr_buf[0] = .{ .name = "x-session-id", .value = &uuid36 };
+        break :blk extra_hdr_buf[0..1];
+    } else &.{};
+    const headers_slice = try common.buildBaseHeaders(aa, ctx, .bearer, provider_headers);
 
     const trimmed_base = std.mem.trimEnd(u8, ctx.api_base, "/");
     const url = try std.fmt.allocPrint(aa, "{s}/chat/completions", .{trimmed_base});
 
-    const headers_slice = try hdrs.toOwnedSlice(aa);
+    std.debug.assert(body_json.len > 0);
+    if (use_fast) {
+        std.debug.assert(prep.wire_slices.len == prep.wire_hashes.len);
+        std.debug.assert(prep.wire_slices.len == prep.wire_message_count);
+    }
+
     return .{
         .arena = arena,
         .url = url,
@@ -1304,13 +1309,13 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) Allocator.Error!mod
         .body_json = body_json,
         .trace_body = trace_body,
         .trace_frame = trace_frame,
-        .wire_items_json = wire_slices,
-        .wire_item_hashes = wire_hashes,
+        .wire_items_json = prep.wire_slices,
+        .wire_item_hashes = prep.wire_hashes,
         .tools_json = tools_json,
         .system_prompt = system_prompt,
         .trace_key = "messages",
         .cache_points = &.{},
-        .wire_message_count = wire_message_count,
+        .wire_message_count = prep.wire_message_count,
         .stream = effective_stream,
     };
 }
@@ -1765,12 +1770,15 @@ fn tryScanFastChatDelta(
     var out = FastChatDelta{};
     var saw_choice = false;
 
-    while (true) {
+    var outer_closed = false;
+    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |outer_idx| {
         const peek = scanner.peekNextTokenType() catch return null;
         if (peek == .object_end) {
             _ = scanner.next() catch return null;
+            outer_closed = true;
             break;
         }
+        if (outer_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
         const key = json_util.scanSimpleKey(&scanner) orelse return null;
         if (std.mem.eql(u8, key, "error") or std.mem.eql(u8, key, "usage")) {
             const vp = scanner.peekNextTokenType() catch return null;
@@ -1796,12 +1804,15 @@ fn tryScanFastChatDelta(
             _ = scanner.next() catch return null; // .object_begin
             saw_choice = true;
 
-            while (true) {
+            var choice_closed = false;
+            for (0..common.MAX_FAST_SCAN_FIELDS + 1) |choice_idx| {
                 const cp = scanner.peekNextTokenType() catch return null;
                 if (cp == .object_end) {
                     _ = scanner.next() catch return null;
+                    choice_closed = true;
                     break;
                 }
+                if (choice_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
                 const ckey = json_util.scanSimpleKey(&scanner) orelse return null;
                 if (std.mem.eql(u8, ckey, "finish_reason")) {
                     const vp = scanner.peekNextTokenType() catch return null;
@@ -1813,12 +1824,15 @@ fn tryScanFastChatDelta(
                 } else if (std.mem.eql(u8, ckey, "delta")) {
                     const d_open = scanner.next() catch return null;
                     if (d_open != .object_begin) return null;
-                    while (true) {
+                    var delta_closed = false;
+                    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |delta_idx| {
                         const dp = scanner.peekNextTokenType() catch return null;
                         if (dp == .object_end) {
                             _ = scanner.next() catch return null;
+                            delta_closed = true;
                             break;
                         }
+                        if (delta_idx >= common.MAX_FAST_SCAN_FIELDS) return null;
                         const dkey = json_util.scanSimpleKey(&scanner) orelse return null;
                         if (std.mem.eql(u8, dkey, "content")) {
                             const vp = scanner.peekNextTokenType() catch return null;
@@ -1877,12 +1891,15 @@ fn tryScanFastChatDelta(
                                     var tc_args: ?[]const u8 = null;
                                     var saw_fn = false;
 
-                                    while (true) {
+                                    var tc_closed = false;
+                                    for (0..common.MAX_FAST_SCAN_FIELDS + 1) |tc_fidx| {
                                         const tp = scanner.peekNextTokenType() catch return null;
                                         if (tp == .object_end) {
                                             _ = scanner.next() catch return null;
+                                            tc_closed = true;
                                             break;
                                         }
+                                        if (tc_fidx >= common.MAX_FAST_SCAN_FIELDS) return null;
                                         const tkey = json_util.scanSimpleKey(&scanner) orelse return null;
                                         if (std.mem.eql(u8, tkey, "index")) {
                                             tc_idx = json_util.scanInt(&scanner) orelse return null;
@@ -1906,12 +1923,15 @@ fn tryScanFastChatDelta(
                                             const fn_open = scanner.next() catch return null;
                                             if (fn_open != .object_begin) return null;
                                             saw_fn = true;
-                                            while (true) {
+                                            var fn_closed = false;
+                                            for (0..common.MAX_FAST_SCAN_FIELDS + 1) |fn_fidx| {
                                                 const fp = scanner.peekNextTokenType() catch return null;
                                                 if (fp == .object_end) {
                                                     _ = scanner.next() catch return null;
+                                                    fn_closed = true;
                                                     break;
                                                 }
+                                                if (fn_fidx >= common.MAX_FAST_SCAN_FIELDS) return null;
                                                 const fkey = json_util.scanSimpleKey(&scanner) orelse return null;
                                                 if (std.mem.eql(u8, fkey, "arguments")) {
                                                     const fvp = scanner.peekNextTokenType() catch return null;
@@ -1937,11 +1957,13 @@ fn tryScanFastChatDelta(
                                                     return null;
                                                 }
                                             }
+                                            if (!fn_closed) return null;
                                         } else {
                                             // Unknown tool-call field (e.g. `extra_content`) -> DOM fallback to preserve `slot.extra`.
                                             return null;
                                         }
                                     }
+                                    if (!tc_closed) return null;
 
                                     const tc_arr_end = scanner.next() catch return null;
                                     if (tc_arr_end != .array_end) return null; // >1 tool call -> DOM fallback
@@ -1963,11 +1985,13 @@ fn tryScanFastChatDelta(
                             scanner.skipValue() catch return null;
                         }
                     }
+                    if (!delta_closed) return null;
                 } else {
                     // Unknown choice keys (e.g. `index`, `logprobs`, OpenRouter `native_finish_reason`, vLLM `stop_reason`/`matched_stop`).
                     scanner.skipValue() catch return null;
                 }
             }
+            if (!choice_closed) return null;
 
             const arr_end = scanner.next() catch return null;
             if (arr_end != .array_end) return null; // more than 1 choice -> fall back
@@ -1975,6 +1999,7 @@ fn tryScanFastChatDelta(
             scanner.skipValue() catch return null;
         }
     }
+    if (!outer_closed) return null;
 
     const end_tok = scanner.next() catch return null;
     if (end_tok != .end_of_document) return null;
@@ -2182,6 +2207,103 @@ pub const StreamAssembler = struct {
         return &self.calls.items[self.calls.items.len - 1];
     }
 
+    fn applyModel(self: *StreamAssembler, model_opt: ?[]const u8) Allocator.Error!void {
+        const m = model_opt orelse return;
+        if (m.len > 0 and (self.model == null or !std.mem.eql(u8, self.model.?, m))) {
+            self.model = try self.arena.allocator().dupe(u8, m);
+        }
+    }
+
+    fn applyTextOrReasoningDelta(
+        self: *StreamAssembler,
+        reasoning_content: ?[]const u8,
+        reasoning: ?[]const u8,
+        content: ?[]const u8,
+    ) anyerror!void {
+        const reasoning_piece: ?[]const u8 = blk: {
+            if (reasoning_content) |rc| if (rc.len > 0) break :blk rc;
+            if (reasoning) |r| if (r.len > 0) break :blk r;
+            break :blk null;
+        };
+        if (reasoning_piece) |piece| {
+            if (!self.started_reasoning) {
+                self.started_reasoning = true;
+                try self.emitEvent(.{ .kind = "response.reasoning_summary_part.added" });
+            }
+            try self.reasoning.appendSlice(self.gpa, piece);
+            try self.emitEvent(.{
+                .kind = "response.reasoning_summary_text.delta",
+                .delta = piece,
+            });
+        }
+        if (content) |piece| {
+            if (piece.len > 0) {
+                try self.content.appendSlice(self.gpa, piece);
+                try self.emitEvent(.{
+                    .kind = "response.output_text.delta",
+                    .delta = piece,
+                });
+            }
+        }
+    }
+
+    fn applyToolCallFields(
+        self: *StreamAssembler,
+        idx: i64,
+        id_opt: ?[]const u8,
+        name_opt: ?[]const u8,
+        args_opt: ?[]const u8,
+    ) Allocator.Error!*CallSlot {
+        const slot = try self.findOrAddSlot(idx);
+        if (id_opt) |id_str| {
+            if (id_str.len > 0 and (slot.id == null or !std.mem.eql(u8, slot.id.?, id_str))) {
+                slot.id = try self.arena.allocator().dupe(u8, id_str);
+            }
+        }
+        if (name_opt) |n| {
+            if (n.len > 0) try slot.name.appendSlice(self.gpa, n);
+        }
+        if (args_opt) |a| {
+            if (a.len > 0) try slot.arguments.appendSlice(self.gpa, a);
+        }
+        return slot;
+    }
+
+    fn mergeToolCallDeltas(self: *StreamAssembler, aa: Allocator, tcs: []const Value) Allocator.Error!void {
+        for (tcs) |tc| {
+            if (tc != .object) continue;
+            const idx = json_util.getInt(tc, "index") orelse @as(i64, @intCast(self.calls.items.len));
+            const fn_val = tc.object.get("function");
+            const fn_name = if (fn_val != null and fn_val.? == .object) json_util.getString(fn_val.?, "name") else null;
+            const fn_args = if (fn_val != null and fn_val.? == .object) json_util.getString(fn_val.?, "arguments") else null;
+            const slot = try self.applyToolCallFields(idx, json_util.getString(tc, "id"), fn_name, fn_args);
+
+            // Preserve arbitrary vendor tool-call fields (e.g. Gemini `extra_content.google.thought_signature`).
+            var tcit = tc.object.iterator();
+            while (tcit.next()) |entry| {
+                const k = entry.key_ptr.*;
+                const v = entry.value_ptr.*;
+                if (v == .null) continue;
+                if (std.mem.eql(u8, k, "index") or
+                    std.mem.eql(u8, k, "id") or
+                    std.mem.eql(u8, k, "type") or
+                    std.mem.eql(u8, k, "function"))
+                {
+                    continue;
+                }
+                if (v == .object) {
+                    if (slot.extra.getPtr(k)) |existing| {
+                        if (existing.* == .object) {
+                            try mergeJsonObjectBounded(aa, &existing.object, v.object, 1);
+                            continue;
+                        }
+                    }
+                }
+                try slot.extra.put(aa, try aa.dupe(u8, k), try json_util.clone(aa, v));
+            }
+        }
+    }
+
     fn onSseEvent(self: *StreamAssembler, ev: sse.Event) anyerror!void {
         if (self.failed) return error.StreamFailure;
         if (self.done) return;
@@ -2198,49 +2320,10 @@ pub const StreamAssembler = struct {
         var r_buf: [1024]u8 = undefined;
         var args_buf: [1024]u8 = undefined;
         if (tryScanFastChatDelta(ev.data, &content_buf, &rc_buf, &r_buf, &args_buf)) |fast| {
-            if (fast.model) |m| {
-                if (m.len > 0 and (self.model == null or !std.mem.eql(u8, self.model.?, m))) {
-                    self.model = try self.arena.allocator().dupe(u8, m);
-                }
-            }
-            const reasoning_piece: ?[]const u8 = blk: {
-                if (fast.reasoning_content) |rc| if (rc.len > 0) break :blk rc;
-                if (fast.reasoning) |r| if (r.len > 0) break :blk r;
-                break :blk null;
-            };
-            if (reasoning_piece) |piece| {
-                if (!self.started_reasoning) {
-                    self.started_reasoning = true;
-                    try self.emitEvent(.{ .kind = "response.reasoning_summary_part.added" });
-                }
-                try self.reasoning.appendSlice(self.gpa, piece);
-                try self.emitEvent(.{
-                    .kind = "response.reasoning_summary_text.delta",
-                    .delta = piece,
-                });
-            }
-            if (fast.content) |piece| {
-                if (piece.len > 0) {
-                    try self.content.appendSlice(self.gpa, piece);
-                    try self.emitEvent(.{
-                        .kind = "response.output_text.delta",
-                        .delta = piece,
-                    });
-                }
-            }
+            try self.applyModel(fast.model);
+            try self.applyTextOrReasoningDelta(fast.reasoning_content, fast.reasoning, fast.content);
             if (fast.tool_call) |tc| {
-                const slot = try self.findOrAddSlot(tc.index);
-                if (tc.id) |id_str| {
-                    if (id_str.len > 0 and (slot.id == null or !std.mem.eql(u8, slot.id.?, id_str))) {
-                        slot.id = try self.arena.allocator().dupe(u8, id_str);
-                    }
-                }
-                if (tc.name) |n| {
-                    if (n.len > 0) try slot.name.appendSlice(self.gpa, n);
-                }
-                if (tc.arguments) |a| {
-                    if (a.len > 0) try slot.arguments.appendSlice(self.gpa, a);
-                }
+                _ = try self.applyToolCallFields(tc.index, tc.id, tc.name, tc.arguments);
             }
             return;
         }
@@ -2265,17 +2348,9 @@ pub const StreamAssembler = struct {
         }
 
         const aa = self.arena.allocator();
-
-        if (json_util.getString(chunk, "model")) |m| {
-            if (m.len > 0 and (self.model == null or !std.mem.eql(u8, self.model.?, m))) {
-                self.model = try aa.dupe(u8, m);
-            }
-        }
-
+        try self.applyModel(json_util.getString(chunk, "model"));
         if (chunk.object.get("usage")) |u_val| {
-            if (isTruthy(u_val)) {
-                self.usage = parseUsage(u_val);
-            }
+            if (isTruthy(u_val)) self.usage = parseUsage(u_val);
         }
 
         const choices = json_util.getArray(chunk, "choices") orelse return;
@@ -2284,94 +2359,17 @@ pub const StreamAssembler = struct {
 
             if (choice.object.get("delta")) |delta| {
                 if (delta == .object) {
-                    if (isTruthy(delta.object.get("refusal"))) {
-                        self.refused = true;
-                    }
-
+                    if (isTruthy(delta.object.get("refusal"))) self.refused = true;
                     if (delta.object.get("reasoning_details")) |rd| {
-                        if (isTruthy(rd)) {
-                            try mergeStreamListSlots(self.gpa, aa, &self.reasoning_details, rd);
-                        }
+                        if (isTruthy(rd)) try mergeStreamListSlots(self.gpa, aa, &self.reasoning_details, rd);
                     }
-
-                    const reasoning_piece: ?[]const u8 = blk: {
-                        if (json_util.getString(delta, "reasoning_content")) |rc| {
-                            if (rc.len > 0) break :blk rc;
-                        }
-                        if (json_util.getString(delta, "reasoning")) |r| {
-                            if (r.len > 0) break :blk r;
-                        }
-                        break :blk null;
-                    };
-                    if (reasoning_piece) |piece| {
-                        if (!self.started_reasoning) {
-                            self.started_reasoning = true;
-                            try self.emitEvent(.{ .kind = "response.reasoning_summary_part.added" });
-                        }
-                        try self.reasoning.appendSlice(self.gpa, piece);
-                        try self.emitEvent(.{
-                            .kind = "response.reasoning_summary_text.delta",
-                            .delta = piece,
-                        });
-                    }
-
-                    if (json_util.getString(delta, "content")) |piece| {
-                        if (piece.len > 0) {
-                            try self.content.appendSlice(self.gpa, piece);
-                            try self.emitEvent(.{
-                                .kind = "response.output_text.delta",
-                                .delta = piece,
-                            });
-                        }
-                    }
-
+                    try self.applyTextOrReasoningDelta(
+                        json_util.getString(delta, "reasoning_content"),
+                        json_util.getString(delta, "reasoning"),
+                        json_util.getString(delta, "content"),
+                    );
                     if (json_util.getArray(delta, "tool_calls")) |tcs| {
-                        for (tcs) |tc| {
-                            if (tc != .object) continue;
-                            const idx = json_util.getInt(tc, "index") orelse @as(i64, @intCast(self.calls.items.len));
-                            const slot = try self.findOrAddSlot(idx);
-
-                            if (json_util.getString(tc, "id")) |id_str| {
-                                if (id_str.len > 0 and (slot.id == null or !std.mem.eql(u8, slot.id.?, id_str))) {
-                                    slot.id = try aa.dupe(u8, id_str);
-                                }
-                            }
-
-                            if (tc.object.get("function")) |fn_val| {
-                                if (fn_val == .object) {
-                                    if (json_util.getString(fn_val, "name")) |n| {
-                                        if (n.len > 0) try slot.name.appendSlice(self.gpa, n);
-                                    }
-                                    if (json_util.getString(fn_val, "arguments")) |a| {
-                                        if (a.len > 0) try slot.arguments.appendSlice(self.gpa, a);
-                                    }
-                                }
-                            }
-
-                            // Preserve arbitrary vendor tool-call fields (e.g. Gemini `extra_content.google.thought_signature`).
-                            var tcit = tc.object.iterator();
-                            while (tcit.next()) |entry| {
-                                const k = entry.key_ptr.*;
-                                const v = entry.value_ptr.*;
-                                if (v == .null) continue;
-                                if (std.mem.eql(u8, k, "index") or
-                                    std.mem.eql(u8, k, "id") or
-                                    std.mem.eql(u8, k, "type") or
-                                    std.mem.eql(u8, k, "function"))
-                                {
-                                    continue;
-                                }
-                                if (v == .object) {
-                                    if (slot.extra.getPtr(k)) |existing| {
-                                        if (existing.* == .object) {
-                                            try mergeJsonObjectBounded(aa, &existing.object, v.object, 1);
-                                            continue;
-                                        }
-                                    }
-                                }
-                                try slot.extra.put(aa, try aa.dupe(u8, k), try json_util.clone(aa, v));
-                            }
-                        }
+                        try self.mergeToolCallDeltas(aa, tcs);
                     }
                 }
             }

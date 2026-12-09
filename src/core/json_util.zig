@@ -556,7 +556,9 @@ pub fn scanStringInto(scanner: *std.json.Scanner, buf: []u8) ?[]const u8 {
         => {
             var len: usize = 0;
             var tok = first;
-            while (true) {
+            var pieces: usize = 0;
+            const max_pieces: usize = buf.len *| 2 +| 4;
+            while (pieces < max_pieces) : (pieces += 1) {
                 const piece: []const u8 = switch (tok) {
                     .string => |s| s,
                     .partial_string => |s| s,
@@ -572,6 +574,7 @@ pub fn scanStringInto(scanner: *std.json.Scanner, buf: []u8) ?[]const u8 {
                 if (tok == .string) return buf[0..len];
                 tok = scanner.next() catch return null;
             }
+            return null;
         },
         else => return null,
     }

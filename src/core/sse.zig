@@ -55,6 +55,12 @@ pub const Parser = struct {
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), Event) anyerror!void,
     ) !void {
+        std.debug.assert(self.line_buf.items.len <= self.max_line_bytes);
+        std.debug.assert(self.data_buf.items.len <= self.max_data_bytes);
+        defer {
+            std.debug.assert(self.line_buf.items.len <= self.max_line_bytes);
+            std.debug.assert(self.data_buf.items.len <= self.max_data_bytes);
+        }
         if (chunk.len == 0) return;
 
         var i: usize = 0;
@@ -153,6 +159,12 @@ pub const Parser = struct {
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), Event) anyerror!void,
     ) !void {
+        std.debug.assert(self.line_buf.items.len <= self.max_line_bytes);
+        std.debug.assert(self.data_buf.items.len <= self.max_data_bytes);
+        defer {
+            std.debug.assert(self.line_buf.items.len <= self.max_line_bytes);
+            std.debug.assert(self.data_buf.items.len <= self.max_data_bytes);
+        }
         switch (self.bom_state) {
             .seen_ef => {
                 self.bom_state = .done;
@@ -227,6 +239,7 @@ pub const Parser = struct {
             }
             try self.data_buf.appendSlice(self.allocator, value);
             self.has_data = true;
+            std.debug.assert(self.data_buf.items.len <= self.max_data_bytes);
         }
     }
 
@@ -240,6 +253,8 @@ pub const Parser = struct {
             self.has_event_name = false;
             self.data_buf.clearRetainingCapacity();
             self.has_data = false;
+            std.debug.assert(self.event_name.items.len == 0 and !self.has_event_name);
+            std.debug.assert(self.data_buf.items.len == 0 and !self.has_data);
         }
         if (self.has_data) {
             const ev = Event{

@@ -554,6 +554,198 @@ fn createExclusiveHookFile(io: Io, path: []const u8) !Io.File {
     });
 }
 
+const HookTempFiles = struct {
+    stdin_path: []u8 = &.{},
+    stdout_path: []u8 = &.{},
+    stderr_path: []u8 = &.{},
+    stdin_created: bool = false,
+    stdout_created: bool = false,
+    stderr_created: bool = false,
+    stdin_file: ?Io.File = null,
+    stdout_file: ?Io.File = null,
+    stderr_file: ?Io.File = null,
+
+    fn create(allocator: Allocator, io: Io, body: []const u8) !HookTempFiles {
+        for (0..8) |_| {
+            var rand_bytes: [8]u8 = undefined;
+            io.random(&rand_bytes);
+            const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+
+            var files: HookTempFiles = .{};
+            errdefer files.deinit(allocator, io);
+
+            files.stdin_path = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.in", .{&rand_hex});
+            files.stdout_path = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.out", .{&rand_hex});
+            files.stderr_path = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.err", .{&rand_hex});
+
+            const in_w = createExclusiveHookFile(io, files.stdin_path) catch |err| {
+                if (err == error.PathAlreadyExists) {
+                    files.deinit(allocator, io);
+                    continue;
+                }
+                return err;
+            };
+            files.stdin_created = true;
+            var in_w_open = true;
+            defer if (in_w_open) in_w.close(io);
+
+            files.stdout_file = createExclusiveHookFile(io, files.stdout_path) catch |err| {
+                in_w.close(io);
+                in_w_open = false;
+                if (err == error.PathAlreadyExists) {
+                    files.deinit(allocator, io);
+                    continue;
+                }
+                return err;
+            };
+            files.stdout_created = true;
+
+            files.stderr_file = createExclusiveHookFile(io, files.stderr_path) catch |err| {
+                in_w.close(io);
+                in_w_open = false;
+                if (err == error.PathAlreadyExists) {
+                    files.deinit(allocator, io);
+                    continue;
+                }
+                return err;
+            };
+            files.stderr_created = true;
+
+            try in_w.writeStreamingAll(io, body);
+            in_w.close(io);
+            in_w_open = false;
+
+            files.stdin_file = try process.openFileAuto(io, files.stdin_path, .{ .mode = .read_only });
+            return files;
+        }
+        return error.PathAlreadyExists;
+    }
+
+    fn closeHandles(self: *HookTempFiles, io: Io) void {
+        if (self.stdin_file) |f| {
+            f.close(io);
+            self.stdin_file = null;
+        }
+        if (self.stdout_file) |f| {
+            f.close(io);
+            self.stdout_file = null;
+        }
+        if (self.stderr_file) |f| {
+            f.close(io);
+            self.stderr_file = null;
+        }
+    }
+
+    fn deinit(self: *HookTempFiles, allocator: Allocator, io: Io) void {
+        self.closeHandles(io);
+        if (self.stdin_path.len > 0) {
+            if (self.stdin_created) process.deleteFileAuto(io, self.stdin_path);
+            allocator.free(self.stdin_path);
+            self.stdin_path = &.{};
+        }
+        if (self.stdout_path.len > 0) {
+            if (self.stdout_created) process.deleteFileAuto(io, self.stdout_path);
+            allocator.free(self.stdout_path);
+            self.stdout_path = &.{};
+        }
+        if (self.stderr_path.len > 0) {
+            if (self.stderr_created) process.deleteFileAuto(io, self.stderr_path);
+            allocator.free(self.stderr_path);
+            self.stderr_path = &.{};
+        }
+    }
+};
+
+fn spawnHookShell(
+    allocator: Allocator,
+    io: Io,
+    cmd: []const u8,
+    cwd: ?[]const u8,
+    files: *const HookTempFiles,
+    base_environ: ?*const std.process.Environ.Map,
+) !std.process.Child {
+    const spawn_cwd: std.process.Child.Cwd = blk: {
+        if (cwd) |d| {
+            if (d.len > 0 and process.dirExists(io, d)) {
+                break :blk .{ .path = d };
+            }
+        }
+        break :blk .inherit;
+    };
+
+    var shell_arena = std.heap.ArenaAllocator.init(allocator);
+    defer shell_arena.deinit();
+    var fallback_env = std.process.Environ.Map.init(allocator);
+    defer fallback_env.deinit();
+    const needs_fallback = if (base_environ) |bm|
+        (bm.get("HANDZ_BASH") == null and bm.get("PATH") == null)
+    else
+        true;
+    if (needs_fallback) {
+        try process.populateFallbackEnvMap(allocator, io, &fallback_env);
+    }
+    const env_map_ptr: *const std.process.Environ.Map = base_environ orelse &fallback_env;
+    const extra_env_ptr: ?*const std.process.Environ.Map = if (base_environ != null and needs_fallback) &fallback_env else null;
+    const resolved = process.resolveBashExecutable(shell_arena.allocator(), io, env_map_ptr, extra_env_ptr) catch process.ResolvedShell{
+        .exe_z = "/bin/sh",
+        .is_bash = false,
+    };
+
+    const exe_slice: []const u8 = resolved.exe_z;
+    const argv_bash = [_][]const u8{ exe_slice, "-c", cmd };
+    const argv_bin_sh = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+    return process.spawnWithSigPipeDefault(allocator, io, .{
+        .exe_path = exe_slice,
+        .argv = &argv_bash,
+        .cwd = spawn_cwd,
+        .environ_map = env_map_ptr,
+        .stdin_file = files.stdin_file.?,
+        .stdout_file = files.stdout_file.?,
+        .stderr_file = files.stderr_file.?,
+        .pgid = 0,
+    }) catch |err| switch (err) {
+        error.FileNotFound, error.AccessDenied => try process.spawnWithSigPipeDefault(allocator, io, .{
+            .exe_path = "/bin/sh",
+            .argv = &argv_bin_sh,
+            .cwd = spawn_cwd,
+            .environ_map = env_map_ptr,
+            .stdin_file = files.stdin_file.?,
+            .stdout_file = files.stdout_file.?,
+            .stderr_file = files.stderr_file.?,
+            .pgid = 0,
+        }),
+        else => |e| return e,
+    };
+}
+
+fn formatTimeoutError(allocator: Allocator, error_policy: HookErrorPolicy, timeout_ms: u32) !HookDecision {
+    if (timeout_ms % 1000 == 0) {
+        return applyHookErrorPolicy(allocator, error_policy, "hook timed out after {d}s", .{timeout_ms / 1000});
+    }
+    return applyHookErrorPolicy(allocator, error_policy, "hook timed out after {d}ms", .{timeout_ms});
+}
+
+fn parseOrFallbackDecision(
+    allocator: Allocator,
+    raw_body: []const u8,
+    error_policy: HookErrorPolicy,
+    require_json: bool,
+) !HookDecision {
+    const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+    if (trimmed.len == 0) return .{};
+    if (trimmed[0] == '{') {
+        return parseHookDecisionJson(allocator, trimmed) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return applyHookErrorPolicy(allocator, error_policy, "hook returned invalid JSON", .{});
+        };
+    }
+    if (require_json) {
+        return applyHookErrorPolicy(allocator, error_policy, "hook returned non-JSON response", .{});
+    }
+    return .{};
+}
+
 fn runCommandHookSingle(
     allocator: Allocator,
     io: Io,
@@ -568,263 +760,109 @@ fn runCommandHookSingle(
     const cmd = spec.command orelse return .{};
     if (run_ctx.isCancelled()) return .{};
 
-    var stdin_path: []u8 = &.{};
-    var stdout_path: []u8 = &.{};
-    var stderr_path: []u8 = &.{};
-    var stdout_file_opt: ?Io.File = null;
-    var stderr_file_opt: ?Io.File = null;
-    defer {
-        if (stdout_file_opt) |f| f.close(io);
-        if (stderr_file_opt) |f| f.close(io);
-        if (stdin_path.len > 0) {
-            process.deleteFileAuto(io, stdin_path);
-            allocator.free(stdin_path);
-        }
-        if (stdout_path.len > 0) {
-            process.deleteFileAuto(io, stdout_path);
-            allocator.free(stdout_path);
-        }
-        if (stderr_path.len > 0) {
-            process.deleteFileAuto(io, stderr_path);
-            allocator.free(stderr_path);
-        }
-    }
-
-    var attempt: usize = 0;
-    while (attempt < 8) : (attempt += 1) {
-        var rand_bytes: [8]u8 = undefined;
-        io.random(&rand_bytes);
-        const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
-
-        const in_p = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.in", .{&rand_hex});
-        errdefer allocator.free(in_p);
-        const out_p = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.out", .{&rand_hex});
-        errdefer allocator.free(out_p);
-        const err_p = try std.fmt.allocPrint(allocator, "/tmp/hz-hook-{s}.err", .{&rand_hex});
-        errdefer allocator.free(err_p);
-
-        const in_w = createExclusiveHookFile(io, in_p) catch |err| switch (err) {
-            error.PathAlreadyExists => {
-                allocator.free(err_p);
-                allocator.free(out_p);
-                allocator.free(in_p);
-                continue;
-            },
-            else => {
-                allocator.free(err_p);
-                allocator.free(out_p);
-                allocator.free(in_p);
-                return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
-            },
-        };
-        const out_f = createExclusiveHookFile(io, out_p) catch |err| {
-            in_w.close(io);
-            process.deleteFileAuto(io, in_p);
-            allocator.free(err_p);
-            allocator.free(out_p);
-            allocator.free(in_p);
-            if (err == error.PathAlreadyExists) continue;
-            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
-        };
-        const err_f = createExclusiveHookFile(io, err_p) catch |err| {
-            out_f.close(io);
-            in_w.close(io);
-            process.deleteFileAuto(io, out_p);
-            process.deleteFileAuto(io, in_p);
-            allocator.free(err_p);
-            allocator.free(out_p);
-            allocator.free(in_p);
-            if (err == error.PathAlreadyExists) continue;
-            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
-        };
-
-        stdin_path = in_p;
-        stdout_path = out_p;
-        stderr_path = err_p;
-        stdout_file_opt = out_f;
-        stderr_file_opt = err_f;
-
-        defer in_w.close(io);
-        in_w.writeStreamingAll(io, body) catch |err| {
-            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
-        };
-        break;
-    } else {
-        return applyHookErrorPolicy(allocator, error_policy, "hook could not run (PathAlreadyExists)", .{});
-    }
-
-    const stdin_file = process.openFileAuto(io, stdin_path, .{ .mode = .read_only }) catch |err| {
+    var files = HookTempFiles.create(allocator, io, body) catch |err| {
+        if (err == error.OutOfMemory) return err;
         return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
     };
-    var stdin_closed = false;
-    defer if (!stdin_closed) stdin_file.close(io);
-
-    const stdout_file = stdout_file_opt.?;
-    const stderr_file = stderr_file_opt.?;
-
-    const spawn_cwd: std.process.Child.Cwd = blk: {
-        if (cwd) |d| {
-            if (d.len > 0 and process.dirExists(io, d)) {
-                break :blk .{ .path = d };
-            }
-        }
-        break :blk .inherit;
-    };
+    defer files.deinit(allocator, io);
 
     const timeout_ms = std.math.clamp(spec.timeout_ms, MIN_HOOK_TIMEOUT_MS, MAX_HOOK_TIMEOUT_MS);
     const start_ts = Io.Clock.awake.now(io);
 
-    var shell_arena = std.heap.ArenaAllocator.init(allocator);
-    defer shell_arena.deinit();
-    var fallback_env = std.process.Environ.Map.init(allocator);
-    defer fallback_env.deinit();
-    const needs_fallback = if (base_environ) |bm|
-        (bm.get("HANDZ_BASH") == null and bm.get("PATH") == null)
-    else
-        true;
-    if (needs_fallback) {
-        process.populateFallbackEnvMap(allocator, io, &fallback_env) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
-        };
-    }
-    const env_map_ptr: *const std.process.Environ.Map = base_environ orelse &fallback_env;
-    const extra_env_ptr: ?*const std.process.Environ.Map = if (base_environ != null and needs_fallback) &fallback_env else null;
-    const resolved = process.resolveBashExecutable(shell_arena.allocator(), io, env_map_ptr, extra_env_ptr) catch process.ResolvedShell{
-        .exe_z = "/bin/sh",
-        .is_bash = false,
+    var proc_guard = process.ActiveProcGuard.init(run_ctx.active_proc) catch |err| {
+        return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
     };
+    defer proc_guard.deinit();
 
-    const cancel_pipe: ?[2]std.posix.fd_t = if (run_ctx.active_proc != null and process.isPosixPlatform())
-        process.createPipe(true, true) catch |err| {
-            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
-        }
-    else
-        null;
-    defer if (cancel_pipe) |cp| process.closePipe(cp);
-
-    const exe_slice: []const u8 = resolved.exe_z;
-    const argv_bash = [_][]const u8{ exe_slice, "-c", cmd };
-    const argv_bin_sh = [_][]const u8{ "/bin/sh", "-c", cmd };
-
-    var child = process.spawnWithSigPipeDefault(allocator, io, .{
-        .exe_path = exe_slice,
-        .argv = &argv_bash,
-        .cwd = spawn_cwd,
-        .environ_map = env_map_ptr,
-        .stdin_file = stdin_file,
-        .stdout_file = stdout_file,
-        .stderr_file = stderr_file,
-        .pgid = 0,
-    }) catch |err| switch (err) {
-        error.FileNotFound, error.AccessDenied => process.spawnWithSigPipeDefault(allocator, io, .{
-            .exe_path = "/bin/sh",
-            .argv = &argv_bin_sh,
-            .cwd = spawn_cwd,
-            .environ_map = env_map_ptr,
-            .stdin_file = stdin_file,
-            .stdout_file = stdout_file,
-            .stderr_file = stderr_file,
-            .pgid = 0,
-        }) catch |err2| {
-            if (err2 == error.OutOfMemory) return err2;
-            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err2});
-        },
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
-        },
+    var child = spawnHookShell(allocator, io, cmd, cwd, &files, base_environ) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
     };
 
     const child_pid: i32 = @intCast(child.id.?);
-    if (run_ctx.active_proc) |ap| {
-        ap.pid.store(child_pid, .seq_cst);
-        if (cancel_pipe) |cp| {
-            ap.registerCancelFd(cp[1]);
-        }
-        if (ap.cancelled.load(.seq_cst)) {
-            process.sendTermProcessGroup(child_pid);
-        }
-    }
-    defer if (run_ctx.active_proc) |ap| {
-        ap.clearPid();
-        ap.clearCancelFd();
-    };
+    proc_guard.bindPid(child_pid);
 
     const timeout_ns: i96 = @as(i96, timeout_ms) * std.time.ns_per_ms;
-    const cancel_rd: ?std.posix.fd_t = if (cancel_pipe) |cp| cp[0] else null;
-
     const wait_res = process.waitChildWithTimeout(
         io,
         &child,
         start_ts,
         timeout_ns,
-        cancel_rd,
+        proc_guard.cancelReadFd(),
         run_ctx.active_proc,
     ) catch |err| {
-        if (run_ctx.active_proc) |ap| {
-            ap.clearPid();
-            ap.clearCancelFd();
-        }
+        proc_guard.unbind();
         process.killProcessGroup(child_pid);
         child.kill(io);
         return applyHookErrorPolicy(allocator, error_policy, "hook could not run ({t})", .{err});
     };
+    proc_guard.unbind();
+    files.closeHandles(io);
 
-    if (run_ctx.active_proc) |ap| {
-        ap.clearPid();
-        ap.clearCancelFd();
-    }
-
-    stdin_file.close(io);
-    stdin_closed = true;
-    stdout_file_opt.?.close(io);
-    stdout_file_opt = null;
-    stderr_file_opt.?.close(io);
-    stderr_file_opt = null;
-
-    if (wait_res.cancelled or run_ctx.isCancelled()) {
-        return .{};
-    }
-
-    const timed_out = wait_res.timed_out;
-    if (timed_out) {
-        if (timeout_ms % 1000 == 0) {
-            return applyHookErrorPolicy(allocator, error_policy, "hook timed out after {d}s", .{timeout_ms / 1000});
-        }
-        return applyHookErrorPolicy(allocator, error_policy, "hook timed out after {d}ms", .{timeout_ms});
-    }
+    if (wait_res.cancelled or run_ctx.isCancelled()) return .{};
+    if (wait_res.timed_out) return formatTimeoutError(allocator, error_policy, timeout_ms);
 
     const exit_code = process.termToExitCode(wait_res.term);
     if (exit_code != 0) {
-        if (nonzero_blocks) {
-            if (try readHookReason(allocator, io, stderr_path, stdout_path)) |reason| {
-                return .{ .kind = .block, .reason = reason };
-            }
-            return .{
-                .kind = .block,
-                .reason = try std.fmt.allocPrint(allocator, "hook exited with status {d}", .{exit_code}),
-            };
+        if (!nonzero_blocks) return .{};
+        if (try readHookReason(allocator, io, files.stderr_path, files.stdout_path)) |reason| {
+            return .{ .kind = .block, .reason = reason };
         }
-        return .{};
+        return .{
+            .kind = .block,
+            .reason = try std.fmt.allocPrint(allocator, "hook exited with status {d}", .{exit_code}),
+        };
     }
 
     // Exit 0: if stdout starts with '{', parse structured JSON HookDecision.
-    const raw_out = process.readFileUpTo(allocator, io, stdout_path, HOOK_MAX_STREAM_BYTES) catch |err| {
+    const raw_out = process.readFileUpTo(allocator, io, files.stdout_path, HOOK_MAX_STREAM_BYTES) catch |err| {
         if (err == error.OutOfMemory) return err;
         return applyHookErrorPolicy(allocator, error_policy, "hook stdout read failed ({t})", .{err});
     };
     defer allocator.free(raw_out);
 
-    const trimmed = std.mem.trim(u8, raw_out, " \t\r\n");
-    if (trimmed.len > 0 and trimmed[0] == '{') {
-        return parseHookDecisionJson(allocator, trimmed) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            return applyHookErrorPolicy(allocator, error_policy, "hook returned invalid JSON", .{});
-        };
-    }
+    return parseOrFallbackDecision(allocator, raw_out, error_policy, false);
+}
 
-    return .{};
+fn buildUrlHookHeaders(
+    allocator: Allocator,
+    ha: Allocator,
+    io: Io,
+    spec_headers: []const Header,
+    base_env: ?*const std.process.Environ.Map,
+    fallback_env: *std.process.Environ.Map,
+    fallback_loaded: *bool,
+) !std.ArrayList(http.RawHeader) {
+    var req_headers: std.ArrayList(http.RawHeader) = .empty;
+    errdefer req_headers.deinit(allocator);
+    try req_headers.ensureTotalCapacity(allocator, spec_headers.len + 2);
+
+    var has_ct = false;
+    var has_accept = false;
+    for (spec_headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "content-type")) has_ct = true;
+        if (std.ascii.eqlIgnoreCase(h.name, "accept")) has_accept = true;
+
+        var val_slice: []const u8 = h.value;
+        if (std.mem.indexOf(u8, h.value, "${") != null) {
+            const env_ptr: *const std.process.Environ.Map = if (base_env) |em| em else blk: {
+                if (!fallback_loaded.*) {
+                    try process.populateFallbackEnvMap(allocator, io, fallback_env);
+                    fallback_loaded.* = true;
+                }
+                break :blk fallback_env;
+            };
+            val_slice = try expandEnvVars(ha, h.value, env_ptr);
+        }
+        try req_headers.append(allocator, .{ .name = h.name, .value = val_slice });
+    }
+    if (!has_ct) {
+        try req_headers.append(allocator, .{ .name = "Content-Type", .value = "application/json" });
+    }
+    if (!has_accept) {
+        try req_headers.append(allocator, .{ .name = "Accept", .value = "application/json" });
+    }
+    return req_headers;
 }
 
 fn runUrlHookSingle(
@@ -851,46 +889,20 @@ fn runUrlHookSingle(
 
     var hdr_arena = std.heap.ArenaAllocator.init(allocator);
     defer hdr_arena.deinit();
-    const ha = hdr_arena.allocator();
 
-    var req_headers: std.ArrayList(http.RawHeader) = .empty;
+    var req_headers = buildUrlHookHeaders(
+        allocator,
+        hdr_arena.allocator(),
+        io,
+        spec.headers,
+        base_env,
+        &fallback_env,
+        &fallback_loaded,
+    ) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return applyHookErrorPolicy(allocator, error_policy, "hook request failed ({t})", .{err});
+    };
     defer req_headers.deinit(allocator);
-    try req_headers.ensureTotalCapacity(allocator, spec.headers.len + 2);
-
-    var has_ct = false;
-    var has_accept = false;
-    for (spec.headers) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "content-type")) has_ct = true;
-        if (std.ascii.eqlIgnoreCase(h.name, "accept")) has_accept = true;
-
-        var val_slice: []const u8 = h.value;
-        if (std.mem.indexOf(u8, h.value, "${") != null) {
-            const env_ptr: *const std.process.Environ.Map = if (base_env) |em| em else blk: {
-                if (!fallback_loaded) {
-                    process.populateFallbackEnvMap(allocator, io, &fallback_env) catch |err| {
-                        if (err == error.OutOfMemory) return err;
-                        return applyHookErrorPolicy(allocator, error_policy, "hook request failed ({t})", .{err});
-                    };
-                    fallback_loaded = true;
-                }
-                break :blk &fallback_env;
-            };
-            val_slice = try expandEnvVars(ha, h.value, env_ptr);
-        }
-        try req_headers.append(allocator, .{ .name = h.name, .value = val_slice });
-    }
-    if (!has_ct) {
-        try req_headers.append(allocator, .{
-            .name = "Content-Type",
-            .value = "application/json",
-        });
-    }
-    if (!has_accept) {
-        try req_headers.append(allocator, .{
-            .name = "Accept",
-            .value = "application/json",
-        });
-    }
 
     const req_opts: http.RequestOptions = .{
         .headers = req_headers.items,
@@ -933,12 +945,7 @@ fn runUrlHookSingle(
             => start_ts.untilNow(io, .awake).toMilliseconds() >= @as(i64, timeout_ms) - 10,
             else => false,
         };
-        if (is_timeout) {
-            if (timeout_ms % 1000 == 0) {
-                return applyHookErrorPolicy(allocator, error_policy, "hook timed out after {d}s", .{timeout_ms / 1000});
-            }
-            return applyHookErrorPolicy(allocator, error_policy, "hook timed out after {d}ms", .{timeout_ms});
-        }
+        if (is_timeout) return formatTimeoutError(allocator, error_policy, timeout_ms);
         return applyHookErrorPolicy(allocator, error_policy, "hook request failed ({t})", .{err});
     };
     defer resp.deinit(allocator);
@@ -963,15 +970,7 @@ fn runUrlHookSingle(
         return .{};
     }
 
-    const trimmed = std.mem.trim(u8, resp.body, " \t\r\n");
-    if (trimmed.len == 0) return .{};
-    if (trimmed[0] == '{') {
-        return parseHookDecisionJson(allocator, trimmed) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            return applyHookErrorPolicy(allocator, error_policy, "hook returned invalid JSON", .{});
-        };
-    }
-    return applyHookErrorPolicy(allocator, error_policy, "hook returned non-JSON response", .{});
+    return parseOrFallbackDecision(allocator, resp.body, error_policy, true);
 }
 
 fn applyHookErrorPolicy(

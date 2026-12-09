@@ -905,6 +905,27 @@ pub const AuthStore = struct {
         };
     }
 
+    const PreparedAuthFlow = struct {
+        reauth: bool,
+        client_id: []const u8,
+        existing_subject: ?[]const u8,
+        verifier: []const u8,
+        state: []const u8,
+        nonce: []const u8,
+        redirect_uri: []const u8,
+        auth_url: []const u8,
+    };
+
+    const CallbackOutcome = struct {
+        auth_code: []const u8,
+        issued_client_id: []const u8,
+    };
+
+    const VerifiedTokens = struct {
+        token_val: Value,
+        claims: IdTokenClaims,
+    };
+
     /// Runs the OpenAI ChatGPT OAuth 2.0 + PKCE loopback browser sign-in flow.
     pub fn loginChatGpt(self: AuthStore, opts: LoginOptions) AuthError!LoginResult {
         if (comptime !build_options.enable_oauth) return error.OAuthDisabled;
@@ -918,7 +939,32 @@ pub const AuthStore = struct {
         defer arena.deinit();
         const aa = arena.allocator();
 
-        // Inspect existing active account unless --new-account
+        // Bind loopback callback server before notifying or opening browser.
+        // Do NOT set reuse_address (which enables SO_REUSEPORT on POSIX) so a busy port
+        // reliably returns AddressInUse and falls back to an ephemeral 127.0.0.1:0 port.
+        const requested_addr: Io.net.IpAddress = .{ .ip4 = .loopback(opts.port) };
+        var server = requested_addr.listen(self.io, .{}) catch blk: {
+            if (opts.port == 0) return error.AuthFailed;
+            const any_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+            break :blk any_addr.listen(self.io, .{}) catch return error.AuthFailed;
+        };
+        defer server.deinit(self.io);
+        const bound_port = server.socket.address.getPort();
+
+        const flow = try self.preparePkceAndAuthUrl(aa, opts, host_id, bound_port);
+        const cb = try self.awaitLoopbackCallback(aa, &server, bound_port, opts, flow);
+        var verified = try self.exchangeAndVerifyTokens(aa, flow, cb);
+        defer verified.claims.deinit(self.allocator);
+        return self.persistAccountUnderLock(host_id, cb.issued_client_id, &verified);
+    }
+
+    fn preparePkceAndAuthUrl(
+        self: AuthStore,
+        aa: Allocator,
+        opts: LoginOptions,
+        host_id: []const u8,
+        bound_port: u16,
+    ) AuthError!PreparedAuthFlow {
         var reauth = false;
         var client_id: []const u8 = DYNAMIC_CLIENT_ID;
         var existing_email: ?[]const u8 = null;
@@ -951,32 +997,20 @@ pub const AuthStore = struct {
         self.io.random(&nonce_raw);
 
         const enc_len = comptime std.base64.url_safe_no_pad.Encoder.calcSize(32);
-        var verifier_buf: [enc_len]u8 = undefined;
-        var state_buf: [enc_len]u8 = undefined;
-        var nonce_buf: [enc_len]u8 = undefined;
-        const verifier = std.base64.url_safe_no_pad.Encoder.encode(&verifier_buf, &verifier_raw);
-        const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &state_raw);
-        const nonce = std.base64.url_safe_no_pad.Encoder.encode(&nonce_buf, &nonce_raw);
+        const verifier_buf = try aa.alloc(u8, enc_len);
+        const state_buf = try aa.alloc(u8, enc_len);
+        const nonce_buf = try aa.alloc(u8, enc_len);
+        const verifier = std.base64.url_safe_no_pad.Encoder.encode(verifier_buf, &verifier_raw);
+        const state = std.base64.url_safe_no_pad.Encoder.encode(state_buf, &state_raw);
+        const nonce = std.base64.url_safe_no_pad.Encoder.encode(nonce_buf, &nonce_raw);
 
         var challenge_digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(verifier, &challenge_digest, .{});
         var challenge_buf: [enc_len]u8 = undefined;
         const code_challenge = std.base64.url_safe_no_pad.Encoder.encode(&challenge_buf, &challenge_digest);
 
-        // Bind loopback callback server before notifying or opening browser.
-        // Do NOT set reuse_address (which enables SO_REUSEPORT on POSIX) so a busy port
-        // reliably returns AddressInUse and falls back to an ephemeral 127.0.0.1:0 port.
-        const requested_addr: Io.net.IpAddress = .{ .ip4 = .loopback(opts.port) };
-        var server = requested_addr.listen(self.io, .{}) catch blk: {
-            if (opts.port == 0) return error.AuthFailed;
-            const any_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-            break :blk any_addr.listen(self.io, .{}) catch return error.AuthFailed;
-        };
-        defer server.deinit(self.io);
-        const bound_port = server.socket.address.getPort();
         const redirect_uri = try std.fmt.allocPrint(aa, "http://127.0.0.1:{d}{s}", .{ bound_port, CALLBACK_PATH });
 
-        // Build authorization URL
         var params: std.ArrayList(FormField) = .empty;
         try params.appendSlice(aa, &.{
             .{ .key = "client_id", .val = client_id },
@@ -1001,12 +1035,32 @@ pub const AuthStore = struct {
         const qs = try encodeForm(aa, params.items);
         const auth_url = try std.fmt.allocPrint(aa, "{s}/api/accounts/authorize?{s}", .{ self.authBase(), qs });
 
+        return .{
+            .reauth = reauth,
+            .client_id = client_id,
+            .existing_subject = existing_subject,
+            .verifier = verifier,
+            .state = state,
+            .nonce = nonce,
+            .redirect_uri = redirect_uri,
+            .auth_url = auth_url,
+        };
+    }
+
+    fn awaitLoopbackCallback(
+        self: AuthStore,
+        aa: Allocator,
+        server: *Io.net.Server,
+        bound_port: u16,
+        opts: LoginOptions,
+        flow: PreparedAuthFlow,
+    ) AuthError!CallbackOutcome {
         // Start callback accept loop concurrently before notifying / opening browser
         var cb_ctx = CallbackServer{
             .allocator = self.allocator,
             .io = self.io,
-            .server = &server,
-            .expected_state = state,
+            .server = server,
+            .expected_state = flow.state,
         };
         defer cb_ctx.deinit();
 
@@ -1023,13 +1077,13 @@ pub const AuthStore = struct {
             const msg = try std.fmt.allocPrint(
                 aa,
                 "Continue with ChatGPT in your browser. If it does not open, visit:\n{s}",
-                .{auth_url},
+                .{flow.auth_url},
             );
             nfn(opts.notify_ctx, msg);
         }
 
         if (!opts.no_browser) {
-            openBrowser(self.io, auth_url, self.environ_map);
+            openBrowser(self.io, flow.auth_url, self.environ_map);
         }
 
         const wait_res = cb_ctx.done.waitTimeout(self.io, .{
@@ -1046,33 +1100,43 @@ pub const AuthStore = struct {
         wait_res catch return error.AuthFailed;
 
         if (cb_ctx.err_code != null) return error.AuthFailed;
-        const auth_code = cb_ctx.code orelse return error.AuthFailed;
-        if (auth_code.len == 0) return error.AuthFailed;
+        const raw_code = cb_ctx.code orelse return error.AuthFailed;
+        if (raw_code.len == 0) return error.AuthFailed;
 
         // Verify issued client_id rules
-        var issued: []const u8 = undefined;
-        if (reauth) {
+        const issued: []const u8 = if (flow.reauth) blk: {
             if (cb_ctx.client_id) |cb_cid| {
-                if (cb_cid.len > 0 and !std.mem.eql(u8, cb_cid, client_id)) {
+                if (cb_cid.len > 0 and !std.mem.eql(u8, cb_cid, flow.client_id)) {
                     return error.AuthFailed;
                 }
             }
-            issued = client_id;
-        } else {
+            break :blk flow.client_id;
+        } else blk: {
             const cb_cid = cb_ctx.client_id orelse return error.AuthFailed;
             if (cb_cid.len == 0 or std.mem.eql(u8, cb_cid, DYNAMIC_CLIENT_ID)) {
                 return error.AuthFailed;
             }
-            issued = try aa.dupe(u8, cb_cid);
-        }
+            break :blk try aa.dupe(u8, cb_cid);
+        };
 
-        // Exchange authorization code for tokens
+        return .{
+            .auth_code = try aa.dupe(u8, raw_code),
+            .issued_client_id = issued,
+        };
+    }
+
+    fn exchangeAndVerifyTokens(
+        self: AuthStore,
+        aa: Allocator,
+        flow: PreparedAuthFlow,
+        cb: CallbackOutcome,
+    ) AuthError!VerifiedTokens {
         const exch_form = try encodeForm(aa, &.{
             .{ .key = "grant_type", .val = "authorization_code" },
-            .{ .key = "client_id", .val = issued },
-            .{ .key = "code", .val = auth_code },
-            .{ .key = "code_verifier", .val = verifier },
-            .{ .key = "redirect_uri", .val = redirect_uri },
+            .{ .key = "client_id", .val = cb.issued_client_id },
+            .{ .key = "code", .val = cb.auth_code },
+            .{ .key = "code_verifier", .val = flow.verifier },
+            .{ .key = "redirect_uri", .val = flow.redirect_uri },
             .{ .key = "resource", .val = RESOURCE },
         });
         const token_url = try std.fmt.allocPrint(aa, "{s}/api/accounts/oauth/token", .{self.authBase()});
@@ -1093,18 +1157,26 @@ pub const AuthStore = struct {
         const id_token = json_util.getString(token_val, "id_token") orelse return error.AuthFailed;
         if (id_token.len == 0) return error.AuthFailed;
 
-        var claims = try checkIdToken(self.allocator, id_token, self.authBase(), issued, nonce, self.nowSec());
-        defer claims.deinit(self.allocator);
+        var claims = try checkIdToken(self.allocator, id_token, self.authBase(), cb.issued_client_id, flow.nonce, self.nowSec());
+        errdefer claims.deinit(self.allocator);
 
-        if (reauth) {
-            if (existing_subject) |esub| {
+        if (flow.reauth) {
+            if (flow.existing_subject) |esub| {
                 if (esub.len > 0 and !std.mem.eql(u8, claims.sub, esub)) {
                     return error.AuthFailed;
                 }
             }
         }
+        return .{ .token_val = token_val, .claims = claims };
+    }
 
-        // Persist atomically under auth.lock
+    fn persistAccountUnderLock(
+        self: AuthStore,
+        host_id: []const u8,
+        issued_client_id: []const u8,
+        verified: *const VerifiedTokens,
+    ) AuthError!LoginResult {
+        const claims = verified.claims;
         const lp = try self.lockPath(self.allocator);
         defer self.allocator.free(lp);
         var lk = store.FileLock.acquire(self.io, lp) catch return error.AuthFailed;
@@ -1131,10 +1203,10 @@ pub const AuthStore = struct {
             try json_util.putValue(sa, acct_ptr, "email", .null);
         }
         try json_util.putString(sa, acct_ptr, "issuer", self.authBase());
-        try json_util.putString(sa, acct_ptr, "client_id", issued);
+        try json_util.putString(sa, acct_ptr, "client_id", issued_client_id);
         try json_util.putString(sa, acct_ptr, "ext_agent_host_id", host_id);
 
-        const plan_usage = try applyTokenResponse(sa, acct_ptr, token_val, self.nowSec());
+        const plan_usage = try applyTokenResponse(sa, acct_ptr, verified.token_val, self.nowSec());
         try json_util.putString(sa, &root, "active", claims.sub);
 
         self.saveAuthObj(sa, root) catch |err| switch (err) {
@@ -1609,6 +1681,7 @@ fn testTmpHome(allocator: Allocator, io: Io, tag: []const u8) ![]u8 {
 }
 
 fn testReadHttpRequest(allocator: Allocator, io: Io, conn: Io.net.Stream) ![]u8 {
+    if (comptime !builtin.is_test) @compileError("test-only helper");
     var rbuf: [4096]u8 = undefined;
     var sr = conn.reader(io, &rbuf);
     const r = &sr.interface;
@@ -1619,10 +1692,11 @@ fn testReadHttpRequest(allocator: Allocator, io: Io, conn: Io.net.Stream) ![]u8 
     var header_end: ?usize = null;
     var content_len: usize = 0;
 
-    while (true) {
+    for (0..4096) |_| {
         if (header_end) |he| {
             if (out.items.len >= he + content_len) break;
         }
+        if (out.items.len >= 4 * 1024 * 1024) break;
         const avail = r.peekGreedy(1) catch break;
         try out.appendSlice(allocator, avail);
         r.toss(avail.len);

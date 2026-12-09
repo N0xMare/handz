@@ -653,12 +653,15 @@ pub const Meta = struct {
         pricing_override: ?ModelPricing,
         latency_s: f64,
     ) ?f64 {
+        std.debug.assert(std.math.isFinite(self.cost_usd) and self.cost_usd >= 0.0);
         const default_pricing: ?ModelPricing = if (pricing_override == null and
             (usage.reported_cost_usd == null or !std.math.isFinite(usage.reported_cost_usd.?) or usage.reported_cost_usd.? < 0.0))
             lookupPricingForHost(api_base, model)
         else
             null;
-        return self.accountWithDefaultPricing(usage, default_pricing, pricing_override, latency_s);
+        const res = self.accountWithDefaultPricing(usage, default_pricing, pricing_override, latency_s);
+        std.debug.assert(std.math.isFinite(self.cost_usd) and self.cost_usd >= 0.0);
+        return res;
     }
 
     /// Cost accounting using an already-resolved `default_pricing` (zero `BUILTIN_MODELS` table scans).
@@ -669,6 +672,7 @@ pub const Meta = struct {
         pricing_override: ?ModelPricing,
         latency_s: f64,
     ) ?f64 {
+        std.debug.assert(std.math.isFinite(self.cost_usd) and self.cost_usd >= 0.0);
         var cost: f64 = 0.0;
         var has_cost = false;
         if (pricing_override) |p| {
@@ -709,6 +713,7 @@ pub const Meta = struct {
         } else {
             self.cost_known = false;
         }
+        std.debug.assert(std.math.isFinite(cost) and cost >= 0.0);
 
         self.model_calls +|= 1;
         self.input_tokens +|= usage.input_tokens;
@@ -728,6 +733,7 @@ pub const Meta = struct {
             const next_lat = round1(self.model_latency_s + latency_s);
             if (std.math.isFinite(next_lat)) self.model_latency_s = next_lat;
         }
+        std.debug.assert(std.math.isFinite(self.cost_usd) and self.cost_usd >= 0.0);
         return if (has_cost) round6(cost) else null;
     }
 
@@ -818,7 +824,36 @@ pub const Meta = struct {
 
         return out.toOwnedSlice(allocator);
     }
+
+    /// Appends cumulative usage counters (`model_calls`, `tool_calls`, token counts, `cost_usd`)
+    /// into an existing JSON object map using clamped `i64`s so `u64` never overflows.
+    pub fn putUsageFields(self: *const Meta, allocator: Allocator, out: *json_util.ObjectMap) !void {
+        try json_util.putInt(allocator, out, "model_calls", clampI64(self.model_calls));
+        try json_util.putInt(allocator, out, "tool_calls", clampI64(self.tool_calls));
+        try json_util.putInt(allocator, out, "input_tokens", clampI64(self.input_tokens));
+        try json_util.putInt(allocator, out, "cached_tokens", clampI64(self.cached_tokens));
+        try json_util.putInt(allocator, out, "cache_write_tokens", clampI64(self.cache_write_tokens));
+        try json_util.putInt(allocator, out, "output_tokens", clampI64(self.output_tokens));
+        try json_util.putInt(allocator, out, "reasoning_tokens", clampI64(self.reasoning_tokens));
+        try json_util.putFloat(allocator, out, "cost_usd", self.cost_usd);
+    }
+
+    /// Builds a JSON object containing `turns`, `model_calls`, `tool_calls`, token counters, and `cost_usd`.
+    pub fn toUsageObject(self: *const Meta, allocator: Allocator) !json_util.ObjectMap {
+        var out: json_util.ObjectMap = .empty;
+        errdefer {
+            for (out.keys()) |k| allocator.free(k);
+            out.deinit(allocator);
+        }
+        try json_util.putInt(allocator, &out, "turns", clampI64(self.turn));
+        try self.putUsageFields(allocator, &out);
+        return out;
+    }
 };
+
+fn clampI64(v: u64) i64 {
+    return @intCast(@min(v, @as(u64, std.math.maxInt(i64))));
+}
 
 pub fn round6(v: f64) f64 {
     return @round(v * 1e6) / 1e6;
@@ -1194,4 +1229,31 @@ test "packed BUILTIN_MODELS stays compact and lossless across all 69 models and 
     try std.testing.expectApproxEqAbs(@as(f64, 0.125 / 1e6), haiku.standard.cache_write, 1e-18);
     try std.testing.expectApproxEqAbs(@as(f64, 0.625 / 1e6), haiku.long.?.cache_write, 1e-18);
     try std.testing.expectEqual(@as(u64, 100_000), haiku.long_above);
+}
+
+test "Meta.toUsageObject emits all usage keys and clamps u64 values to i64" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const m = Meta{
+        .turn = 4,
+        .model_calls = 6,
+        .tool_calls = 3,
+        .input_tokens = std.math.maxInt(u64),
+        .cached_tokens = 1200,
+        .cache_write_tokens = 50,
+        .output_tokens = 300,
+        .reasoning_tokens = 75,
+        .cost_usd = 0.125,
+    };
+    const obj = try m.toUsageObject(arena.allocator());
+    const v = json_util.Value{ .object = obj };
+    try std.testing.expectEqual(@as(?i64, 4), json_util.getInt(v, "turns"));
+    try std.testing.expectEqual(@as(?i64, 6), json_util.getInt(v, "model_calls"));
+    try std.testing.expectEqual(@as(?i64, 3), json_util.getInt(v, "tool_calls"));
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), json_util.getInt(v, "input_tokens"));
+    try std.testing.expectEqual(@as(?i64, 1200), json_util.getInt(v, "cached_tokens"));
+    try std.testing.expectEqual(@as(?i64, 50), json_util.getInt(v, "cache_write_tokens"));
+    try std.testing.expectEqual(@as(?i64, 300), json_util.getInt(v, "output_tokens"));
+    try std.testing.expectEqual(@as(?i64, 75), json_util.getInt(v, "reasoning_tokens"));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.125), json_util.getFloat(v, "cost_usd").?, 1e-9);
 }

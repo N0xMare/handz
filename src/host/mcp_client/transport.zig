@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const core = @import("core");
 const native = @import("native");
 const config = @import("config.zig");
+const http_server = @import("../http_server.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -130,9 +131,128 @@ pub const StdioTransport = struct {
         };
     }
 
-    pub fn receive(self: *StdioTransport, allocator: Allocator, timeout_s: f64) !std.json.Parsed(Value) {
+    pub const PollReadResult = enum {
+        timeout,
+        data_read,
+        stdout_eof,
+        line_too_long,
+    };
+
+    /// Runs one `poll(stdout, stderr)` step: drains ready stderr into `err_tail`
+    /// and appends ready stdout chunks into `read_buf` (enforcing `MAX_LINE_BYTES`).
+    pub fn pollReadStep(self: *StdioTransport, poll_ms: i32) !PollReadResult {
+        const stdout_file = self.child.stdout orelse {
+            self.stdout_eof = true;
+            return .stdout_eof;
+        };
+
+        var fds: [2]std.posix.pollfd = undefined;
+        var nfds: usize = 0;
+        fds[nfds] = .{
+            .fd = stdout_file.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        };
+        nfds += 1;
+
+        var stderr_idx: ?usize = null;
+        if (!self.stderr_eof) {
+            if (self.child.stderr) |se| {
+                stderr_idx = nfds;
+                fds[nfds] = .{
+                    .fd = se.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                };
+                nfds += 1;
+            }
+        }
+
+        const ready = std.posix.poll(fds[0..nfds], poll_ms) catch 0;
+        if (ready == 0) return .timeout;
+
+        if (stderr_idx) |si| {
+            const rev = fds[si].revents;
+            if ((rev & std.posix.POLL.NVAL) != 0) {
+                self.stderr_eof = true;
+            } else if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                var tmp: [4096]u8 = undefined;
+                const n = std.posix.read(fds[si].fd, &tmp) catch 0;
+                if (n == 0) {
+                    self.stderr_eof = true;
+                } else {
+                    self.appendErrTail(tmp[0..n]);
+                }
+            }
+        }
+
+        const out_rev = fds[0].revents;
+        if ((out_rev & std.posix.POLL.NVAL) != 0) {
+            self.stdout_eof = true;
+            return .stdout_eof;
+        }
+        if ((out_rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+            var tmp: [8192]u8 = undefined;
+            const n = std.posix.read(fds[0].fd, &tmp) catch 0;
+            if (n == 0) {
+                self.stdout_eof = true;
+                return .stdout_eof;
+            }
+            if (self.read_buf.items.len + n > config.MAX_LINE_BYTES) {
+                return .line_too_long;
+            }
+            try self.read_buf.appendSlice(self.allocator, tmp[0..n]);
+            return .data_read;
+        }
+        return .timeout;
+    }
+
+    /// Pops the next `\n`-delimited raw line from `read_buf`, returning `null` if incomplete.
+    pub fn popRawLine(self: *StdioTransport, allocator: Allocator) !?[]u8 {
+        const nl = std.mem.indexOfScalar(u8, self.read_buf.items, '\n') orelse return null;
+        const raw_line = try allocator.dupe(u8, self.read_buf.items[0..nl]);
+        const rest_len = self.read_buf.items.len - (nl + 1);
+        if (rest_len > 0) {
+            std.mem.copyForwards(u8, self.read_buf.items[0..rest_len], self.read_buf.items[nl + 1 ..]);
+        }
+        self.read_buf.items.len = rest_len;
+        return raw_line;
+    }
+
+    /// Briefly drains stderr, polls up to 5×15ms for child exit status, and formats a
+    /// diagnostic exit message. When `cleanup_pipes` is `false` (used by `DaemonMux`'s reader
+    /// thread), `child.stdin` is intentionally untouched because `send_mutex` owns it.
+    pub fn reapAndFormatExit(self: *StdioTransport, allocator: Allocator, cleanup_pipes: bool) ![]u8 {
+        self.drainStderrBriefly();
+        const said = self.saidSuffix(allocator);
+        defer allocator.free(said);
+
+        if (self.child.id) |pid| {
+            var tries: u8 = 0;
+            while (tries < 5) : (tries += 1) {
+                if (config.tryWaitChildPosix(pid)) |raw_status| {
+                    if (cleanup_pipes) {
+                        self.cleanupChildAfterReap();
+                    } else {
+                        // Record reap without touching child.stdin (owned by send_mutex/shutdown).
+                        self.child.id = null;
+                    }
+                    if (std.posix.W.IFEXITED(raw_status)) {
+                        const code = std.posix.W.EXITSTATUS(raw_status);
+                        return std.fmt.allocPrint(allocator, "the server stopped (exit status {d}){s}", .{ code, said });
+                    }
+                    return std.fmt.allocPrint(allocator, "the server stopped unexpectedly{s}", .{said});
+                }
+                // Best-effort short poll sleep while checking child exit status.
+                self.io.sleep(.fromMilliseconds(15), .awake) catch {};
+            }
+        }
+        return std.fmt.allocPrint(allocator, "the server closed its output before replying{s}", .{said});
+    }
+
+    pub fn receive(self: *StdioTransport, allocator: Allocator, timeout_ms: u32) !std.json.Parsed(Value) {
         const start_ts = Io.Clock.awake.now(self.io);
-        const timeout_ns: i96 = @intFromFloat(@max(0.01, timeout_s) * @as(f64, @floatFromInt(std.time.ns_per_s)));
+        const timeout_ns = config.timeoutMsToNs(timeout_ms);
 
         while (true) {
             if (try self.popBufferedJsonLine(allocator)) |parsed| {
@@ -156,29 +276,7 @@ pub const StdioTransport = struct {
                         self.appendErrTail("\n");
                     }
                 }
-                self.drainStderrBriefly();
-                const said = self.saidSuffix(self.allocator);
-                defer self.allocator.free(said);
-
-                if (self.child.id) |pid| {
-                    // Brief non-blocking wait to see exit status if it already exited.
-                    var tries: usize = 0;
-                    while (tries < 5) : (tries += 1) {
-                        if (config.tryWaitChildPosix(pid)) |raw_status| {
-                            self.cleanupChildAfterReap();
-                            if (std.posix.W.IFEXITED(raw_status)) {
-                                const code = std.posix.W.EXITSTATUS(raw_status);
-                                self.setError(try std.fmt.allocPrint(self.allocator, "the server stopped (exit status {d}){s}", .{ code, said }));
-                            } else {
-                                self.setError(try std.fmt.allocPrint(self.allocator, "the server stopped unexpectedly{s}", .{said}));
-                            }
-                            return error.ServerExited;
-                        }
-                        // Best-effort short poll sleep while checking child exit status.
-                        self.io.sleep(.fromMilliseconds(15), .awake) catch {};
-                    }
-                }
-                self.setError(try std.fmt.allocPrint(self.allocator, "the server closed its output before replying{s}", .{said}));
+                self.setError(try self.reapAndFormatExit(self.allocator, true));
                 return error.ServerExited;
             }
 
@@ -187,87 +285,27 @@ pub const StdioTransport = struct {
                 self.drainStderrNonBlocking();
                 const said = self.saidSuffix(self.allocator);
                 defer self.allocator.free(said);
-                self.setError(try std.fmt.allocPrint(self.allocator, "no answer from the server in {d:.1} seconds{s}", .{ timeout_s, said }));
+                const secs = @as(f64, @floatFromInt(timeout_ms)) / 1000.0;
+                self.setError(try std.fmt.allocPrint(self.allocator, "no answer from the server in {d:.1} seconds{s}", .{ secs, said }));
                 return error.Timeout;
             }
 
             const remaining_ms_i64: i64 = @intCast(@divTrunc(timeout_ns - elapsed_ns, std.time.ns_per_ms));
             const poll_ms: i32 = @intCast(@max(@as(i64, 1), @min(remaining_ms_i64, 1000)));
 
-            const stdout_file = self.child.stdout orelse {
-                self.stdout_eof = true;
-                continue;
-            };
-
-            var fds: [2]std.posix.pollfd = undefined;
-            var nfds: usize = 0;
-            fds[nfds] = .{
-                .fd = stdout_file.handle,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            };
-            nfds += 1;
-
-            var stderr_idx: ?usize = null;
-            if (!self.stderr_eof) {
-                if (self.child.stderr) |se| {
-                    stderr_idx = nfds;
-                    fds[nfds] = .{
-                        .fd = se.handle,
-                        .events = std.posix.POLL.IN,
-                        .revents = 0,
-                    };
-                    nfds += 1;
-                }
-            }
-
-            const ready = std.posix.poll(fds[0..nfds], poll_ms) catch 0;
-            if (ready == 0) continue;
-
-            if (stderr_idx) |si| {
-                const rev = fds[si].revents;
-                if ((rev & std.posix.POLL.NVAL) != 0) {
-                    self.stderr_eof = true;
-                } else if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                    var tmp: [4096]u8 = undefined;
-                    const n = std.posix.read(fds[si].fd, &tmp) catch 0;
-                    if (n == 0) {
-                        self.stderr_eof = true;
-                    } else {
-                        self.appendErrTail(tmp[0..n]);
-                    }
-                }
-            }
-
-            const out_rev = fds[0].revents;
-            if ((out_rev & std.posix.POLL.NVAL) != 0) {
-                self.stdout_eof = true;
-            } else if ((out_rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                var tmp: [8192]u8 = undefined;
-                const n = std.posix.read(fds[0].fd, &tmp) catch 0;
-                if (n == 0) {
-                    self.stdout_eof = true;
-                } else {
-                    if (self.read_buf.items.len + n > config.MAX_LINE_BYTES) {
-                        self.setError(try self.allocator.dupe(u8, "server output line exceeded maximum length"));
-                        return error.McpProtocolError;
-                    }
-                    try self.read_buf.appendSlice(self.allocator, tmp[0..n]);
-                }
+            switch (try self.pollReadStep(poll_ms)) {
+                .timeout, .data_read, .stdout_eof => {},
+                .line_too_long => {
+                    self.setError(try self.allocator.dupe(u8, "server output line exceeded maximum length"));
+                    return error.McpProtocolError;
+                },
             }
         }
     }
 
     fn popBufferedJsonLine(self: *StdioTransport, allocator: Allocator) !?std.json.Parsed(Value) {
-        while (std.mem.indexOfScalar(u8, self.read_buf.items, '\n')) |nl| {
-            const raw_line = try self.allocator.dupe(u8, self.read_buf.items[0..nl]);
+        while (try self.popRawLine(self.allocator)) |raw_line| {
             defer self.allocator.free(raw_line);
-
-            const rest_len = self.read_buf.items.len - (nl + 1);
-            if (rest_len > 0) {
-                std.mem.copyForwards(u8, self.read_buf.items[0..rest_len], self.read_buf.items[nl + 1 ..]);
-            }
-            self.read_buf.items.len = rest_len;
 
             const trimmed = std.mem.trim(u8, raw_line, " \t\r");
             if (trimmed.len == 0) continue;
@@ -401,7 +439,7 @@ pub const HttpTransport = struct {
     headers: []KV,
     session_id: ?[]u8 = null,
     protocol_version: ?[]u8 = null,
-    timeout_s: f64,
+    timeout_ms: u32,
     socket_guard: ?*http_mod.SocketGuard = null,
     /// Persistent thread-safe HTTP/1.1 keep-alive transport (owned when created via `init`,
     /// or borrowed from `HttpMuxState` when created via `initSnapshot`).
@@ -411,49 +449,49 @@ pub const HttpTransport = struct {
     inbox_bytes: usize = 0,
     last_error: ?[]u8 = null,
 
+    pub fn createSharedHttp(
+        allocator: Allocator,
+        io: Io,
+        environ_map: ?*const std.process.Environ.Map,
+    ) !?*http_mod.SharedSessionTransport {
+        if (comptime !build_options.enable_net) return null;
+        const tr = try allocator.create(http_mod.SharedSessionTransport);
+        tr.* = http_mod.SharedSessionTransport.init(allocator, io, environ_map);
+        return tr;
+    }
+
+    pub fn destroySharedHttp(allocator: Allocator, shared_http: ?*http_mod.SharedSessionTransport) void {
+        if (comptime !build_options.enable_net) return;
+        if (shared_http) |tr| {
+            tr.deinit();
+            allocator.destroy(tr);
+        }
+    }
+
     pub fn init(
         allocator: Allocator,
         io: Io,
         spec: *const ServerSpec,
         environ_map: ?*const std.process.Environ.Map,
-        timeout_s: f64,
+        timeout_ms: u32,
     ) !HttpTransport {
         const raw_url = spec.url orelse return error.InvalidServerSpec;
         const url = try allocator.dupe(u8, raw_url);
         errdefer allocator.free(url);
 
-        var hdrs: std.ArrayList(KV) = .empty;
-        errdefer {
-            for (hdrs.items) |*kv| kv.deinit(allocator);
-            hdrs.deinit(allocator);
-        }
-        for (spec.headers) |kv| {
-            try hdrs.ensureUnusedCapacity(allocator, 1);
-            const k = try allocator.dupe(u8, kv.key);
-            errdefer allocator.free(k);
-            const v = try config.expandEnvVars(allocator, kv.value, environ_map);
-            hdrs.appendAssumeCapacity(.{ .key = k, .value = v });
-        }
+        const hdrs = try config.copyHeaders(allocator, spec.headers, environ_map, true);
+        errdefer config.freeHeaders(allocator, hdrs);
 
-        const shared_http: ?*http_mod.SharedSessionTransport = if (comptime build_options.enable_net) blk: {
-            const tr = try allocator.create(http_mod.SharedSessionTransport);
-            tr.* = http_mod.SharedSessionTransport.init(allocator, io, environ_map);
-            break :blk tr;
-        } else null;
-        errdefer if (comptime build_options.enable_net) {
-            if (shared_http) |tr| {
-                tr.deinit();
-                allocator.destroy(tr);
-            }
-        };
+        const shared_http = try createSharedHttp(allocator, io, environ_map);
+        errdefer destroySharedHttp(allocator, shared_http);
 
         return .{
             .allocator = allocator,
             .io = io,
             .environ_map = environ_map,
             .url = url,
-            .headers = try hdrs.toOwnedSlice(allocator),
-            .timeout_s = timeout_s,
+            .headers = hdrs,
+            .timeout_ms = timeout_ms,
             .shared_http = shared_http,
             .owns_http = shared_http != null,
         };
@@ -470,24 +508,14 @@ pub const HttpTransport = struct {
         environ_map: ?*const std.process.Environ.Map,
         session_id: ?[]const u8,
         protocol_version: ?[]const u8,
-        timeout_s: f64,
+        timeout_ms: u32,
         shared_http: ?*http_mod.SharedSessionTransport,
     ) !HttpTransport {
         const url_dup = try allocator.dupe(u8, url);
         errdefer allocator.free(url_dup);
 
-        var hdrs: std.ArrayList(KV) = .empty;
-        errdefer {
-            for (hdrs.items) |*kv| kv.deinit(allocator);
-            hdrs.deinit(allocator);
-        }
-        for (expanded_headers) |kv| {
-            try hdrs.ensureUnusedCapacity(allocator, 1);
-            const k = try allocator.dupe(u8, kv.key);
-            errdefer allocator.free(k);
-            const v = try allocator.dupe(u8, kv.value);
-            hdrs.appendAssumeCapacity(.{ .key = k, .value = v });
-        }
+        const hdrs = try config.copyHeaders(allocator, expanded_headers, null, false);
+        errdefer config.freeHeaders(allocator, hdrs);
 
         const sid_dup: ?[]u8 = if (session_id) |s| try allocator.dupe(u8, s) else null;
         errdefer if (sid_dup) |s| allocator.free(s);
@@ -500,27 +528,19 @@ pub const HttpTransport = struct {
             .io = io,
             .environ_map = environ_map,
             .url = url_dup,
-            .headers = try hdrs.toOwnedSlice(allocator),
+            .headers = hdrs,
             .session_id = sid_dup,
             .protocol_version = pv_dup,
-            .timeout_s = timeout_s,
+            .timeout_ms = timeout_ms,
             .shared_http = shared_http,
             .owns_http = false,
         };
     }
 
     pub fn deinit(self: *HttpTransport) void {
-        if (comptime build_options.enable_net) {
-            if (self.owns_http) {
-                if (self.shared_http) |tr| {
-                    tr.deinit();
-                    self.allocator.destroy(tr);
-                }
-            }
-        }
+        if (self.owns_http) destroySharedHttp(self.allocator, self.shared_http);
         self.allocator.free(self.url);
-        for (self.headers) |*kv| kv.deinit(self.allocator);
-        if (self.headers.len > 0) self.allocator.free(self.headers);
+        config.freeHeaders(self.allocator, self.headers);
         if (self.session_id) |s| self.allocator.free(s);
         if (self.protocol_version) |v| self.allocator.free(v);
         for (self.inbox.items) |item| self.allocator.free(item);
@@ -557,14 +577,14 @@ pub const HttpTransport = struct {
         self.session_id = dup;
     }
 
-    const MAX_AUX_SSE_REPLIES: usize = 64;
+    const MAX_AUX_SSE_REPLIES: u16 = 64;
 
     const SseCollector = struct {
         transport: *HttpTransport,
         wanted_id: ?i64,
         found_wanted: bool = false,
-        events_seen: usize = 0,
-        aux_replies_sent: usize = 0,
+        events_seen: u32 = 0,
+        aux_replies_sent: u16 = 0,
 
         fn onEvent(self: *SseCollector, ev: core.sse.Event) !void {
             const trimmed = std.mem.trim(u8, ev.data, " \t\r\n");
@@ -592,7 +612,7 @@ pub const HttpTransport = struct {
         var has_proto = false;
 
         for (self.headers) |h| {
-            if (!isValidHeaderName(h.key) or !isSafeHeaderValue(h.value)) {
+            if (!http_server.isValidHeaderName(h.key) or !http_server.isSafeHeaderValue(h.value)) {
                 return error.InvalidHeader;
             }
             if (std.ascii.eqlIgnoreCase(h.key, "connection") or
@@ -651,7 +671,7 @@ pub const HttpTransport = struct {
         defer raw_headers.deinit(self.allocator);
         self.appendRequestHeaders(&raw_headers) catch return;
 
-        const aux_timeout_ms: u32 = @min(native.net_util.timeoutSecondsToMs(self.timeout_s), 5_000);
+        const aux_timeout_ms: u32 = @min(self.timeout_ms, 5_000);
         const tr = http_mod.Transport.init(self.allocator, self.io, self.environ_map);
         var resp = tr.request(.POST, self.url, .{
             .headers = raw_headers.items,
@@ -697,7 +717,7 @@ pub const HttpTransport = struct {
         raw_text_opt: ?[]const u8,
         wanted_id: ?i64,
         live_sse: bool,
-        aux_replies_sent: ?*usize,
+        aux_replies_sent: ?*u16,
     ) !bool {
         if (obj_val != .object) return false;
 
@@ -740,7 +760,7 @@ pub const HttpTransport = struct {
         text: []const u8,
         wanted_id: ?i64,
         live_sse: bool,
-        aux_replies_sent: ?*usize,
+        aux_replies_sent: ?*u16,
     ) !bool {
         var parsed = json_util.parse(self.allocator, text) catch return false;
         defer parsed.deinit();
@@ -814,7 +834,7 @@ pub const HttpTransport = struct {
                 .func = SseStreamCtx.onChunk,
             },
             .max_body_bytes = config.MAX_HTTP_BODY_BYTES,
-            .socket_timeout_ms = native.net_util.timeoutSecondsToMs(self.timeout_s),
+            .socket_timeout_ms = self.timeout_ms,
             .capture_headers = true,
         };
 
@@ -915,21 +935,6 @@ pub const HttpTransport = struct {
     }
 };
 
-fn isValidHeaderName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    for (name) |c| {
-        if (c <= 0x20 or c >= 0x7f or c == ':') return false;
-    }
-    return true;
-}
-
-fn isSafeHeaderValue(value: []const u8) bool {
-    for (value) |c| {
-        if (c == '\r' or c == '\n' or c == 0) return false;
-    }
-    return true;
-}
-
 fn baseMediaType(content_type: []const u8) []const u8 {
     const semi = std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len;
     return std.mem.trim(u8, content_type[0..semi], " \t");
@@ -957,7 +962,7 @@ pub const McpClient = struct {
     allocator: Allocator,
     io: Io,
     name: []u8,
-    timeout_s: f64,
+    timeout_ms: u32,
     next_id: i64 = 0,
     transport: Transport,
     last_error: ?[]u8 = null,
@@ -968,13 +973,13 @@ pub const McpClient = struct {
         name: []const u8,
         spec: *const ServerSpec,
         environ_map: ?*const std.process.Environ.Map,
-        timeout_s: f64,
+        timeout_ms: u32,
     ) !McpClient {
         const owned_name = try allocator.dupe(u8, name);
         errdefer allocator.free(owned_name);
 
         const transport: Transport = if (spec.url != null)
-            .{ .http = try HttpTransport.init(allocator, io, spec, environ_map, timeout_s) }
+            .{ .http = try HttpTransport.init(allocator, io, spec, environ_map, timeout_ms) }
         else
             .{ .stdio = try StdioTransport.init(allocator, io, spec, environ_map) };
 
@@ -982,7 +987,7 @@ pub const McpClient = struct {
             .allocator = allocator,
             .io = io,
             .name = owned_name,
-            .timeout_s = timeout_s,
+            .timeout_ms = timeout_ms,
             .transport = transport,
         };
     }
@@ -1013,22 +1018,28 @@ pub const McpClient = struct {
         }
     }
 
-    fn transportSend(self: *McpClient, json_text: []const u8, wanted_id: ?i64) !void {
+    // Protocol & exchange adapter hooks for `config.protocol`.
+    pub fn send(self: *McpClient, json_text: []const u8, wanted_id: ?i64, timeout_ms: u32) !void {
         switch (self.transport) {
             .stdio => |*st| st.send(json_text) catch |err| {
                 self.syncTransportError();
                 return err;
             },
-            .http => |*ht| ht.send(json_text, wanted_id) catch |err| {
-                self.syncTransportError();
-                return err;
+            .http => |*ht| {
+                const saved = ht.timeout_ms;
+                ht.timeout_ms = timeout_ms;
+                defer ht.timeout_ms = saved;
+                ht.send(json_text, wanted_id) catch |err| {
+                    self.syncTransportError();
+                    return err;
+                };
             },
         }
     }
 
-    fn transportReceiveWithTimeout(self: *McpClient, allocator: Allocator, timeout_s: f64) !std.json.Parsed(Value) {
+    pub fn receive(self: *McpClient, allocator: Allocator, timeout_ms: u32) !std.json.Parsed(Value) {
         return switch (self.transport) {
-            .stdio => |*st| st.receive(allocator, timeout_s) catch |err| {
+            .stdio => |*st| st.receive(allocator, timeout_ms) catch |err| {
                 self.syncTransportError();
                 return err;
             },
@@ -1039,33 +1050,47 @@ pub const McpClient = struct {
         };
     }
 
-    /// Performs the MCP `initialize` handshake and sends `notifications/initialized`.
-    pub fn initialize(self: *McpClient) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
+    pub fn checkCancelled(_: *McpClient) !void {}
 
-        var client_info: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &client_info, "name", config.CLIENT_NAME);
-        try json_util.putString(aa, &client_info, "version", config.CLIENT_VERSION);
+    pub fn setTimeoutError(self: *McpClient, timeout_ms: u32) void {
+        const secs = @as(f64, @floatFromInt(timeout_ms)) / 1000.0;
+        if (std.fmt.allocPrint(self.allocator, "no answer from the server in {d:.1} seconds", .{secs})) |m| {
+            self.setError(m);
+        } else |_| {}
+    }
 
-        var params: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &params, "protocolVersion", config.PROTOCOL_VERSION);
-        try json_util.putValue(aa, &params, "capabilities", json_util.newObject());
-        try json_util.putValue(aa, &params, "clientInfo", .{ .object = client_info });
+    pub fn setProtocolError(self: *McpClient, msg: []const u8) void {
+        const dup = self.allocator.dupe(u8, msg) catch return;
+        self.setError(dup);
+    }
 
-        var hello = try self.request(self.allocator, "initialize", .{ .object = params });
-        defer hello.deinit();
+    pub fn unwrapResult(self: *McpClient, msg: *std.json.Parsed(Value)) !std.json.Parsed(Value) {
+        var err_msg: ?[]u8 = null;
+        defer if (err_msg) |e| self.allocator.free(e);
+        return config.unwrapJsonRpcResult(self.allocator, msg, &err_msg) catch |err| {
+            if (err_msg) |e| {
+                self.setError(e);
+                err_msg = null;
+            }
+            return err;
+        };
+    }
 
+    pub fn rpcRequest(self: *McpClient, allocator: Allocator, method: []const u8, params: ?Value) !std.json.Parsed(Value) {
+        return self.request(allocator, method, params);
+    }
+
+    pub fn finishInitialize(self: *McpClient, protocol_version: []const u8) !void {
         switch (self.transport) {
-            .http => |*ht| {
-                const pv = json_util.getString(hello.value, "protocolVersion") orelse config.PROTOCOL_VERSION;
-                try ht.setProtocolVersion(if (pv.len > 0) pv else config.PROTOCOL_VERSION);
-            },
+            .http => |*ht| try ht.setProtocolVersion(protocol_version),
             .stdio => {},
         }
+        try self.send(config.protocol.INITIALIZED_NOTIFICATION, null, self.timeout_ms);
+    }
 
-        try self.transportSend("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", null);
+    /// Performs the MCP `initialize` handshake and sends `notifications/initialized`.
+    pub fn initialize(self: *McpClient) !void {
+        return config.protocol.initialize(self, self.allocator);
     }
 
     /// Sends a JSON-RPC 2.0 request and waits for the matching response.
@@ -1082,132 +1107,13 @@ pub const McpClient = struct {
         const req_json = try config.encodeJsonRpcRequest(self.allocator, wanted, method, params);
         defer self.allocator.free(req_json);
 
-        try self.transportSend(req_json, wanted);
-
-        const start_ts = Io.Clock.awake.now(self.io);
-        const timeout_ns: i96 = @intFromFloat(@max(0.01, self.timeout_s) * @as(f64, @floatFromInt(std.time.ns_per_s)));
-        var skipped: usize = 0;
-
-        while (true) {
-            const elapsed_ns = start_ts.untilNow(self.io, .awake).nanoseconds;
-            if (elapsed_ns >= timeout_ns) {
-                self.setError(try std.fmt.allocPrint(self.allocator, "no answer from the server in {d:.1} seconds", .{self.timeout_s}));
-                return error.Timeout;
-            }
-            const rem_s: f64 = @as(f64, @floatFromInt(timeout_ns - elapsed_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
-            var msg = try self.transportReceiveWithTimeout(allocator, @max(0.01, rem_s));
-            var keep_msg = false;
-            defer if (!keep_msg) msg.deinit();
-
-            if (msg.value == .object) {
-                // Server-initiated request or notification
-                if (msg.value.object.get("method")) |mval| {
-                    if (msg.value.object.get("id")) |srv_id| {
-                        if (srv_id != .null) {
-                            const srv_method = if (mval == .string) mval.string else "";
-                            const reply_json = try config.encodeServerReply(self.allocator, srv_id, std.mem.eql(u8, srv_method, "ping"));
-                            defer self.allocator.free(reply_json);
-                            try self.transportSend(reply_json, null);
-                        }
-                    }
-                } else if (msg.value.object.get("id")) |id_val| {
-                    if (id_val == .integer and id_val.integer == wanted) {
-                        if (msg.value.object.get("error")) |err_val| {
-                            if (err_val != .null) {
-                                const err_msg = if (err_val == .object and json_util.getString(err_val, "message") != null)
-                                    try self.allocator.dupe(u8, json_util.getString(err_val, "message").?)
-                                else
-                                    try json_util.stringify(self.allocator, err_val);
-                                self.setError(err_msg);
-                                return error.McpServerError;
-                            }
-                        }
-
-                        const res_val = msg.value.object.get("result") orelse json_util.newObject();
-                        msg.value = if (res_val == .object) res_val else json_util.newObject();
-                        keep_msg = true;
-                        return msg;
-                    }
-                }
-            }
-
-            skipped += 1;
-            if (skipped >= config.MAX_SKIPPED_MESSAGES) {
-                self.setError(try self.allocator.dupe(u8, "server sent too many unrelated messages before replying"));
-                return error.McpProtocolError;
-            }
-        }
+        return config.protocol.exchangeJsonRpc(self, allocator, self.io, wanted, req_json, self.timeout_ms);
     }
 
     /// Lists all tools exposed by the server, following `nextCursor` pagination up to 50 pages
     /// with a cycle guard. Returns a `Parsed(Value)` containing a JSON `.array` of tool objects.
     pub fn listTools(self: *McpClient, allocator: Allocator) !std.json.Parsed(Value) {
-        const out_arena = try allocator.create(std.heap.ArenaAllocator);
-        out_arena.* = std.heap.ArenaAllocator.init(allocator);
-        errdefer {
-            out_arena.deinit();
-            allocator.destroy(out_arena);
-        }
-        const out_a = out_arena.allocator();
-
-        var scratch = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch.deinit();
-        const sa = scratch.allocator();
-
-        var all_tools = json_util.Array.init(out_a);
-        var seen_cursors = std.StringHashMap(void).init(sa);
-        var cursor: ?[]u8 = null;
-
-        var page_idx: usize = 0;
-        while (page_idx < config.MAX_TOOLS_PAGES) : (page_idx += 1) {
-            var params_val: ?Value = null;
-            if (cursor) |c| {
-                var p: json_util.ObjectMap = .empty;
-                try json_util.putString(sa, &p, "cursor", c);
-                params_val = .{ .object = p };
-            }
-
-            var page = try self.request(self.allocator, "tools/list", params_val);
-            defer page.deinit();
-
-            if (json_util.getArray(page.value, "tools")) |tools_slice| {
-                for (tools_slice) |t| {
-                    if (t != .object) continue;
-                    const tname = json_util.getString(t, "name") orelse continue;
-                    if (tname.len == 0) continue;
-                    try all_tools.append(try json_util.clone(out_a, t));
-                }
-            }
-
-            const next_val = if (page.value == .object) page.value.object.get("nextCursor") else null;
-            if (next_val == null or next_val.? == .null) {
-                return .{
-                    .arena = out_arena,
-                    .value = .{ .array = all_tools },
-                };
-            }
-            if (next_val.? != .string) {
-                self.setError(try self.allocator.dupe(u8, "the server returned an invalid or repeated tools/list cursor"));
-                return error.McpProtocolError;
-            }
-            const next_cursor = next_val.?.string;
-            if (next_cursor.len == 0) {
-                return .{
-                    .arena = out_arena,
-                    .value = .{ .array = all_tools },
-                };
-            }
-            if (seen_cursors.contains(next_cursor)) {
-                self.setError(try self.allocator.dupe(u8, "the server returned an invalid or repeated tools/list cursor"));
-                return error.McpProtocolError;
-            }
-            const owned_cursor = try sa.dupe(u8, next_cursor);
-            try seen_cursors.put(owned_cursor, {});
-            cursor = owned_cursor;
-        }
-
-        self.setError(try self.allocator.dupe(u8, "the server's tool list exceeded 50 pages; the list is incomplete"));
-        return error.McpProtocolError;
+        return config.protocol.listTools(self, allocator);
     }
 
     /// Invokes `tools/call` with the given tool name and JSON object arguments.
@@ -1217,15 +1123,7 @@ pub const McpClient = struct {
         tool_name: []const u8,
         arguments: Value,
     ) !std.json.Parsed(Value) {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
-
-        var params: json_util.ObjectMap = .empty;
-        try json_util.putString(aa, &params, "name", tool_name);
-        try json_util.putValue(aa, &params, "arguments", try json_util.clone(aa, arguments));
-
-        return self.request(allocator, "tools/call", .{ .object = params });
+        return config.protocol.callTool(self, allocator, tool_name, arguments);
     }
 };
 
@@ -1291,7 +1189,7 @@ test "HttpTransport over unix:// rejects Content-Length exceeding MAX_HTTP_BODY_
     defer gpa.free(url);
 
     const spec = ServerSpec{ .url = url };
-    var tr = try HttpTransport.init(gpa, io, &spec, null, 5.0);
+    var tr = try HttpTransport.init(gpa, io, &spec, null, 5_000);
     defer tr.deinit();
 
     try std.testing.expectError(error.HttpError, tr.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", 1));
@@ -1347,7 +1245,7 @@ test "HttpTransport SSE stops streaming early via StopStream and captures Mcp-Se
     defer gpa.free(url);
 
     const spec = ServerSpec{ .url = url };
-    var tr = try HttpTransport.init(gpa, io, &spec, null, 5.0);
+    var tr = try HttpTransport.init(gpa, io, &spec, null, 5_000);
     defer tr.deinit();
 
     try tr.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}", 7);

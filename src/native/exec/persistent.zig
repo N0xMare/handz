@@ -153,166 +153,57 @@ pub const PersistentShell = struct {
         var turn_out = try openPerTurnOutput(allocator, self.io, persist_out, command);
         defer turn_out.deinit(allocator, self.io);
 
-        const cancel_pipe: ?[2]std.posix.fd_t = if (active_proc != null and process.isPosixPlatform())
-            try process.createPipe(true, true)
-        else
-            null;
-        defer if (cancel_pipe) |cp| process.closePipe(cp);
-        defer if (active_proc) |ap| {
-            ap.clearPid();
-            ap.clearCancelFd();
-        };
+        var proc_guard = try process.ActiveProcGuard.init(active_proc);
+        defer proc_guard.deinit();
 
         const timeout_ns: ?i96 = if (timeout_s > 0) @as(i96, timeout_s) * std.time.ns_per_s else null;
-        const cancel_rd: ?std.posix.fd_t = if (cancel_pipe) |cp| cp[0] else null;
+        const outcome = try self.executeFrameAndWait(
+            allocator,
+            command,
+            &turn_out,
+            &proc_guard,
+            active_proc,
+            start_ts,
+            timeout_ns,
+        );
 
         var exit_code: i32 = 0;
         var timed_out = false;
         var was_cancelled = false;
         var saw_sentinel = false;
-        var retried_stale = false;
 
-        while (true) {
-            const shell_pid = self.pid.?;
-            const in_wr = self.in_wr.?;
-            const ctrl_rd = self.ctrl_rd.?;
-
-            if (active_proc) |ap| {
-                ap.pid.store(@intCast(shell_pid), .seq_cst);
-                if (cancel_pipe) |cp| {
-                    ap.registerCancelFd(cp[1]);
-                }
-                if (ap.cancelled.load(.seq_cst)) {
-                    process.sendTermProcessGroup(@intCast(shell_pid));
-                }
-            }
-
-            // 128-bit random sentinel so no command output could ever collide with the control marker.
-            var rand_bytes: [16]u8 = undefined;
-            self.io.random(&rand_bytes);
-            const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
-            var sentinel_buf: [6 + 32 + 3]u8 = undefined;
-            const sentinel = std.fmt.bufPrint(&sentinel_buf, "___HZ_{s}___", .{&rand_hex}) catch unreachable;
-
-            const frame = try buildPersistentCommandFrame(
-                allocator,
-                command,
-                turn_out.redir_path,
-                turn_out.append_mode,
-                sentinel,
-                self.is_bash,
-            );
-            defer allocator.free(frame);
-
-            // Write command frame to bash stdin (non-blocking + poll-aware for arbitrarily large commands).
-            const write_outcome = writeFrameWithPoll(
-                self.io,
-                in_wr,
-                frame,
-                cancel_rd,
-                active_proc,
-                start_ts,
-                timeout_ns,
-            );
-
-            switch (write_outcome) {
-                .ok => {
-                    // Wait on dedicated control pipe (fd 3) + cancel pipe via poll().
-                    const wait_outcome = try self.waitForSentinel(
-                        ctrl_rd,
-                        sentinel,
-                        cancel_rd,
-                        active_proc,
-                        start_ts,
-                        timeout_ns,
-                    );
-                    switch (wait_outcome) {
-                        .exited_cmd => |rc| {
-                            exit_code = rc;
-                            saw_sentinel = true;
-                        },
-                        .timed_out => {
-                            timed_out = true;
-                            exit_code = -9;
-                            if (active_proc) |ap| ap.clearPid();
-                            self.killAndReap();
-                        },
-                        .cancelled => {
-                            was_cancelled = true;
-                            exit_code = -9;
-                            if (active_proc) |ap| ap.clearPid();
-                            self.killAndReap();
-                        },
-                        .shell_eof => {
-                            if (active_proc) |ap| ap.clearPid();
-                            if (active_proc != null and active_proc.?.isCancelled()) {
-                                was_cancelled = true;
-                                exit_code = -9;
-                                self.killAndReap();
-                            } else {
-                                // Shell exited cleanly or by signal (e.g. user ran `exit 7`).
-                                // Reap the shell first to retrieve its true exit status, then clean pgid.
-                                const term = self.reapAfterEof();
-                                exit_code = if (term) |t| process.termToExitCode(t) else -1;
-                            }
-                        },
-                    }
-                    break;
-                },
-                .timed_out => {
-                    timed_out = true;
-                    exit_code = -9;
-                    if (active_proc) |ap| ap.clearPid();
-                    self.killAndReap();
-                    break;
-                },
-                .cancelled => {
+        switch (outcome) {
+            .exited => |rc| {
+                exit_code = rc;
+                saw_sentinel = true;
+            },
+            .timed_out => {
+                timed_out = true;
+                exit_code = -9;
+                proc_guard.clearPid();
+                self.killAndReap();
+            },
+            .cancelled => {
+                was_cancelled = true;
+                exit_code = -9;
+                proc_guard.clearPid();
+                self.killAndReap();
+            },
+            .eof => {
+                proc_guard.clearPid();
+                if (active_proc != null and active_proc.?.isCancelled()) {
                     was_cancelled = true;
                     exit_code = -9;
-                    if (active_proc) |ap| ap.clearPid();
                     self.killAndReap();
-                    break;
-                },
-                .broken_pipe_unsent => {
-                    if (active_proc) |ap| ap.clearPid();
-                    if (active_proc != null and active_proc.?.isCancelled()) {
-                        was_cancelled = true;
-                        exit_code = -9;
-                        self.killAndReap();
-                        break;
-                    }
-                    if (!retried_stale) {
-                        // Shell died between `ensureAlive()` and first write (zero bytes sent):
-                        // terminate/reap stale shell, respawn once, and retry this command cleanly.
-                        self.killAndReap();
-                        try self.ensureAlive();
-                        self.ctrl_buf.clearRetainingCapacity();
-                        retried_stale = true;
-                        continue;
-                    }
+                } else {
+                    // Shell exited cleanly or by signal (e.g. user ran `exit 7`).
+                    // Reap the shell first to retrieve its true exit status, then clean pgid.
                     const term = self.reapAfterEof();
                     exit_code = if (term) |t| process.termToExitCode(t) else -1;
-                    break;
-                },
-                .broken_pipe => {
-                    if (active_proc) |ap| ap.clearPid();
-                    if (active_proc != null and active_proc.?.isCancelled()) {
-                        was_cancelled = true;
-                        exit_code = -9;
-                        self.killAndReap();
-                    } else {
-                        const term = self.reapAfterEof();
-                        exit_code = if (term) |t| process.termToExitCode(t) else -1;
-                    }
-                    break;
-                },
-            }
+                }
+            },
         }
-
-        if (active_proc) |ap| {
-            ap.clearPid();
-            ap.clearCancelFd();
-        }
+        proc_guard.unbind();
 
         const elapsed_ns = start_ts.untilNow(self.io, .awake).nanoseconds;
         const duration_s: f64 = if (elapsed_ns > 0)
@@ -345,6 +236,81 @@ pub const PersistentShell = struct {
             .duration_s = duration_s,
             .cwd = changed_cwd,
         };
+    }
+
+    fn executeFrameAndWait(
+        self: *PersistentShell,
+        allocator: Allocator,
+        command: []const u8,
+        turn_out: *const PerTurnOutput,
+        proc_guard: *process.ActiveProcGuard,
+        active_proc: ?*ActiveProcess,
+        start_ts: Io.Timestamp,
+        timeout_ns: ?i96,
+    ) !process.ExecOutcome {
+        const cancel_rd = proc_guard.cancelReadFd();
+        // At most 2 attempts: initial + 1 retry if the idle shell died before accepting any bytes.
+        for (0..2) |attempt| {
+            const shell_pid = self.pid.?;
+            const in_wr = self.in_wr.?;
+            const ctrl_rd = self.ctrl_rd.?;
+            proc_guard.bindPid(@intCast(shell_pid));
+
+            // 128-bit random sentinel so no command output could ever collide with the control marker.
+            var rand_bytes: [16]u8 = undefined;
+            self.io.random(&rand_bytes);
+            const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+            var sentinel_buf: [6 + 32 + 3]u8 = undefined;
+            const sentinel = std.fmt.bufPrint(&sentinel_buf, "___HZ_{s}___", .{&rand_hex}) catch unreachable;
+
+            const frame = try buildPersistentCommandFrame(
+                allocator,
+                command,
+                turn_out.redir_path,
+                turn_out.append_mode,
+                sentinel,
+                self.is_bash,
+            );
+            defer allocator.free(frame);
+
+            // Write command frame to bash stdin (non-blocking + poll-aware for arbitrarily large commands).
+            const write_outcome = writeFrameWithPoll(
+                self.io,
+                in_wr,
+                frame,
+                cancel_rd,
+                active_proc,
+                start_ts,
+                timeout_ns,
+            );
+            switch (write_outcome) {
+                .ok => return self.waitForSentinel(
+                    ctrl_rd,
+                    sentinel,
+                    cancel_rd,
+                    active_proc,
+                    start_ts,
+                    timeout_ns,
+                ),
+                .timed_out => return .timed_out,
+                .cancelled => return .cancelled,
+                .broken_pipe => return .eof,
+                .broken_pipe_unsent => {
+                    proc_guard.clearPid();
+                    if (active_proc != null and active_proc.?.isCancelled()) return .cancelled;
+                    if (attempt == 0) {
+                        // Shell died between `ensureAlive()` and first write (zero bytes sent):
+                        // terminate/reap stale shell, respawn once, and retry this command cleanly.
+                        self.killAndReap();
+                        try self.ensureAlive();
+                        self.ctrl_buf.clearRetainingCapacity();
+                        continue;
+                    }
+                    return .eof;
+                },
+            }
+        }
+        unreachable;
     }
 
     fn ensureAlive(self: *PersistentShell) !void {
@@ -590,13 +556,6 @@ pub const PersistentShell = struct {
         return .ok;
     }
 
-    const SentinelWaitOutcome = union(enum) {
-        exited_cmd: i32,
-        timed_out,
-        cancelled,
-        shell_eof,
-    };
-
     fn waitForSentinel(
         self: *PersistentShell,
         ctrl_rd: std.posix.fd_t,
@@ -605,7 +564,7 @@ pub const PersistentShell = struct {
         active_proc: ?*ActiveProcess,
         start_ts: Io.Timestamp,
         timeout_ns: ?i96,
-    ) !SentinelWaitOutcome {
+    ) !process.ExecOutcome {
         var read_chunk: [512]u8 = undefined;
 
         while (true) {
@@ -616,7 +575,7 @@ pub const PersistentShell = struct {
             // Drain any already-buffered data from ctrl_rd before polling.
             var saw_eof = false;
             while (true) {
-                const rrc = std.posix.system.read(ctrl_rd, &read_chunk, read_chunk.len);
+                const rrc = process.retryEintr(std.posix.system.read, .{ ctrl_rd, @as([*]u8, &read_chunk), read_chunk.len });
                 switch (std.posix.errno(rrc)) {
                     .SUCCESS => {
                         const n: usize = @intCast(rrc);
@@ -636,10 +595,9 @@ pub const PersistentShell = struct {
                         }
                         try self.ctrl_buf.appendSlice(self.allocator, read_chunk[0..n]);
                         if (try self.extractSentinelAndCwd(sentinel)) |rc| {
-                            return .{ .exited_cmd = rc };
+                            return .{ .exited = rc };
                         }
                     },
-                    .INTR => continue,
                     .AGAIN => break,
                     else => {
                         saw_eof = true;
@@ -649,11 +607,11 @@ pub const PersistentShell = struct {
             }
 
             if (try self.extractSentinelAndCwd(sentinel)) |rc| {
-                return .{ .exited_cmd = rc };
+                return .{ .exited = rc };
             }
             if (saw_eof) {
                 if (active_proc != null and active_proc.?.cancelled.load(.seq_cst)) return .cancelled;
-                return .shell_eof;
+                return .eof;
             }
 
             const poll_ms: i32 = if (timeout_ns) |limit| blk: {
@@ -684,7 +642,7 @@ pub const PersistentShell = struct {
                 continue;
             }
             if ((pfds[0].revents & std.posix.POLL.NVAL) != 0) {
-                return .shell_eof;
+                return .eof;
             }
         }
     }
@@ -1011,7 +969,7 @@ fn writeFrameWithPoll(
     while (written < data.len) {
         if (active_proc != null and active_proc.?.cancelled.load(.seq_cst)) return .cancelled;
 
-        const wrc = std.posix.system.write(fd, data[written..].ptr, data.len - written);
+        const wrc = process.retryEintr(std.posix.system.write, .{ fd, data[written..].ptr, data.len - written });
         switch (std.posix.errno(wrc)) {
             .SUCCESS => {
                 const n: usize = @intCast(wrc);
@@ -1019,7 +977,6 @@ fn writeFrameWithPoll(
                 written += n;
                 continue;
             },
-            .INTR => continue,
             .AGAIN => {},
             .PIPE, .BADF => return if (written == 0) .broken_pipe_unsent else .broken_pipe,
             else => return if (written == 0) .broken_pipe_unsent else .broken_pipe,

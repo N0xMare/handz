@@ -412,6 +412,12 @@ pub export fn hz_step(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: usize) i3
     const h: *Handle = @ptrCast(@alignCast(ptr));
 
     if (h.pending_step_json) |cached| {
+        std.debug.assert(cached.len <= @as(usize, std.math.maxInt(i32)));
+        if (cached.len > @as(usize, std.math.maxInt(i32))) {
+            h.allocator.free(cached);
+            h.pending_step_json = null;
+            return -3;
+        }
         if (out_ptr == null or out_cap < cached.len) {
             return -@as(i32, @intCast(cached.len));
         }
@@ -735,6 +741,7 @@ pub export fn hz_drain_events(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: u
     const h: *Handle = @ptrCast(@alignCast(ptr));
 
     if (h.pending_events_json) |cached| {
+        std.debug.assert(cached.len <= @as(usize, std.math.maxInt(i32)));
         if (cached.len > @as(usize, std.math.maxInt(i32))) return -3;
         if (out_ptr == null or out_cap < cached.len) {
             return -@as(i32, @intCast(cached.len));
@@ -771,6 +778,7 @@ pub export fn hz_drain_journal(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: 
     const h: *Handle = @ptrCast(@alignCast(ptr));
 
     if (h.pending_journal_json) |cached| {
+        std.debug.assert(cached.len <= @as(usize, std.math.maxInt(i32)));
         if (cached.len > @as(usize, std.math.maxInt(i32))) return -3;
         if (out_ptr == null or out_cap < cached.len) {
             return -@as(i32, @intCast(cached.len));
@@ -838,6 +846,7 @@ pub export fn hz_get_meta(sess_ptr: ?*anyopaque, out_ptr: ?[*]u8, out_cap: usize
 
 fn writeOut(src: []const u8, out_ptr: ?[*]u8, out_cap: usize) i32 {
     if (src.len > @as(usize, std.math.maxInt(i32))) return -3;
+    std.debug.assert(src.len <= @as(usize, std.math.maxInt(i32)));
     if (out_ptr == null or out_cap < src.len) {
         return -@as(i32, @intCast(src.len)); // negative required length when buffer too small
     }

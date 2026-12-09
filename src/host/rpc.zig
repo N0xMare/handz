@@ -106,10 +106,10 @@ pub const RpcEngine = struct {
         };
 
         if (std.mem.eql(u8, op, "ping")) {
-            try self.emitOk(id_val, "{\"pong\":true}");
+            try self.emitOkFields(id_val, "\"pong\":true");
         } else if (std.mem.eql(u8, op, "shutdown")) {
             self.should_exit = true;
-            try self.emitOk(id_val, "{\"shutting_down\":true}");
+            try self.emitOkFields(id_val, "\"shutting_down\":true");
         } else if (std.mem.eql(u8, op, "create")) {
             try self.opCreate(id_val, parsed.value);
         } else if (std.mem.eql(u8, op, "submit")) {
@@ -188,23 +188,13 @@ pub const RpcEngine = struct {
         text: []u8,
         images_json: ?[]u8,
         steerable: bool,
-        model_override: ?[]u8 = null,
-        effort_override: ?[]u8 = null,
-        speed_override: ?[]u8 = null,
-        service_tier_override: ?[]u8 = null,
-        shell_mode_override: ?core.prompt.ShellMode = null,
-        ws_mode_override: ?harness.WsMode = null,
-        persist_mode_override: ?store.PersistMode = null,
-        parallel_tools_override: ?u8 = null,
+        overrides: cli.OwnedTurnOverrides = .{},
 
         fn deinit(self: *WorkerCtx, allocator: Allocator) void {
             if (self.id_json) |ij| allocator.free(ij);
             if (self.text.len > 0) allocator.free(self.text);
             if (self.images_json) |im| allocator.free(im);
-            if (self.model_override) |m| allocator.free(m);
-            if (self.effort_override) |e| allocator.free(e);
-            if (self.speed_override) |sp| allocator.free(sp);
-            if (self.service_tier_override) |st| allocator.free(st);
+            self.overrides.deinit(allocator);
             allocator.destroy(self);
         }
     };
@@ -251,13 +241,7 @@ pub const RpcEngine = struct {
             try json_util.putString(a, &o, "session_id", session_id);
             try json_util.putString(a, &o, "status", out.status.toString());
             try json_util.putString(a, &o, "summary", out.summary);
-            var u: json_util.ObjectMap = .empty;
-            try json_util.putInt(a, &u, "model_calls", @intCast(out.meta.model_calls));
-            try json_util.putInt(a, &u, "tool_calls", @intCast(out.meta.tool_calls));
-            try json_util.putInt(a, &u, "input_tokens", @intCast(out.meta.input_tokens));
-            try json_util.putInt(a, &u, "output_tokens", @intCast(out.meta.output_tokens));
-            try json_util.putFloat(a, &u, "cost_usd", out.meta.cost_usd);
-            try json_util.putValue(a, &o, "usage", .{ .object = u });
+            try json_util.putValue(a, &o, "usage", .{ .object = try out.meta.toUsageObject(a) });
         } else if (res_err) |err| {
             try json_util.putBool(a, &o, "ok", false);
             try json_util.putString(a, &o, "session_id", session_id);
@@ -288,7 +272,7 @@ pub const RpcEngine = struct {
         var bridge = SinkBridge{ .engine = eng, .session_id = sess.id };
         const sink = runner.EventSink{ .ctx = @ptrCast(&bridge), .func = SinkBridge.onEvent };
 
-        const res = runner.runSession(eng.allocator, eng.io, .{
+        var run_opts: runner.RunOptions = .{
             .session_dir = sess.dir,
             .home_dir = eng.home,
             .environ_map = eng.environ_map,
@@ -298,15 +282,9 @@ pub const RpcEngine = struct {
             .steerable = wctx.steerable,
             .sink = sink,
             .control = &sess.control,
-            .model_override = wctx.model_override,
-            .effort_override = wctx.effort_override,
-            .persist_mode_override = wctx.persist_mode_override,
-            .ws_mode_override = wctx.ws_mode_override,
-            .shell_mode_override = wctx.shell_mode_override,
-            .parallel_tools_override = wctx.parallel_tools_override,
-            .speed_override = wctx.speed_override,
-            .service_tier_override = wctx.service_tier_override,
-        });
+        };
+        wctx.overrides.applyToRunOptions(&run_opts);
+        const res = runner.runSession(eng.allocator, eng.io, run_opts);
 
         if (res) |out_val| {
             var out = out_val;
@@ -373,23 +351,6 @@ pub const RpcEngine = struct {
         }
         sess.control.reset();
 
-        const shell_mode_override: ?core.prompt.ShellMode = if (json_util.getString(req, "shell_mode")) |sm|
-            core.prompt.ShellMode.fromString(sm)
-        else
-            null;
-        const ws_mode_override: ?harness.WsMode = if (json_util.getString(req, "ws_mode")) |wm|
-            harness.WsMode.fromString(wm)
-        else
-            null;
-        const persist_mode_override: ?store.PersistMode = if (json_util.getString(req, "persist_mode")) |pm|
-            store.PersistMode.fromString(pm)
-        else
-            null;
-        const parallel_tools_override: ?u8 = if (json_util.getInt(req, "parallel_tools")) |pt|
-            @as(u8, @intCast(std.math.clamp(pt, 1, 8)))
-        else
-            null;
-
         const wctx = try self.allocator.create(WorkerCtx);
         wctx.* = .{
             .engine = self,
@@ -398,10 +359,6 @@ pub const RpcEngine = struct {
             .text = &.{},
             .images_json = null,
             .steerable = json_util.getBool(req, "steerable") orelse false,
-            .shell_mode_override = shell_mode_override,
-            .ws_mode_override = ws_mode_override,
-            .persist_mode_override = persist_mode_override,
-            .parallel_tools_override = parallel_tools_override,
         };
         errdefer if (!spawned) wctx.deinit(self.allocator);
 
@@ -410,12 +367,7 @@ pub const RpcEngine = struct {
         if (req.object.get("images")) |im| {
             if (im != .null) wctx.images_json = try json_util.stringify(self.allocator, im);
         }
-        if (json_util.getString(req, "model")) |m| wctx.model_override = try self.allocator.dupe(u8, m);
-        if (json_util.getString(req, "effort") orelse json_util.getString(req, "reasoning_effort")) |e| {
-            wctx.effort_override = try self.allocator.dupe(u8, e);
-        }
-        if (json_util.getString(req, "speed")) |sp| wctx.speed_override = try self.allocator.dupe(u8, sp);
-        if (json_util.getString(req, "service_tier")) |st| wctx.service_tier_override = try self.allocator.dupe(u8, st);
+        wctx.overrides = try cli.TurnOverrides.parseJson(req).dupeOwned(self.allocator);
         sess.worker = try std.Thread.spawn(.{}, workerMain, .{wctx});
         spawned = true;
     }
@@ -451,7 +403,7 @@ pub const RpcEngine = struct {
         };
         self.allocator.free(updated);
 
-        try self.emitOk(id_val, "{\"data\":{\"configured\":true}}");
+        try self.emitOkFields(id_val, "\"data\":{\"configured\":true}");
     }
 
     fn opSteer(self: *RpcEngine, id_val: ?Value, req: Value) !void {
@@ -472,7 +424,7 @@ pub const RpcEngine = struct {
                 return;
             }
             try s.control.steer(text);
-            try self.emitOk(id_val, "{\"steered\":true}");
+            try self.emitOkFields(id_val, "\"steered\":true");
         } else {
             try self.emitError(id_val, "unknown session_id");
         }
@@ -488,7 +440,7 @@ pub const RpcEngine = struct {
         self.mutex.unlock(self.io);
         if (sess) |s| {
             s.control.cancel();
-            try self.emitOk(id_val, "{\"cancelled\":true}");
+            try self.emitOkFields(id_val, "\"cancelled\":true");
         } else {
             try self.emitError(id_val, "unknown session_id");
         }
@@ -523,33 +475,39 @@ pub const RpcEngine = struct {
         }
     }
 
-    fn emitOk(self: *RpcEngine, id_val: ?Value, extra_obj_json: []const u8) !void {
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-        var o: json_util.ObjectMap = .empty;
-        if (id_val) |iv| try json_util.putValue(a, &o, "id", iv);
-        try json_util.putBool(a, &o, "ok", true);
-        if (json_util.parseLeaky(a, extra_obj_json)) |ev| {
-            if (ev == .object) {
-                var it = ev.object.iterator();
-                while (it.next()) |e| try o.put(a, e.key_ptr.*, e.value_ptr.*);
-            }
-        } else |_| {}
-        const encoded = try json_util.stringify(a, Value{ .object = o });
-        self.writer.writeLineBestEffort(encoded);
+    fn emitOkFields(self: *RpcEngine, id_val: ?Value, extra_fields_json: []const u8) !void {
+        var out: Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeByte('{');
+        if (id_val) |iv| {
+            try w.writeAll("\"id\":");
+            try std.json.Stringify.value(iv, .{}, w);
+            try w.writeByte(',');
+        }
+        try w.writeAll("\"ok\":true");
+        if (extra_fields_json.len > 0) {
+            try w.writeByte(',');
+            try w.writeAll(extra_fields_json);
+        }
+        try w.writeByte('}');
+        self.writer.writeLineBestEffort(out.written());
     }
 
     fn emitError(self: *RpcEngine, id_val: ?Value, msg: []const u8) !void {
-        var aa = std.heap.ArenaAllocator.init(self.allocator);
-        defer aa.deinit();
-        const a = aa.allocator();
-        var o: json_util.ObjectMap = .empty;
-        if (id_val) |iv| try json_util.putValue(a, &o, "id", iv);
-        try json_util.putBool(a, &o, "ok", false);
-        try json_util.putString(a, &o, "error", msg);
-        const encoded = try json_util.stringify(a, Value{ .object = o });
-        self.writer.writeLineBestEffort(encoded);
+        var out: Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeByte('{');
+        if (id_val) |iv| {
+            try w.writeAll("\"id\":");
+            try std.json.Stringify.value(iv, .{}, w);
+            try w.writeByte(',');
+        }
+        try w.writeAll("\"ok\":false,\"error\":");
+        try std.json.Stringify.value(msg, .{}, w);
+        try w.writeByte('}');
+        self.writer.writeLineBestEffort(out.written());
     }
 
     /// Reads bounded NDJSON RPC requests from `reader` until EOF or `shutdown`.
