@@ -76,8 +76,8 @@ jobs:
       - name: "Unit tests (profile: cli, none, no-net)"
         run: zig build test -Dsurfaces=cli -Dproviders=none -Dno-net=true
 
-      - name: "Unit tests (profile: stdio acp+rpc, no-net)"
-        run: zig build test -Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net=true
+      - name: "Unit tests (profile: stdio acp, no-net)"
+        run: zig build test -Dsurfaces=cli,acp -Dproviders=chat -Dno-net=true
 
       - name: Unit tests (ReleaseSafe on Linux)
         if: matrix.os == 'ubuntu-latest'

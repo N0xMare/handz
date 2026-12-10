@@ -20,14 +20,14 @@
 - **Connection, timeout & buffer bounds:**
   - Both `hz serve` and `hz mcp-serve --http` enforce a hard concurrency cap of `MAX_CONCURRENT_CONNS = 64` (returning `503 Service Unavailable` when saturated), `30 s` poll-based read timeouts (`net_util.DeadlineIo`), and a `16 MiB` HTTP request body limit.
   - Shared HTTP framing (`src/host/http_server.zig`) enforces RFC 9112 framing checks and rejects header injection (`CR`/`LF`/`NUL`).
-  - Streaming parsers bound memory against hostile peers or pipes: `src/core/sse.zig` caps SSE lines at `16 MiB` and accumulated event data at `32 MiB`; `src/host/stdio_rpc.zig` bounds NDJSON lines cleanly across `hz rpc`, `hz acp`, and stdio `hz mcp-serve` without unbounded allocation.
+  - Streaming parsers bound memory against hostile peers or pipes: `src/core/sse.zig` caps SSE lines at `16 MiB` and accumulated event data at `32 MiB`; `src/host/stdio_rpc.zig` bounds NDJSON lines cleanly across `hz acp` and stdio `hz mcp-serve` without unbounded allocation.
 
 ## Credentials, Blobs & Filesystem Confinement
 
 - **Secret storage & prompts:**
   - `~/.handz/auth.json` is written atomically with owner-only `0600` permissions using `SyncMode.full` (`fcntl(F_FULLFSYNC)` on macOS, falling back to `fsync(2)` on Linux/`ENOTSUP`) and guarded by `flock` during OAuth refresh-token rotation.
-  - `hz login` disables POSIX TTY echo (`termios` `ECHO = false`) when reading API keys interactively so credentials are not echoed to the terminal.
-  - ChatGPT/Codex OAuth tokens are origin-confined (`planSigns` + `isAllowedExplicitOAuthBase`): under `--auth auto` they only sign `https://api.openai.com/v1`, and explicit `--auth chatgpt` fails closed (`InvalidOAuthEndpoint`) on cross-provider, untrusted remote, non-443, userinfo, query/fragment, or non-loopback plaintext endpoints (loopback is permitted for local test mocks).
+  - `hz login <service>` disables POSIX TTY echo (`termios` `ECHO = false`) when reading API keys interactively so credentials are not echoed to the terminal.
+  - ChatGPT/Codex OAuth (`hz login chatgpt`) uses a unified remote-compatible paste-URL PKCE flow (binding no local loopback listener), and tokens are origin-confined (`planSigns` + `isAllowedExplicitOAuthBase`): under `--auth auto` they only sign `https://api.openai.com/v1`, and explicit `--auth chatgpt` fails closed (`InvalidOAuthEndpoint`) on cross-provider, untrusted remote, non-443, userinfo, query/fragment, or non-loopback plaintext endpoints (loopback is permitted for local test mocks).
   - Grok OAuth tokens (`hz login grok`, RFC 8628 device-code flow against `https://auth.x.ai`) are strictly isolated in `~/.handz/auth.json` (never reading or writing `~/.grok/auth.json`), origin-confined to official `https://` xAI/Grok endpoints (`api.x.ai`, `cli-chat-proxy.grok.com`) under `--auth auto`, and fail closed (`InvalidOAuthEndpoint`) under explicit `--auth grok` on any cross-provider, untrusted remote, non-443, userinfo, query/fragment, or non-loopback plaintext endpoint (loopback is permitted for local test mocks); refresh-token rotation uses the same `flock`-guarded, atomic `0600` `SyncMode.full` `~/.handz/auth.json` store with issuer scheme/loopback validation and joined background refresh threads.
   - Configured MCP server definitions preserve unexpanded `${VAR}` references on disk and only expand them in memory at runtime.
 - **Attachments (`hz attach`) & session forking (`forkSession`):**

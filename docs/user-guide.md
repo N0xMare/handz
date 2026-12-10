@@ -1,6 +1,6 @@
 # `handz` User Guide
 
-This guide covers building `hz`, authenticating providers (cloud and local GPU), everyday CLI workflows & budget flags, the 2-stage virtual memory pager, `hz attach` multimodal images, live `transcript.json` editing, host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, `rpc`), lifecycle hooks, cross-session SQLite FTS5 memory, and co-located `EnginePlugin` setups. For the execution threat model, host hardening, and vulnerability reporting, see **[SECURITY.md](../SECURITY.md)**.
+This guide covers building `hz`, authenticating providers (cloud and local GPU), everyday CLI workflows & budget flags, the 2-stage virtual memory pager, `hz attach` multimodal images, live `transcript.json` editing, host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`), lifecycle hooks, cross-session SQLite FTS5 memory, and co-located `EnginePlugin` setups. For the execution threat model, host hardening, and vulnerability reporting, see **[SECURITY.md](../SECURITY.md)**.
 
 ---
 
@@ -25,8 +25,8 @@ zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,acp
 # Zero-network co-located GPU binary for dlopen EnginePlugin (Linux glibc)
 zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=chat -Dno-net=true -Dlink-libc=true
 
-# Zero-network air-gapped ACP/RPC editor/orchestrator binary with dlopen EnginePlugin
-zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net=true -Dlink-libc=true
+# Zero-network air-gapped ACP editor binary with dlopen EnginePlugin
+zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,acp -Dproviders=chat -Dno-net=true -Dlink-libc=true
 ```
 
 ### Build Only What You Use
@@ -63,12 +63,12 @@ export GEMINI_API_KEY="..."             # Google Gemini API      (default model:
 
 Override defaults globally in `~/.handz/config.json` or per shell with `HANDZ_PROVIDER`, `HANDZ_MODEL`, `HANDZ_API_BASE`, `HANDZ_API_KEY_ENV`, `HANDZ_SHELL_MODE`, and `HANDZ_GROK_CLIENT_VERSION`.
 
-### Saved Keys & OAuth (`hz login`)
+### Saved Keys & OAuth (`hz login <service>`)
 
-When prompting for an API key on an interactive terminal, `hz login` disables POSIX TTY echo so secrets are never printed to screen or scrollback, and writes `~/.handz/auth.json` atomically with `0600` permissions:
+`hz login` and `hz logout` require an explicit service (running bare `hz login` or `hz logout` prints subcommand usage and exits `0`). When prompting for an API key on an interactive terminal, `hz login <service>` disables POSIX TTY echo so secrets are never printed to screen or scrollback, and writes `~/.handz/auth.json` atomically with `0600` permissions:
 
 ```sh
-hz login                      # ChatGPT / Codex OAuth 2.0 + PKCE (default)
+hz login chatgpt              # ChatGPT / Codex unified remote-compatible OAuth 2.0 + PKCE paste-URL flow
 hz login grok                 # Grok Premium / Ultra RFC 8628 device-code OAuth (https://auth.x.ai)
 hz login xai                  # Saves XAI_API_KEY        (openai-responses -> api.x.ai, default: grok-4.7-build-fast)
 hz login openai               # Saves OPENAI_API_KEY     (openai-responses, default: gpt-6.2-sol)
@@ -78,11 +78,15 @@ hz login openrouter           # Saves OPENROUTER_API_KEY (openai-chat -> openrou
 hz login gemini               # Saves GEMINI_API_KEY     (openai-chat -> generativelanguage.googleapis.com)
 
 hz login cerebras --default   # Save key AND switch default provider in ~/.handz/config.json
-hz status                     # Inspect active OAuth logins (ChatGPT & Grok) and API keys
-hz logout grok                # Clear Grok OAuth session (or `hz logout <service>` for ChatGPT / API keys)
+hz status                     # Grouped Default / OAuth / API Keys / Paths / Build overview (`hz status --help`)
+hz logout chatgpt             # Sign out of ChatGPT OAuth (revokes refresh token)
+hz logout grok                # Clear Grok OAuth session (or `hz logout <service>` / `hz logout --all`)
 ```
 
-For `hz login grok`, `hz` requests a device code from `https://auth.x.ai`, prints the verification URL and user code, and polls until approved — keeping Grok credentials isolated in `~/.handz/auth.json` (never touching `~/.grok/auth.json`). Use `--auth auto|chatgpt|grok|api_key|none` to control authentication mode explicitly: under `--auth auto`, ChatGPT and Grok OAuth tokens are strictly origin-pinned to their official `https://` endpoints, and explicit `--auth chatgpt` / `--auth grok` fail closed on cross-provider, untrusted remote, or non-loopback plaintext URLs (permitting only the matching official origin or loopback mocks).
+- **Unified remote ChatGPT OAuth (`hz login chatgpt`):** Works identically on laptops, SSH hosts, and containers with no local loopback port or browser-launch flags required. `hz login chatgpt` prints the authorize URL (`redirect_uri=http://127.0.0.1:1455/auth/callback`) on stdout; open it in any browser, sign in, and paste the redirected `http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...` URL from your browser's address bar back into stdin (even if the browser shows a connection-refused page, the URL in the address bar has the code).
+- **Grok device-code OAuth (`hz login grok`):** Requests a device code from `https://auth.x.ai`, prints the verification URL and user code, and polls until approved — keeping Grok credentials isolated in `~/.handz/auth.json` (never touching `~/.grok/auth.json`).
+- **Origin pinning (`--auth auto|chatgpt|grok|api_key|none`):** Under `--auth auto`, ChatGPT and Grok OAuth tokens are strictly origin-pinned to their official `https://` endpoints, and explicit `--auth chatgpt` / `--auth grok` fail closed on cross-provider, untrusted remote, or non-loopback plaintext URLs (permitting only the matching official origin or loopback mocks).
+- **Grouped `hz status`:** Prints clean `Default:`, `OAuth:` (`chatgpt`, `grok`), `API Keys:`, `Paths:`, and `Build:` sections (exits `0` if at least one credential is active, `1` otherwise; run `hz status --help` for usage).
 
 ### Built-In Model Registry & Defaults
 
@@ -135,19 +139,20 @@ hz -p "refactor parser" \
 
 ## 3. Everyday CLI Workflows
 
-```sh
-# Scrollback interactive-style output (streams progress to stderr, final answer to stdout)
-hz "find and fix the race condition in worker.py"
+Running a task always uses `-p "TASK"` (or `--prompt "TASK"`, or `-p -` to read from stdin). On an interactive terminal (TTY stderr), live scrollback progress streams to stderr while the final answer goes to stdout; when stderr is not a TTY (pipes, scripts, CI), live scrollback progress chatter is suppressed while fatal errors still go to stderr, final answers still go to stdout, and `--json` NDJSON output is unchanged.
 
-# Headless / pipeable mode with explicit turn & cost budgets
-hz -p "summarize test failures" --max-turns 15 --max-cost 0.50
+```sh
+# Run a task with `-p` / `--prompt` and explicit turn & cost budgets
+hz -p "find and fix the race condition in worker.py"
+hz --prompt "summarize test failures" --max-turns 15 --max-cost 0.50
 git diff | hz -p - --json
+hz help
 
 # Session continuation, resuming, same-provider model switching, and forking
-hz -c "now add regression tests"
-hz --resume <id-prefix> "continue"
-hz --resume <id-prefix> --model gpt-6.2-sol "continue with a stronger model"  # Same-provider model switch
-hz --resume <id-prefix> --fork "try an alternative approach"
+hz -c -p "now add regression tests"
+hz --resume <id-prefix> -p "continue"
+hz --resume <id-prefix> --model gpt-6.2-sol -p "continue with a stronger model"  # Same-provider model switch
+hz --resume <id-prefix> --fork -p "try an alternative approach"
 hz sessions list
 hz sessions rm <id>
 
@@ -165,6 +170,7 @@ hz trace <id> --verify
 
 | Flag | Values | When to Use |
 | --- | --- | --- |
+| `-p`, `--prompt` | `TASK` or `-` | Required to run a task (`-p -` reads the task prompt from stdin). |
 | `--shell-mode` | `fast` (default), `login`, `persistent` | `fast` runs `bash --norc --noprofile -c` fronted by Tier-1 NOFORK (`~39 µs`) and direct `$PATH` spawn (safe with `--parallel-tools`); `login` runs `bash -lc`; `persistent` keeps a warm GNU Bash co-process preserving cwd/env and emitting `[exit N, X.Xs, cwd=/path]` when cwd changes. |
 | `--parallel-tools` | `1..8` | Runs multi-call turns concurrently in deterministic `call_id` order (active in `fast` / `login` modes). |
 | `--persist` | `durable` (default), `fast`, `ephemeral` | `durable` writes full `transcript.json`, `log/journal.jsonl`, `log/outputs/`, and `calltrace` with turn-boundary `fsync`, final flush / `auth.json` / switched `config.json` `F_FULLFSYNC` on macOS (falling back to `fsync` on Linux/`ENOTSUP`), and final log `fdatasync`; `fast` skips `fsync`/`F_FULLFSYNC` while staying `SIGKILL`-safe via atomic temp-file rename; `ephemeral` omits `transcript.json` editing instructions, writes nothing under `~/.handz`, still supports `hz attach`, and deletes its private `/tmp/hz-ephemeral-*` dir on exit/signal. |
@@ -177,16 +183,16 @@ hz trace <id> --verify
 | `--compaction` | `auto` (default), `mask_only`, `summarize`, `off` | Controls the 2-stage virtual memory pager (see Section 4). |
 | `--compaction-threshold` | positive integer | Overrides the automatic 3-rule compaction trigger threshold (tokens). |
 | `--raw-output` | flag | Preserves raw ANSI escape codes and `\r` progress bytes in tool output (binary guard and 25%/75% truncation still apply). |
-| `--ws` / `--no-ws` | `auto` (default), `on`, `off` | Controls OpenAI Responses WebSocket transport (falls back to HTTP SSE on 404). |
+| `--ws` | `auto` (default), `on`, `off` | Controls OpenAI Responses WebSocket transport (use `--ws off` to disable; `auto` falls back to HTTP SSE on 404). |
 | `--no-project-instructions` | flag | Skips loading `AGENTS.md` and project skills. |
 | `--json` | flag | Emits newline-delimited JSON events (`session`, `model_call`, `text`, `reasoning`, `tool_start`, `tool_end`, `context_edit`, `retry`, `transport_fallback`, `compaction_start`, `compaction`, `compaction_failed`, `result`). |
 
-### Strict CLI Validation & `--` Separator
+### Strict CLI Validation
 
-`hz` validates CLI arguments strictly: unknown options, missing or out-of-range option values, invalid enum values, and unexpected positional arguments fail closed immediately with exit code **`2`**. Use `--` to end option parsing when passing a task prompt or attachment path that starts with `-`:
+`hz` validates CLI arguments strictly: running a task requires `-p` / `--prompt` (bare positional arguments such as `hz "task"` or `hz foo` fail closed with exit code **`2`**; `hz help` prints top-level usage and exits `0`). Unknown options, missing or out-of-range option values, invalid enum values, and unexpected positional arguments also fail closed immediately with exit code **`2`**. Prompts starting with `-` work directly after `-p`, and subcommands like `hz attach` accept `--` to terminate option parsing:
 
 ```sh
-hz --max-turns 10 -- "- check why negative flags failed"
+hz --max-turns 10 -p "- check why negative flags failed"
 hz attach -- -weird-screenshot.png
 ```
 
@@ -275,7 +281,7 @@ hz mcp-serve --http 0.0.0.0:8766 --token "$HZ_TOKEN"    # Non-loopback HTTP (req
 Exposes `hz_run`, `hz_start`, `hz_status`, `hz_steer`, and `hz_cancel`:
 
 - **Runtime override schema fields:** Alongside `task`, `cwd`, `model`, `provider`, `api_base`, `effort`, `shell_mode`, `session_id`, `auth`, `api_key_env`, `stream`, `steerable`, and `no_project_instructions`, both `hz_run` and `hz_start` accept `speed` (`standard|fast|ultrafast`), `service_tier` (`default|flex|priority|ultrafast|scale`), `max_turns`, `max_cost`, `parallel_tools` (`1..8`), `compaction` (`auto|mask_only|summarize|off`), `persist_mode` (`durable|fast|ephemeral`), `ws_mode` (`auto|on|off`), `max_output_tokens`, and `bash_timeout_s`.
-- **Live usage & warm pooling:** `hz_status` streams live incremental `usage` counters (`turns`, `model_calls`, `tool_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`) alongside `recent_events` while a background job runs. Resumed `session_id` calls share a bounded exclusive-lease `WarmPool` (up to `16` warm `WarmSession`s, `10 min` idle TTL) to keep `harness.Session` / `WireCache` and connections hot without concurrent collisions.
+- **Compact `hz_status`, live usage & warm pooling:** By default, `hz_status` returns compact progress including live incremental `usage` counters (`turns`, `model_calls`, `tool_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`) and `last_event` (the latest event object or `null`), omitting `recent_events` to keep polling responses small. Pass `"include_events": true` to return both `last_event` and the full `recent_events` array. Resumed `session_id` calls share a bounded exclusive-lease `WarmPool` (up to `16` warm `WarmSession`s, `10 min` idle TTL) to keep `harness.Session` / `WireCache` and connections hot without concurrent collisions.
 - **HTTP hardening:** When `--token <SECRET>` is set, all HTTP endpoints except `GET /health` require `Authorization: Bearer <SECRET>` (constant-time SHA-256 comparison). Unauthenticated loopback HTTP binds enforce the `Host`/`Origin` `403` guard against DNS rebinding and cross-origin browser requests; non-loopback HTTP binds without `--token` fail closed with exit code `2` unless `--allow-unauthenticated` is passed.
 
 ### Lean MCP Client & CodeMode Bridge (`hz mcp`)
@@ -291,10 +297,6 @@ SOCK=$(hz mcp socket docs)
 printf '{"tool":"search","args":{"query":"a"}}\n{"tool":"search","args":{"query":"b"}}\n' \
   | hz mcp batch docs --concurrency 8
 ```
-
-### Stdio NDJSON RPC (`hz rpc`)
-
-Send newline-delimited JSON commands (`ping`, `create`, `configure`, `submit`, `steer`, `cancel`, `status`, `shutdown`) on stdin and stream structured events on stdout.
 
 ---
 
@@ -348,10 +350,9 @@ Load a C-ABI `hz_engine_*` shared library directly in-process (zero HTTP/TCP to 
 
 ```sh
 # Standalone zero-network CLI invocation
-hz --json --model qwen4-35b-a3b --shell-mode persistent \
+hz -p "fix the failing tests" --json --model qwen4-35b-a3b --shell-mode persistent \
   --engine-plugin /path/to/libqwengine_hz.so \
-  --engine-config '{"ctx":131072,"greedy":true}' \
-  "fix the failing tests"
+  --engine-config '{"ctx":131072,"greedy":true}'
 
 # Share one in-process VRAM model across many concurrent daemon sessions
 hz serve --socket /tmp/hz-gpu.sock \

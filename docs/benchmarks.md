@@ -5,7 +5,7 @@ This document consolidates `handz` (`hz`) measurements across five complementary
 1. **Binary, WASM & Memory Footprint (§1)** across compile-time build profiles (`aarch64-macos`, `x86_64-linux`, & `aarch64-linux`).
 2. **Core 5-Seam Runtime Microbenchmarks (§2)** (`WireCache`, 3-Tier Bash Router, parallel tools, CodeMode MCP, mock `EnginePlugin`, 10k-seed VOPR simulator).
 3. **Live Cloud Head-to-Head (§3)** (`gpt-6.2-sol`, `medium` + `ultrafast`) comparing `handz` vs. Python `FreeHand` vs. `Codex CLI`.
-4. **Ultra-Fast Inference Stress Tests — 1k–3k tok/s (§4–§7):** Local RTX PRO 6000 Blackwell (`qwengine` + zero-network `-Dno-net` `libqwengine_hz.so` `EnginePlugin`, §4), reasoning effort sweep & KV-cache prefix invariant (§5), remote Cerebras wafer-scale (`qwen-3.8-27b`, `gpt-oss-120b`) & all 6 host surfaces (§6), and the resulting 1k–5k tok/s growing-context bottleneck curve (§7).
+4. **Ultra-Fast Inference Stress Tests — 1k–3k tok/s (§4–§7):** Local RTX PRO 6000 Blackwell (`qwengine` + zero-network `-Dno-net` `libqwengine_hz.so` `EnginePlugin`, §4), reasoning effort sweep & KV-cache prefix invariant (§5), remote Cerebras wafer-scale (`qwen-3.8-27b`, `gpt-oss-120b`) & host surfaces (§6), and the resulting 1k–5k tok/s growing-context bottleneck curve (§7).
 5. **Design Evolution — Minimal Baseline (`4a483e4`) vs. Current `handz` (§8):** Controlled harness overhead, output hygiene, signal/PGID teardown, and live multi-provider E2E comparison.
 
 ---
@@ -16,13 +16,13 @@ This document consolidates `handz` (`hz`) measurements across five complementary
 
 | Profile / Artifact | `aarch64-macos` (stripped / raw) | `x86_64-linux` (`-Dstrip=true`) | `aarch64-linux` (`-Dstrip=true`) |
 | --- | ---: | ---: | ---: |
-| Full `hz` (all 3 providers, all 6 surfaces, TLS, WS, `-Doauth=all`) | **1.28 MiB** (`1,345,656 B`) / `1.47 MiB` raw; `x86_64`: **1.64 MiB** (`1,721,459 B`) | **1.60 MiB** static (`1,681,864 B`) / **1.61 MiB** glibc (`1,691,808 B`) | **1.30 MiB** static (`1,367,016 B`) / **1.30 MiB** glibc (`1,364,720 B`) |
+| Full `hz` (all 3 providers, all host surfaces, TLS, WS, `-Doauth=all`; `0.0.2` baseline) | **1.28 MiB** (`1,345,656 B`) / `1.47 MiB` raw; `x86_64`: **1.64 MiB** (`1,721,459 B`) | **1.60 MiB** static (`1,681,864 B`) / **1.61 MiB** glibc (`1,691,808 B`) | **1.30 MiB** static (`1,367,016 B`) / **1.30 MiB** glibc (`1,364,720 B`) |
 | `-Dsurfaces=cli` (`-Dcli-only=true`, all 3 providers + TLS + `-Doauth=all`) | **1.08 MiB** (`1,130,872 B`) / `1.23 MiB` raw | **1.33 MiB** static (`1,394,944 B`) | — |
 | Grok-only CLI (`-Dsurfaces=cli -Dproviders=responses -Doauth=grok`) | **992 KiB** (`1,015,288 B`) / `1.10 MiB` raw | **1.20 MiB** static (`1,253,808 B`) | — |
 | ChatGPT-only CLI (`-Dsurfaces=cli -Dproviders=responses -Doauth=chatgpt`) | **1,008 KiB** (`1,031,784 B`) / `1.12 MiB` raw | **1.21 MiB** static (`1,267,976 B`) | — |
 | Anthropic-only CLI (`-Dsurfaces=cli -Dproviders=anthropic`, OAuth auto-off) | **975 KiB** (`998,744 B`) / `1.08 MiB` raw | **1.17 MiB** static (`1,225,536 B`) | — |
 | Local GPU HTTP/`AF_UNIX` (`-Dsurfaces=cli -Dproviders=chat -Dno-tls -Doauth=none`) | **750 KiB** (`767,544 B`) / `856 KiB` raw | **898 KiB** static (`919,184 B`) | — |
-| Stdio IDE/RPC Chat `EnginePlugin` (`-Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net`) | **717 KiB** (`734,408 B`) / `821 KiB` raw | **862 KiB** static (`882,464 B`) | — |
+| Stdio IDE Chat `EnginePlugin` (`0.0.2` historical `-Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net`; `rpc` removed post-`0.0.2`, use `-Dsurfaces=cli,acp`) | **717 KiB** (`734,408 B`) / `821 KiB` raw | **862 KiB** static (`882,464 B`) | — |
 | Zero-Network Chat `EnginePlugin` (`-Dsurfaces=cli -Dproviders=chat -Dno-net`) | **669 KiB** (`684,872 B`) / `763 KiB` raw | **802 KiB** static (`821,320 B`) / **801 KiB** glibc (`819,928 B`) | — |
 | Zero-Network Responses `EnginePlugin` (`-Dsurfaces=cli -Dproviders=responses -Dno-net`) | **669 KiB** (`684,872 B`) / `761 KiB` raw | **790 KiB** static (`809,320 B`) | — |
 | `libhandz.{dylib,so}` (C ABI shared, PIE-safe) | **456 KiB** (`466,592 B`) | **466 KiB** (`477,200 B`) | **414 KiB** (`423,440 B`) |
@@ -30,7 +30,7 @@ This document consolidates `handz` (`hz`) measurements across five complementary
 | `handz.wasm` single-provider (`responses` / `anthropic` / `chat`) | **324 KiB** (`133 KiB` gz) / **325 KiB** (`134 KiB` gz) / **334 KiB** (`137 KiB` gz) | — | — |
 | `handz-wasi.wasm` (`wasm32-wasi`, all 3 providers) | **442 KiB** (`452,504 B`) / **178 KiB** gz | **442 KiB** (`452,504 B`) | — |
 
-*All 5 non-CLI host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, `rpc`) combined add `210 KiB` stripped on `aarch64-macos` (`280 KiB` on static `x86_64-linux`). On macOS ARM64, `strip -x` + ad-hoc `codesign` removes ~13% of Mach-O symbol metadata (`1.47 MiB` raw → `1.28 MiB` stripped).*
+*In the `0.0.2` baseline measurement, all non-CLI host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, plus historical `rpc`) combined added `210 KiB` stripped on `aarch64-macos` (`280 KiB` on static `x86_64-linux`). On macOS ARM64, `strip -x` + ad-hoc `codesign` removes ~13% of Mach-O symbol metadata (`1.47 MiB` raw → `1.28 MiB` stripped).*
 
 ### Cold Startup & True Own Process Peak RSS (`VmHWM`, Xeon 6960P Linux)
 
@@ -142,7 +142,7 @@ Running the 8-file, 15-test `minidb` benchmark across all 4 reasoning effort tie
 
 ---
 
-## 6. Live Wafer-Scale Cloud (`Cerebras` ~1,950–2,900 tok/s) & All 6 Host Surfaces
+## 6. Live Wafer-Scale Cloud (`Cerebras` ~1,950–2,900 tok/s) & Host Surfaces
 
 ### Cerebras Cloud Inference (`https://api.cerebras.ai/v1`, WAN HTTPS from macOS)
 
@@ -161,7 +161,7 @@ Measured with `hz` `ReleaseFast` (`--provider cerebras --shell-mode persistent -
 
 Turn-to-turn gap *including* Tier-1 NOFORK bash execution, durable disk journal, calltrace, and wire serialization measured **`2.0–9.0 ms`** (`< 3%` of wall time on `qwen-3.8-27b`'s 3.80 s `minidb` run).
 
-### All 6 Host Surfaces Verified Live Against Real `Qwen4-35B-A3B` (Blackwell)
+### Host Surfaces Verified Live Against Real `Qwen4-35B-A3B` (Blackwell, `0.0.1`/`0.0.2`)
 
 | Surface / Topology | Result | Measured Latency / Memory |
 | --- | --- | --- |
@@ -169,7 +169,7 @@ Turn-to-turn gap *including* Tier-1 NOFORK bash execution, durable disk journal,
 | `hz` CLI (`-Dno-net`, in-process `libqwengine_hz.so`; `726 KiB` earlier baseline, `809 KiB` glibc in `0.0.1`) | **15/15 `minidb`, 6/6 `ledger`** | Zero HTTP/TCP; `gaps = [0, 1, 1, 0] ms` |
 | `hz serve` (`AF_UNIX` → `qwengine-serve`) | **4/4 & 8/8** | `B=4`: `871.8 ms` (`8.09 MiB` HWM); `B=8`: `1,701.7 ms` (`13.01 MiB` HWM = **`1.63 MiB/agent`**) |
 | `hz serve --engine-plugin` (in-process GPU, zero HTTP) | **4/4 + 3/3 cancel** | `B=4`: `889.2 ms`; live Blackwell cancel: **`2.30–3.14 ms`** C++ / **`7.77–10.14 ms`** e2e |
-| `hz rpc` (NDJSON stdio) | **Pass** | `202.1 ms` live 2-turn tool loop |
+| `hz rpc` *(historical `0.0.1`/`0.0.2` NDJSON stdio; removed post-`0.0.2`)* | **Pass** | `202.1 ms` live 2-turn tool loop |
 | `hz acp` (Agent Client Protocol stdio) | **Pass** | `217.3 ms` live 2-turn tool loop |
 | `hz mcp-serve` + `hz mcp socket` + `hz mcp batch --concurrency 2` | **Pass** | `483.1 ms` concurrent 2-agent delegation batch |
 | Live `AF_UNIX` System-1 hooks (`pre_turn` + `post_bash`, 9 RPCs) | **15/15 `minidb`** | `5,495.5 ms` (`4–8 ms` hook round-trip) |
@@ -225,7 +225,7 @@ Apples-to-apples pure decode probe (`--effort low`, no tools, `--persist ephemer
 | **Anthropic `claude-sonnet-5-5`** (`medium`) | **199** / 183 tok/s (`0.66 s`) | **14/14** | **13.67 s** | 4 / 3 | `19,292` (**56.3%**) | 1,507 (0) | `$0.0383` | **4/4 identical** |
 | **xAI Grok `grok-4.7-build-fast`** (`medium`, Grok OAuth) | **208** / 165 tok/s (`2.03 s`)* | **14/14** | **27.09 s** | 4 / 3 | `28,059` (**20.5%**) | 4,365 (1,904) | `$0.1473` *(plan)* | **4/4 identical** |
 
-*\*On longer sustained Zig code-generation runs (`2.5k–3.1k` visible tokens, `8k–59k` total output including reasoning), `grok-4.7-build-fast` sustained **271–282 tok/s** visible decode (**160–202 tok/s** all-in including reasoning) with **0.95–1.15 s** first-delta TTFT across `low`/`medium`/`high` efforts. Live Grok OAuth also passed `hz attach` PNG vision (`1.47 s`), `--parallel-tools 4` (`3.17 s`, 4 tools in 1 turn, `76.5%` cached), `--fork` (`0.85 s`, `68.5%` cached), 2-stage pager compaction (`93.4%` cached, 7/7 identical traces), and all host surfaces (`hz rpc` WarmSession `90.6%`/`82.7%` cached, `hz mcp-serve`, `hz serve`, `hz acp`).*
+*\*On longer sustained Zig code-generation runs (`2.5k–3.1k` visible tokens, `8k–59k` total output including reasoning), `grok-4.7-build-fast` sustained **271–282 tok/s** visible decode (**160–202 tok/s** all-in including reasoning) with **0.95–1.15 s** first-delta TTFT across `low`/`medium`/`high` efforts. Live Grok OAuth also passed `hz attach` PNG vision (`1.47 s`), `--parallel-tools 4` (`3.17 s`, 4 tools in 1 turn, `76.5%` cached), `--fork` (`0.85 s`, `68.5%` cached), 2-stage pager compaction (`93.4%` cached, 7/7 identical traces), and host surfaces (`hz mcp-serve`, `hz serve`, `hz acp`, plus historical `0.0.2` `hz rpc` WarmSession `90.6%`/`82.7%` cached).*
 
 ### Historical Multi-Provider `0.0.1` Verification (`minidb` 4-Module / 14-Test Suite, Pager & Vision)
 
