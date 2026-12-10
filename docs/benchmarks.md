@@ -12,7 +12,7 @@ This document consolidates `handz` (`hz`) measurements across five complementary
 
 ## 1. Binary, WASM & Footprint Overview
 
-### Compile-Time Profile Size Matrix (Current `HEAD` / post-`0.0.2`, `ReleaseSmall`, Zig `0.17.1`, stripped)
+### Compile-Time Profile Size Matrix (`0.0.3` / `0.0.2` Baseline, `ReleaseSmall`, Zig `0.17.1`, stripped)
 
 | Profile / Artifact | `aarch64-macos` (stripped / raw) | `x86_64-linux` (`-Dstrip=true`) | `aarch64-linux` (`-Dstrip=true`) |
 | --- | ---: | ---: | ---: |
@@ -22,7 +22,7 @@ This document consolidates `handz` (`hz`) measurements across five complementary
 | ChatGPT-only CLI (`-Dsurfaces=cli -Dproviders=responses -Doauth=chatgpt`) | **1,008 KiB** (`1,031,784 B`) / `1.12 MiB` raw | **1.21 MiB** static (`1,267,976 B`) | — |
 | Anthropic-only CLI (`-Dsurfaces=cli -Dproviders=anthropic`, OAuth auto-off) | **975 KiB** (`998,744 B`) / `1.08 MiB` raw | **1.17 MiB** static (`1,225,536 B`) | — |
 | Local GPU HTTP/`AF_UNIX` (`-Dsurfaces=cli -Dproviders=chat -Dno-tls -Doauth=none`) | **750 KiB** (`767,544 B`) / `856 KiB` raw | **898 KiB** static (`919,184 B`) | — |
-| Stdio IDE Chat `EnginePlugin` (`0.0.2` historical `-Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net`; `rpc` removed post-`0.0.2`, use `-Dsurfaces=cli,acp`) | **717 KiB** (`734,408 B`) / `821 KiB` raw | **862 KiB** static (`882,464 B`) | — |
+| Stdio IDE Chat `EnginePlugin` (`0.0.2` historical `-Dsurfaces=cli,acp,rpc -Dproviders=chat -Dno-net`; `rpc` removed in `0.0.3`, use `-Dsurfaces=cli,acp`) | **717 KiB** (`734,408 B`) / `821 KiB` raw | **862 KiB** static (`882,464 B`) | — |
 | Zero-Network Chat `EnginePlugin` (`-Dsurfaces=cli -Dproviders=chat -Dno-net`) | **669 KiB** (`684,872 B`) / `763 KiB` raw | **802 KiB** static (`821,320 B`) / **801 KiB** glibc (`819,928 B`) | — |
 | Zero-Network Responses `EnginePlugin` (`-Dsurfaces=cli -Dproviders=responses -Dno-net`) | **669 KiB** (`684,872 B`) / `761 KiB` raw | **790 KiB** static (`809,320 B`) | — |
 | `libhandz.{dylib,so}` (C ABI shared, PIE-safe) | **456 KiB** (`466,592 B`) | **466 KiB** (`477,200 B`) | **414 KiB** (`423,440 B`) |
@@ -30,7 +30,7 @@ This document consolidates `handz` (`hz`) measurements across five complementary
 | `handz.wasm` single-provider (`responses` / `anthropic` / `chat`) | **324 KiB** (`133 KiB` gz) / **325 KiB** (`134 KiB` gz) / **334 KiB** (`137 KiB` gz) | — | — |
 | `handz-wasi.wasm` (`wasm32-wasi`, all 3 providers) | **442 KiB** (`452,504 B`) / **178 KiB** gz | **442 KiB** (`452,504 B`) | — |
 
-*In the `0.0.2` baseline measurement, all non-CLI host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, plus historical `rpc`) combined added `210 KiB` stripped on `aarch64-macos` (`280 KiB` on static `x86_64-linux`). On macOS ARM64, `strip -x` + ad-hoc `codesign` removes ~13% of Mach-O symbol metadata (`1.47 MiB` raw → `1.28 MiB` stripped).*
+*In `0.0.3` (after dropping `hz rpc` and ChatGPT's loopback server), full `hz` dropped further to **1.26 MiB** stripped (`1,321,568 B` / `1.45 MiB` raw) on `aarch64-macos`. In the `0.0.2` baseline measurement above, all non-CLI host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`, plus historical `rpc`) combined added `210 KiB` stripped on `aarch64-macos` (`280 KiB` on static `x86_64-linux`). On macOS ARM64, `strip -x` + ad-hoc `codesign` removes ~13% of Mach-O symbol metadata.*
 
 ### Cold Startup & True Own Process Peak RSS (`VmHWM`, Xeon 6960P Linux)
 
@@ -169,7 +169,7 @@ Turn-to-turn gap *including* Tier-1 NOFORK bash execution, durable disk journal,
 | `hz` CLI (`-Dno-net`, in-process `libqwengine_hz.so`; `726 KiB` earlier baseline, `809 KiB` glibc in `0.0.1`) | **15/15 `minidb`, 6/6 `ledger`** | Zero HTTP/TCP; `gaps = [0, 1, 1, 0] ms` |
 | `hz serve` (`AF_UNIX` → `qwengine-serve`) | **4/4 & 8/8** | `B=4`: `871.8 ms` (`8.09 MiB` HWM); `B=8`: `1,701.7 ms` (`13.01 MiB` HWM = **`1.63 MiB/agent`**) |
 | `hz serve --engine-plugin` (in-process GPU, zero HTTP) | **4/4 + 3/3 cancel** | `B=4`: `889.2 ms`; live Blackwell cancel: **`2.30–3.14 ms`** C++ / **`7.77–10.14 ms`** e2e |
-| `hz rpc` *(historical `0.0.1`/`0.0.2` NDJSON stdio; removed post-`0.0.2`)* | **Pass** | `202.1 ms` live 2-turn tool loop |
+| `hz rpc` *(historical `0.0.1`/`0.0.2` NDJSON stdio; removed in `0.0.3`)* | **Pass** | `202.1 ms` live 2-turn tool loop |
 | `hz acp` (Agent Client Protocol stdio) | **Pass** | `217.3 ms` live 2-turn tool loop |
 | `hz mcp-serve` + `hz mcp socket` + `hz mcp batch --concurrency 2` | **Pass** | `483.1 ms` concurrent 2-agent delegation batch |
 | Live `AF_UNIX` System-1 hooks (`pre_turn` + `post_bash`, 9 RPCs) | **15/15 `minidb`** | `5,495.5 ms` (`4–8 ms` hook round-trip) |
@@ -213,7 +213,7 @@ Controlled benchmarks (`aarch64-macos`, `ReleaseSmall`) and live multi-provider 
 | `SIGINT` during nested grandchild command | `exit=-2`, `grandchild_orphaned=True` | **`exit=130`**, `22.6 ms` cancel, **`grandchild_orphaned=False`** | Leak fixed |
 | Full `ReleaseSmall` binary (`aarch64-macos`) | `1,536,272 B` (`1.46 MiB`) | `1,629,952 B` (`1.55 MiB`) | `+91.5 KiB` (`+6.1%`) |
 
-### Live Multi-Provider `HEAD` Cloud Benchmark (Post-`0.0.2`, WAN HTTPS from macOS ARM64)
+### Live Multi-Provider `0.0.3` Cloud Benchmark (WAN HTTPS from macOS ARM64)
 
 Apples-to-apples pure decode probe (`--effort low`, no tools, `--persist ephemeral`, identical ~120-line Python rate-limiter prompt) and full 4-module / 14-test `minidb` bug-fix suite (`hz` `ReleaseSmall`, all traces verified with `hz trace <id> --verify`):
 

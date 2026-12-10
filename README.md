@@ -70,7 +70,7 @@ Full methodology, live host-surface traces, effort sweeps, growing-context curve
 
 | Metric | Measured Result |
 | --- | --- |
-| Binary size (`ReleaseSmall`, stripped) | **1.28 MiB** macOS ARM64 (`1.47 MiB` raw) / **1.60 MiB** static x86_64 Linux / **1.30 MiB** static ARM64 Linux full; **750 KiB** macOS / **898 KiB** Linux self-hosted local-GPU; **669 KiB** macOS / **802 KiB** Linux zero-network (`-Dno-net`) |
+| Binary size (`ReleaseSmall`, stripped) | **1.26 MiB** macOS ARM64 (`1.45 MiB` raw) / **1.60 MiB** static x86_64 Linux / **1.30 MiB** static ARM64 Linux full; **750 KiB** macOS / **898 KiB** Linux self-hosted local-GPU; **669 KiB** macOS / **802 KiB** Linux zero-network (`-Dno-net`) |
 | WASM core (`handz.wasm`, `ReleaseSmall`) | **439 KiB** (**176 KiB** gz) all 3 providers / **324–334 KiB** (**133–137 KiB** gz) single-provider (`442 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
 | Cold startup & peak RSS (Xeon 6960P Linux) | **2.05 ms** cold start (52.5× faster than Python stdlib); **3.40 MiB** own `VmHWM` (`1.63 MiB/agent` in `hz serve` at `B=8`) |
 | 3-Tier Bash Router (`nl -ba \| sed -n`) | **39 µs** Tier-1 NOFORK / **122 µs** PersistentShell / `11,071 µs` cold bash (**284×**) |
