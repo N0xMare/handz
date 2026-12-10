@@ -622,10 +622,7 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
                 "client_id": auth_srv.client_id,
             })
             callback_url = f"http://127.0.0.1:1455/auth/callback?{cb_qs}"
-            login_proc.stdin.write(callback_url + "\n")
-            login_proc.stdin.flush()
-            login_proc.stdin.close()
-            rest_out, err_out = login_proc.communicate(timeout=15)
+            rest_out, err_out = login_proc.communicate(input=callback_url + "\n", timeout=15)
             full_out = "".join(seen_lines) + rest_out
             assert login_proc.returncode == 0, (
                 f"hz login chatgpt failed (rc={login_proc.returncode}):\nstdout={full_out}\nstderr={err_out}"
