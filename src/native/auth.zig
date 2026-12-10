@@ -27,7 +27,7 @@ pub const ASYNC_REFRESH_MARGIN_S: f64 = 600.0;
 pub const ASYNC_REFRESH_FAIL_COOLDOWN_S: i64 = 30;
 pub const ASYNC_REFRESH_SUCCESS_COOLDOWN_S: i64 = 60;
 pub const OAUTH_HTTP_TIMEOUT_MS: u32 = 20_000;
-pub const CALLBACK_READ_TIMEOUT_MS: u32 = 5_000;
+const MAX_CALLBACK_LINE_BYTES: usize = 8192;
 
 pub const GROK_ISSUER = "https://auth.x.ai";
 pub const GROK_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828";
@@ -88,7 +88,7 @@ pub fn waitForAsyncRefresh() void {
 
 fn warnAuth(io: Io, context: []const u8, err: anyerror) void {
     var buf: [256]u8 = undefined;
-    var w: Io.File.Writer = .init(.stderr(), io, &buf);
+    var w: Io.File.Writer = .initStreaming(.stderr(), io, &buf);
     w.interface.print("hz warning: {s}: {s}\n", .{ context, @errorName(err) }) catch return;
     w.interface.flush() catch {};
 }
@@ -251,10 +251,8 @@ pub const ResolvedCreds = struct {
 };
 
 pub const LoginOptions = struct {
-    port: u16 = DEFAULT_PORT,
     new_account: bool = false,
-    no_browser: bool = false,
-    timeout_s: u32 = 600,
+    in_file: ?Io.File = null,
     notify_ctx: ?*anyopaque = null,
     notify_fn: ?*const fn (ctx: ?*anyopaque, msg: []const u8) void = null,
 };
@@ -334,7 +332,7 @@ fn urlDecode(allocator: Allocator, s: []const u8) ![]u8 {
         if (s[i] == '+') {
             try out.append(allocator, ' ');
             i += 1;
-        } else if (s[i] == '%' and i + 2 < s.len) {
+        } else if (s[i] == '%' and i + 2 < s.len and std.ascii.isHex(s[i + 1]) and std.ascii.isHex(s[i + 2])) {
             if (std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16)) |byte| {
                 try out.append(allocator, byte);
                 i += 3;
@@ -1445,7 +1443,7 @@ pub const AuthStore = struct {
         const display_url = verification_uri_complete orelse verification_uri;
         {
             var buf: [1024]u8 = undefined;
-            var w: Io.File.Writer = .init(if (stderr_out) .stderr() else .stdout(), self.io, &buf);
+            var w: Io.File.Writer = .initStreaming(if (stderr_out) .stderr() else .stdout(), self.io, &buf);
             w.interface.print(
                 "Continue with Grok in your browser:\n  {s}\nEnter code: {s}\n",
                 .{ display_url, user_code },
@@ -1550,28 +1548,12 @@ pub const AuthStore = struct {
         };
     }
 
-    const PreparedAuthFlow = struct {
-        reauth: bool,
-        client_id: []const u8,
-        existing_subject: ?[]const u8,
-        verifier: []const u8,
-        state: []const u8,
-        nonce: []const u8,
-        redirect_uri: []const u8,
-        auth_url: []const u8,
-    };
-
-    const CallbackOutcome = struct {
-        auth_code: []const u8,
-        issued_client_id: []const u8,
-    };
-
     const VerifiedTokens = struct {
         token_val: Value,
         claims: IdTokenClaims,
     };
 
-    /// Runs the OpenAI ChatGPT OAuth 2.0 + PKCE loopback browser sign-in flow.
+    /// Runs the OpenAI ChatGPT OAuth 2.0 + PKCE paste-URL sign-in flow.
     pub fn loginChatGpt(self: AuthStore, opts: LoginOptions) AuthError!LoginResult {
         if (comptime !build_options.enable_chatgpt_oauth) return error.OAuthDisabled;
         const host_id = self.hostId() catch |err| switch (err) {
@@ -1584,20 +1566,23 @@ pub const AuthStore = struct {
         defer arena.deinit();
         const aa = arena.allocator();
 
-        // Bind loopback callback server before notifying or opening browser.
-        // Do NOT set reuse_address (which enables SO_REUSEPORT on POSIX) so a busy port
-        // reliably returns AddressInUse and falls back to an ephemeral 127.0.0.1:0 port.
-        const requested_addr: Io.net.IpAddress = .{ .ip4 = .loopback(opts.port) };
-        var server = requested_addr.listen(self.io, .{}) catch blk: {
-            if (opts.port == 0) return error.AuthFailed;
-            const any_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-            break :blk any_addr.listen(self.io, .{}) catch return error.AuthFailed;
-        };
-        defer server.deinit(self.io);
-        const bound_port = server.socket.address.getPort();
+        const flow = try self.preparePkceAndAuthUrl(aa, opts, host_id, DEFAULT_PORT);
+        const prompt = try std.fmt.allocPrint(
+            aa,
+            "Open this URL in any browser to sign in with ChatGPT:\n  {s}\n\nAfter approving, your browser will redirect to {s}?... (connection refused is expected).\nPaste the full redirected URL here: ",
+            .{ flow.auth_url, flow.redirect_uri },
+        );
+        if (opts.notify_fn) |nfn| {
+            nfn(opts.notify_ctx, prompt);
+        } else {
+            var buf: [2048]u8 = undefined;
+            var w: Io.File.Writer = .initStreaming(.stdout(), self.io, &buf);
+            w.interface.writeAll(prompt) catch {};
+            w.interface.flush() catch {};
+        }
 
-        const flow = try self.preparePkceAndAuthUrl(aa, opts, host_id, bound_port);
-        const cb = try self.awaitLoopbackCallback(aa, &server, bound_port, opts, flow);
+        const raw_line = try readCallbackLine(aa, self.io, opts.in_file orelse Io.File.stdin());
+        const cb = try parseCallbackUrl(aa, raw_line, flow);
         var verified = try self.exchangeAndVerifyTokens(aa, flow, cb);
         defer verified.claims.deinit(self.allocator);
         return self.persistAccountUnderLock(host_id, cb.issued_client_id, &verified);
@@ -1619,7 +1604,7 @@ pub const AuthStore = struct {
             if (self.loadAuthObjLeaky(aa)) |existing_root| {
                 if (getActiveAccount(existing_root)) |acct| {
                     if (json_util.getString(acct, "client_id")) |cid| {
-                        if (cid.len > 0) {
+                        if (cid.len > 0 and !std.mem.eql(u8, cid, DYNAMIC_CLIENT_ID)) {
                             reauth = true;
                             client_id = cid;
                             existing_email = json_util.getString(acct, "email");
@@ -1688,83 +1673,6 @@ pub const AuthStore = struct {
             .nonce = nonce,
             .redirect_uri = redirect_uri,
             .auth_url = auth_url,
-        };
-    }
-
-    fn awaitLoopbackCallback(
-        self: AuthStore,
-        aa: Allocator,
-        server: *Io.net.Server,
-        bound_port: u16,
-        opts: LoginOptions,
-        flow: PreparedAuthFlow,
-    ) AuthError!CallbackOutcome {
-        // Start callback accept loop concurrently before notifying / opening browser
-        var cb_ctx = CallbackServer{
-            .allocator = self.allocator,
-            .io = self.io,
-            .server = server,
-            .expected_state = flow.state,
-        };
-        defer cb_ctx.deinit();
-
-        var cb_future = self.io.concurrent(CallbackServer.serve, .{&cb_ctx}) catch return error.AuthFailed;
-        var cb_joined = false;
-        defer {
-            if (!cb_joined) {
-                cb_ctx.stopAndAbort(bound_port);
-                cb_future.await(self.io);
-            }
-        }
-
-        if (opts.notify_fn) |nfn| {
-            const msg = try std.fmt.allocPrint(
-                aa,
-                "Continue with ChatGPT in your browser. If it does not open, visit:\n{s}",
-                .{flow.auth_url},
-            );
-            nfn(opts.notify_ctx, msg);
-        }
-
-        if (!opts.no_browser) {
-            openBrowser(self.io, flow.auth_url, self.environ_map);
-        }
-
-        const wait_res = cb_ctx.done.waitTimeout(self.io, .{
-            .duration = .{
-                .raw = .fromSeconds(@intCast(opts.timeout_s)),
-                .clock = .awake,
-            },
-        });
-
-        cb_ctx.stopAndAbort(bound_port);
-        cb_future.await(self.io);
-        cb_joined = true;
-
-        wait_res catch return error.AuthFailed;
-
-        if (cb_ctx.err_code != null) return error.AuthFailed;
-        const raw_code = cb_ctx.code orelse return error.AuthFailed;
-        if (raw_code.len == 0) return error.AuthFailed;
-
-        const issued: []const u8 = if (flow.reauth) blk: {
-            if (cb_ctx.client_id) |cb_cid| {
-                if (cb_cid.len > 0 and !std.mem.eql(u8, cb_cid, flow.client_id)) {
-                    return error.AuthFailed;
-                }
-            }
-            break :blk flow.client_id;
-        } else blk: {
-            const cb_cid = cb_ctx.client_id orelse return error.AuthFailed;
-            if (cb_cid.len == 0 or std.mem.eql(u8, cb_cid, DYNAMIC_CLIENT_ID)) {
-                return error.AuthFailed;
-            }
-            break :blk try aa.dupe(u8, cb_cid);
-        };
-
-        return .{
-            .auth_code = try aa.dupe(u8, raw_code),
-            .issued_client_id = issued,
         };
     }
 
@@ -2190,211 +2098,120 @@ fn applyGrokTokenResponse(
     };
 }
 
-fn openBrowser(io: Io, url: []const u8, environ_map: ?*const std.process.Environ.Map) void {
-    switch (builtin.os.tag) {
-        .macos => {
-            const argv = [_][]const u8{ "open", url };
-            var child = std.process.spawn(io, .{
-                .argv = &argv,
-                .environ_map = environ_map,
-                .stdin = .ignore,
-                .stdout = .ignore,
-                .stderr = .ignore,
-            }) catch return;
-            _ = child.wait(io) catch {};
-        },
-        .linux => {
-            // Double-fork via subshell so `wait` reaps immediately with zero zombie process.
-            const argv = [_][]const u8{ "/bin/sh", "-c", "xdg-open \"$1\" >/dev/null 2>&1 &", "_", url };
-            var child = std.process.spawn(io, .{
-                .argv = &argv,
-                .environ_map = environ_map,
-                .stdin = .ignore,
-                .stdout = .ignore,
-                .stderr = .ignore,
-            }) catch return;
-            _ = child.wait(io) catch {};
-        },
-        else => return,
-    }
-}
-
-fn wakeLoopback(io: Io, port: u16) void {
-    const wake_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-    if (wake_addr.connect(io, .{ .mode = .stream })) |s| {
-        s.close(io);
-    } else |_| {}
-}
-
-const CallbackServer = struct {
-    allocator: Allocator,
-    io: Io,
-    server: *Io.net.Server,
-    expected_state: []const u8,
-    read_timeout_ms: u32 = CALLBACK_READ_TIMEOUT_MS,
-    done: Io.Event = .unset,
-    stop: std.atomic.Value(bool) = .init(false),
-    active_guard: http.SocketGuard = .{},
-    code: ?[]u8 = null,
-    client_id: ?[]u8 = null,
-    err_code: ?[]u8 = null,
-
-    fn deinit(self: *CallbackServer) void {
-        if (self.code) |c| self.allocator.free(c);
-        if (self.client_id) |c| self.allocator.free(c);
-        if (self.err_code) |e| self.allocator.free(e);
-        self.code = null;
-        self.client_id = null;
-        self.err_code = null;
-    }
-
-    fn stopAndAbort(self: *CallbackServer, port: u16) void {
-        self.stop.store(true, .release);
-        self.active_guard.abort(self.io);
-        if (!self.done.isSet()) wakeLoopback(self.io, port);
-    }
-
-    fn serve(self: *CallbackServer) void {
-        while (!self.stop.load(.acquire)) {
-            const conn = self.server.accept(self.io) catch break;
-            defer conn.close(self.io);
-            if (self.stop.load(.acquire)) break;
-
-            if (self.handleConn(conn)) {
-                self.done.set(self.io);
-                break;
-            }
-        }
-    }
-
-    fn handleConn(self: *CallbackServer, conn: Io.net.Stream) bool {
-        self.active_guard.track(self.io, conn.socket.handle) catch return false;
-        defer self.active_guard.clear(self.io);
-
-        var read_dl = net_util.DeadlineIo.init(self.io, self.read_timeout_ms);
-        var rbuf: [4096]u8 = undefined;
-        var sr = conn.reader(read_dl.io(), &rbuf);
-        const r = &sr.interface;
-
-        var req_buf: [16384]u8 = undefined;
-        var req_len: usize = 0;
-
-        while (req_len < req_buf.len) {
-            if (self.stop.load(.acquire)) return false;
-            const avail = r.peekGreedy(1) catch break;
-            const take = @min(avail.len, req_buf.len - req_len);
-            @memcpy(req_buf[req_len .. req_len + take], avail[0..take]);
-            req_len += take;
-            r.toss(take);
-            if (std.mem.indexOf(u8, req_buf[0..req_len], "\r\n\r\n") != null or
-                std.mem.indexOf(u8, req_buf[0..req_len], "\n\n") != null)
-            {
-                break;
-            }
-        }
-        if (req_len == 0 or self.stop.load(.acquire)) return false;
-
-        const req = req_buf[0..req_len];
-        const line_end = std.mem.indexOfAny(u8, req, "\r\n") orelse req.len;
-        const req_line = req[0..line_end];
-
-        var line_it = std.mem.splitScalar(u8, req_line, ' ');
-        const method = line_it.next() orelse {
-            sendHtmlPage(self.io, conn, 400, "Bad Request", "Invalid request.");
-            return false;
-        };
-        const target = line_it.next() orelse {
-            sendHtmlPage(self.io, conn, 400, "Bad Request", "Invalid request.");
-            return false;
-        };
-        if (!std.mem.eql(u8, method, "GET")) {
-            sendHtmlPage(self.io, conn, 405, "Method Not Allowed", "Method not allowed.");
-            return false;
-        }
-
-        const target_no_frag = if (std.mem.indexOfScalar(u8, target, '#')) |h| target[0..h] else target;
-        const q_idx = std.mem.indexOfScalar(u8, target_no_frag, '?');
-        const path = if (q_idx) |qi| target_no_frag[0..qi] else target_no_frag;
-        const query = if (q_idx) |qi| target_no_frag[qi + 1 ..] else "";
-
-        if (!std.mem.eql(u8, path, CALLBACK_PATH)) {
-            sendHtmlPage(self.io, conn, 404, "Not Found", "Not found.");
-            return false;
-        }
-
-        var q_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer q_arena.deinit();
-        const qa = q_arena.allocator();
-
-        var q_state: ?[]const u8 = null;
-        var q_code: ?[]const u8 = null;
-        var q_error: ?[]const u8 = null;
-        var q_client_id: ?[]const u8 = null;
-
-        var q_it = std.mem.splitScalar(u8, query, '&');
-        while (q_it.next()) |pair| {
-            if (pair.len == 0) continue;
-            const eq = std.mem.indexOfScalar(u8, pair, '=');
-            const raw_k = if (eq) |e| pair[0..e] else pair;
-            const raw_v = if (eq) |e| pair[e + 1 ..] else "";
-            const k = urlDecode(qa, raw_k) catch continue;
-            const v = urlDecode(qa, raw_v) catch continue;
-            if (std.mem.eql(u8, k, "state") and q_state == null) {
-                q_state = v;
-            } else if (std.mem.eql(u8, k, "code") and q_code == null) {
-                q_code = v;
-            } else if (std.mem.eql(u8, k, "error") and q_error == null) {
-                q_error = v;
-            } else if (std.mem.eql(u8, k, "client_id") and q_client_id == null) {
-                q_client_id = v;
-            }
-        }
-
-        if (q_state == null or !std.mem.eql(u8, q_state.?, self.expected_state)) {
-            sendHtmlPage(self.io, conn, 400, "Bad Request", "This sign-in link does not match the pending handz sign-in.");
-            return false;
-        }
-
-        if (q_error) |err_str| {
-            if (err_str.len > 0) {
-                sendHtmlPage(self.io, conn, 400, "Bad Request", "ChatGPT was not connected. You can close this window.");
-                self.err_code = self.allocator.dupe(u8, err_str) catch null;
-                return true;
-            }
-        }
-
-        if (q_code == null or q_code.?.len == 0) {
-            sendHtmlPage(self.io, conn, 400, "Bad Request", "The callback did not contain an authorization code.");
-            self.err_code = self.allocator.dupe(u8, "missing_code") catch null;
-            return true;
-        }
-
-        sendHtmlPage(self.io, conn, 200, "OK", "Signed in. You can close this window and return to the terminal.");
-        self.code = self.allocator.dupe(u8, q_code.?) catch null;
-        if (q_client_id) |cid| {
-            if (cid.len > 0) self.client_id = self.allocator.dupe(u8, cid) catch null;
-        }
-        return true;
-    }
+const PreparedAuthFlow = struct {
+    reauth: bool,
+    client_id: []const u8,
+    existing_subject: ?[]const u8,
+    verifier: []const u8,
+    state: []const u8,
+    nonce: []const u8,
+    redirect_uri: []const u8,
+    auth_url: []const u8,
 };
 
-fn sendHtmlPage(io: Io, conn: Io.net.Stream, status: u16, reason: []const u8, text: []const u8) void {
-    var body_buf: [512]u8 = undefined;
-    const body = std.fmt.bufPrint(
-        &body_buf,
-        "<!doctype html><meta charset=utf-8><title>handz</title><body style='font-family:system-ui;padding:3em'><p>{s}</p></body>",
-        .{text},
-    ) catch return;
+const CallbackOutcome = struct {
+    auth_code: []const u8,
+    issued_client_id: []const u8,
+};
 
-    var write_dl = net_util.DeadlineIo.init(io, CALLBACK_READ_TIMEOUT_MS);
-    var wbuf: [1024]u8 = undefined;
-    var sw = conn.writer(write_dl.io(), &wbuf);
-    const w = &sw.interface;
-    w.print(
-        "HTTP/1.1 {d} {s}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-        .{ status, reason, body.len, body },
-    ) catch return;
-    w.flush() catch {};
+fn constantTimeEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return diff == 0;
+}
+
+fn readCallbackLine(aa: Allocator, io: Io, f: Io.File) AuthError![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var ch: [1]u8 = undefined;
+    var cr_count: usize = 0;
+    while (true) {
+        const n = store.readStreamingChunk(io, f, &ch) catch return error.AuthFailed;
+        if (n == 0 or ch[0] == '\n') break;
+        if (ch[0] == '\r') {
+            cr_count += 1;
+            if (cr_count > MAX_CALLBACK_LINE_BYTES) return error.AuthFailed;
+            continue;
+        }
+        if (out.items.len >= MAX_CALLBACK_LINE_BYTES) return error.AuthFailed;
+        try out.append(aa, ch[0]);
+    }
+    return out.items;
+}
+
+fn parseCallbackUrl(aa: Allocator, raw_line: []const u8, flow: PreparedAuthFlow) AuthError!CallbackOutcome {
+    var trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
+    if (trimmed.len >= 2 and
+        ((trimmed[0] == '"' and trimmed[trimmed.len - 1] == '"') or
+            (trimmed[0] == '\'' and trimmed[trimmed.len - 1] == '\'')))
+    {
+        trimmed = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+    }
+    if (trimmed.len == 0) return error.AuthFailed;
+
+    const no_frag = if (std.mem.indexOfScalar(u8, trimmed, '#')) |h| trimmed[0..h] else trimmed;
+    const query: []const u8 = if (std.mem.indexOfScalar(u8, no_frag, '?')) |qi|
+        no_frag[qi + 1 ..]
+    else if (std.mem.indexOf(u8, no_frag, "code=") != null)
+        no_frag
+    else
+        return error.AuthFailed;
+
+    var q_state: ?[]const u8 = null;
+    var q_code: ?[]const u8 = null;
+    var q_error: ?[]const u8 = null;
+    var q_client_id: ?[]const u8 = null;
+
+    var q_it = std.mem.splitScalar(u8, query, '&');
+    while (q_it.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, pair, '=');
+        const raw_k = if (eq) |e| pair[0..e] else pair;
+        const raw_v = if (eq) |e| pair[e + 1 ..] else "";
+        const k = try urlDecode(aa, raw_k);
+        const v = try urlDecode(aa, raw_v);
+        if (std.mem.eql(u8, k, "state")) {
+            if (q_state != null) return error.AuthFailed;
+            q_state = v;
+        } else if (std.mem.eql(u8, k, "code")) {
+            if (q_code != null) return error.AuthFailed;
+            q_code = v;
+        } else if (std.mem.eql(u8, k, "error")) {
+            q_error = v;
+        } else if (std.mem.eql(u8, k, "client_id")) {
+            if (q_client_id != null) return error.AuthFailed;
+            q_client_id = v;
+        }
+    }
+
+    if (q_error != null) return error.AuthFailed;
+
+    const state = q_state orelse return error.AuthFailed;
+    if (flow.state.len == 0 or !constantTimeEql(state, flow.state)) return error.AuthFailed;
+
+    const code = q_code orelse return error.AuthFailed;
+    if (code.len == 0) return error.AuthFailed;
+
+    const issued: []const u8 = if (flow.reauth) blk: {
+        if (flow.client_id.len == 0 or std.mem.eql(u8, flow.client_id, DYNAMIC_CLIENT_ID)) return error.AuthFailed;
+        if (q_client_id) |cb_cid| {
+            if (cb_cid.len > 0 and !std.mem.eql(u8, cb_cid, flow.client_id)) {
+                return error.AuthFailed;
+            }
+        }
+        break :blk flow.client_id;
+    } else blk: {
+        const cb_cid = q_client_id orelse return error.AuthFailed;
+        if (cb_cid.len == 0 or std.mem.eql(u8, cb_cid, DYNAMIC_CLIENT_ID)) {
+            return error.AuthFailed;
+        }
+        break :blk try aa.dupe(u8, cb_cid);
+    };
+
+    return .{
+        .auth_code = try aa.dupe(u8, code),
+        .issued_client_id = issued,
+    };
 }
 
 fn testTmpHome(allocator: Allocator, io: Io, tag: []const u8) ![]u8 {
@@ -2656,7 +2473,7 @@ test "planSigns and resolveCredentials never leak ChatGPT token to custom api_ba
             try std.testing.expectEqualStrings("sk-openai-default", c.token.?);
         }
         try std.testing.expectError(error.OAuthDisabled, st.resolveCredentials(.openai_responses, .chatgpt, RESOURCE, "OPENAI_API_KEY", false));
-        try std.testing.expectError(error.OAuthDisabled, st.loginChatGpt(.{ .no_browser = true, .timeout_s = 1 }));
+        try std.testing.expectError(error.OAuthDisabled, st.loginChatGpt(.{}));
     }
     {
         var c = try st.resolveCredentials(.openai_responses, .auto, "http://127.0.0.1:8080/v1", "OPENAI_API_KEY", false);
@@ -3051,7 +2868,7 @@ test "logoutChatGpt OIDC discovery, token revocation, and local token clear pres
     try std.testing.expect(std.mem.indexOf(u8, disk_raw, "id-to-clear") == null);
 }
 
-test "loginChatGpt end-to-end loopback PKCE callback, code exchange, and JWT verification" {
+test "loginChatGpt end-to-end paste-URL PKCE callback, code exchange, and JWT verification" {
     if (comptime !build_options.enable_chatgpt_oauth) return;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -3076,83 +2893,88 @@ test "loginChatGpt end-to-end loopback PKCE callback, code exchange, and JWT ver
 
     const st = AuthStore.init(alloc, io, home, &env_map);
 
-    const NotifyBridge = struct {
+    const cb_path = try std.fmt.allocPrint(alloc, "{s}/callback_url.txt", .{home});
+    defer alloc.free(cb_path);
+    const write_f = try store.createFileAuto(io, cb_path, .{ .truncate = true, .read = false });
+    defer write_f.close(io);
+    const read_f = try store.openFileAuto(io, cb_path, .{ .mode = .read_only });
+    defer read_f.close(io);
+
+    const PromptBridge = struct {
         alloc: Allocator,
         io: Io,
-        url_ready: Io.Event = .unset,
-        auth_url: ?[]u8 = null,
+        write_f: Io.File,
+        prompt_msg: ?[]u8 = null,
+        redirect_uri_out: ?[]u8 = null,
+        nonce_out: ?[]u8 = null,
+        challenge_out: ?[]u8 = null,
+        wrote_callback: bool = false,
+
+        fn deinit(self: *@This()) void {
+            if (self.prompt_msg) |m| self.alloc.free(m);
+            if (self.redirect_uri_out) |r| self.alloc.free(r);
+            if (self.nonce_out) |n| self.alloc.free(n);
+            if (self.challenge_out) |c| self.alloc.free(c);
+        }
 
         fn onNotify(ctx_ptr: ?*anyopaque, msg: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
-            if (std.mem.indexOf(u8, msg, "http://")) |idx| {
-                self.auth_url = self.alloc.dupe(u8, msg[idx..]) catch null;
-            }
-            self.url_ready.set(self.io);
-        }
-    };
-
-    var bridge = NotifyBridge{ .alloc = alloc, .io = io };
-    defer if (bridge.auth_url) |u| alloc.free(u);
-
-    const BrowserSim = struct {
-        alloc: Allocator,
-        io: Io,
-        bridge: *NotifyBridge,
-        nonce_out: ?[]u8 = null,
-        challenge_out: ?[]u8 = null,
-
-        fn run(ctx: *@This()) !void {
-            try ctx.bridge.url_ready.wait(ctx.io);
-            const url = ctx.bridge.auth_url orelse return error.MissingUrl;
-            const q_idx = std.mem.indexOfScalar(u8, url, '?') orelse return error.MissingQuery;
+            self.prompt_msg = self.alloc.dupe(u8, msg) catch return;
+            const start = std.mem.indexOf(u8, msg, "http://") orelse return;
+            const rest = msg[start..];
+            const end = std.mem.indexOfAny(u8, rest, " \t\r\n") orelse rest.len;
+            const url = rest[0..end];
+            const q_idx = std.mem.indexOfScalar(u8, url, '?') orelse return;
             const qs = url[q_idx + 1 ..];
 
-            var redirect_uri: ?[]u8 = null;
-            defer if (redirect_uri) |r| ctx.alloc.free(r);
-            var state: ?[]u8 = null;
-            defer if (state) |s| ctx.alloc.free(s);
+            var state_opt: ?[]u8 = null;
+            defer if (state_opt) |s| self.alloc.free(s);
 
             var it = std.mem.splitScalar(u8, qs, '&');
             while (it.next()) |pair| {
                 const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-                const k = try urlDecode(ctx.alloc, pair[0..eq]);
-                defer ctx.alloc.free(k);
-                const v = try urlDecode(ctx.alloc, pair[eq + 1 ..]);
-                if (std.mem.eql(u8, k, "redirect_uri")) {
-                    redirect_uri = v;
-                } else if (std.mem.eql(u8, k, "state")) {
-                    state = v;
-                } else if (std.mem.eql(u8, k, "nonce")) {
-                    ctx.nonce_out = v;
-                } else if (std.mem.eql(u8, k, "code_challenge")) {
-                    ctx.challenge_out = v;
+                const k = urlDecode(self.alloc, pair[0..eq]) catch return;
+                defer self.alloc.free(k);
+                const v = urlDecode(self.alloc, pair[eq + 1 ..]) catch return;
+                if (std.mem.eql(u8, k, "redirect_uri") and self.redirect_uri_out == null) {
+                    self.redirect_uri_out = v;
+                } else if (std.mem.eql(u8, k, "state") and state_opt == null) {
+                    state_opt = v;
+                } else if (std.mem.eql(u8, k, "nonce") and self.nonce_out == null) {
+                    self.nonce_out = v;
+                } else if (std.mem.eql(u8, k, "code_challenge") and self.challenge_out == null) {
+                    self.challenge_out = v;
                 } else {
-                    ctx.alloc.free(v);
+                    self.alloc.free(v);
                 }
             }
 
-            const tr = http.Transport.init(ctx.alloc, ctx.io, null);
+            const redir = self.redirect_uri_out orelse return;
+            const state = state_opt orelse return;
+            const pasted = std.fmt.allocPrint(
+                self.alloc,
+                "{s}?code=auth-code-xyz&state={s}&client_id=cid-issued\r\n",
+                .{ redir, state },
+            ) catch return;
+            defer self.alloc.free(pasted);
 
-            const bad_url = try std.fmt.allocPrint(ctx.alloc, "{s}?code=bad&state=wrong&client_id=cid-issued", .{redirect_uri.?});
-            defer ctx.alloc.free(bad_url);
-            var bad_resp = try tr.get(bad_url, &.{}, null);
-            defer bad_resp.deinit(ctx.alloc);
-            if (bad_resp.status != 400) return error.ExpectedBadState400;
-
-            const good_url = try std.fmt.allocPrint(ctx.alloc, "{s}?code=auth-code-xyz&state={s}&client_id=cid-issued", .{ redirect_uri.?, state.? });
-            defer ctx.alloc.free(good_url);
-            var good_resp = try tr.get(good_url, &.{}, null);
-            defer good_resp.deinit(ctx.alloc);
-            if (good_resp.status != 200) return error.ExpectedOk200;
+            var wbuf: [512]u8 = undefined;
+            var fw: Io.File.Writer = .initStreaming(self.write_f, self.io, &wbuf);
+            fw.interface.writeAll(pasted) catch return;
+            fw.interface.flush() catch return;
+            self.wrote_callback = true;
         }
     };
+
+    var bridge = PromptBridge{ .alloc = alloc, .io = io, .write_f = write_f };
+    defer bridge.deinit();
 
     const TokenSrv = struct {
         srv: *Io.net.Server,
         io: Io,
         alloc: Allocator,
         base_url: []const u8,
-        browser: *BrowserSim,
+        bridge: *PromptBridge,
         captured: ?[]u8 = null,
 
         fn run(ctx: *@This()) !void {
@@ -3164,7 +2986,7 @@ test "loginChatGpt end-to-end loopback PKCE callback, code exchange, and JWT ver
             const payload = try std.fmt.allocPrint(
                 ctx.alloc,
                 "{{\"iss\":\"{s}\",\"aud\":\"cid-issued\",\"exp\":{d},\"nonce\":\"{s}\",\"sub\":\"user-e2e\",\"email\":\"e2e@example.com\"}}",
-                .{ ctx.base_url, now_i, ctx.browser.nonce_out.? },
+                .{ ctx.base_url, now_i, ctx.bridge.nonce_out.? },
             );
             defer ctx.alloc.free(payload);
             const id_tok = try testMakeJwt(ctx.alloc, payload);
@@ -3180,27 +3002,25 @@ test "loginChatGpt end-to-end loopback PKCE callback, code exchange, and JWT ver
         }
     };
 
-    var browser = BrowserSim{ .alloc = alloc, .io = io, .bridge = &bridge };
-    defer if (browser.nonce_out) |n| alloc.free(n);
-    defer if (browser.challenge_out) |c| alloc.free(c);
-
-    var token_srv = TokenSrv{ .srv = &oauth_srv, .io = io, .alloc = alloc, .base_url = base_url, .browser = &browser };
+    var token_srv = TokenSrv{ .srv = &oauth_srv, .io = io, .alloc = alloc, .base_url = base_url, .bridge = &bridge };
     defer if (token_srv.captured) |c| alloc.free(c);
 
-    var browser_fut = try io.concurrent(BrowserSim.run, .{&browser});
     var token_fut = try io.concurrent(TokenSrv.run, .{&token_srv});
 
     var res = try st.loginChatGpt(.{
-        .port = 0,
-        .no_browser = true,
-        .timeout_s = 10,
+        .in_file = read_f,
         .notify_ctx = @ptrCast(&bridge),
-        .notify_fn = NotifyBridge.onNotify,
+        .notify_fn = PromptBridge.onNotify,
     });
     defer res.deinit(alloc);
 
-    try browser_fut.await(io);
     try token_fut.await(io);
+
+    try std.testing.expect(bridge.wrote_callback);
+    try std.testing.expectEqualStrings("http://127.0.0.1:1455/auth/callback", bridge.redirect_uri_out.?);
+    try std.testing.expect(std.mem.indexOf(u8, bridge.prompt_msg.?, "Open this URL in any browser to sign in with ChatGPT:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bridge.prompt_msg.?, "http://127.0.0.1:1455/auth/callback?...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bridge.prompt_msg.?, "Paste the full redirected URL here:") != null);
 
     try std.testing.expectEqualStrings("user-e2e", res.subject);
     try std.testing.expectEqualStrings("e2e@example.com", res.email.?);
@@ -3224,55 +3044,181 @@ test "loginChatGpt end-to-end loopback PKCE callback, code exchange, and JWT ver
     std.crypto.hash.sha2.Sha256.hash(verifier_opt.?, &digest, .{});
     var chal_buf: [std.base64.url_safe_no_pad.Encoder.calcSize(32)]u8 = undefined;
     const expected_chal = std.base64.url_safe_no_pad.Encoder.encode(&chal_buf, &digest);
-    try std.testing.expectEqualStrings(browser.challenge_out.?, expected_chal);
+    try std.testing.expectEqualStrings(bridge.challenge_out.?, expected_chal);
+    try std.testing.expect(std.mem.indexOf(u8, form_body, "redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback") != null);
+
+    // Empty / EOF input and oversized lines (> MAX_CALLBACK_LINE_BYTES) fail cleanly with AuthFailed.
+    {
+        const NoopNotify = struct {
+            fn cb(_: ?*anyopaque, _: []const u8) void {}
+        };
+        const empty_path = try std.fmt.allocPrint(alloc, "{s}/empty.txt", .{home});
+        defer alloc.free(empty_path);
+        const ef = try store.createFileAuto(io, empty_path, .{ .truncate = true, .read = true });
+        defer ef.close(io);
+        try std.testing.expectError(error.AuthFailed, st.loginChatGpt(.{
+            .in_file = ef,
+            .notify_fn = NoopNotify.cb,
+        }));
+
+        const over_path = try std.fmt.allocPrint(alloc, "{s}/oversized.txt", .{home});
+        defer alloc.free(over_path);
+        const over_buf = try alloc.alloc(u8, MAX_CALLBACK_LINE_BYTES + 16);
+        defer alloc.free(over_buf);
+        @memset(over_buf, 'a');
+        try store.writeFileAtomicOpts(alloc, io, over_path, over_buf, false, false);
+        const of = try store.openFileAuto(io, over_path, .{ .mode = .read_only });
+        defer of.close(io);
+        try std.testing.expectError(error.AuthFailed, st.loginChatGpt(.{
+            .in_file = of,
+            .notify_fn = NoopNotify.cb,
+        }));
+    }
 }
 
-test "urlEncode and loginChatGpt busy port fallback + timeout cleanup" {
-    if (comptime !build_options.enable_chatgpt_oauth) return;
+test "urlEncode and parseCallbackUrl handle full URLs, quotes, fragments, reauth, and rejections" {
     const alloc = std.testing.allocator;
-    const io = std.testing.io;
 
     const enc = try urlEncode(alloc, "https://api.openai.com/v1 a+b~c_d-e.f");
     defer alloc.free(enc);
     try std.testing.expectEqualStrings("https%3A%2F%2Fapi.openai.com%2Fv1%20a%2Bb~c_d-e.f", enc);
 
-    const home = try testTmpHome(alloc, io, "busyport");
-    defer {
-        store.deleteTreeAuto(io, home);
-        alloc.free(home);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const fresh_flow: PreparedAuthFlow = .{
+        .reauth = false,
+        .client_id = DYNAMIC_CLIENT_ID,
+        .existing_subject = null,
+        .verifier = "v",
+        .state = "st-expected-123",
+        .nonce = "n",
+        .redirect_uri = "http://127.0.0.1:1455/auth/callback",
+        .auth_url = "https://auth.openai.com/api/accounts/authorize?...",
+    };
+
+    const reauth_flow: PreparedAuthFlow = .{
+        .reauth = true,
+        .client_id = "cid-existing",
+        .existing_subject = "sub-1",
+        .verifier = "v",
+        .state = "st-expected-123",
+        .nonce = "n",
+        .redirect_uri = "http://127.0.0.1:1455/auth/callback",
+        .auth_url = "https://auth.openai.com/api/accounts/authorize?...",
+    };
+
+    // 1. Full URL.
+    {
+        const cb = try parseCallbackUrl(
+            aa,
+            "http://127.0.0.1:1455/auth/callback?code=code-1&state=st-expected-123&client_id=cid-issued",
+            fresh_flow,
+        );
+        try std.testing.expectEqualStrings("code-1", cb.auth_code);
+        try std.testing.expectEqualStrings("cid-issued", cb.issued_client_id);
     }
 
-    const busy_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var busy_srv = try busy_addr.listen(io, .{});
-    defer busy_srv.deinit(io);
-    const busy_port = busy_srv.socket.address.getPort();
+    // 2. Single-quoted and double-quoted URLs with surrounding whitespace.
+    {
+        const cb_sq = try parseCallbackUrl(
+            aa,
+            "  'http://127.0.0.1:1455/auth/callback?code=code-sq&state=st-expected-123&client_id=cid-sq' \r\n",
+            fresh_flow,
+        );
+        try std.testing.expectEqualStrings("code-sq", cb_sq.auth_code);
+        try std.testing.expectEqualStrings("cid-sq", cb_sq.issued_client_id);
 
-    const Capture = struct {
-        alloc: Allocator,
-        msg: ?[]u8 = null,
+        const cb_dq = try parseCallbackUrl(
+            aa,
+            "\"http://127.0.0.1:1455/auth/callback?code=code-dq&state=st-expected-123&client_id=cid-dq\"",
+            fresh_flow,
+        );
+        try std.testing.expectEqualStrings("code-dq", cb_dq.auth_code);
+        try std.testing.expectEqualStrings("cid-dq", cb_dq.issued_client_id);
+    }
 
-        fn cb(ctx_ptr: ?*anyopaque, msg: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
-            self.msg = self.alloc.dupe(u8, msg) catch null;
-        }
-    };
-    var cap = Capture{ .alloc = alloc };
-    defer if (cap.msg) |m| alloc.free(m);
+    // 3. Fragment stripping and percent-decoding.
+    {
+        const cb = try parseCallbackUrl(
+            aa,
+            "http://127.0.0.1:1455/auth/callback?code=a%2Bb%2Fc%3D&state=st-expected-123&client_id=cid-frag#done=1",
+            fresh_flow,
+        );
+        try std.testing.expectEqualStrings("a+b/c=", cb.auth_code);
+        try std.testing.expectEqualStrings("cid-frag", cb.issued_client_id);
+    }
 
-    const st = AuthStore.init(alloc, io, home, null);
-    try std.testing.expectError(error.AuthFailed, st.loginChatGpt(.{
-        .port = busy_port,
-        .no_browser = true,
-        .timeout_s = 0,
-        .notify_ctx = @ptrCast(&cap),
-        .notify_fn = Capture.cb,
-    }));
+    // 4. Bare query params containing `code=` without leading `?`.
+    {
+        const cb = try parseCallbackUrl(
+            aa,
+            "state=st-expected-123&code=code-bare&client_id=cid-bare#frag",
+            fresh_flow,
+        );
+        try std.testing.expectEqualStrings("code-bare", cb.auth_code);
+        try std.testing.expectEqualStrings("cid-bare", cb.issued_client_id);
+    }
 
-    try std.testing.expect(cap.msg != null);
-    const busy_needle = try std.fmt.allocPrint(alloc, "127.0.0.1%3A{d}%2Fauth%2Fcallback", .{busy_port});
-    defer alloc.free(busy_needle);
-    try std.testing.expect(std.mem.indexOf(u8, cap.msg.?, busy_needle) == null);
-    try std.testing.expect(std.mem.indexOf(u8, cap.msg.?, "127.0.0.1%3A") != null);
+    // 5. Rejections: mismatched state, missing state, OAuth error, missing/empty code,
+    //    missing client_id on fresh registration, dynamic_agent_client, empty line, non-callback text.
+    try std.testing.expectError(
+        error.AuthFailed,
+        parseCallbackUrl(aa, "http://127.0.0.1:1455/auth/callback?code=c&state=wrong-state&client_id=cid-1", fresh_flow),
+    );
+    try std.testing.expectError(
+        error.AuthFailed,
+        parseCallbackUrl(aa, "http://127.0.0.1:1455/auth/callback?code=c&client_id=cid-1", fresh_flow),
+    );
+    try std.testing.expectError(
+        error.AuthFailed,
+        parseCallbackUrl(aa, "http://127.0.0.1:1455/auth/callback?error=access_denied&code=c&state=st-expected-123&client_id=cid-1", fresh_flow),
+    );
+    try std.testing.expectError(
+        error.AuthFailed,
+        parseCallbackUrl(aa, "http://127.0.0.1:1455/auth/callback?state=st-expected-123&client_id=cid-1", fresh_flow),
+    );
+    try std.testing.expectError(
+        error.AuthFailed,
+        parseCallbackUrl(aa, "http://127.0.0.1:1455/auth/callback?code=&state=st-expected-123&client_id=cid-1", fresh_flow),
+    );
+    try std.testing.expectError(
+        error.AuthFailed,
+        parseCallbackUrl(aa, "http://127.0.0.1:1455/auth/callback?code=c&state=st-expected-123", fresh_flow),
+    );
+    try std.testing.expectError(
+        error.AuthFailed,
+        parseCallbackUrl(aa, "http://127.0.0.1:1455/auth/callback?code=c&state=st-expected-123&client_id=" ++ DYNAMIC_CLIENT_ID, fresh_flow),
+    );
+    try std.testing.expectError(error.AuthFailed, parseCallbackUrl(aa, "", fresh_flow));
+    try std.testing.expectError(error.AuthFailed, parseCallbackUrl(aa, "   \r\n", fresh_flow));
+    try std.testing.expectError(error.AuthFailed, parseCallbackUrl(aa, "\"\"", fresh_flow));
+    try std.testing.expectError(error.AuthFailed, parseCallbackUrl(aa, "http://127.0.0.1:1455/auth/callback", fresh_flow));
+
+    // 6. Reauth keeps `flow.client_id` when omitted or matching, and rejects mismatch.
+    {
+        const cb_omit = try parseCallbackUrl(
+            aa,
+            "http://127.0.0.1:1455/auth/callback?code=code-reauth&state=st-expected-123",
+            reauth_flow,
+        );
+        try std.testing.expectEqualStrings("code-reauth", cb_omit.auth_code);
+        try std.testing.expectEqualStrings("cid-existing", cb_omit.issued_client_id);
+
+        const cb_same = try parseCallbackUrl(
+            aa,
+            "http://127.0.0.1:1455/auth/callback?code=code-reauth-2&state=st-expected-123&client_id=cid-existing",
+            reauth_flow,
+        );
+        try std.testing.expectEqualStrings("code-reauth-2", cb_same.auth_code);
+        try std.testing.expectEqualStrings("cid-existing", cb_same.issued_client_id);
+
+        try std.testing.expectError(
+            error.AuthFailed,
+            parseCallbackUrl(aa, "http://127.0.0.1:1455/auth/callback?code=code-reauth-3&state=st-expected-123&client_id=cid-other", reauth_flow),
+        );
+    }
 }
 
 test "two-tier async OAuth refresh returns immediately for 180s TTL and updates auth.json in background" {
@@ -3419,10 +3365,8 @@ test "two-tier async OAuth refresh returns immediately for 180s TTL and updates 
     }
 }
 
-test "CallbackServer times out stalled speculative preconnects, aborts active clients on stop, and validates revocation_endpoint" {
+test "isValidRevocationEndpoint validates issuer origin and scheme" {
     if (comptime !build_options.enable_chatgpt_oauth) return;
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
 
     try std.testing.expect(isValidRevocationEndpoint("https://auth.openai.com", "https://auth.openai.com/oauth/revoke"));
     try std.testing.expect(!isValidRevocationEndpoint("https://auth.openai.com", "http://auth.openai.com/oauth/revoke"));
@@ -3430,67 +3374,6 @@ test "CallbackServer times out stalled speculative preconnects, aborts active cl
     try std.testing.expect(!isValidRevocationEndpoint("https://auth.openai.com", "https://auth.openai.com:8443/oauth/revoke"));
     try std.testing.expect(isValidRevocationEndpoint("http://127.0.0.1:9999", "http://127.0.0.1:9999/oauth/revoke"));
     try std.testing.expect(!isValidRevocationEndpoint("http://127.0.0.1:9999", "http://127.0.0.1:8888/oauth/revoke"));
-
-    {
-        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-        var server = try listen_addr.listen(io, .{ .reuse_address = true });
-        defer server.deinit(io);
-        const port = server.socket.address.getPort();
-
-        var cb_ctx = CallbackServer{
-            .allocator = alloc,
-            .io = io,
-            .server = &server,
-            .expected_state = "st-ok",
-            .read_timeout_ms = 80,
-        };
-        defer cb_ctx.deinit();
-
-        var cb_fut = try io.concurrent(CallbackServer.serve, .{&cb_ctx});
-
-        const connect_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-        const preconn = try connect_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
-        defer preconn.close(io);
-
-        const tr = http.Transport.init(alloc, io, null);
-        const cb_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}{s}?code=good-code&state=st-ok&client_id=cid-1", .{ port, CALLBACK_PATH });
-        defer alloc.free(cb_url);
-        var resp = try tr.get(cb_url, &.{}, null);
-        defer resp.deinit(alloc);
-
-        cb_fut.await(io);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
-        try std.testing.expectEqualStrings("good-code", cb_ctx.code.?);
-    }
-
-    {
-        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-        var server = try listen_addr.listen(io, .{ .reuse_address = true });
-        defer server.deinit(io);
-        const port = server.socket.address.getPort();
-
-        var cb_ctx = CallbackServer{
-            .allocator = alloc,
-            .io = io,
-            .server = &server,
-            .expected_state = "st-abort",
-            .read_timeout_ms = 5_000,
-        };
-        defer cb_ctx.deinit();
-
-        var cb_fut = try io.concurrent(CallbackServer.serve, .{&cb_ctx});
-
-        const connect_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-        const stalled = try connect_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
-        defer stalled.close(io);
-
-        io.sleep(.fromMilliseconds(25), .awake) catch {};
-
-        const t0 = Io.Clock.awake.now(io);
-        cb_ctx.stopAndAbort(port);
-        cb_fut.await(io);
-        try std.testing.expect(t0.untilNow(io, .awake).toMilliseconds() < 1000);
-    }
 }
 
 test "logoutChatGpt propagates unreadable and corrupt auth.json errors truthfully" {

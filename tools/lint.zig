@@ -79,9 +79,9 @@ pub fn main(init: std.process.Init) !u8 {
     const args = if (argv.len > 1) argv[1..] else &.{};
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
+    var stdout_w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
     var err_buf: [4096]u8 = undefined;
-    var stderr_w: std.Io.File.Writer = .init(.stderr(), io, &err_buf);
+    var stderr_w: std.Io.File.Writer = .initStreaming(.stderr(), io, &err_buf);
 
     var root_path: []const u8 = ".";
     var quiet = false;

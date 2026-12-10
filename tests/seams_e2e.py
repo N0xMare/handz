@@ -3,7 +3,7 @@
   1. Seam 1: O(1) per-turn I/O (100-turn growing-transcript benchmark: durable vs fast vs ephemeral)
   2. Seam 2: PersistentShell microbenchmark (n=50) + state persistence + --parallel-tools 4 concurrency
   3. Seam 3: Composable CodeMode MCP (hz mcp socket + hz mcp batch --concurrency 8 + 0-fork AF_UNIX script)
-  4. Seam 4: Live AF_UNIX System-1 decision sidecar (pre_turn/pre_bash/post_bash/post_turn + serve/rpc overrides)
+  4. Seam 4: Live AF_UNIX System-1 decision sidecar (pre_turn/pre_bash/post_bash/post_turn + hz serve overrides)
   5. Seam 5: Real dlopen EnginePlugin (libmock_engine_plugin.dylib streaming, bash tool, ephemeral, & cancel)
 """
 
@@ -509,10 +509,10 @@ def test_seam3_codemode_mcp():
 
 
 # ---------------------------------------------------------------------------
-# Seam 4: Live AF_UNIX System-1 Decision Sidecar + hz serve/rpc Overrides
+# Seam 4: Live AF_UNIX System-1 Decision Sidecar + hz serve Overrides
 # ---------------------------------------------------------------------------
 def test_seam4_system1_hooks_and_overrides():
-    print("\n[4/5] Seam 4: Live AF_UNIX System-1 hooks (pre_turn/pre_bash/post_bash/post_turn) + serve/rpc overrides...", flush=True)
+    print("\n[4/5] Seam 4: Live AF_UNIX System-1 hooks (pre_turn/pre_bash/post_bash/post_turn) + hz serve overrides...", flush=True)
     metrics = {}
     with tempfile.TemporaryDirectory(prefix="hz-seam4-") as td:
         root = pathlib.Path(td)
@@ -631,7 +631,7 @@ def test_seam4_system1_hooks_and_overrides():
             sys1_srv.shutdown()
             sys1_srv.server_close()
 
-        # Verify hz serve PATCH /sessions/<id>/config + per-turn override + hz rpc configure
+        # Verify hz serve PATCH /sessions/<id>/config + per-turn override
         home2 = root / "home_ctrl"
         home2.mkdir()
         ctrl_srv, ctrl_url, ctrl_state = start_chat_mock(lambda idx, body: chat_final_reply(f"model={body.get('model')}"))
@@ -681,38 +681,6 @@ def test_seam4_system1_hooks_and_overrides():
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
-
-            # hz rpc configure + submit override
-            rpc_in = "\n".join([
-                json.dumps({"id": 1, "op": "create", "cwd": str(work), "provider": "openai-chat", "api_base": ctrl_url, "model": "rpc-base", "auth": "none", "stream": False}),
-            ])
-            rpc_p = subprocess.Popen(
-                [str(HZ), "rpc"], cwd=str(work), env=base_env(home2),
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-            )
-            try:
-                rpc_p.stdin.write(rpc_in + "\n")
-                rpc_p.stdin.flush()
-                r1 = json.loads(rpc_p.stdout.readline())
-                rsid = r1.get("session_id") or (r1.get("data") or {})["session_id"]
-                rpc_p.stdin.write(json.dumps({"id": 2, "op": "configure", "session_id": rsid, "model": "rpc-configured"}) + "\n")
-                rpc_p.stdin.flush()
-                r2 = json.loads(rpc_p.stdout.readline())
-                assert r2["ok"] is True
-                rpc_p.stdin.write(json.dumps({"id": 3, "op": "submit", "session_id": rsid, "text": "go", "model": "rpc-turn-m"}) + "\n")
-                rpc_p.stdin.flush()
-                while True:
-                    ev = json.loads(rpc_p.stdout.readline())
-                    if ev.get("id") == 3:
-                        assert ev.get("ok") is True, f"rpc submit failed: {ev}"
-                        break
-                assert ctrl_state["calls"][-1]["body"]["model"] == "rpc-turn-m"
-                rpc_p.stdin.write(json.dumps({"id": 4, "op": "shutdown"}) + "\n")
-                rpc_p.stdin.flush()
-                print("    hz rpc configure+submit      | verified rpc-configured -> rpc-turn-m on wire", flush=True)
-            finally:
-                rpc_p.terminate()
-                rpc_p.wait(timeout=5)
         finally:
             ctrl_srv.shutdown()
             ctrl_srv.server_close()

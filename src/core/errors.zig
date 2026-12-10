@@ -614,7 +614,7 @@ pub fn formatFailureText(allocator: Allocator, ctx: FailureContext) ![]u8 {
     if (ctx.status == 401) {
         if (chatgpt or grok) {
             const who = if (grok) "Grok sign-in" else "ChatGPT sign-in";
-            const login_cmd = if (grok) "hz login grok" else "hz login";
+            const login_cmd = if (grok) "hz login grok" else "hz login chatgpt";
             return std.fmt.allocPrint(
                 allocator,
                 "{s} did not accept the {s} (HTTP 401): {s}{s} Run `{s}` to sign in again.",
@@ -623,7 +623,7 @@ pub fn formatFailureText(allocator: Allocator, ctx: FailureContext) ![]u8 {
         }
         return std.fmt.allocPrint(
             allocator,
-            "{s} did not accept the API key (HTTP 401): {s}{s} Check the key in ${s}, or save a new one with `hz login`.",
+            "{s} did not accept the API key (HTTP 401): {s}{s} Check the key in ${s}, or save a new one with `hz login <service>`.",
             .{ host, raw_detail, dot, ctx.api_key_env },
         );
     }
@@ -750,6 +750,22 @@ test "errors scanners classify provider failures" {
     try std.testing.expectEqualStrings(
         "cli-chat-proxy.grok.com did not accept the Grok sign-in (HTTP 401): Token expired. Run `hz login grok` to sign in again.",
         grok_401,
+    );
+
+    const chatgpt_401 = try formatFailureText(gpa, .{
+        .api_base = "https://api.openai.com/v1",
+        .model = "gpt-6.2-sol",
+        .auth_kind = "chatgpt",
+        .api_key_env = "OPENAI_API_KEY",
+        .status = 401,
+        .code = null,
+        .body = "{\"error\":{\"message\":\"Token expired\"}}",
+        .retried_s = 0.0,
+    });
+    defer gpa.free(chatgpt_401);
+    try std.testing.expectEqualStrings(
+        "api.openai.com did not accept the ChatGPT sign-in (HTTP 401): Token expired. Run `hz login chatgpt` to sign in again.",
+        chatgpt_401,
     );
 
     try std.testing.expectEqual(@as(?f64, null), parseRetryAfter("Sun, 06 Nov 999999999999999999 08:49:37 GMT", 1000.0));

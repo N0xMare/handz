@@ -1,5 +1,5 @@
 //! Bounded NDJSON stdio reader and mutex-serialized line writer shared by
-//! `hz rpc` (`rpc.zig`), `hz mcp-serve` (`mcp_serve.zig`), and `hz acp` (`acp.zig`).
+//! `hz acp` (`acp.zig`) and stdio `hz mcp-serve` (`mcp_serve.zig`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -11,7 +11,7 @@ const Io = std.Io;
 pub const is_posix_stdio = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
 
 /// Interruptible stop flag + zero-wakeup POSIX self-pipe for stdio NDJSON servers
-/// (`hz mcp-serve`, `hz acp`, `hz rpc`) so `SIGINT`/`SIGTERM` immediately wakes a
+/// (`hz acp`, stdio `hz mcp-serve`) so `SIGINT`/`SIGTERM` immediately wakes a
 /// thread blocked reading stdin.
 pub const StopWakeup = struct {
     stop_flag: std.atomic.Value(bool) = .init(false),

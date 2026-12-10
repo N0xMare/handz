@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import zlib
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -33,7 +34,6 @@ import mock_providers as mp  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HZ = REPO_ROOT / "zig-out" / "bin" / "hz"
 INDEX_MEMORY = REPO_ROOT / "examples" / "sqlite-memory-hook" / "index_memory.py"
-PROMPT_REF = mp.PROMPT_REF
 
 
 def read_zon_version() -> str:
@@ -201,8 +201,10 @@ def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
     with tempfile.TemporaryDirectory(prefix="hz-wire-ant-") as td:
         root = Path(td)
         home = root / "home"
+        home.mkdir()
         work = root / "work"
         work.mkdir()
+        (home / "config.json").write_text(json.dumps({"retry_delay_base_ms": 5}), encoding="utf-8")
 
         # Script: 529 overloaded -> 429 rate_limit -> cut stream -> thinking+bash -> text reply
         srv = mp.FakeAnthropic([
@@ -213,20 +215,9 @@ def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
             [mp.text("Anthropic done.")],
         ])
         try:
-            sdir = root / "sess"
-            sdir.mkdir()
-            (sdir / "prompt.md").write_text(PROMPT_REF, encoding="utf-8")
-            (sdir / "task.md").write_text("Run echo ant-ok\n", encoding="utf-8")
-            (sdir / "config.json").write_text(json.dumps({
-                "provider": "anthropic",
-                "model": "claude-opus-5-5",
-                "api_base": srv.url,
-                "api_key_env": "HZ_TEST_ANT_KEY",
-                "workdir": str(work),
-                "retry_delay_base_ms": 5,
-            }))
             res = run_hz(
-                ["run", "--session", str(sdir)],
+                ["-p", "Run echo ant-ok", "--provider", "anthropic", "--model", "claude-opus-5-5",
+                 "--api-base", srv.url, "--api-key-env", "HZ_TEST_ANT_KEY", "--auth", "api_key"],
                 env=base_env(home, {"HZ_TEST_ANT_KEY": "sk-ant-wire-test"}),
                 cwd=work,
             )
@@ -235,6 +226,9 @@ def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
             srv.close()
 
         assert res.stdout.strip() == "Anthropic done."
+        sdirs = list((home / "sessions").iterdir())
+        assert len(sdirs) == 1, f"expected 1 anthropic session dir, got {sdirs}"
+        sdir = sdirs[0]
         assert len(srv.requests) == 5
         assert srv.paths[0] == "/v1/messages"
         hdr0 = srv.headers[0]
@@ -263,27 +257,24 @@ def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
         assert m["status"] == "done" and m["throttle_waits"] == 2
 
         # Refusal hard-stop check
+        home_ref = root / "home_ref"
         srv_ref = mp.FakeAnthropic([
             ([mp.tool_use("bash", 1, command="touch should_not_exist")], "refusal", {"type": "refusal", "category": "cyber"}),
         ])
         try:
-            sdir2 = root / "sess_ref"
-            sdir2.mkdir()
-            (sdir2 / "prompt.md").write_text(PROMPT_REF, encoding="utf-8")
-            (sdir2 / "task.md").write_text("hi\n", encoding="utf-8")
-            (sdir2 / "config.json").write_text(json.dumps({
-                "provider": "anthropic",
-                "model": "claude-opus-5-5",
-                "api_base": srv_ref.url,
-                "api_key_env": "HZ_TEST_ANT_KEY",
-                "workdir": str(work),
-            }))
-            res2 = run_hz(["run", "--session", str(sdir2)], env=base_env(home, {"HZ_TEST_ANT_KEY": "sk-ant-wire-test"}), cwd=work)
-            assert res2.returncode == 0
+            res2 = run_hz(
+                ["-p", "hi", "--provider", "anthropic", "--model", "claude-opus-5-5",
+                 "--api-base", srv_ref.url, "--api-key-env", "HZ_TEST_ANT_KEY", "--auth", "api_key"],
+                env=base_env(home_ref, {"HZ_TEST_ANT_KEY": "sk-ant-wire-test"}),
+                cwd=work,
+            )
+            assert res2.returncode == 0, f"hz anthropic refusal run failed: {res2.stderr}\n{res2.stdout}"
         finally:
             srv_ref.close()
         assert not (work / "should_not_exist").exists()
-        m2 = json.loads((sdir2 / ".state" / "meta.json").read_text())
+        sdirs2 = list((home_ref / "sessions").iterdir())
+        assert len(sdirs2) == 1, f"expected 1 refusal session dir, got {sdirs2}"
+        m2 = json.loads((sdirs2[0] / ".state" / "meta.json").read_text())
         assert m2["status"] == "stopped_refusal"
 
 
@@ -315,6 +306,10 @@ def test_chat_completions_sse_vendor_fields_and_fast_shell_mode() -> None:
             srv.close()
 
         assert res.stdout.strip() == "Chat completed."
+        # Non-TTY stderr suppresses live scrollback progress chatter
+        assert "▸ bash" not in res.stderr and "Chat completed." not in res.stderr, (
+            f"unexpected live scrollback chatter on non-TTY stderr: {res.stderr!r}"
+        )
         assert len(srv.requests) == 2
         assert "bash --norc --noprofile -c" in srv.requests[0]["tools"][0]["function"]["description"]
         # Second request retains Gemini thought_signature on assistant tool_calls
@@ -341,19 +336,12 @@ def test_responses_websocket_and_http_fallback() -> None:
             [mp.say("WS finished.")],
         ])
         try:
-            sdir = root / "sess_ws"
-            sdir.mkdir()
-            (sdir / "prompt.md").write_text(PROMPT_REF, encoding="utf-8")
-            (sdir / "task.md").write_text("Run ws echo\n", encoding="utf-8")
-            (sdir / "config.json").write_text(json.dumps({
-                "provider": "openai-responses",
-                "model": "gpt-6-astra",
-                "api_base": ws_srv.url + "/v1",
-                "auth": "none",
-                "mid_turn_steering": "on",
-                "workdir": str(work),
-            }))
-            res = run_hz(["run", "--session", str(sdir), "--steerable"], env=base_env(home), cwd=work)
+            res = run_hz(
+                ["-p", "Run ws echo", "--provider", "openai-responses", "--model", "gpt-6-astra",
+                 "--api-base", ws_srv.url + "/v1", "--auth", "none", "--ws", "on"],
+                env=base_env(home),
+                cwd=work,
+            )
             assert res.returncode == 0, f"hz ws failed: {res.stderr}"
         finally:
             ws_srv.close()
@@ -364,19 +352,12 @@ def test_responses_websocket_and_http_fallback() -> None:
         # 2. WS handshake refused (404) -> automatic HTTP SSE fallback!
         ws_refuse = mp.FakeResponsesWS([[mp.say("HTTP fallback worked.")]], refuse=404)
         try:
-            sdir2 = root / "sess_ws_fb"
-            sdir2.mkdir()
-            (sdir2 / "prompt.md").write_text(PROMPT_REF, encoding="utf-8")
-            (sdir2 / "task.md").write_text("Fallback test\n", encoding="utf-8")
-            (sdir2 / "config.json").write_text(json.dumps({
-                "provider": "openai-responses",
-                "model": "gpt-6-astra",
-                "api_base": ws_refuse.url + "/v1",
-                "auth": "none",
-                "mid_turn_steering": "on",
-                "workdir": str(work),
-            }))
-            res2 = run_hz(["run", "--session", str(sdir2), "--steerable"], env=base_env(home), cwd=work)
+            res2 = run_hz(
+                ["-p", "Fallback test", "--provider", "openai-responses", "--model", "gpt-6-astra",
+                 "--api-base", ws_refuse.url + "/v1", "--auth", "none", "--ws", "on"],
+                env=base_env(root / "home_fb"),
+                cwd=work,
+            )
             assert res2.returncode == 0, f"hz ws fallback failed: {res2.stderr}"
         finally:
             ws_refuse.close()
@@ -540,7 +521,7 @@ class _FakeGrokAuth:
 
 
 def test_auth_login_keys_and_chatgpt_refresh() -> None:
-    print("  [5/17] Saved API keys + ChatGPT & Grok RFC 8628 OAuth + reactive 401 + single-cred auto-detect ...")
+    print("  [5/17] Saved API keys + unified ChatGPT paste-URL & Grok RFC 8628 OAuth + status + auto-detect ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-auth-") as td:
         root = Path(td)
         home = root / "home"
@@ -548,7 +529,29 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
         work.mkdir()
         env = _clean_auth_env(home)
 
-        # Save OpenRouter, Cerebras, and xAI keys, verify status, remove keys
+        # Bare `hz login` and `hz logout` print subcommand usage and exit 0; `hz status --help` exits 0
+        r_login_bare = run_hz(["login"], env=env, cwd=work)
+        assert r_login_bare.returncode == 0, f"bare `hz login` failed: {r_login_bare.stderr}"
+        assert "hz login" in r_login_bare.stdout and "chatgpt" in r_login_bare.stdout and "grok" in r_login_bare.stdout
+
+        r_logout_bare = run_hz(["logout"], env=env, cwd=work)
+        assert r_logout_bare.returncode == 0, f"bare `hz logout` failed: {r_logout_bare.stderr}"
+        assert "hz logout" in r_logout_bare.stdout and "--all" in r_logout_bare.stdout
+
+        r_status_help = run_hz(["status", "--help"], env=env, cwd=work)
+        assert r_status_help.returncode == 0, f"`hz status --help` failed: {r_status_help.stderr}"
+        assert "hz status" in r_status_help.stdout
+
+        # Removed login flags (`--no-browser`, `--port`) fail closed with exit 2
+        for bad_login in (
+            ["login", "chatgpt", "--no-browser"],
+            ["login", "chatgpt", "--port", "1455"],
+            ["login", "grok", "--no-browser"],
+        ):
+            r_bl = run_hz(bad_login, env=env, cwd=work)
+            assert r_bl.returncode == 2, f"expected rc=2 for {bad_login}, got {r_bl.returncode}: {r_bl.stderr}"
+
+        # Save OpenRouter, Cerebras, and xAI keys, verify grouped status, remove keys
         r1 = run_hz(["login", "openrouter"], env=env, cwd=work, stdin_text="sk-or-test-123\n")
         assert r1.returncode == 0, r1.stderr
         r_cb = run_hz(["login", "cerebras"], env=env, cwd=work, stdin_text="csk-test-456\n")
@@ -556,9 +559,13 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
         r_xai = run_hz(["login", "xai"], env=env, cwd=work, stdin_text="xai-test-789\n")
         assert r_xai.returncode == 0, r_xai.stderr
         st = run_hz(["status"], env=env, cwd=work)
-        assert st.returncode == 0 and "OPENROUTER_API_KEY: saved" in st.stdout
-        assert "CEREBRAS_API_KEY: saved" in st.stdout
-        assert "XAI_API_KEY: saved" in st.stdout
+        assert st.returncode == 0, f"hz status failed:\n{st.stdout}\n{st.stderr}"
+        for sec in ("Default:", "OAuth:", "API Keys:", "Paths:", "Build:"):
+            assert sec in st.stdout, f"hz status missing section {sec!r}:\n{st.stdout}"
+        for key_name in ("OPENROUTER_API_KEY", "CEREBRAS_API_KEY", "XAI_API_KEY"):
+            assert any(key_name in ln and "saved" in ln for ln in st.stdout.splitlines()), (
+                f"hz status missing saved {key_name}:\n{st.stdout}"
+            )
         r2 = run_hz(["logout", "openrouter"], env=env, cwd=work)
         assert r2.returncode == 0
         r_cb_out = run_hz(["logout", "cerebras"], env=env, cwd=work)
@@ -566,34 +573,120 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
         r_xai_out = run_hz(["logout", "xai"], env=env, cwd=work)
         assert r_xai_out.returncode == 0
 
-        # Test ChatGPT token auto-refresh against local FakeAuth
+        # Unified remote ChatGPT OAuth paste-URL E2E (`hz login chatgpt` -> `status` -> refresh -> `logout chatgpt`)
+        home_cgpt = root / "home_chatgpt"
         auth_srv = mp.FakeAuth(rotate_refresh_tokens=True)
         resp_srv = mp.FakeResponses([[mp.say("authed ok")]])
+        cgpt_env = _clean_auth_env(home_cgpt, {"HANDZ_AUTH_BASE": auth_srv.url})
+        login_proc: subprocess.Popen[str] | None = None
         try:
-            mp.signed_in_store(home, access="expired-tok", expires_in=-60.0)
-            sdir = root / "sess_auth"
-            sdir.mkdir()
-            (sdir / "prompt.md").write_text(PROMPT_REF, encoding="utf-8")
-            (sdir / "task.md").write_text("auth check\n", encoding="utf-8")
-            (sdir / "config.json").write_text(json.dumps({
-                "provider": "openai-responses",
-                "model": "gpt-6-astra",
-                "api_base": resp_srv.url + "/v1",
-                "auth": "chatgpt",
-                "workdir": str(work),
-            }))
-            r3 = run_hz(["run", "--session", str(sdir)], env=_clean_auth_env(home, {"HANDZ_AUTH_BASE": auth_srv.url}), cwd=work)
-            assert r3.returncode == 0, f"hz chatgpt refresh failed: {r3.stderr}"
+            login_proc = subprocess.Popen(
+                [str(HZ), "login", "chatgpt"],
+                cwd=str(work),
+                env=cgpt_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            assert login_proc.stdin is not None and login_proc.stdout is not None
+            seen_lines: list[str] = []
+            auth_url: str | None = None
+            while True:
+                line = login_proc.stdout.readline()
+                if not line:
+                    break
+                seen_lines.append(line)
+                m = re.search(r"https?://\S+/api/accounts/authorize\?\S+", line)
+                if m:
+                    auth_url = m.group(0)
+                    break
+            assert auth_url is not None, (
+                f"hz login chatgpt did not print authorize URL on stdout:\nstdout={''.join(seen_lines)!r}\n"
+                f"stderr={login_proc.stderr.read() if login_proc.stderr else ''!r}"
+            )
+
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(auth_url).query, keep_blank_values=True)
+            assert qs.get("redirect_uri") == ["http://127.0.0.1:1455/auth/callback"], f"unexpected redirect_uri: {qs}"
+            assert qs.get("code_challenge_method") == ["S256"], f"missing S256 PKCE: {qs}"
+            state = qs["state"][0]
+            nonce = qs["nonce"][0]
+            code_challenge = qs["code_challenge"][0]
+            assert state and nonce and code_challenge
+
+            auth_srv.nonce = nonce
+            cb_qs = urllib.parse.urlencode({
+                "code": "auth-code-e2e",
+                "state": state,
+                "client_id": auth_srv.client_id,
+            })
+            callback_url = f"http://127.0.0.1:1455/auth/callback?{cb_qs}"
+            login_proc.stdin.write(callback_url + "\n")
+            login_proc.stdin.flush()
+            login_proc.stdin.close()
+            rest_out, err_out = login_proc.communicate(timeout=15)
+            full_out = "".join(seen_lines) + rest_out
+            assert login_proc.returncode == 0, (
+                f"hz login chatgpt failed (rc={login_proc.returncode}):\nstdout={full_out}\nstderr={err_out}"
+            )
+            assert "dev@example.com" in full_out, f"missing signed-in email in output: {full_out!r}"
+
+            assert len(auth_srv.forms) == 1
+            exch = auth_srv.forms[0]
+            assert exch.get("grant_type") == "authorization_code"
+            assert exch.get("code") == "auth-code-e2e"
+            assert exch.get("client_id") == auth_srv.client_id
+            assert exch.get("redirect_uri") == "http://127.0.0.1:1455/auth/callback"
+            expected_cc = base64.urlsafe_b64encode(
+                hashlib.sha256(exch["code_verifier"].encode("ascii")).digest()
+            ).rstrip(b"=").decode("ascii")
+            assert expected_cc == code_challenge, "PKCE S256 verifier mismatch"
+
+            st_cgpt = run_hz(["status"], env=cgpt_env, cwd=work)
+            assert st_cgpt.returncode == 0, f"hz status failed after ChatGPT login:\n{st_cgpt.stdout}\n{st_cgpt.stderr}"
+            for sec in ("Default:", "OAuth:", "API Keys:", "Paths:", "Build:"):
+                assert sec in st_cgpt.stdout, f"hz status missing section {sec!r}:\n{st_cgpt.stdout}"
+            assert any("chatgpt" in ln.lower() and "dev@example.com" in ln for ln in st_cgpt.stdout.splitlines()), (
+                f"hz status missing ChatGPT login:\n{st_cgpt.stdout}"
+            )
+
+            # Force expiry locally to exercise automatic token refresh + rotation
+            auth_path = home_cgpt / "auth.json"
+            auth_doc = json.loads(auth_path.read_text(encoding="utf-8"))
+            auth_doc["accounts"]["user-1"]["access_token"] = "expired-tok"
+            auth_doc["accounts"]["user-1"]["expires_at"] = time.time() - 60.0
+            auth_path.write_text(json.dumps(auth_doc), encoding="utf-8")
+
+            r3 = run_hz(
+                ["-p", "auth check", "--provider", "openai-responses", "--model", "gpt-6-astra",
+                 "--api-base", resp_srv.url + "/v1", "--auth", "chatgpt"],
+                env=cgpt_env,
+                cwd=work,
+            )
+            assert r3.returncode == 0, f"hz chatgpt refresh failed: {r3.stderr}\n{r3.stdout}"
+
+            assert r3.stdout.strip() == "authed ok"
+            assert len(auth_srv.forms) == 2 and auth_srv.forms[1]["grant_type"] == "refresh_token"
+            hdrs = {k.lower(): v for k, v in resp_srv.headers[0].items()}
+            assert hdrs["authorization"] == "Bearer access-2"
+            saved_auth = json.loads(auth_path.read_text(encoding="utf-8"))
+            assert saved_auth["accounts"]["user-1"]["refresh_token"] == "refresh-2"
+
+            r_cout = run_hz(["logout", "chatgpt"], env=cgpt_env, cwd=work)
+            assert r_cout.returncode == 0, f"hz logout chatgpt failed: {r_cout.stderr}"
+            assert len(auth_srv.revoked) == 1 and auth_srv.revoked[0].get("token") == "refresh-2"
+
+            st_cgpt_after = run_hz(["status"], env=cgpt_env, cwd=work)
+            assert st_cgpt_after.returncode == 1, (
+                f"expected status rc=1 after hz logout chatgpt, got {st_cgpt_after.returncode}: {st_cgpt_after.stdout}"
+            )
         finally:
+            if login_proc is not None and login_proc.poll() is None:
+                login_proc.kill()
+                login_proc.wait()
             auth_srv.close()
             resp_srv.close()
-
-        assert r3.stdout.strip() == "authed ok"
-        assert len(auth_srv.forms) == 1 and auth_srv.forms[0]["grant_type"] == "refresh_token"
-        hdrs = {k.lower(): v for k, v in resp_srv.headers[0].items()}
-        assert hdrs["authorization"] == "Bearer access-1"
-        saved_auth = json.loads((home / "auth.json").read_text())
-        assert saved_auth["accounts"]["user-1"]["refresh_token"] == "refresh-1"
 
         # ---- Grok RFC 8628 device-code OAuth (`hz login grok` -> `status` -> proxy headers + reasoning + 401 refresh -> `logout grok`) ----
         home_grok = root / "home_grok"
@@ -634,7 +727,7 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
             },
         )
         try:
-            r_glogin = run_hz(["login", "grok", "--no-browser"], env=grok_env, cwd=work)
+            r_glogin = run_hz(["login", "grok"], env=grok_env, cwd=work)
             assert r_glogin.returncode == 0, f"hz login grok failed: {r_glogin.stderr}\nstdout: {r_glogin.stdout}"
             assert len(grok_auth.device_requests) == 1, f"expected 1 device-code request, got {grok_auth.device_requests}"
             assert grok_auth.device_polls >= 2, (
@@ -649,8 +742,10 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
 
             st_grok = run_hz(["status"], env=grok_env, cwd=work)
             assert st_grok.returncode == 0, f"hz status failed after Grok login: {st_grok.stdout}\n{st_grok.stderr}"
-            assert "grok" in st_grok.stdout.lower() and "not signed in with grok" not in st_grok.stdout.lower(), (
-                f"hz status did not report Grok OAuth login: {st_grok.stdout!r}"
+            for sec in ("Default:", "OAuth:", "API Keys:", "Paths:", "Build:"):
+                assert sec in st_grok.stdout, f"hz status missing section {sec!r}:\n{st_grok.stdout}"
+            assert any("grok" in ln.lower() and "grok@example.com" in ln for ln in st_grok.stdout.splitlines()), (
+                f"hz status did not report Grok OAuth login:\n{st_grok.stdout}"
             )
 
             r_grok = run_hz(
@@ -1938,7 +2033,7 @@ def test_ws_live_steer_and_reactive_401_oauth_refresh() -> None:
         work = root / "work"
         work.mkdir()
 
-        # ---- 1. Live WebSocket `response.steer` E2E via `hz rpc` ----
+        # ---- 1. Live WebSocket `response.steer` E2E via `hz serve` ----
         ws_srv = mp.FakeResponsesWS([
             {
                 "output": [mp.say("Initial WS draft.")],
@@ -1946,77 +2041,83 @@ def test_ws_live_steer_and_reactive_401_oauth_refresh() -> None:
                 "continue": [mp.say("Steered WS final.")],
             }
         ])
-        rpc_proc: subprocess.Popen[str] | None = None
+        serve_proc: subprocess.Popen[str] | None = None
         try:
-            rpc_proc = subprocess.Popen(
-                [str(HZ), "rpc"],
+            serve_proc = subprocess.Popen(
+                [str(HZ), "serve", "--host", "127.0.0.1", "--port", "0", "--json"],
                 cwd=str(work),
                 env=base_env(root / "home_ws_steer"),
-                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
             )
-            assert rpc_proc.stdin is not None and rpc_proc.stdout is not None
+            assert serve_proc.stdout is not None
+            ready_line = serve_proc.stdout.readline()
+            assert ready_line, (
+                f"hz serve exited before ready line; stderr={serve_proc.stderr.read() if serve_proc.stderr else ''}"
+            )
+            serve_url = json.loads(ready_line)["url"]
 
-            def rpc_send(obj: dict) -> None:
-                rpc_proc.stdin.write(json.dumps(obj) + "\n")
-                rpc_proc.stdin.flush()
+            def serve_req(method: str, path: str, body: dict | None = None, timeout: float = 15.0) -> tuple[int, str]:
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Content-Type": "application/json"} if data is not None else {}
+                req = urllib.request.Request(f"{serve_url}{path}", data=data, headers=headers, method=method)
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.status, resp.read().decode("utf-8")
 
-            rpc_send({
-                "id": 1,
-                "op": "create",
-                "cwd": str(work),
-                "provider": "openai-responses",
-                "model": "gpt-6-astra",
-                "api_base": ws_srv.url + "/v1",
-                "auth": "none",
-                "ws_mode": "on",
-                "shell_mode": "fast",
-            })
-            r1 = json.loads(rpc_proc.stdout.readline())
-            assert r1["id"] == 1 and r1["ok"] is True, f"rpc create failed: {r1}"
-            sid = r1["session_id"]
+            st_create, raw_create = serve_req(
+                "POST",
+                "/sessions",
+                {
+                    "cwd": str(work),
+                    "provider": "openai-responses",
+                    "model": "gpt-6-astra",
+                    "api_base": ws_srv.url + "/v1",
+                    "auth": "none",
+                    "ws_mode": "on",
+                    "steerable": True,
+                    "shell_mode": "fast",
+                },
+            )
+            assert st_create == 201, f"POST /sessions failed: {st_create} {raw_create}"
+            sid = json.loads(raw_create)["id"]
 
-            rpc_send({"id": 2, "op": "submit", "session_id": sid, "text": "Start draft", "steerable": True})
+            st_turn, raw_turn = serve_req(
+                "POST",
+                f"/sessions/{sid}/turns",
+                {"text": "Start draft", "steerable": True},
+            )
+            assert st_turn == 202, f"POST /sessions/{sid}/turns failed: {st_turn} {raw_turn}"
             assert ws_srv.holding.wait(timeout=10.0), "FakeResponsesWS never entered hold state"
 
-            rpc_send({"id": 3, "op": "steer", "session_id": sid, "text": "pivot to final"})
-            replies: dict[int, dict] = {}
-            events: list[dict] = []
-            while 2 not in replies or 3 not in replies:
-                line = rpc_proc.stdout.readline()
-                assert line, f"rpc stdout closed early; stderr={rpc_proc.stderr.read() if rpc_proc.stderr else ''}"
-                msg = json.loads(line)
-                if "id" in msg and msg["id"] in (2, 3):
-                    replies[msg["id"]] = msg
-                else:
-                    events.append(msg)
+            st_steer, raw_steer = serve_req(
+                "POST",
+                f"/sessions/{sid}/steer",
+                {"text": "pivot to final"},
+            )
+            assert st_steer == 200, f"POST /sessions/{sid}/steer failed: {st_steer} {raw_steer}"
+            assert json.loads(raw_steer).get("ok") is True
 
-            assert replies[3]["ok"] is True and replies[3].get("steered") is True
-            assert replies[2]["ok"] is True and replies[2]["status"] == "replied"
-            assert "Steered WS final." in replies[2]["summary"]
-            assert any(e.get("event") == "delivered" and "pivot to final" in e.get("text", "") for e in events)
+            st_ev, sse_raw = serve_req("GET", f"/sessions/{sid}/events", timeout=15.0)
+            assert st_ev == 200, f"GET /sessions/{sid}/events failed: {st_ev} {sse_raw}"
+            assert "event: delivered\n" in sse_raw, f"missing delivered SSE event: {sse_raw[:400]}"
+            assert '"steered":true' in sse_raw and "pivot to final" in sse_raw
+            assert "Steered WS final." in sse_raw and "event: turn_end\n" in sse_raw
             assert len(ws_srv.creates) == 1 and len(ws_srv.http) == 0
             assert len(ws_srv.steers) == 1
             assert ws_srv.steers[0]["type"] == "response.steer"
             assert ws_srv.steers[0]["previous_response_id"] == "resp1"
             assert ws_srv.steers[0]["input"] == "pivot to final"
-
-            rpc_send({"id": 4, "op": "shutdown"})
-            r4 = json.loads(rpc_proc.stdout.readline())
-            assert r4["id"] == 4 and r4["ok"] is True
         finally:
             ws_srv.close()
-            if rpc_proc is not None:
-                if rpc_proc.stdin and not rpc_proc.stdin.closed:
-                    rpc_proc.stdin.close()
+            if serve_proc is not None:
+                serve_proc.send_signal(signal.SIGTERM)
                 try:
-                    rpc_proc.wait(timeout=5)
+                    serve_proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    rpc_proc.kill()
-                    rpc_proc.wait()
+                    serve_proc.kill()
+                    serve_proc.wait()
 
         # ---- 2. Reactive mid-run HTTP 401 -> OAuth refresh -> retry E2E ----
         home_401 = root / "home_401"
@@ -2377,8 +2478,37 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
         work.mkdir()
         env = base_env(home)
 
+        # 0. `hz help` prints usage, exits 0, and creates no session
+        r_help = run_hz(["help"], env=env, cwd=work)
+        assert r_help.returncode == 0, f"expected rc=0 for `hz help`, got {r_help.returncode}: {r_help.stderr}"
+        assert "Usage:" in r_help.stdout and "-p" in r_help.stdout, f"unexpected `hz help` stdout: {r_help.stdout!r}"
+        assert not (home / "sessions").exists(), "`hz help` unexpectedly created a session directory"
+
+        # 0b. Bare positional tasks and removed subcommands (`hz foo`, `hz "hi"`, `hz run`, `hz rpc`) fail closed with rc == 2
+        for bare_args in (["foo"], ["hi"], ["run"], ["rpc"]):
+            r_bare = run_hz(bare_args, env=env, cwd=work)
+            assert r_bare.returncode == 2, (
+                f"expected rc=2 for bare/removed {bare_args}, got {r_bare.returncode}: {r_bare.stderr}"
+            )
+            assert r_bare.stderr.strip(), f"expected error message on stderr for {bare_args}"
+        assert not (home / "sessions").exists(), "rejected bare args unexpectedly created a session directory"
+
+        # 0c. Removed flags (`--no-ws`, `--fork-session`, `--max-output-tokens`, `--steerable`, `--print`) fail closed with rc == 2
+        for rem_args, flag_name in [
+            (["--no-ws", "-p", "hi"], "--no-ws"),
+            (["--fork-session", "-p", "hi"], "--fork-session"),
+            (["--max-output-tokens", "1024", "-p", "hi"], "--max-output-tokens"),
+            (["--steerable", "-p", "hi"], "--steerable"),
+            (["--print", "hi"], "--print"),
+        ]:
+            r_rem = run_hz(rem_args, env=env, cwd=work)
+            assert r_rem.returncode == 2, (
+                f"expected rc=2 for removed flag {rem_args}, got {r_rem.returncode}: {r_rem.stderr}"
+            )
+            assert flag_name in r_rem.stderr, f"expected {flag_name} in stderr: {r_rem.stderr!r}"
+
         # 1. Unknown flag typo fails closed (NOT swallowed as task)
-        r_typo = run_hz(["--modle", "gpt-6.2-sol", "fix bug"], env=env, cwd=work)
+        r_typo = run_hz(["--modle", "gpt-6.2-sol", "-p", "fix bug"], env=env, cwd=work)
         assert r_typo.returncode == 2, f"expected rc=2 for --modle typo, got {r_typo.returncode}: {r_typo.stderr}"
         assert "--modle" in r_typo.stderr
 
@@ -2389,10 +2519,10 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
 
         # 3. Invalid numeric / enum / provider flag values fail closed with rc == 2
         for bad_args, flag_name in [
-            (["--max-turns", "abc", "hi"], "--max-turns"),
-            (["--compaction", "bogus", "hi"], "--compaction"),
-            (["--bash-timeout", "0", "hi"], "--bash-timeout"),
-            (["--provider", "anthropci", "hi"], "--provider"),
+            (["--max-turns", "abc", "-p", "hi"], "--max-turns"),
+            (["--compaction", "bogus", "-p", "hi"], "--compaction"),
+            (["--bash-timeout", "0", "-p", "hi"], "--bash-timeout"),
+            (["--provider", "anthropci", "-p", "hi"], "--provider"),
         ]:
             r_inv = run_hz(bad_args, env=env, cwd=work)
             assert r_inv.returncode == 2, (
@@ -2403,9 +2533,9 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
         # 3b. Empty HANDZ_SESSION env var must fail closed (not resolve to "")
         env_empty_sess = dict(env)
         env_empty_sess["HANDZ_SESSION"] = ""
-        r_empty_sess = run_hz(["run"], env=env_empty_sess, cwd=work)
+        r_empty_sess = run_hz(["attach", "missing.png"], env=env_empty_sess, cwd=work)
         assert r_empty_sess.returncode == 2, (
-            f"expected rc=2 for empty HANDZ_SESSION, got {r_empty_sess.returncode}: {r_empty_sess.stderr}"
+            f"expected rc=2 for empty HANDZ_SESSION on `hz attach`, got {r_empty_sess.returncode}: {r_empty_sess.stderr}"
         )
 
         # 4. Corrupt config.json in --session <dir> exits cleanly with non-zero error status
@@ -2414,20 +2544,20 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
         (corrupt_dir / "config.json").write_text("{corrupt json", encoding="utf-8")
         (corrupt_dir / "task.md").write_text("hi\n", encoding="utf-8")
         env_no_keys = _clean_auth_env(home)
-        r_corrupt = run_hz(["run", "--session", str(corrupt_dir)], env=env_no_keys, cwd=work)
+        r_corrupt = run_hz(["--session", str(corrupt_dir), "-p", "hi"], env=env_no_keys, cwd=work)
         assert 0 < r_corrupt.returncode < 128, (
             f"expected clean non-zero exit for corrupt config.json, got {r_corrupt.returncode}: {r_corrupt.stderr}"
         )
         assert r_corrupt.stderr.strip(), "expected diagnostic error output on stderr for corrupt config.json"
 
-        # 5. `hz sessions list`, `hz --session DIR -p -`, `hz trace <id> --request 1`, `hz sessions --bogus`, `hz sessions rm <id>`
+        # 5. `hz --prompt`, `hz sessions list`, `hz --session DIR -p -`, `hz trace <id> --request 1`, `hz sessions --bogus`, `hz sessions rm <id>`
         srv = mp.FakeResponses([
             [mp.say("Subcommand check done.")],
             [mp.say("Stdin follow-up done.")],
         ])
         try:
             r_run = run_hz(
-                ["-p", "subcommand probe", "--json", "--provider", "openai-responses",
+                ["--prompt", "subcommand probe", "--json", "--provider", "openai-responses",
                  "--model", "gpt-6-astra", "--api-base", srv.url + "/v1", "--auth", "none"],
                 env=env,
                 cwd=work,

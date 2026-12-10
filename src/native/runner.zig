@@ -1417,7 +1417,7 @@ const SessionRuntime = struct {
                         if (is_grok)
                             "Not signed in with Grok; run `hz login grok` or configure XAI_API_KEY."
                         else
-                            "Not signed in with ChatGPT; run `hz login` or configure an API key.",
+                            "Not signed in with ChatGPT; run `hz login chatgpt` or configure an API key.",
                     );
                     errdefer self.allocator.free(summary);
                     const model = try self.allocator.dupe(u8, cfg.model);
@@ -1684,7 +1684,7 @@ const SessionRuntime = struct {
             if (err == error.OAuthDisabled) return err;
             const need_login = err == error.NeedLogin;
             const msg = if (need_login)
-                "ChatGPT sign-in expired; run `hz login`."
+                "ChatGPT sign-in expired; run `hz login chatgpt`."
             else
                 "ChatGPT token refresh failed.";
             try self.sess().feedAuthError(msg, need_login, store.nowMs(self.io));

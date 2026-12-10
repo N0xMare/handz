@@ -206,16 +206,18 @@ pub fn writeStreamBestEffort(io: Io, stream: Io.net.Stream, data: []const u8) vo
     writeBestEffort(&sw.interface, data);
 }
 
-pub fn writeStderrBestEffort(io: Io, text: []const u8) void {
+pub fn writeFileBestEffort(io: Io, file: Io.File, text: []const u8) void {
     var buf: [2048]u8 = undefined;
-    var w: Io.File.Writer = .init(.stderr(), io, &buf);
+    var w: Io.File.Writer = .initStreaming(file, io, &buf);
     writeBestEffort(&w.interface, text);
 }
 
+pub fn writeStderrBestEffort(io: Io, text: []const u8) void {
+    writeFileBestEffort(io, .stderr(), text);
+}
+
 pub fn writeStdoutBestEffort(io: Io, text: []const u8) void {
-    var buf: [2048]u8 = undefined;
-    var w: Io.File.Writer = .init(.stdout(), io, &buf);
-    writeBestEffort(&w.interface, text);
+    writeFileBestEffort(io, .stdout(), text);
 }
 
 /// Reads a bounded HTTP request body from `std.http.Server.Request`, sending `100 Continue`
@@ -1090,4 +1092,35 @@ test "http_server: BoundUnixListener refuses live-lock clobber and verifies inod
     // Replacement file MUST still exist with its own inode intact!
     const preserved_id = statPathIdentity(io, sock_path).?;
     try std.testing.expect(replacement_id.eql(preserved_id));
+}
+
+test "http_server: sequential initStreaming writes to a regular file append without overwriting offset 0" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const path = try std.fmt.allocPrint(gpa, "/tmp/hz-streaming-write-{s}.txt", .{&hex});
+    defer {
+        store.deleteFileAuto(io, path);
+        gpa.free(path);
+    }
+
+    {
+        const f = try store.createFileAuto(io, path, .{
+            .truncate = true,
+            .read = true,
+            .permissions = Io.File.Permissions.fromMode(0o600),
+        });
+        defer f.close(io);
+
+        writeFileBestEffort(io, f, "first-line\n");
+        writeFileBestEffort(io, f, "second-line\n");
+        writeFileBestEffort(io, f, "third-line\n");
+    }
+
+    const content = try store.readFileAllocAuto(gpa, io, path, 4096);
+    defer gpa.free(content);
+    try std.testing.expectEqualStrings("first-line\nsecond-line\nthird-line\n", content);
 }

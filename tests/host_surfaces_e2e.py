@@ -5,7 +5,7 @@ across all Phase 3 host surfaces against the local mock provider servers (`tests
   2. `hz acp` (real subprocess stdio JSON-RPC 2.0: initialize, session/new, session/prompt + bash, session/load, session/cancel)
   3. `hz mcp-serve` (stdio AND Streamable HTTP `--http`: initialize, tools/list, hz_run, hz_start -> hz_status -> hz_steer / hz_cancel)
   4. `hz mcp` (lean Zig MCP client driving real `hz mcp-serve` over stdio, persistent AF_UNIX daemon, and Streamable HTTP)
-  5. `hz rpc` (bidirectional stdio NDJSON: ping, create, submit + bash + events, status, steer, cancel, shutdown)
+  5. Host resilience regressions (Origin/Host 403, SSE disconnect reclaim, compact/expanded `hz_status`, SIGINT/SIGTERM, SIGPIPE)
 """
 from __future__ import annotations
 
@@ -172,7 +172,7 @@ def start_stalling_sse_server() -> tuple[socket.socket, int, threading.Event, th
 
 
 def test_serve_tcp_parallel_sse_auth_and_unix() -> None:
-    print("  [1/6] `hz serve` TCP (auth, B=4 parallel rollouts, SSE, steer, history_truncated, cancel) + AF_UNIX (`0600`) ...")
+    print("  [1/5] `hz serve` TCP (auth, B=4 parallel rollouts, SSE, steer, history_truncated, cancel) + AF_UNIX (`0600`) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-serve-") as td:
         root = Path(td)
         home = root / "home"
@@ -490,7 +490,7 @@ def test_serve_tcp_parallel_sse_auth_and_unix() -> None:
 
 
 def test_acp_stdio_lifecycle_and_cancel() -> None:
-    print("  [2/6] `hz acp` stdio JSON-RPC 2.0 (initialize, session/new, session/prompt + bash, session/load, session/cancel) ...")
+    print("  [2/5] `hz acp` stdio JSON-RPC 2.0 (initialize, session/new, session/prompt + bash, session/load, session/cancel) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-acp-") as td:
         root = Path(td)
         home = root / "home"
@@ -621,7 +621,7 @@ def test_acp_stdio_lifecycle_and_cancel() -> None:
 
 
 def test_mcp_serve_stdio_and_streamable_http() -> None:
-    print("  [3/6] `hz mcp-serve` stdio + Streamable HTTP (`--http`, `hz_start`/`hz_status`/`hz_steer`/`hz_cancel`) ...")
+    print("  [3/5] `hz mcp-serve` stdio + Streamable HTTP (`--http`, `hz_start`/`hz_status`/`hz_steer`/`hz_cancel`) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-mcpsrv-") as td:
         root = Path(td)
         home = root / "home"
@@ -758,8 +758,11 @@ def test_mcp_serve_stdio_and_streamable_http() -> None:
             proc.stdin.flush()
 
             tl = call({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-            tool_names = {t["name"] for t in tl["result"]["tools"]}
-            assert {"hz_run", "hz_start", "hz_status", "hz_steer", "hz_cancel"} <= tool_names
+            tools_by_name = {t["name"]: t for t in tl["result"]["tools"]}
+            assert {"hz_run", "hz_start", "hz_status", "hz_steer", "hz_cancel"} <= set(tools_by_name)
+            assert "include_events" in tools_by_name["hz_status"]["inputSchema"]["properties"], (
+                f"hz_status schema missing include_events: {tools_by_name['hz_status']}"
+            )
 
             run_r = call({
                 "jsonrpc": "2.0",
@@ -837,6 +840,24 @@ def test_mcp_serve_stdio_and_streamable_http() -> None:
             assert st == 200 and isinstance(r_stat, dict)
             stat_obj = json.loads(r_stat["result"]["content"][0]["text"])
             assert stat_obj["status"] == "running" and stat_obj["done"] is False, f"unexpected status: {stat_obj}"
+            assert "last_event" in stat_obj, f"default compact hz_status missing last_event: {stat_obj}"
+            assert "recent_events" not in stat_obj, f"default compact hz_status must omit recent_events: {stat_obj}"
+
+            st_ev, r_stat_ev = http_json(
+                "POST",
+                f"{base}/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {"name": "hz_status", "arguments": {"job_id": job_id, "include_events": True}},
+                },
+            )
+            assert st_ev == 200 and isinstance(r_stat_ev, dict)
+            stat_ev_obj = json.loads(r_stat_ev["result"]["content"][0]["text"])
+            assert "last_event" in stat_ev_obj and isinstance(stat_ev_obj.get("recent_events"), list), (
+                f"include_events=true hz_status missing last_event/recent_events: {stat_ev_obj}"
+            )
 
             st, r_can = http_json(
                 "POST",
@@ -947,7 +968,7 @@ def test_mcp_serve_stdio_and_streamable_http() -> None:
 
 
 def test_mcp_client_driving_real_mcp_serve() -> None:
-    print("  [4/6] `hz mcp` client -> real `hz mcp-serve` (stdio, persistent AF_UNIX daemon, Streamable HTTP) ...")
+    print("  [4/5] `hz mcp` client -> real `hz mcp-serve` (stdio, persistent AF_UNIX daemon, Streamable HTTP) ...")
     with tempfile.TemporaryDirectory(prefix="hz-e2e-mcpcli-") as td:
         root = Path(td)
         home = root / "home"
@@ -1050,169 +1071,10 @@ def test_mcp_client_driving_real_mcp_serve() -> None:
                 hproc.wait()
 
 
-def test_rpc_stdio_ndjson() -> None:
-    print("  [5/6] `hz rpc` stdio NDJSON (ping, create, submit + bash + events, status, steer, cancel, shutdown) ...")
-    with tempfile.TemporaryDirectory(prefix="hz-e2e-rpc-") as td:
-        root = Path(td)
-        home = root / "home"
-        work = root / "work"
-        work.mkdir()
-
-        llm = mp.FakeResponses([
-            [mp.call("bash", 1, command="echo rpc_ok > rpc.txt")],
-            [mp.say("RPC turn finished.")],
-        ])
-        proc = subprocess.Popen(
-            [str(HZ), "rpc"],
-            cwd=str(work),
-            env=base_env(home),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
-        try:
-            def send(obj: dict) -> None:
-                proc.stdin.write(json.dumps(obj) + "\n")
-                proc.stdin.flush()
-
-            def recv_id(req_id: int) -> tuple[dict, list[dict]]:
-                events: list[dict] = []
-                while True:
-                    line = proc.stdout.readline()
-                    assert line, f"rpc stdout closed; stderr={proc.stderr.read()}"
-                    obj = json.loads(line)
-                    if obj.get("id") == req_id:
-                        return obj, events
-                    events.append(obj)
-
-            send({"id": 1, "op": "ping"})
-            r1, _ = recv_id(1)
-            assert r1["ok"] is True and r1["pong"] is True
-
-            send({
-                "id": 2,
-                "op": "create",
-                "cwd": str(work),
-                "provider": "openai-responses",
-                "model": "gpt-6-astra",
-                "api_base": llm.url + "/v1",
-                "auth": "none",
-                "shell_mode": "fast",
-            })
-            r2, _ = recv_id(2)
-            assert r2["ok"] is True
-            sid = r2["session_id"]
-
-            send({"id": 3, "op": "submit", "session_id": sid, "text": "Write rpc.txt"})
-            r3, evs = recv_id(3)
-            assert r3["ok"] is True and r3["status"] == "replied", f"rpc submit failed: {r3}"
-            assert "RPC turn finished." in r3["summary"]
-            assert (work / "rpc.txt").read_text().strip() == "rpc_ok"
-            ev_names = {e.get("event") for e in evs if e.get("type") == "event"}
-            assert {"model_call", "tool_start", "tool_end", "stream_text_delta"} <= ev_names, f"missing rpc events: {ev_names}"
-
-            send({"id": 4, "op": "status", "session_id": sid})
-            r4, _ = recv_id(4)
-            assert r4["ok"] is True and r4["running"] is False and r4["status"] == "replied"
-
-            # Live WebSocket steer over `hz rpc`
-            ws_srv = mp.FakeResponsesWS([
-                {
-                    "output": [mp.say("RPC initial draft.")],
-                    "hold": True,
-                    "continue": [mp.say("RPC steered final.")],
-                }
-            ])
-            try:
-                send({
-                    "id": 10,
-                    "op": "create",
-                    "cwd": str(work),
-                    "provider": "openai-responses",
-                    "model": "gpt-6-astra",
-                    "api_base": ws_srv.url + "/v1",
-                    "auth": "none",
-                    "ws_mode": "on",
-                    "shell_mode": "fast",
-                })
-                r10, _ = recv_id(10)
-                assert r10["ok"] is True
-                ws_sid = r10["session_id"]
-
-                send({"id": 11, "op": "submit", "session_id": ws_sid, "text": "Draft via rpc", "steerable": True})
-                assert ws_srv.holding.wait(timeout=10.0), "RPC WS mock never entered hold state"
-
-                send({"id": 12, "op": "steer", "session_id": ws_sid, "text": "pivot via rpc"})
-                steer_replies: dict[int, dict] = {}
-                steer_events: list[dict] = []
-                while 11 not in steer_replies or 12 not in steer_replies:
-                    line = proc.stdout.readline()
-                    assert line, f"rpc stdout closed during steer; stderr={proc.stderr.read()}"
-                    obj = json.loads(line)
-                    if obj.get("id") in (11, 12):
-                        steer_replies[obj["id"]] = obj
-                    else:
-                        steer_events.append(obj)
-                assert steer_replies[12]["ok"] is True and steer_replies[12].get("steered") is True
-                assert steer_replies[11]["ok"] is True and steer_replies[11]["status"] == "replied"
-                assert "RPC steered final." in steer_replies[11]["summary"]
-                assert any(e.get("event") == "delivered" and "pivot via rpc" in e.get("text", "") for e in steer_events)
-                assert len(ws_srv.steers) == 1
-                assert ws_srv.steers[0]["previous_response_id"] == "resp1"
-                assert ws_srv.steers[0]["input"] == "pivot via rpc"
-            finally:
-                ws_srv.close()
-
-            # Mid-turn cancel over `hz rpc`
-            stall_srv, stall_port, got_req, stop_ev, stall_t = start_stalling_sse_server()
-            try:
-                send({
-                    "id": 20,
-                    "op": "create",
-                    "cwd": str(work),
-                    "provider": "openai-responses",
-                    "model": "gpt-6-astra",
-                    "api_base": f"http://127.0.0.1:{stall_port}/v1",
-                    "auth": "none",
-                })
-                r20, _ = recv_id(20)
-                assert r20["ok"] is True
-                can_sid = r20["session_id"]
-
-                send({"id": 21, "op": "submit", "session_id": can_sid, "text": "Wait forever"})
-                assert got_req.wait(timeout=10.0), "RPC cancel stall server never got request"
-
-                send({"id": 22, "op": "cancel", "session_id": can_sid})
-                can_replies: dict[int, dict] = {}
-                while 21 not in can_replies or 22 not in can_replies:
-                    line = proc.stdout.readline()
-                    assert line, f"rpc stdout closed during cancel; stderr={proc.stderr.read()}"
-                    obj = json.loads(line)
-                    if obj.get("id") in (21, 22):
-                        can_replies[obj["id"]] = obj
-                assert can_replies[22]["ok"] is True and can_replies[22].get("cancelled") is True
-                assert can_replies[21]["ok"] is True and can_replies[21]["status"] == "interrupted"
-            finally:
-                stop_ev.set()
-                stall_srv.close()
-                stall_t.join(timeout=3.0)
-
-            send({"id": 30, "op": "shutdown"})
-            r30, _ = recv_id(30)
-            assert r30["ok"] is True and r30["shutting_down"] is True
-        finally:
-            llm.close()
-            proc.stdin.close()
-            proc.wait(timeout=5)
-
-
 def test_phase1_host_resilience_regressions() -> None:
     print(
-        "  [6/6] Host resilience regressions (`hz serve` loopback Origin/Host 403 + SSE disconnect slot-reclaim + "
-        "cwd filter + idle steer + `yes | head -n 1`, `hz mcp-serve` Origin/Host 403 + `hz_status` live/final usage + "
+        "  [5/5] Host resilience regressions (`hz serve` loopback Origin/Host 403 + SSE disconnect slot-reclaim + "
+        "cwd filter + idle steer + `yes | head -n 1`, `hz mcp-serve` Origin/Host 403 + compact/expanded `hz_status` + "
         "SIGINT/SIGTERM during `hz_run`, `hz mcp` daemon SIGPIPE & concurrent start) ..."
     )
     with tempfile.TemporaryDirectory(prefix="hz-e2e-p1-") as td:
@@ -1685,6 +1547,30 @@ def test_phase1_host_resilience_regressions() -> None:
             assert live_stat["status"] == "running" and live_stat["done"] is False, (
                 f"expected running status during Turn 2 hold: {live_stat}"
             )
+            assert "last_event" in live_stat and isinstance(live_stat["last_event"], dict), (
+                f"expected populated last_event object in live compact hz_status: {live_stat}"
+            )
+            assert "recent_events" not in live_stat, (
+                f"default compact hz_status must omit recent_events: {live_stat}"
+            )
+            st_live_ev, r_live_ev = http_json(
+                "POST",
+                f"{ubase}/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "tools/call",
+                    "params": {"name": "hz_status", "arguments": {"job_id": ujob_id, "include_events": True}},
+                },
+            )
+            assert st_live_ev == 200 and isinstance(r_live_ev, dict) and r_live_ev["result"].get("isError") is False
+            live_ev_stat = json.loads(r_live_ev["result"]["content"][0]["text"])
+            assert isinstance(live_ev_stat.get("recent_events"), list) and len(live_ev_stat["recent_events"]) >= 1, (
+                f"expected populated recent_events with include_events=true: {live_ev_stat}"
+            )
+            assert live_ev_stat.get("last_event") == live_ev_stat["recent_events"][-1], (
+                f"expected last_event to match recent_events[-1]: {live_ev_stat}"
+            )
             live_usage = live_stat.get("usage")
             assert isinstance(live_usage, dict), f"missing usage object in live hz_status: {live_stat}"
             assert live_usage["model_calls"] == 1, f"unexpected live model_calls: {live_usage}"
@@ -1720,6 +1606,30 @@ def test_phase1_host_resilience_regressions() -> None:
             assert final_stat.get("done") is True and final_stat.get("status") == "done", (
                 f"usage job did not complete cleanly: {final_stat}"
             )
+            assert "last_event" in final_stat and isinstance(final_stat["last_event"], dict), (
+                f"expected last_event object in final compact hz_status: {final_stat}"
+            )
+            assert "recent_events" not in final_stat, (
+                f"default compact final hz_status must omit recent_events: {final_stat}"
+            )
+            st_fin_ev, r_fin_ev = http_json(
+                "POST",
+                f"{ubase}/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 41,
+                    "method": "tools/call",
+                    "params": {"name": "hz_status", "arguments": {"job_id": ujob_id, "include_events": True}},
+                },
+            )
+            assert st_fin_ev == 200 and isinstance(r_fin_ev, dict) and r_fin_ev["result"].get("isError") is False
+            fin_ev_stat = json.loads(r_fin_ev["result"]["content"][0]["text"])
+            assert isinstance(fin_ev_stat.get("recent_events"), list) and len(fin_ev_stat["recent_events"]) >= 2, (
+                f"expected recent_events list with include_events=true: {fin_ev_stat}"
+            )
+            assert fin_ev_stat.get("last_event") == fin_ev_stat["recent_events"][-1], (
+                f"expected final last_event to match recent_events[-1]: {fin_ev_stat}"
+            )
             final_usage = final_stat.get("usage")
             assert isinstance(final_usage, dict), f"missing usage object in final hz_status: {final_stat}"
             assert final_usage["model_calls"] == 2, f"unexpected final model_calls: {final_usage}"
@@ -1751,9 +1661,8 @@ def main() -> None:
     test_acp_stdio_lifecycle_and_cancel()
     test_mcp_serve_stdio_and_streamable_http()
     test_mcp_client_driving_real_mcp_serve()
-    test_rpc_stdio_ndjson()
     test_phase1_host_resilience_regressions()
-    print(f"ALL 6 HOST-SURFACE E2E SUITES PASSED in {time.time() - t0:.2f}s!")
+    print(f"ALL 5 HOST-SURFACE E2E SUITES PASSED in {time.time() - t0:.2f}s!")
 
 
 if __name__ == "__main__":

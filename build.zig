@@ -6,12 +6,12 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip_opt = b.option(bool, "strip", "Strip debug symbols (defaults to true for non-Debug native and WASM/WASI builds)");
     const strip = strip_opt orelse (optimize != .debug);
-    const cli_only = b.option(bool, "cli-only", "Shorthand for -Dsurfaces=cli (build CLI-only hz without serve/acp/mcp/rpc surfaces)") orelse false;
-    const surfaces_opt = b.option([]const u8, "surfaces", "Enabled host surfaces: 'all' (default), 'cli', or comma-separated subset of cli,serve,acp,mcp-serve,mcp,rpc");
+    const cli_only = b.option(bool, "cli-only", "Shorthand for -Dsurfaces=cli (build CLI-only hz without serve/acp/mcp surfaces)") orelse false;
+    const surfaces_opt = b.option([]const u8, "surfaces", "Enabled host surfaces: 'all' (default), 'cli', or comma-separated subset of cli,serve,acp,mcp-serve,mcp");
     const providers_opt = b.option([]const u8, "providers", "Enabled model providers: 'all' (default), 'none', or comma-separated subset of responses,anthropic,chat") orelse "all";
     const oauth_opt = b.option([]const u8, "oauth", "Enabled OAuth login providers: 'all' (default), 'none', or comma-separated subset of chatgpt,grok") orelse "all";
     const no_tls = b.option(bool, "no-tls", "Disable TLS/X.509 (https:// and wss://); keep http:// and unix://") orelse false;
-    const no_net = b.option(bool, "no-net", "Disable all networking (TCP/HTTP/TLS/WS/DNS/OAuth/network servers); local EnginePlugin + bash + optional stdio acp/rpc") orelse false;
+    const no_net = b.option(bool, "no-net", "Disable all networking (TCP/HTTP/TLS/WS/DNS/OAuth/network servers); local EnginePlugin + bash + optional stdio acp") orelse false;
     const link_libc = b.option(bool, "link-libc", "Dynamically link libc (required on Linux for --engine-plugin dlopen)") orelse false;
     const test_filters = b.option([]const []const u8, "test-filter", "Filter unit tests by name substring (repeatable)") orelse &.{};
 
@@ -28,18 +28,17 @@ pub fn build(b: *std.Build) void {
     else if (cli_only or no_net)
         .{}
     else
-        .{ .serve = true, .acp = true, .mcp_serve = true, .mcp_client = true, .rpc = true };
+        .{ .serve = true, .acp = true, .mcp_serve = true, .mcp_client = true };
 
     // Network-bound surfaces (serve, mcp-serve, mcp) require `enable_net`; pure-stdio surfaces
-    // (`acp`, `rpc`) work cleanly even under `-Dno-net=true` alongside `--engine-plugin`.
+    // (`acp`) work cleanly even under `-Dno-net=true` alongside `--engine-plugin`.
     const surfaces = SurfaceFlags{
         .serve = raw_surfaces.serve and !cli_only and enable_net,
         .acp = raw_surfaces.acp and !cli_only,
         .mcp_serve = raw_surfaces.mcp_serve and !cli_only and enable_net,
         .mcp_client = raw_surfaces.mcp_client and !cli_only and enable_net,
-        .rpc = raw_surfaces.rpc and !cli_only,
     };
-    const effective_cli_only = !(surfaces.serve or surfaces.acp or surfaces.mcp_serve or surfaces.mcp_client or surfaces.rpc);
+    const effective_cli_only = !(surfaces.serve or surfaces.acp or surfaces.mcp_serve or surfaces.mcp_client);
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", manifest.version);
@@ -48,7 +47,6 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_acp", surfaces.acp);
     build_options.addOption(bool, "enable_mcp_serve", surfaces.mcp_serve);
     build_options.addOption(bool, "enable_mcp_client", surfaces.mcp_client);
-    build_options.addOption(bool, "enable_rpc", surfaces.rpc);
     build_options.addOption(bool, "enable_responses", providers.responses);
     build_options.addOption(bool, "enable_anthropic", providers.anthropic);
     build_options.addOption(bool, "enable_chat", providers.chat);
@@ -468,16 +466,15 @@ const SurfaceFlags = struct {
     acp: bool = false,
     mcp_serve: bool = false,
     mcp_client: bool = false,
-    rpc: bool = false,
 };
 
 fn parseSurfacesOption(b: *std.Build, raw: []const u8) SurfaceFlags {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) {
-        @panic("Invalid -Dsurfaces value '': expected 'all', 'cli', or comma-separated subset of: cli, serve, acp, mcp-serve, mcp, rpc");
+        @panic("Invalid -Dsurfaces value '': expected 'all', 'cli', or comma-separated subset of: cli, serve, acp, mcp-serve, mcp");
     }
     if (std.ascii.eqlIgnoreCase(trimmed, "all")) {
-        return .{ .serve = true, .acp = true, .mcp_serve = true, .mcp_client = true, .rpc = true };
+        return .{ .serve = true, .acp = true, .mcp_serve = true, .mcp_client = true };
     }
     if (std.ascii.eqlIgnoreCase(trimmed, "cli") or std.ascii.eqlIgnoreCase(trimmed, "none")) {
         return .{};
@@ -497,10 +494,8 @@ fn parseSurfacesOption(b: *std.Build, raw: []const u8) SurfaceFlags {
             flags.mcp_serve = true;
         } else if (std.ascii.eqlIgnoreCase(tok, "mcp") or std.ascii.eqlIgnoreCase(tok, "mcp-client") or std.ascii.eqlIgnoreCase(tok, "mcp_client")) {
             flags.mcp_client = true;
-        } else if (std.ascii.eqlIgnoreCase(tok, "rpc")) {
-            flags.rpc = true;
         } else {
-            @panic(b.fmt("Unknown -Dsurfaces token '{s}'. Expected 'all', 'cli', or comma-separated subset of: cli, serve, acp, mcp-serve, mcp, rpc", .{tok}));
+            @panic(b.fmt("Unknown -Dsurfaces token '{s}'. Expected 'all', 'cli', or comma-separated subset of: cli, serve, acp, mcp-serve, mcp", .{tok}));
         }
     }
     return flags;

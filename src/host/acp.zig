@@ -1123,7 +1123,17 @@ pub fn parseAcpArgs(arena: Allocator, args: []const []const u8) ParseAcpArgsErro
         } else if (std.mem.eql(u8, a, "--effort")) {
             if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
-            overrides.effort = args[i];
+            const v = args[i];
+            if (!(std.ascii.eqlIgnoreCase(v, "off") or
+                std.ascii.eqlIgnoreCase(v, "low") or
+                std.ascii.eqlIgnoreCase(v, "medium") or
+                std.ascii.eqlIgnoreCase(v, "high") or
+                std.ascii.eqlIgnoreCase(v, "xhigh") or
+                std.ascii.eqlIgnoreCase(v, "max")))
+            {
+                return error.InvalidValue;
+            }
+            overrides.effort = v;
         } else if (std.mem.eql(u8, a, "--provider")) {
             if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
@@ -1140,11 +1150,11 @@ pub fn parseAcpArgs(arena: Allocator, args: []const []const u8) ParseAcpArgsErro
         } else if (std.mem.eql(u8, a, "--auth")) {
             if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
-            overrides.auth_mode = args[i];
+            overrides.auth_mode = cli.parseAuthModeValue(args[i]) orelse return error.InvalidValue;
         } else if (std.mem.eql(u8, a, "--shell-mode")) {
             if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
-            overrides.shell_mode = args[i];
+            overrides.shell_mode = cli.parseShellModeValue(args[i]) orelse return error.InvalidValue;
         } else if (std.mem.eql(u8, a, "--engine-plugin")) {
             if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
@@ -1185,6 +1195,32 @@ pub fn parseAcpArgs(arena: Allocator, args: []const []const u8) ParseAcpArgsErro
     return .{ .overrides = overrides, .show_help = show_help };
 }
 
+pub fn printAcpUsage(w: *Io.Writer) !void {
+    try w.writeAll(
+        \\Usage: hz acp [options]
+        \\
+        \\Runs the Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio
+        \\for Zed, Neovim, JetBrains, and Toad.
+        \\
+        \\Options:
+        \\  --model MODEL                   Default model slug
+        \\  --effort LEVEL                  Default reasoning effort (off|low|medium|high|xhigh|max)
+        \\  --provider NAME                 openai-responses | anthropic | openai-chat | openai | grok | xai | openrouter | gemini | cerebras
+        \\  --api-base URL                  Default API base URL
+        \\  --api-key-env VAR               Default API key env var
+        \\  --auth MODE                     auto | chatgpt | grok | api_key | none
+        \\  --shell-mode MODE               fast | login | persistent
+        \\  --engine-plugin PATH            Load one shared C-ABI engine plugin (.dylib/.so)
+        \\  --engine-config JSON            JSON config passed to --engine-plugin
+        \\  --header "Name: Value"          Add extra HTTP header (repeatable)
+        \\  --no-stream                     Disable response streaming
+        \\  --steerable                     Enable live WebSocket steering
+        \\  --no-project-instructions       Skip project AGENTS.md and project skills
+        \\  -h, --help                      Show this help
+        \\
+    );
+}
+
 pub fn cmdAcp(
     allocator: Allocator,
     io: Io,
@@ -1198,7 +1234,7 @@ pub fn cmdAcp(
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownFlag, error.MissingValue, error.InvalidValue => {
             var ebuf: [256]u8 = undefined;
-            var ew: Io.File.Writer = .init(.stderr(), io, &ebuf);
+            var ew: Io.File.Writer = .initStreaming(.stderr(), io, &ebuf);
             ew.interface.print("hz acp: invalid arguments ({s}). Run `hz acp --help`.\n", .{@errorName(err)}) catch {};
             ew.interface.flush() catch {};
             return 2;
@@ -1207,29 +1243,7 @@ pub fn cmdAcp(
     if (parsed_args.show_help) {
         var hbuf: [2048]u8 = undefined;
         var hw: Io.File.Writer = .initStreaming(.stdout(), io, &hbuf);
-        try hw.interface.writeAll(
-            \\Usage: hz acp [options]
-            \\
-            \\Runs the Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio
-            \\for Zed, Neovim, JetBrains, and Toad.
-            \\
-            \\Options:
-            \\  --model MODEL                   Default model slug
-            \\  --effort LEVEL                  Default reasoning effort (off|low|medium|high|xhigh|max)
-            \\  --provider NAME                 openai-responses | anthropic | openai-chat | openrouter | gemini | cerebras
-            \\  --api-base URL                  Default API base URL
-            \\  --api-key-env VAR               Default API key env var
-            \\  --auth MODE                     auto | chatgpt | api_key | none
-            \\  --shell-mode MODE               fast | login | persistent
-            \\  --engine-plugin PATH            Load one shared C-ABI engine plugin (.dylib/.so)
-            \\  --engine-config JSON            JSON config passed to --engine-plugin
-            \\  --header "Name: Value"          Add extra HTTP header (repeatable)
-            \\  --no-stream                     Disable response streaming
-            \\  --steerable                     Enable live WebSocket steering
-            \\  --no-project-instructions       Skip project AGENTS.md and project skills
-            \\  -h, --help                      Show this help
-            \\
-        );
+        try printAcpUsage(&hw.interface);
         try hw.interface.flush();
         return 0;
     }
@@ -1258,7 +1272,7 @@ pub fn cmdAcp(
     if (parsed_args.overrides.engine_plugin) |ep_path| {
         server.loadSharedEngine(ep_path, parsed_args.overrides.engine_config) catch |err| {
             var ebuf: [512]u8 = undefined;
-            var ew: Io.File.Writer = .init(.stderr(), io, &ebuf);
+            var ew: Io.File.Writer = .initStreaming(.stderr(), io, &ebuf);
             const ename = @errorName(err);
             if (std.mem.eql(u8, ename, "StaticBuildCannotDlopen")) {
                 ew.interface.writeAll("hz acp: --engine-plugin requires a dynamically linked libc build on Linux (build with `zig build -Dlink-libc=true` or `zig build linux-gnu`)\n") catch {};
@@ -1923,12 +1937,37 @@ test "acp parseAcpArgs parses --engine-plugin, --engine-config, and defaults" {
     try std.testing.expectEqualStrings("/opt/libqwengine.so", eq_parsed.overrides.engine_plugin.?);
     try std.testing.expectEqualStrings("{\"threads\":8}", eq_parsed.overrides.engine_config.?);
 
+    const grok_parsed = try parseAcpArgs(a, &.{
+        "--provider",
+        "grok",
+        "--auth",
+        "grok",
+    });
+    try std.testing.expectEqualStrings("grok", grok_parsed.overrides.provider.?);
+    try std.testing.expectEqualStrings("grok", grok_parsed.overrides.auth_mode.?);
+
+    const xai_parsed = try parseAcpArgs(a, &.{
+        "--provider",
+        "xai",
+        "--auth",
+        "api-key",
+    });
+    try std.testing.expectEqualStrings("xai", xai_parsed.overrides.provider.?);
+    try std.testing.expectEqualStrings("api_key", xai_parsed.overrides.auth_mode.?);
+
     try std.testing.expectError(error.UnknownFlag, parseAcpArgs(a, &.{"--bogus"}));
     try std.testing.expectError(error.MissingValue, parseAcpArgs(a, &.{"--model"}));
     try std.testing.expectError(error.MissingValue, parseAcpArgs(a, &.{"--header"}));
     try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--header", "NoColon" }));
     try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--header", ": empty-key" }));
     try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--provider", "bogus-prov" }));
+    try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--auth", "bogus-auth" }));
+
+    var help_buf: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer help_buf.deinit();
+    try printAcpUsage(&help_buf.writer);
+    try std.testing.expect(std.mem.indexOf(u8, help_buf.written(), "grok | xai") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help_buf.written(), "auto | chatgpt | grok | api_key | none") != null);
 }
 
 test "acp: findLoadedSession rejects empty sessionId and emitPromptStopReason/Error preserve raw id on OOM" {

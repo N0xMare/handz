@@ -2227,7 +2227,7 @@ pub fn cmdServe(
 
     if (flags.show_help) {
         var buf: [1024]u8 = undefined;
-        var w: Io.File.Writer = .init(.stdout(), io, &buf);
+        var w: Io.File.Writer = .initStreaming(.stdout(), io, &buf);
         try printServeUsage(&w.interface);
         try w.interface.flush();
         return 0;
@@ -2294,7 +2294,7 @@ pub fn cmdServe(
 
     if (flags.as_json) {
         var buf: [1024]u8 = undefined;
-        var w: Io.File.Writer = .init(.stdout(), io, &buf);
+        var w: Io.File.Writer = .initStreaming(.stdout(), io, &buf);
         try json_util.writeAny(&w.interface, .{
             .url = srv.url,
             .socket = srv.socketPath() orelse "",
@@ -2304,7 +2304,7 @@ pub fn cmdServe(
         try w.interface.flush();
     } else {
         var buf: [512]u8 = undefined;
-        var w: Io.File.Writer = .init(.stderr(), io, &buf);
+        var w: Io.File.Writer = .initStreaming(.stderr(), io, &buf);
         try w.interface.print("hz serve {s} listening on {s}\n", .{ core.version, srv.url });
         try w.interface.flush();
     }

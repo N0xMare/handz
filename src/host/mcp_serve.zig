@@ -81,6 +81,18 @@ pub const JobEvent = struct {
     detail: []u8,
     timestamp_ms: i64,
 
+    pub fn clone(self: JobEvent, allocator: Allocator) !JobEvent {
+        const ev_name = try allocator.dupe(u8, self.event);
+        errdefer allocator.free(ev_name);
+        const ev_detail = try allocator.dupe(u8, self.detail);
+        return .{
+            .event = ev_name,
+            .turn = self.turn,
+            .detail = ev_detail,
+            .timestamp_ms = self.timestamp_ms,
+        };
+    }
+
     pub fn deinit(self: *JobEvent, allocator: Allocator) void {
         allocator.free(self.event);
         allocator.free(self.detail);
@@ -102,14 +114,18 @@ pub const JobStatusSnapshot = struct {
     reasoning_tokens: u64 = 0,
     cost_usd: f64,
     summary: []u8,
-    recent_events: []JobEvent,
+    last_event: ?JobEvent = null,
+    recent_events: ?[]JobEvent = null,
 
     pub fn deinit(self: *JobStatusSnapshot, allocator: Allocator) void {
         allocator.free(self.job_id);
         allocator.free(self.session_id);
         allocator.free(self.summary);
-        for (self.recent_events) |*ev| ev.deinit(allocator);
-        allocator.free(self.recent_events);
+        if (self.last_event) |*ev| ev.deinit(allocator);
+        if (self.recent_events) |evs| {
+            for (evs) |*ev| ev.deinit(allocator);
+            allocator.free(evs);
+        }
     }
 };
 
@@ -1078,7 +1094,12 @@ pub const JobManager = struct {
         job.state_mutex.unlock(self.io);
     }
 
-    pub fn getStatus(self: *JobManager, allocator: Allocator, job_id: []const u8) !?JobStatusSnapshot {
+    pub fn getStatus(
+        self: *JobManager,
+        allocator: Allocator,
+        job_id: []const u8,
+        include_events: bool,
+    ) !?JobStatusSnapshot {
         const job = (try self.acquireJob(job_id)) orelse return null;
         defer self.reapFinishedJobThreads();
         defer self.releaseJob(job);
@@ -1093,23 +1114,25 @@ pub const JobManager = struct {
         const sum = try allocator.dupe(u8, job.summary);
         errdefer allocator.free(sum);
 
-        var evs = try allocator.alloc(JobEvent, job.recent_events.items.len);
-        var filled: usize = 0;
-        errdefer {
-            for (evs[0..filled]) |*e| e.deinit(allocator);
-            allocator.free(evs);
-        }
-        for (job.recent_events.items, 0..) |ev, idx| {
-            const ev_name = try allocator.dupe(u8, ev.event);
-            errdefer allocator.free(ev_name);
-            const ev_detail = try allocator.dupe(u8, ev.detail);
-            evs[idx] = .{
-                .event = ev_name,
-                .turn = ev.turn,
-                .detail = ev_detail,
-                .timestamp_ms = ev.timestamp_ms,
-            };
-            filled += 1;
+        var last_event: ?JobEvent = if (job.recent_events.items.len > 0)
+            try job.recent_events.items[job.recent_events.items.len - 1].clone(allocator)
+        else
+            null;
+        errdefer if (last_event) |*le| le.deinit(allocator);
+
+        var recent_events: ?[]JobEvent = null;
+        if (include_events) {
+            var evs = try allocator.alloc(JobEvent, job.recent_events.items.len);
+            var filled: usize = 0;
+            errdefer {
+                for (evs[0..filled]) |*e| e.deinit(allocator);
+                allocator.free(evs);
+            }
+            for (job.recent_events.items, 0..) |ev, idx| {
+                evs[idx] = try ev.clone(allocator);
+                filled += 1;
+            }
+            recent_events = evs;
         }
 
         return .{
@@ -1127,7 +1150,8 @@ pub const JobManager = struct {
             .reasoning_tokens = job.reasoning_tokens,
             .cost_usd = job.cost_usd,
             .summary = sum,
-            .recent_events = evs,
+            .last_event = last_event,
+            .recent_events = recent_events,
         };
     }
 
@@ -1414,12 +1438,37 @@ pub const McpServer = struct {
         return try buildMcpToolResult(self.allocator, id_val, text, false);
     }
 
+    fn stringifyStatusPayload(
+        allocator: Allocator,
+        snap: *const JobStatusSnapshot,
+        snap_meta: core.meter.Meta,
+        last_event: anytype,
+    ) ![]u8 {
+        return json_util.stringifyAny(allocator, .{
+            .job_id = snap.job_id,
+            .session_id = snap.session_id,
+            .status = snap.status.toString(),
+            .turns = snap.turns,
+            .tool_calls = snap.tool_calls,
+            .summary = snap.summary,
+            .last_event = last_event,
+            .recent_events = snap.recent_events,
+            .done = snap.done,
+            .usage = cli.usageJson(snap_meta),
+        });
+    }
+
     fn toolStatus(self: *McpServer, id_val: Value, args_val: Value) ![]u8 {
         const job_id = json_util.getString(args_val, "job_id") orelse {
             return try buildMcpToolError(self.allocator, id_val, "missing required argument 'job_id'");
         };
+        const include_events: bool = if (args_val.object.get("include_events")) |v| switch (v) {
+            .bool => |b| b,
+            .null => false,
+            else => return try buildMcpToolError(self.allocator, id_val, "argument 'include_events' must be a boolean"),
+        } else false;
 
-        var snap = (try self.jobs.getStatus(self.allocator, job_id)) orelse {
+        var snap = (try self.jobs.getStatus(self.allocator, job_id, include_events)) orelse {
             return try buildMcpToolError(self.allocator, id_val, "unknown job_id");
         };
         defer snap.deinit(self.allocator);
@@ -1436,17 +1485,10 @@ pub const McpServer = struct {
             .cost_usd = snap.cost_usd,
         };
 
-        const text = try json_util.stringifyAny(self.allocator, .{
-            .job_id = snap.job_id,
-            .session_id = snap.session_id,
-            .status = snap.status.toString(),
-            .turns = snap.turns,
-            .tool_calls = snap.tool_calls,
-            .summary = snap.summary,
-            .recent_events = snap.recent_events,
-            .done = snap.done,
-            .usage = cli.usageJson(snap_meta),
-        });
+        const text = if (snap.last_event) |le|
+            try stringifyStatusPayload(self.allocator, &snap, snap_meta, le)
+        else
+            try stringifyStatusPayload(self.allocator, &snap, snap_meta, null);
         defer self.allocator.free(text);
         return try buildMcpToolResult(self.allocator, id_val, text, false);
     }
@@ -1508,6 +1550,12 @@ const JOB_ID_SCHEMA_JSON =
     "\"job_id\":{\"type\":\"string\",\"description\":\"Background job ID returned by hz_start.\"}" ++
     "},\"required\":[\"job_id\"]}";
 
+const STATUS_INPUT_SCHEMA_JSON =
+    "{\"type\":\"object\",\"properties\":{" ++
+    "\"job_id\":{\"type\":\"string\",\"description\":\"Background job ID returned by hz_start.\"}," ++
+    "\"include_events\":{\"type\":\"boolean\",\"description\":\"Include full recent_events array (default false; compact last_event is always returned).\"}" ++
+    "},\"required\":[\"job_id\"]}";
+
 const JOB_STEER_SCHEMA_JSON =
     "{\"type\":\"object\",\"properties\":{" ++
     "\"job_id\":{\"type\":\"string\",\"description\":\"Background job ID returned by hz_start.\"}," ++
@@ -1519,7 +1567,7 @@ const TOOLS_LIST_RESULT_JSON =
     "{\"name\":\"hz_run\",\"description\":\"Run a coding-agent task synchronously to completion in handz (hz) and return JSON with status, summary, session_id, and usage.\",\"inputSchema\":" ++ RUN_INPUT_SCHEMA_JSON ++ "}," ++
     "{\"name\":\"hz_start\",\"description\":\"Start an asynchronous background coding-agent job in handz (hz) and immediately return job_id, session_id, and running status.\",\"inputSchema\":" ++ RUN_INPUT_SCHEMA_JSON ++ "}," ++
     "{\"name\":\"hz_steer\",\"description\":\"Immediately send a live steering message to a running handz background job.\",\"inputSchema\":" ++ JOB_STEER_SCHEMA_JSON ++ "}," ++
-    "{\"name\":\"hz_status\",\"description\":\"Check live status, turn/tool counts, summary, and recent events of a handz background job.\",\"inputSchema\":" ++ JOB_ID_SCHEMA_JSON ++ "}," ++
+    "{\"name\":\"hz_status\",\"description\":\"Check live status, turn/tool counts, summary, usage, and last_event of a handz background job (set include_events=true for full recent_events).\",\"inputSchema\":" ++ STATUS_INPUT_SCHEMA_JSON ++ "}," ++
     "{\"name\":\"hz_cancel\",\"description\":\"Immediately cancel a running handz background job (aborts active HTTP/WS sockets and kills active bash process group).\",\"inputSchema\":" ++ JOB_ID_SCHEMA_JSON ++ "}" ++
     "]}";
 
@@ -2395,6 +2443,12 @@ test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 t
                 try std.testing.expect(props.contains("job_id"));
                 try std.testing.expect(props.contains("text"));
                 try std.testing.expectEqual(@as(usize, 2), req.len);
+            } else if (std.mem.eql(u8, ename, "hz_status")) {
+                try std.testing.expect(props.contains("job_id"));
+                try std.testing.expect(props.contains("include_events"));
+                try std.testing.expectEqualStrings("boolean", json_util.getString(props.get("include_events").?, "type").?);
+                try std.testing.expectEqual(@as(usize, 1), req.len);
+                try std.testing.expectEqualStrings("job_id", req[0].string);
             } else {
                 try std.testing.expect(props.contains("job_id"));
                 try std.testing.expectEqual(@as(usize, 1), req.len);
@@ -2676,7 +2730,54 @@ test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecyc
         try std.testing.expectEqualStrings(job_id, json_util.getString(inner.value, "job_id").?);
         try std.testing.expectEqualStrings(session_id, json_util.getString(inner.value, "session_id").?);
         try std.testing.expectEqualStrings("running", json_util.getString(inner.value, "status").?);
-        try std.testing.expect(json_util.getArray(inner.value, "recent_events").?.len > 0);
+        try std.testing.expect(inner.value.object.get("recent_events") == null);
+        const last_ev = inner.value.object.get("last_event").?;
+        try std.testing.expect(last_ev == .object);
+        try std.testing.expect(json_util.getString(last_ev, "event").?.len > 0);
+        try std.testing.expect(json_util.getString(last_ev, "detail") != null);
+    }
+
+    const status_full_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":220,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_status\",\"arguments\":{{\"job_id\":\"{s}\",\"include_events\":true}}}}}}",
+        .{job_id},
+    );
+    defer gpa.free(status_full_req);
+    {
+        const rep = (try mcp.handleJsonRpc(status_full_req)).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        try std.testing.expectEqual(false, json_util.getBool(res, "isError").?);
+        var inner = try json_util.parse(gpa, json_util.getString(json_util.getArray(res, "content").?[0], "text").?);
+        defer inner.deinit();
+        const last_ev = inner.value.object.get("last_event").?;
+        try std.testing.expect(last_ev == .object);
+        try std.testing.expect(json_util.getString(last_ev, "event").?.len > 0);
+        try std.testing.expect(json_util.getString(last_ev, "detail") != null);
+        const evs = json_util.getArray(inner.value, "recent_events").?;
+        try std.testing.expect(evs.len > 0);
+        const tail = evs[evs.len - 1];
+        try std.testing.expectEqualStrings(json_util.getString(last_ev, "event").?, json_util.getString(tail, "event").?);
+        try std.testing.expectEqualStrings(json_util.getString(last_ev, "detail").?, json_util.getString(tail, "detail").?);
+    }
+
+    const status_bad_req = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":221,\"method\":\"tools/call\",\"params\":{{\"name\":\"hz_status\",\"arguments\":{{\"job_id\":\"{s}\",\"include_events\":\"yes\"}}}}}}",
+        .{job_id},
+    );
+    defer gpa.free(status_bad_req);
+    {
+        const rep = (try mcp.handleJsonRpc(status_bad_req)).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        try std.testing.expectEqual(true, json_util.getBool(res, "isError").?);
+        const err_text = json_util.getString(json_util.getArray(res, "content").?[0], "text").?;
+        try std.testing.expect(std.mem.indexOf(u8, err_text, "include_events") != null);
     }
 
     const cancel_req = try std.fmt.allocPrint(
@@ -3979,4 +4080,136 @@ test "mcp_serve B2: resuming existing session rejects cross-provider switches an
     }
 
     try std.testing.expectEqual(@as(u32, 4), mctx.requests_served.load(.seq_cst));
+}
+
+test "mcp_serve hz_status compact default returns last_event (or null) and omits recent_events unless include_events=true" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-status-compact-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{});
+    defer mcp.deinit();
+
+    const job = try gpa.create(AsyncJob);
+    job.* = .{
+        .allocator = gpa,
+        .io = io,
+        .job_id = try gpa.dupe(u8, "job-compact"),
+        .session_id = try gpa.dupe(u8, "sess-compact"),
+        .session_dir = try gpa.dupe(u8, home),
+        .home_dir = try gpa.dupe(u8, home),
+        .environ_map = null,
+        .message = null,
+        .interactive = false,
+        .steerable = false,
+        .control = runner.RunControl.init(gpa, io),
+        .status = .running,
+        .summary = try gpa.dupe(u8, ""),
+    };
+    try mcp.jobs.jobs.put(try gpa.dupe(u8, "job-compact"), job);
+
+    // 1. Empty recent_events: default emits explicit `"last_event":null` and omits `recent_events`.
+    {
+        const rep = (try mcp.handleJsonRpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_status\",\"arguments\":{\"job_id\":\"job-compact\"}}}",
+        )).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        try std.testing.expectEqual(false, json_util.getBool(res, "isError").?);
+        var inner = try json_util.parse(gpa, json_util.getString(json_util.getArray(res, "content").?[0], "text").?);
+        defer inner.deinit();
+        try std.testing.expectEqual(Value.null, inner.value.object.get("last_event").?);
+        try std.testing.expect(inner.value.object.get("recent_events") == null);
+    }
+
+    // 2. Empty recent_events with include_events=true: emits `"last_event":null` and `"recent_events":[]`.
+    {
+        const rep = (try mcp.handleJsonRpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_status\",\"arguments\":{\"job_id\":\"job-compact\",\"include_events\":true}}}",
+        )).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        try std.testing.expectEqual(false, json_util.getBool(res, "isError").?);
+        var inner = try json_util.parse(gpa, json_util.getString(json_util.getArray(res, "content").?[0], "text").?);
+        defer inner.deinit();
+        try std.testing.expectEqual(Value.null, inner.value.object.get("last_event").?);
+        try std.testing.expectEqual(@as(usize, 0), json_util.getArray(inner.value, "recent_events").?.len);
+    }
+
+    // Populate multiple events.
+    job.state_mutex.lockUncancelable(io);
+    job.appendEventLocked("model_call", 1, "turn 1");
+    job.appendEventLocked("tool_start", 1, "bash {\"command\":\"zig test\"}");
+    job.state_mutex.unlock(io);
+
+    // 3. Direct snapshot check: include_events=false skips cloning recent_events.
+    {
+        var snap = (try mcp.jobs.getStatus(gpa, "job-compact", false)).?;
+        defer snap.deinit(gpa);
+        try std.testing.expect(snap.recent_events == null);
+        try std.testing.expectEqualStrings("tool_start", snap.last_event.?.event);
+        try std.testing.expectEqualStrings("bash {\"command\":\"zig test\"}", snap.last_event.?.detail);
+    }
+
+    // 4. Default hz_status returns latest event in last_event and omits recent_events.
+    {
+        const rep = (try mcp.handleJsonRpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_status\",\"arguments\":{\"job_id\":\"job-compact\"}}}",
+        )).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        try std.testing.expectEqual(false, json_util.getBool(res, "isError").?);
+        var inner = try json_util.parse(gpa, json_util.getString(json_util.getArray(res, "content").?[0], "text").?);
+        defer inner.deinit();
+        try std.testing.expect(inner.value.object.get("recent_events") == null);
+        const last_ev = inner.value.object.get("last_event").?;
+        try std.testing.expectEqualStrings("tool_start", json_util.getString(last_ev, "event").?);
+        try std.testing.expectEqualStrings("bash {\"command\":\"zig test\"}", json_util.getString(last_ev, "detail").?);
+    }
+
+    // 5. Explicit include_events=true returns both last_event and full recent_events array.
+    {
+        const rep = (try mcp.handleJsonRpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_status\",\"arguments\":{\"job_id\":\"job-compact\",\"include_events\":true}}}",
+        )).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        try std.testing.expectEqual(false, json_util.getBool(res, "isError").?);
+        var inner = try json_util.parse(gpa, json_util.getString(json_util.getArray(res, "content").?[0], "text").?);
+        defer inner.deinit();
+        const last_ev = inner.value.object.get("last_event").?;
+        try std.testing.expectEqualStrings("tool_start", json_util.getString(last_ev, "event").?);
+        const evs = json_util.getArray(inner.value, "recent_events").?;
+        try std.testing.expectEqual(@as(usize, 2), evs.len);
+        try std.testing.expectEqualStrings("model_call", json_util.getString(evs[0], "event").?);
+        try std.testing.expectEqualStrings("tool_start", json_util.getString(evs[1], "event").?);
+    }
+
+    // 6. Non-boolean include_events returns a clean tool error.
+    {
+        const rep = (try mcp.handleJsonRpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_status\",\"arguments\":{\"job_id\":\"job-compact\",\"include_events\":123}}}",
+        )).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        try std.testing.expectEqual(true, json_util.getBool(res, "isError").?);
+    }
 }

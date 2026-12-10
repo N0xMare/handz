@@ -52,7 +52,7 @@ pub const HeaderKV = struct {
     value: []const u8,
 };
 
-/// Borrowed per-turn override fields parsed from a JSON turn request (`hz serve`, `hz rpc`).
+/// Borrowed per-turn override fields parsed from a JSON turn request (`hz serve`, `hz mcp-serve`).
 pub const TurnOverrides = struct {
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
@@ -94,7 +94,7 @@ pub const TurnOverrides = struct {
     }
 };
 
-/// Heap-owned per-turn overrides carried across worker thread boundaries (`hz serve`, `hz rpc`).
+/// Heap-owned per-turn overrides carried across worker thread boundaries (`hz serve`, `hz mcp-serve`).
 pub const OwnedTurnOverrides = struct {
     model: ?[]u8 = null,
     effort: ?[]u8 = null,
@@ -169,8 +169,8 @@ pub const CliOverrides = struct {
         };
     }
 
-    /// Merges non-empty override fields from a JSON object (`hz serve`, `hz rpc`,
-    /// `hz acp`, `hz mcp-serve`) onto `self` without clobbering unset defaults.
+    /// Merges non-empty override fields from a JSON object (`hz serve`, `hz acp`,
+    /// `hz mcp-serve`) onto `self` without clobbering unset defaults.
     /// Returned string slices borrow from `obj`.
     pub fn applyJson(self: *CliOverrides, obj: Value) void {
         if (obj != .object) return;
@@ -230,8 +230,8 @@ pub const RunFlags = struct {
     overrides: CliOverrides = .{},
 };
 
-pub fn writeBuildProfile(w: *Io.Writer) !void {
-    try w.writeAll("Build: providers=");
+fn writeBuildProfileFields(w: *Io.Writer) !void {
+    try w.writeAll("providers=");
     var any = false;
     if (comptime build_options.enable_responses) {
         try w.writeAll("responses");
@@ -250,7 +250,7 @@ pub fn writeBuildProfile(w: *Io.Writer) !void {
     if (!any) try w.writeAll("none");
     try w.writeAll(" surfaces=");
     const all_surfaces = comptime (build_options.enable_serve and build_options.enable_acp and
-        build_options.enable_mcp_serve and build_options.enable_mcp_client and build_options.enable_rpc);
+        build_options.enable_mcp_serve and build_options.enable_mcp_client);
     if (all_surfaces) {
         try w.writeAll("all");
     } else {
@@ -259,7 +259,6 @@ pub fn writeBuildProfile(w: *Io.Writer) !void {
         if (comptime build_options.enable_acp) try w.writeAll(",acp");
         if (comptime build_options.enable_mcp_serve) try w.writeAll(",mcp-serve");
         if (comptime build_options.enable_mcp_client) try w.writeAll(",mcp");
-        if (comptime build_options.enable_rpc) try w.writeAll(",rpc");
     }
     const oauth_label: []const u8 = if (comptime build_options.enable_chatgpt_oauth and build_options.enable_grok_oauth)
         "all"
@@ -279,18 +278,23 @@ pub fn writeBuildProfile(w: *Io.Writer) !void {
     );
 }
 
+pub fn writeBuildProfile(w: *Io.Writer) !void {
+    try w.writeAll("Build: ");
+    try writeBuildProfileFields(w);
+}
+
 pub fn printUsage(w: *Io.Writer) !void {
     try w.writeAll(
         \\hz - handz minimal coding-agent harness (Zig 0.17.1)
         \\
         \\Usage:
-        \\  hz "TASK" [options]            Run a task in scrollback CLI mode
-        \\  hz -p "TASK" [options]         Headless run (`-p -` reads task from stdin)
-        \\  hz run [--session DIR]         Run existing session dir (or $HANDZ_SESSION)
-        \\  hz login [service] [options]   Sign in with ChatGPT/Grok OAuth or save API key
+        \\  hz -p "TASK" [options]         Run a task (`-p -` reads prompt from stdin)
+        \\  hz --session DIR [options]     Run existing session dir (optional `-p` follow-up)
+        \\  hz help [SUBCOMMAND]           Show top-level or subcommand help
+        \\  hz login <service> [options]   Sign in with ChatGPT/Grok OAuth or save API key
         \\                                  Services: chatgpt, grok, xai, openai, anthropic, openrouter, gemini, cerebras
-        \\  hz logout [service|--all]      Sign out of OAuth or remove saved API key(s)
-        \\  hz status                      Show active sign-ins, API keys, and default provider
+        \\  hz logout <service|--all>      Sign out of OAuth or remove saved API key(s)
+        \\  hz status                      Show default provider, active sign-ins, and API keys
         \\  hz sessions [list|rm ID]       Manage sessions under ~/.handz/sessions
         \\  hz trace [ID] [--request N | --verify]   Inspect/verify isolated call traces
         \\  hz attach <path> [--session DIR]         Attach an image to the active session for next turn
@@ -308,16 +312,10 @@ pub fn printUsage(w: *Io.Writer) !void {
     if (comptime build_options.enable_mcp_serve) {
         try w.writeAll("  hz mcp-serve [options]         MCP delegation server (stdio / Streamable HTTP)\n");
     }
-    if (comptime build_options.enable_rpc) {
-        try w.writeAll("  hz rpc                         Bidirectional NDJSON stdio RPC\n");
-    }
-    if (comptime !build_options.cli_only) {
-        try w.writeByte('\n');
-    }
     try w.writeAll(
         \\
         \\Options:
-        \\  -p, --print TASK                Run TASK headless (stderr progress, stdout answer)
+        \\  -p, --prompt TASK               Task prompt to run (`-p -` reads prompt from stdin)
         \\  --json                          Emit NDJSON events on stdout
         \\  -c, --continue                  Continue most recent session in current directory
         \\  --resume [ID]                   Resume session by ID prefix or latest here
@@ -334,7 +332,6 @@ pub fn printUsage(w: *Io.Writer) !void {
         \\  --shell-mode MODE               fast | login | persistent (default: fast)
         \\  --persist MODE                  Persistence mode (durable|fast|ephemeral)
         \\  --ws MODE                       WebSocket transport mode (auto|on|off)
-        \\  --no-ws                         Disable WebSocket transport (same as --ws off)
         \\  --parallel-tools N              Max parallel tool executions per turn (1..8)
         \\  --max-tokens N                  Cap output tokens per turn (`max_completion_tokens` / `max_tokens`)
         \\  --max-turns N                   Cap turns per run
@@ -348,9 +345,8 @@ pub fn printUsage(w: *Io.Writer) !void {
         \\  --engine-config JSON            JSON config passed to --engine-plugin
         \\  --header "Name: Value"          Add extra HTTP header (repeatable)
         \\  --no-stream                     Disable response streaming
-        \\  --steerable                     Enable live WebSocket steering (openai-responses)
         \\  --no-project-instructions       Skip project AGENTS.md and project skills
-        \\  --version                       Print version
+        \\  -V, --version                   Print version
         \\  -h, --help                      Show this help
         \\
         \\
@@ -568,7 +564,7 @@ const JsonEventSink = struct {
             return;
         }
         var buf: [4096]u8 = undefined;
-        var w: Io.File.Writer = .init(.stdout(), self.io, &buf);
+        var w: Io.File.Writer = .initStreaming(.stdout(), self.io, &buf);
         json_util.writeAny(&w.interface, val) catch return;
         w.interface.writeByte('\n') catch return;
         w.interface.flush() catch {};
@@ -620,52 +616,60 @@ const JsonEventSink = struct {
     }
 };
 
+fn isStderrTty(io: Io) bool {
+    return Io.File.stderr().isTty(io) catch false;
+}
+
 const ScrollbackSink = struct {
     io: Io,
+    is_tty: bool,
+    err_w: ?*Io.Writer = null,
     in_text: bool = false,
 
     fn onEvent(ctx_ptr: *anyopaque, ev: *const harness.HarnessEvent) void {
         const self: *ScrollbackSink = @ptrCast(@alignCast(ctx_ptr));
+        if (!self.is_tty) return;
         var buf: [4096]u8 = undefined;
-        var w: Io.File.Writer = .init(.stderr(), self.io, &buf);
+        var fw: Io.File.Writer = if (self.err_w == null) .initStreaming(.stderr(), self.io, &buf) else undefined;
+        const w: *Io.Writer = self.err_w orelse &fw.interface;
         switch (ev.kind) {
             .stream_text_delta => {
                 self.in_text = true;
-                w.interface.writeAll(ev.text) catch return;
-                w.interface.flush() catch {};
+                w.writeAll(ev.text) catch return;
+                w.flush() catch {};
             },
             .tool_start => {
                 if (self.in_text) {
-                    w.interface.writeByte('\n') catch {};
+                    w.writeByte('\n') catch {};
                     self.in_text = false;
                 }
                 const preview_end = core.prompt.utf8FloorBoundary(ev.tool_args_json, 160);
-                w.interface.print("▸ {s} {s}\n", .{ ev.tool_name, ev.tool_args_json[0..preview_end] }) catch {};
-                w.interface.flush() catch {};
+                w.print("▸ {s} {s}\n", .{ ev.tool_name, ev.tool_args_json[0..preview_end] }) catch {};
+                w.flush() catch {};
             },
             .transcript_edit => {
                 if (self.in_text) {
-                    w.interface.writeByte('\n') catch {};
+                    w.writeByte('\n') catch {};
                     self.in_text = false;
                 }
-                w.interface.print("↺ context edited ({s}: {d} -> {d} items)\n", .{ ev.text, ev.items_before, ev.items_after }) catch {};
-                w.interface.flush() catch {};
+                w.print("↺ context edited ({s}: {d} -> {d} items)\n", .{ ev.text, ev.items_before, ev.items_after }) catch {};
+                w.flush() catch {};
             },
             .retry => {
                 if (self.in_text) {
-                    w.interface.writeByte('\n') catch {};
+                    w.writeByte('\n') catch {};
                     self.in_text = false;
                 }
-                w.interface.print("… retrying ({s}, attempt {d}, wait {d}ms)\n", .{ ev.text, ev.attempt, ev.wait_ms }) catch {};
-                w.interface.flush() catch {};
+                w.print("… retrying ({s}, attempt {d}, wait {d}ms)\n", .{ ev.text, ev.attempt, ev.wait_ms }) catch {};
+                w.flush() catch {};
             },
             .transport_fallback => {
                 if (self.in_text) {
-                    w.interface.writeByte('\n') catch {};
+                    w.writeByte('\n') catch {};
                     self.in_text = false;
                 }
-                w.interface.print("! falling back to HTTP SSE: {s}\n", .{ev.text}) catch {};
-                w.interface.flush() catch {};
+                w.print("! falling back to HTTP SSE: {s}\n", .{ev.text}) catch {};
+                w.flush() catch {};
             },
             else => {},
         }
@@ -1082,6 +1086,15 @@ pub fn parsePersistModeFromConfigJson(allocator: Allocator, cfg_json: []const u8
     return .durable;
 }
 
+pub fn parseAuthModeValue(raw: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(raw, "auto")) return "auto";
+    if (std.ascii.eqlIgnoreCase(raw, "chatgpt")) return "chatgpt";
+    if (std.ascii.eqlIgnoreCase(raw, "grok")) return "grok";
+    if (std.ascii.eqlIgnoreCase(raw, "api_key") or std.ascii.eqlIgnoreCase(raw, "api-key")) return "api_key";
+    if (std.ascii.eqlIgnoreCase(raw, "none")) return "none";
+    return null;
+}
+
 pub fn parseShellModeValue(raw: []const u8) ?[]const u8 {
     if (std.ascii.eqlIgnoreCase(raw, "fast")) return "fast";
     if (std.ascii.eqlIgnoreCase(raw, "login")) return "login";
@@ -1414,7 +1427,7 @@ pub fn cmdRunTask(
         const msg_opt: ?[]const u8 = if (task_owned) |t| blk: {
             const trimmed = std.mem.trim(u8, t, " \t\r\n");
             if (trimmed.len == 0) {
-                writeStderr(io, "No task given. Pass a non-empty task or omit `-p` to run the session's existing task.md.\n");
+                writeStderr(io, "hz: empty prompt; pass a non-empty -p \"TASK\" or omit -p to run the session's existing task.md\n");
                 return 2;
             }
             break :blk trimmed;
@@ -1436,7 +1449,7 @@ pub fn cmdRunTask(
 
     const task_trimmed = if (task_owned) |t| std.mem.trim(u8, t, " \t\r\n") else "";
     if (task_trimmed.len == 0) {
-        writeStderr(io, "No task given. Pass a task (`hz \"...\"`, `hz -p \"...\"`, or `hz -p -`), or run `hz --help`.\n");
+        writeStderr(io, "hz: missing prompt; pass -p \"TASK\" (or -p - for stdin)\n");
         return 2;
     }
 
@@ -1556,20 +1569,35 @@ fn emitOutcomeJson(json_sink: *JsonEventSink, outcome: *const runner.RunOutcome)
     });
 }
 
-fn emitOutcomeHuman(allocator: Allocator, io: Io, outcome: *const runner.RunOutcome, in_text: bool, rc: u8) !void {
-    if (in_text) writeStderr(io, "\n");
-    const footer = try std.fmt.allocPrint(
-        allocator,
-        "· {s} · {d} calls · {d} in / {d} out · ${d:.2} · session {s}\n",
-        .{ outcome.status.toString(), outcome.meta.model_calls, outcome.meta.input_tokens, outcome.meta.output_tokens, outcome.meta.cost_usd, outcome.session_dir },
-    );
-    defer allocator.free(footer);
-    writeStderr(io, footer);
+fn emitOutcomeHuman(allocator: Allocator, io: Io, outcome: *const runner.RunOutcome, in_text: bool, is_tty: bool, rc: u8) !void {
+    try emitOutcomeHumanWithWriters(allocator, io, outcome, in_text, is_tty, rc, null, null);
+}
+
+fn emitOutcomeHumanWithWriters(
+    allocator: Allocator,
+    io: Io,
+    outcome: *const runner.RunOutcome,
+    in_text: bool,
+    is_tty: bool,
+    rc: u8,
+    out_w: ?*Io.Writer,
+    err_w: ?*Io.Writer,
+) !void {
+    if (in_text) writeOptStream(io, err_w, true, "\n");
+    if (is_tty or rc != 0) {
+        const footer = try std.fmt.allocPrint(
+            allocator,
+            "· {s} · {d} calls · {d} in / {d} out · ${d:.2} · session {s}\n",
+            .{ outcome.status.toString(), outcome.meta.model_calls, outcome.meta.input_tokens, outcome.meta.output_tokens, outcome.meta.cost_usd, outcome.session_dir },
+        );
+        defer allocator.free(footer);
+        writeOptStream(io, err_w, true, footer);
+    }
 
     if (outcome.summary.len > 0) {
         const line = try std.fmt.allocPrint(allocator, "{s}\n", .{outcome.summary});
         defer allocator.free(line);
-        if (rc == 0) writeStdout(io, line) else writeStderr(io, line);
+        if (rc == 0) writeOptStream(io, out_w, false, line) else writeOptStream(io, err_w, true, line);
     }
 }
 
@@ -1616,8 +1644,9 @@ fn runExistingSessionDir(
         resolved_overrides.max_output_tokens_override = overrides.max_output_tokens;
     }
 
+    const stderr_tty = !as_json and isStderrTty(io);
     var json_sink = JsonEventSink{ .allocator = allocator, .io = io };
-    var scroll_sink = ScrollbackSink{ .io = io };
+    var scroll_sink = ScrollbackSink{ .io = io, .is_tty = stderr_tty };
     const sink = if (as_json)
         runner.EventSink{ .ctx = @ptrCast(&json_sink), .func = JsonEventSink.onEvent }
     else
@@ -1698,7 +1727,7 @@ fn runExistingSessionDir(
     if (as_json) {
         emitOutcomeJson(&json_sink, &outcome);
     } else {
-        try emitOutcomeHuman(allocator, io, &outcome, scroll_sink.in_text, rc);
+        try emitOutcomeHuman(allocator, io, &outcome, scroll_sink.in_text, stderr_tty, rc);
     }
     return rc;
 }
@@ -1725,6 +1754,34 @@ pub fn cmdLogin(
     return cmdLoginWithIo(allocator, io, environ_map, args, null, null, null);
 }
 
+const LOGIN_HELP =
+    \\Usage: hz login <SERVICE> [options]
+    \\
+    \\Sign in with ChatGPT/Grok OAuth or save a provider API key to
+    \\~/.handz/auth.json (mode 0600).
+    \\
+    \\Supported services:
+    \\  chatgpt       ChatGPT / Codex OAuth 2.0 + PKCE sign-in (paste redirect URL)
+    \\  grok          Grok OAuth 2.0 device-code sign-in (or --api-key for XAI_API_KEY)
+    \\  xai           Save XAI_API_KEY       (xAI Grok Responses API)
+    \\  openai        Save OPENAI_API_KEY    (OpenAI Responses API)
+    \\  anthropic     Save ANTHROPIC_API_KEY (Anthropic Messages API)
+    \\  openrouter    Save OPENROUTER_API_KEY (OpenRouter Chat API)
+    \\  gemini        Save GEMINI_API_KEY    (Google Gemini OpenAI-compatible API)
+    \\  cerebras      Save CEREBRAS_API_KEY  (Cerebras Inference Chat API)
+    \\
+    \\Self-hosted servers (qwengine, SGLang, llama-server, vLLM) need no login:
+    \\  hz -p "task" --provider openai-chat --api-base http://127.0.0.1:8004/v1 --auth none
+    \\
+    \\Options:
+    \\  --default             Set this provider as default in ~/.handz/config.json
+    \\  --api-key             Save an API key instead of using OAuth (e.g. `hz login grok --api-key`)
+    \\  --key-env NAME        Save an API key under a custom env variable name
+    \\  --new-account         Force a fresh ChatGPT account prompt
+    \\  -h, --help            Show this help
+    \\
+;
+
 fn cmdLoginWithIo(
     allocator: Allocator,
     io: Io,
@@ -1743,42 +1800,12 @@ fn cmdLoginWithIo(
     var use_api_key = false;
     var set_default = false;
     var new_account = false;
-    var no_browser = false;
-    var port: u16 = auth.DEFAULT_PORT;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            writeOptStream(io, out_w, false,
-                \\Usage: hz login [SERVICE] [options]
-                \\
-                \\Sign in with ChatGPT/Grok OAuth or save a provider API key to
-                \\~/.handz/auth.json (mode 0600).
-                \\
-                \\Supported services:
-                \\  chatgpt       ChatGPT / Codex OAuth 2.0 + PKCE browser sign-in (default)
-                \\  grok          Grok OAuth 2.0 device-code sign-in (or --api-key for XAI_API_KEY)
-                \\  xai           Save XAI_API_KEY       (xAI Grok Responses API)
-                \\  openai        Save OPENAI_API_KEY    (OpenAI Responses API)
-                \\  anthropic     Save ANTHROPIC_API_KEY (Anthropic Messages API)
-                \\  openrouter    Save OPENROUTER_API_KEY (OpenRouter Chat API)
-                \\  gemini        Save GEMINI_API_KEY    (Google Gemini OpenAI-compatible API)
-                \\  cerebras      Save CEREBRAS_API_KEY  (Cerebras Inference Chat API)
-                \\
-                \\Self-hosted servers (qwengine, SGLang, llama-server, vLLM) need no login:
-                \\  hz -p "task" --provider openai-chat --api-base http://127.0.0.1:8004/v1 --auth none
-                \\
-                \\Options:
-                \\  --default             Set this provider as default in ~/.handz/config.json
-                \\  --api-key             Save an API key instead of using OAuth (e.g. `hz login grok --api-key`)
-                \\  --key-env NAME        Save an API key under a custom env variable name
-                \\  --no-browser          Print OAuth URL without opening a browser (no-op for Grok device-code flow)
-                \\  --new-account         Force a fresh ChatGPT account prompt
-                \\  --port PORT           Local ChatGPT OAuth callback port (default: 1455)
-                \\  -h, --help            Show this help
-                \\
-            );
+            writeOptStream(io, out_w, false, LOGIN_HELP);
             return 0;
         } else if (std.mem.eql(u8, arg, "--key-env")) {
             if (i + 1 >= args.len or args[i + 1].len == 0) {
@@ -1793,20 +1820,6 @@ fn cmdLoginWithIo(
             set_default = true;
         } else if (std.mem.eql(u8, arg, "--new-account")) {
             new_account = true;
-        } else if (std.mem.eql(u8, arg, "--no-browser")) {
-            no_browser = true;
-        } else if (std.mem.eql(u8, arg, "--port")) {
-            if (i + 1 >= args.len) {
-                writeOptStream(io, err_w, true, "hz login: --port requires a port number\n");
-                return 2;
-            }
-            i += 1;
-            port = std.fmt.parseInt(u16, args[i], 10) catch {
-                const msg = try std.fmt.allocPrint(allocator, "hz login: invalid --port value '{s}' (expected 0..65535)\n", .{args[i]});
-                defer allocator.free(msg);
-                writeOptStream(io, err_w, true, msg);
-                return 2;
-            };
         } else if (std.mem.startsWith(u8, arg, "-")) {
             const msg = try std.fmt.allocPrint(allocator, "Unknown option for `hz login`: {s}\nRun `hz login --help` for usage.\n", .{arg});
             defer allocator.free(msg);
@@ -1823,7 +1836,16 @@ fn cmdLoginWithIo(
         }
     }
 
-    const service: []const u8 = service_arg orelse "chatgpt";
+    if (service_arg == null and key_env_override == null) {
+        if (args.len == 0) {
+            writeOptStream(io, out_w, false, LOGIN_HELP);
+            return 0;
+        }
+        writeOptStream(io, err_w, true, "hz login: missing service name (e.g. `hz login chatgpt`, `hz login grok`, or `--key-env NAME`)\nRun `hz login --help` for usage.\n");
+        return 2;
+    }
+
+    const service: []const u8 = service_arg orelse "";
     const should_set_default = set_default or !hasConfiguredGlobalProvider(allocator, io, home);
 
     if (key_env_override == null and !use_api_key and std.ascii.eqlIgnoreCase(service, "grok")) {
@@ -1874,8 +1896,10 @@ fn cmdLoginWithIo(
     if (key_env_override != null or use_api_key or !std.ascii.eqlIgnoreCase(service, "chatgpt")) {
         const preset = if (key_env_override == null and use_api_key and std.ascii.eqlIgnoreCase(service, "chatgpt"))
             store.findServicePreset("openai")
+        else if (service.len > 0)
+            store.findServicePreset(service)
         else
-            store.findServicePreset(service);
+            null;
         const env_name = key_env_override orelse if (preset) |p| p.api_key_env else {
             const msg = try std.fmt.allocPrint(allocator, "Unknown service '{s}'. Use chatgpt, grok, xai, openai, anthropic, openrouter, gemini, cerebras, or --key-env NAME.\n", .{service});
             defer allocator.free(msg);
@@ -1922,19 +1946,21 @@ fn cmdLoginWithIo(
         return 0;
     }
 
-    var io_ctx = io;
+    const NotifyCtx = struct {
+        io: Io,
+        out_w: ?*Io.Writer,
+
+        fn notify(ctx_ptr: ?*anyopaque, msg: []const u8) void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx_ptr.?));
+            writeOptStream(self.io, self.out_w, false, msg);
+        }
+    };
+    var notify_ctx = NotifyCtx{ .io = io, .out_w = out_w };
     var res = astore.loginChatGpt(.{
-        .port = port,
         .new_account = new_account,
-        .no_browser = no_browser,
-        .notify_ctx = @ptrCast(&io_ctx),
-        .notify_fn = struct {
-            fn notify(ctx_ptr: ?*anyopaque, msg: []const u8) void {
-                const iop: *const Io = @ptrCast(@alignCast(ctx_ptr.?));
-                writeStdout(iop.*, msg);
-                writeStdout(iop.*, "\n");
-            }
-        }.notify,
+        .in_file = in_file,
+        .notify_ctx = @ptrCast(&notify_ctx),
+        .notify_fn = NotifyCtx.notify,
     }) catch |err| {
         const detail: []const u8 = switch (err) {
             error.OAuthDisabled => if (!build_options.enable_net)
@@ -1951,13 +1977,23 @@ fn cmdLoginWithIo(
     defer res.deinit(allocator);
 
     const who = res.email orelse res.subject;
-    const ok_msg = try std.fmt.allocPrint(
-        allocator,
-        "Signed in with ChatGPT as {s}.\nUsing ChatGPT plan · Manage usage: {s}\n",
-        .{ who, auth.USAGE_URL },
-    );
-    defer allocator.free(ok_msg);
-    writeOptStream(io, out_w, false, ok_msg);
+    if (res.plan_usage) {
+        const ok_msg = try std.fmt.allocPrint(
+            allocator,
+            "Signed in with ChatGPT as {s}.\nUsing ChatGPT plan · Manage usage: {s}\n",
+            .{ who, auth.USAGE_URL },
+        );
+        defer allocator.free(ok_msg);
+        writeOptStream(io, out_w, false, ok_msg);
+    } else {
+        const warn_msg = try std.fmt.allocPrint(
+            allocator,
+            "Signed in as {s}, but this account does not have ChatGPT plan usage scope enabled.\n",
+            .{who},
+        );
+        defer allocator.free(warn_msg);
+        writeOptStream(io, err_w, true, warn_msg);
+    }
 
     if (should_set_default and res.plan_usage) {
         const openai_preset = store.findServicePreset("openai").?;
@@ -1969,6 +2005,19 @@ fn cmdLoginWithIo(
     }
     return if (res.plan_usage) 0 else 1;
 }
+
+const LOGOUT_HELP =
+    \\Usage: hz logout <SERVICE | --all> [--key-env NAME]
+    \\
+    \\Sign out of ChatGPT/Grok OAuth or remove saved API key(s) from ~/.handz/auth.json.
+    \\Services: chatgpt, grok, xai, openai, anthropic, openrouter, gemini, cerebras
+    \\
+    \\Options:
+    \\  --all            Sign out of all OAuth accounts and remove all saved API keys
+    \\  --key-env NAME   Remove a saved API key by environment variable name
+    \\  -h, --help       Show this help
+    \\
+;
 
 pub fn cmdLogout(
     allocator: Allocator,
@@ -1987,7 +2036,7 @@ fn cmdLogoutWithWriters(
     out_w: ?*Io.Writer,
     err_w: ?*Io.Writer,
 ) !u8 {
-    var service: []const u8 = "chatgpt";
+    var service: []const u8 = "";
     var has_service = false;
     var clear_all = false;
     var key_env_override: ?[]const u8 = null;
@@ -2000,18 +2049,7 @@ fn cmdLogoutWithWriters(
             continue;
         }
         if (!end_of_opts and (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help"))) {
-            writeOptStream(
-                io,
-                out_w,
-                false,
-                "Usage: hz logout [SERVICE | --all] [--key-env NAME]\n\n" ++
-                    "Sign out of ChatGPT/Grok OAuth (default: chatgpt) or remove saved API key(s) from ~/.handz/auth.json.\n" ++
-                    "Services: chatgpt, grok, xai, openai, anthropic, openrouter, gemini, cerebras\n" ++
-                    "Options:\n" ++
-                    "  --all            Sign out of all OAuth accounts and remove all saved API keys\n" ++
-                    "  --key-env NAME   Remove a saved API key by environment variable name\n" ++
-                    "  -h, --help       Show this help\n",
-            );
+            writeOptStream(io, out_w, false, LOGOUT_HELP);
             return 0;
         } else if (!end_of_opts and std.mem.eql(u8, a, "--all")) {
             clear_all = true;
@@ -2038,8 +2076,17 @@ fn cmdLogoutWithWriters(
         }
     }
 
+    if (!has_service and !clear_all and key_env_override == null) {
+        writeOptStream(io, out_w, false, LOGOUT_HELP);
+        return 0;
+    }
+
     if (clear_all and (has_service or key_env_override != null)) {
         writeOptStream(io, err_w, true, "hz logout: --all cannot be combined with a service name or --key-env\n");
+        return 2;
+    }
+    if (has_service and key_env_override != null) {
+        writeOptStream(io, err_w, true, "hz logout: cannot combine a service name with --key-env\n");
         return 2;
     }
 
@@ -2151,21 +2198,141 @@ fn cmdLogoutWithWriters(
     return 0;
 }
 
-pub fn cmdStatus(allocator: Allocator, io: Io, environ_map: ?*const std.process.Environ.Map) !u8 {
-    return cmdStatusWithWriter(allocator, io, environ_map, null);
-}
+const STATUS_HELP =
+    \\Usage: hz status
+    \\
+    \\Show default provider, active OAuth sign-ins, configured API keys, paths, and build profile.
+    \\Exits 0 if at least one credential is configured, 1 otherwise.
+    \\
+    \\Options:
+    \\  -h, --help   Show this help
+    \\
+;
 
-fn cmdStatusWithWriter(
+pub fn cmdStatus(
     allocator: Allocator,
     io: Io,
     environ_map: ?*const std.process.Environ.Map,
-    out_w: ?*Io.Writer,
+    args: []const []const u8,
 ) !u8 {
+    return cmdStatusWithWriters(allocator, io, environ_map, args, null, null);
+}
+
+fn nonEmptyTrimmedField(obj: Value, key: []const u8) ?[]const u8 {
+    const raw = json_util.getString(obj, key) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
+fn writeStatusDefaultLine(
+    allocator: Allocator,
+    io: Io,
+    home: []const u8,
+    astore: auth.AuthStore,
+    out_w: ?*Io.Writer,
+) !void {
+    if (store.loadSettingsRaw(allocator, io, home) catch null) |raw| {
+        defer allocator.free(raw);
+        if (json_util.parse(allocator, raw)) |parsed_val| {
+            var parsed = parsed_val;
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                const prov = nonEmptyTrimmedField(parsed.value, "provider");
+                const model = nonEmptyTrimmedField(parsed.value, "model");
+                const effort = nonEmptyTrimmedField(parsed.value, "reasoning_effort") orelse
+                    nonEmptyTrimmedField(parsed.value, "effort");
+                const api_base = nonEmptyTrimmedField(parsed.value, "api_base");
+                if (prov != null or model != null or api_base != null) {
+                    var line_buf: Io.Writer.Allocating = .init(allocator);
+                    defer line_buf.deinit();
+                    try line_buf.writer.writeAll("Default:  ");
+                    var count: usize = 0;
+                    const parts = [_]?[]const u8{ prov, model, effort, api_base };
+                    for (parts) |part_opt| {
+                        if (part_opt) |part| {
+                            if (count > 0) try line_buf.writer.writeAll(" · ");
+                            try line_buf.writer.writeAll(part);
+                            count += 1;
+                        }
+                    }
+                    try line_buf.writer.writeAll(" (config.json)\n");
+                    writeOptStream(io, out_w, false, line_buf.written());
+                    return;
+                }
+            }
+        } else |_| {}
+    }
+
+    if (detectSingleCredentialPreset(astore)) |preset_name| {
+        if (store.findServicePreset(preset_name)) |preset| {
+            const line = try std.fmt.allocPrint(allocator, "Default:  auto-detect: {s} ({s})\n", .{ preset.name, preset.default_model });
+            defer allocator.free(line);
+            writeOptStream(io, out_w, false, line);
+            return;
+        }
+    }
+
+    writeOptStream(io, out_w, false, "Default:  none configured\n");
+}
+
+fn writeStatusApiKeyRow(
+    allocator: Allocator,
+    io: Io,
+    out_w: ?*Io.Writer,
+    env_name: []const u8,
+    src: []const u8,
+) !void {
+    const col_w: usize = 20;
+    const pad: usize = if (env_name.len + 2 <= col_w) col_w - env_name.len else 2;
+    const spaces: [20]u8 = @splat(' ');
+    const line = try std.fmt.allocPrint(allocator, "  {s}{s}{s}\n", .{ env_name, spaces[0..pad], src });
+    defer allocator.free(line);
+    writeOptStream(io, out_w, false, line);
+}
+
+fn isPresetApiKeyEnv(env_name: []const u8) bool {
+    for (store.SERVICE_PRESETS) |p| {
+        if (std.mem.eql(u8, p.api_key_env, env_name)) return true;
+    }
+    return false;
+}
+
+fn cmdStatusWithWriters(
+    allocator: Allocator,
+    io: Io,
+    environ_map: ?*const std.process.Environ.Map,
+    args: []const []const u8,
+    out_w: ?*Io.Writer,
+    err_w: ?*Io.Writer,
+) !u8 {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            writeOptStream(io, out_w, false, STATUS_HELP);
+            return 0;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            const msg = try std.fmt.allocPrint(allocator, "hz status: unknown option '{s}'\nRun `hz status --help` for usage.\n", .{a});
+            defer allocator.free(msg);
+            writeOptStream(io, err_w, true, msg);
+            return 2;
+        } else {
+            const msg = try std.fmt.allocPrint(allocator, "hz status: unexpected argument '{s}'\nRun `hz status --help` for usage.\n", .{a});
+            defer allocator.free(msg);
+            writeOptStream(io, err_w, true, msg);
+            return 2;
+        }
+    }
+
     const home = try store.homeDir(allocator, environ_map);
     defer allocator.free(home);
     const astore = auth.AuthStore.init(allocator, io, home, environ_map);
 
+    try writeStatusDefaultLine(allocator, io, home, astore, out_w);
+
     var any_cred = false;
+    if (comptime (build_options.enable_chatgpt_oauth or build_options.enable_grok_oauth)) {
+        writeOptStream(io, out_w, false, "OAuth:\n");
+    }
+
     if (comptime build_options.enable_chatgpt_oauth) {
         if (try astore.activeAccountSummary()) |acct_val| {
             var acct = acct_val;
@@ -2174,16 +2341,16 @@ fn cmdStatusWithWriter(
                 any_cred = true;
                 const line = try std.fmt.allocPrint(
                     allocator,
-                    "Signed in with ChatGPT as {s} (plan_usage={any})\n",
+                    "  chatgpt   signed in as {s} (plan_usage={any})\n",
                     .{ acct.email orelse acct.subject, acct.plan_usage },
                 );
                 defer allocator.free(line);
                 writeOptStream(io, out_w, false, line);
             } else {
-                writeOptStream(io, out_w, false, "Not signed in with ChatGPT (`hz login`).\n");
+                writeOptStream(io, out_w, false, "  chatgpt   not signed in (`hz login chatgpt`)\n");
             }
         } else {
-            writeOptStream(io, out_w, false, "Not signed in with ChatGPT (`hz login`).\n");
+            writeOptStream(io, out_w, false, "  chatgpt   not signed in (`hz login chatgpt`)\n");
         }
     }
 
@@ -2199,43 +2366,56 @@ fn cmdStatusWithWriter(
             else
                 "expired";
             const line = if (gs.email) |em|
-                try std.fmt.allocPrint(allocator, "Signed in with Grok as {s} ({s})\n", .{ em, state_str })
+                try std.fmt.allocPrint(allocator, "  grok      signed in as {s} ({s})\n", .{ em, state_str })
             else
-                try std.fmt.allocPrint(allocator, "Signed in with Grok ({s}, issuer={s})\n", .{ state_str, gs.issuer });
+                try std.fmt.allocPrint(allocator, "  grok      signed in ({s}, issuer={s})\n", .{ state_str, gs.issuer });
             defer allocator.free(line);
             writeOptStream(io, out_w, false, line);
         } else {
-            writeOptStream(io, out_w, false, "Not signed in with Grok (`hz login grok`).\n");
+            writeOptStream(io, out_w, false, "  grok      not signed in (`hz login grok`)\n");
         }
     }
 
+    writeOptStream(io, out_w, false, "API Keys:\n");
+    var any_api_key = false;
     for (store.SERVICE_PRESETS) |p| {
         const from_env = hasNonEmptyEnv(environ_map, p.api_key_env);
         const saved = try astore.getSavedApiKey(p.api_key_env);
         defer if (saved) |s| allocator.free(s);
         if (from_env or saved != null) {
             any_cred = true;
+            any_api_key = true;
             const src = if (from_env) "environment" else "saved";
-            const line = try std.fmt.allocPrint(allocator, "API key {s}: {s}\n", .{ p.api_key_env, src });
-            defer allocator.free(line);
-            writeOptStream(io, out_w, false, line);
+            try writeStatusApiKeyRow(allocator, io, out_w, p.api_key_env, src);
         }
+    }
+    const extra_saved = try astore.listSavedApiKeyNames();
+    defer {
+        for (extra_saved) |n| allocator.free(n);
+        allocator.free(extra_saved);
+    }
+    for (extra_saved) |env_name| {
+        if (isPresetApiKeyEnv(env_name)) continue;
+        any_cred = true;
+        any_api_key = true;
+        const src = if (hasNonEmptyEnv(environ_map, env_name)) "environment" else "saved";
+        try writeStatusApiKeyRow(allocator, io, out_w, env_name, src);
+    }
+    if (!any_api_key) {
+        writeOptStream(io, out_w, false, "  (none)\n");
     }
 
     const ap = try astore.authPath(allocator);
     defer allocator.free(ap);
-    const tail = try std.fmt.allocPrint(allocator, "Home: {s}\nCredentials: {s}\n", .{ home, ap });
-    defer allocator.free(tail);
-    writeOptStream(io, out_w, false, tail);
-    if (out_w) |w| {
-        writeBuildProfile(w) catch {};
-        w.flush() catch {};
-    } else {
-        var pbuf: [256]u8 = undefined;
-        var pw: Io.File.Writer = .init(.stdout(), io, &pbuf);
-        writeBuildProfile(&pw.interface) catch {};
-        pw.interface.flush() catch {};
-    }
+    const paths_line = try std.fmt.allocPrint(allocator, "Paths:    home={s}  auth={s}\n", .{ home, ap });
+    defer allocator.free(paths_line);
+    writeOptStream(io, out_w, false, paths_line);
+
+    var pbuf: [256]u8 = undefined;
+    var pw: Io.Writer = .fixed(&pbuf);
+    pw.writeAll("Build:    ") catch {};
+    writeBuildProfileFields(&pw) catch {};
+    writeOptStream(io, out_w, false, pw.buffered());
     return if (any_cred) 0 else 1;
 }
 
@@ -3277,16 +3457,27 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
     );
 }
 
-test "printUsage documents effort=off, resume without cross-provider claim, and full mcp subcommands" {
+test "printUsage documents -p/--prompt, hz help, explicit login/logout, effort=off, and drops rpc/run/redundant flags" {
     const gpa = std.testing.allocator;
     var buf: Io.Writer.Allocating = .init(gpa);
     defer buf.deinit();
     try printUsage(&buf.writer);
     const help = buf.written();
 
+    try std.testing.expect(std.mem.indexOf(u8, help, "-p, --prompt TASK") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "hz help [SUBCOMMAND]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "hz login <service>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "hz logout <service|--all>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help, "low|medium|high|xhigh|max|off") != null);
     try std.testing.expect(std.mem.indexOf(u8, help, "--resume [ID]") != null);
     try std.testing.expect(std.mem.indexOf(u8, help, "cross-provider with --provider") == null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "hz run") == null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "hz rpc") == null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--print") == null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--no-ws") == null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--steerable") == null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--fork-session") == null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--max-output-tokens") == null);
     if (comptime build_options.enable_mcp_client) {
         try std.testing.expect(std.mem.indexOf(u8, help, "hz mcp [list|add|remove|tools|call|socket|batch]") != null);
     }
@@ -3366,7 +3557,7 @@ test "JsonEventSink emits zero-DOM NDJSON events and truthful CLI errors for Pro
         defer lo_out.deinit();
         var lo_err: Io.Writer.Allocating = .init(gpa);
         defer lo_err.deinit();
-        const rc = try cmdLogoutWithWriters(gpa, io, &env, &.{}, &lo_out.writer, &lo_err.writer);
+        const rc = try cmdLogoutWithWriters(gpa, io, &env, &.{"chatgpt"}, &lo_out.writer, &lo_err.writer);
         try std.testing.expectEqual(@as(u8, 1), rc);
         try std.testing.expectEqual(@as(usize, 0), lo_out.written().len);
         try std.testing.expect(std.mem.indexOf(u8, lo_err.written(), "failed to sign out") != null);
@@ -3813,14 +4004,21 @@ test "cmdLogin first-login auto-default, subsequent login preservation, cmdStatu
         try std.testing.expectEqualStrings("claude-opus-5-5", json_util.getString(p.value, "model").?);
     }
 
-    // 4. `hz status` displays XAI_API_KEY + ANTHROPIC_API_KEY + oauth lane, and `hz logout --all` clears everything.
+    // 4. `hz status` displays grouped Default/OAuth/API Keys/Paths/Build sections, and `hz logout --all` clears everything.
     {
         var st_out: Io.Writer.Allocating = .init(gpa);
         defer st_out.deinit();
-        const rc = try cmdStatusWithWriter(gpa, io, &env, &st_out.writer);
+        var st_err: Io.Writer.Allocating = .init(gpa);
+        defer st_err.deinit();
+        const rc = try cmdStatusWithWriters(gpa, io, &env, &.{}, &st_out.writer, &st_err.writer);
         try std.testing.expectEqual(@as(u8, 0), rc);
-        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "API key XAI_API_KEY: saved") != null);
-        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "API key ANTHROPIC_API_KEY: saved") != null);
+        try std.testing.expectEqual(@as(usize, 0), st_err.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "Default:  anthropic · claude-opus-5-5 · high · https://api.anthropic.com (config.json)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "API Keys:\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "  XAI_API_KEY         saved\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "  ANTHROPIC_API_KEY   saved\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "Paths:    home=") != null);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "Build:    providers=") != null);
         const expected_oauth = if (comptime build_options.enable_chatgpt_oauth and build_options.enable_grok_oauth)
             "oauth=all"
         else if (comptime build_options.enable_chatgpt_oauth)
@@ -3864,9 +4062,12 @@ test "cmdLogin first-login auto-default, subsequent login preservation, cmdStatu
     if (comptime build_options.enable_grok_oauth) {
         var st_out: Io.Writer.Allocating = .init(gpa);
         defer st_out.deinit();
-        const rc = try cmdStatusWithWriter(gpa, io, &env, &st_out.writer);
+        var st_err: Io.Writer.Allocating = .init(gpa);
+        defer st_err.deinit();
+        const rc = try cmdStatusWithWriters(gpa, io, &env, &.{}, &st_out.writer, &st_err.writer);
         try std.testing.expectEqual(@as(u8, 0), rc);
-        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "Signed in with Grok as dev@x.ai (active)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "OAuth:\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "  grok      signed in as dev@x.ai (active)\n") != null);
     }
 
     {
@@ -3917,7 +4118,7 @@ test "cmdLogin first-login auto-default, subsequent login preservation, cmdStatu
         defer out_buf.deinit();
         var err_buf: Io.Writer.Allocating = .init(gpa);
         defer err_buf.deinit();
-        const rc = try cmdLoginWithIo(gpa, io, &env, &.{ "grok", "--no-browser" }, null, &out_buf.writer, &err_buf.writer);
+        const rc = try cmdLoginWithIo(gpa, io, &env, &.{"grok"}, null, &out_buf.writer, &err_buf.writer);
         try std.testing.expectEqual(@as(u8, 1), rc);
         if (comptime build_options.enable_net) {
             try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "-Doauth=grok") != null);
@@ -3927,8 +4128,11 @@ test "cmdLogin first-login auto-default, subsequent login preservation, cmdStatu
     {
         var st_out: Io.Writer.Allocating = .init(gpa);
         defer st_out.deinit();
-        const rc = try cmdStatusWithWriter(gpa, io, &env, &st_out.writer);
+        var st_err: Io.Writer.Allocating = .init(gpa);
+        defer st_err.deinit();
+        const rc = try cmdStatusWithWriters(gpa, io, &env, &.{}, &st_out.writer, &st_err.writer);
         try std.testing.expectEqual(@as(u8, 1), rc);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "API Keys:\n  (none)\n") != null);
     }
 
     // `--all` combined with a service fails closed with exit 2.
@@ -3943,6 +4147,186 @@ test "cmdLogin first-login auto-default, subsequent login preservation, cmdStatu
 
     // OAuthDisabled message mentions `-Doauth=none`.
     try std.testing.expect(std.mem.indexOf(u8, describeRunnerError(error.OAuthDisabled), "-Doauth=none") != null);
+}
+
+test "bare hz login/logout print help, removed login flags fail closed, hz status --help/auto-detect, and ScrollbackSink non-TTY quiet mode" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const hex = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-cli-ux-{s}", .{&hex});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+    try store.ensureDir(io, home);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("HANDZ_HOME", home);
+
+    // 1. Bare `hz login` prints help and exits 0 without touching auth.json.
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        const rc = try cmdLoginWithIo(gpa, io, &env, &.{}, null, &out_buf.writer, &err_buf.writer);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        try std.testing.expectEqual(@as(usize, 0), err_buf.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "Usage: hz login <SERVICE>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "--no-browser") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "--port") == null);
+    }
+
+    // 2. Removed `--no-browser` and `--port` flags fail closed with exit 2.
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        try std.testing.expectEqual(@as(u8, 2), try cmdLoginWithIo(gpa, io, &env, &.{ "chatgpt", "--no-browser" }, null, &out_buf.writer, &err_buf.writer));
+        try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "--no-browser") != null);
+    }
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        try std.testing.expectEqual(@as(u8, 2), try cmdLoginWithIo(gpa, io, &env, &.{ "chatgpt", "--port", "1455" }, null, &out_buf.writer, &err_buf.writer));
+        try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "--port") != null);
+    }
+
+    // 3. Bare `hz logout` prints help and exits 0 without touching auth.json.
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        const rc = try cmdLogoutWithWriters(gpa, io, &env, &.{}, &out_buf.writer, &err_buf.writer);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        try std.testing.expectEqual(@as(usize, 0), err_buf.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "Usage: hz logout <SERVICE | --all>") != null);
+    }
+
+    // 4. `hz status --help` returns 0; unknown options/args return 2; empty home shows Default: none configured.
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        try std.testing.expectEqual(@as(u8, 0), try cmdStatusWithWriters(gpa, io, &env, &.{"--help"}, &out_buf.writer, &err_buf.writer));
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "Usage: hz status") != null);
+    }
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        try std.testing.expectEqual(@as(u8, 2), try cmdStatusWithWriters(gpa, io, &env, &.{"--bogus"}, &out_buf.writer, &err_buf.writer));
+        try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "--bogus") != null);
+    }
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        try std.testing.expectEqual(@as(u8, 2), try cmdStatusWithWriters(gpa, io, &env, &.{"extra"}, &out_buf.writer, &err_buf.writer));
+        try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "unexpected argument") != null);
+    }
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        try std.testing.expectEqual(@as(u8, 1), try cmdStatusWithWriters(gpa, io, &env, &.{}, &out_buf.writer, &err_buf.writer));
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "Default:  none configured\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "API Keys:\n  (none)\n") != null);
+    }
+
+    // 5. `hz status` shows `Default:  auto-detect: ...` when a single env credential is present and config.json is absent.
+    if (comptime build_options.enable_anthropic) {
+        var env_one = std.process.Environ.Map.init(gpa);
+        defer env_one.deinit();
+        try env_one.put("HANDZ_HOME", home);
+        try env_one.put("ANTHROPIC_API_KEY", "sk-ant-env");
+
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        try std.testing.expectEqual(@as(u8, 0), try cmdStatusWithWriters(gpa, io, &env_one, &.{}, &out_buf.writer, &err_buf.writer));
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "Default:  auto-detect: anthropic (claude-opus-5-5)\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "  ANTHROPIC_API_KEY   environment\n") != null);
+    }
+
+    // 6. ScrollbackSink + emitOutcomeHumanWithWriters suppress stderr chatter when !is_tty while preserving stdout answer and fatal errors.
+    {
+        var err_quiet: Io.Writer.Allocating = .init(gpa);
+        defer err_quiet.deinit();
+        var sink_quiet = ScrollbackSink{ .io = io, .is_tty = false, .err_w = &err_quiet.writer };
+
+        var err_tty: Io.Writer.Allocating = .init(gpa);
+        defer err_tty.deinit();
+        var sink_tty = ScrollbackSink{ .io = io, .is_tty = true, .err_w = &err_tty.writer };
+
+        const evs = [_]harness.HarnessEvent{
+            .{ .kind = .stream_text_delta, .turn = 1, .text = @constCast("streaming") },
+            .{ .kind = .tool_start, .turn = 1, .tool_name = @constCast("bash"), .tool_args_json = @constCast("{\"command\":\"ls\"}") },
+            .{ .kind = .retry, .turn = 1, .text = @constCast("429"), .attempt = 1, .wait_ms = 250 },
+            .{ .kind = .transport_fallback, .turn = 1, .text = @constCast("ws closed") },
+        };
+        for (&evs) |*e| {
+            ScrollbackSink.onEvent(@ptrCast(&sink_quiet), e);
+            ScrollbackSink.onEvent(@ptrCast(&sink_tty), e);
+        }
+        try std.testing.expectEqual(@as(usize, 0), err_quiet.written().len);
+        try std.testing.expect(!sink_quiet.in_text);
+        try std.testing.expect(std.mem.indexOf(u8, err_tty.written(), "▸ bash") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_tty.written(), "retrying") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_tty.written(), "falling back") != null);
+
+        const ok_out = runner.RunOutcome{
+            .status = .done,
+            .summary = @constCast("final answer"),
+            .meta = .{ .turn = 1, .model_calls = 1, .input_tokens = 10, .output_tokens = 5, .cost_usd = 0.01 },
+            .model = @constCast("m1"),
+            .session_dir = @constCast("/tmp/s1"),
+        };
+
+        var q_stdout: Io.Writer.Allocating = .init(gpa);
+        defer q_stdout.deinit();
+        var q_stderr: Io.Writer.Allocating = .init(gpa);
+        defer q_stderr.deinit();
+        try emitOutcomeHumanWithWriters(gpa, io, &ok_out, false, false, 0, &q_stdout.writer, &q_stderr.writer);
+        try std.testing.expectEqualStrings("final answer\n", q_stdout.written());
+        try std.testing.expectEqual(@as(usize, 0), q_stderr.written().len);
+
+        var err_stdout: Io.Writer.Allocating = .init(gpa);
+        defer err_stdout.deinit();
+        var err_stderr: Io.Writer.Allocating = .init(gpa);
+        defer err_stderr.deinit();
+        const fail_out = runner.RunOutcome{
+            .status = .@"error",
+            .summary = @constCast("fatal boom"),
+            .meta = ok_out.meta,
+            .model = ok_out.model,
+            .session_dir = ok_out.session_dir,
+        };
+        try emitOutcomeHumanWithWriters(gpa, io, &fail_out, false, false, 1, &err_stdout.writer, &err_stderr.writer);
+        try std.testing.expectEqual(@as(usize, 0), err_stdout.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, err_stderr.written(), "fatal boom\n") != null);
+
+        var t_stdout: Io.Writer.Allocating = .init(gpa);
+        defer t_stdout.deinit();
+        var t_stderr: Io.Writer.Allocating = .init(gpa);
+        defer t_stderr.deinit();
+        try emitOutcomeHumanWithWriters(gpa, io, &ok_out, false, true, 0, &t_stdout.writer, &t_stderr.writer);
+        try std.testing.expectEqualStrings("final answer\n", t_stdout.written());
+        try std.testing.expect(std.mem.indexOf(u8, t_stderr.written(), "· done ·") != null);
+    }
 }
 
 test "resolveEndpointDefaults maps explicit --auth grok/chatgpt to matching preset instead of single-credential auto-detect" {

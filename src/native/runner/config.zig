@@ -22,7 +22,7 @@ pub const CALLTRACE_MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn warnRunner(io: Io, context: []const u8, err: anyerror) void {
     var buf: [256]u8 = undefined;
-    var w: Io.File.Writer = .init(.stderr(), io, &buf);
+    var w: Io.File.Writer = .initStreaming(.stderr(), io, &buf);
     w.interface.print("hz warning: {s}: {s}\n", .{ context, @errorName(err) }) catch return;
     w.interface.flush() catch {};
 }

@@ -85,9 +85,9 @@ pub fn main(init: std.process.Init) !u8 {
     const args = if (argv.len > 1) argv[1..] else &.{};
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
+    var stdout_w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
     var err_buf: [1024]u8 = undefined;
-    var stderr_w: std.Io.File.Writer = .init(.stderr(), io, &err_buf);
+    var stderr_w: std.Io.File.Writer = .initStreaming(.stderr(), io, &err_buf);
 
     const opts = parseArgs(args, &stdout_w.interface, &stderr_w.interface) catch |err| switch (err) {
         error.HelpRequested => {
