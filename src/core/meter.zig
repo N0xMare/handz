@@ -188,6 +188,7 @@ fn rawTiered(
 const RAW_BUILTIN_MODELS = blk: {
     @setEvalBranchQuota(50_000);
     break :blk [_]RawModelDef{
+        rawTiered("gpt-6.3-astra", 1_050_000, 8, 0.40, 10, 40, 16, 0.80, 20, 60, LONG_CONTEXT_ABOVE),
         rawTiered("gpt-6.2-astra", 1_050_000, 8, 0.40, 10, 40, 16, 0.80, 20, 60, LONG_CONTEXT_ABOVE),
         rawTiered("gpt-6.2-sol", 1_050_000, 2, 0.10, 2.50, 10, 4, 0.20, 5, 15, LONG_CONTEXT_ABOVE),
         rawTiered("gpt-6.1-sol", 500_000, 2, 0.10, 2.50, 10, 4, 0.20, 5, 15, LONG_CONTEXT_ABOVE),
@@ -1014,6 +1015,8 @@ test "host+model pricing disambiguates open-weight hosts and respects reported_c
 test "effectiveCompactionThreshold 3-rule derivation across all model families and overrides" {
     const reserve: u64 = 16_384;
 
+    try std.testing.expectEqual(@as(?u64, 1_050_000), lookupContextWindow("gpt-6.3-astra"));
+    try std.testing.expectEqual(@as(u64, 244_800), effectiveCompactionThreshold("", "gpt-6.3-astra", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 244_800), effectiveCompactionThreshold("", "gpt-6.2-sol", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 83_616), effectiveCompactionThreshold("", "claude-haiku-5-5", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "gemini-2.5-pro", null, null, reserve));
@@ -1156,15 +1159,22 @@ test "meter rejects negative/NaN/Inf costs & pricing, saturates u64 tokens, and 
     try std.testing.expectEqual(@as(u64, 83_616), thr);
 }
 
-test "packed BUILTIN_MODELS stays compact and lossless across all 70 models and 16 tiered specs" {
-    try std.testing.expectEqual(@as(usize, 70), BUILTIN_MODELS.len);
+test "packed BUILTIN_MODELS stays compact and lossless across all 71 models and 17 tiered specs" {
+    try std.testing.expectEqual(@as(usize, 71), BUILTIN_MODELS.len);
     try std.testing.expect(@sizeOf(PackedModelSpec) <= 12);
 
     var tiered_count: usize = 0;
     for (BUILTIN_MODELS) |row| {
         if (row.long_idx != NONE_IDX) tiered_count += 1;
     }
-    try std.testing.expectEqual(@as(usize, 16), tiered_count);
+    try std.testing.expectEqual(@as(usize, 17), tiered_count);
+
+    const astra63 = lookupPricing("gpt-6.3-astra").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 8.0 / 1e6), astra63.standard.input, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 40.0 / 1e6), astra63.standard.output, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 16.0 / 1e6), astra63.long.?.input, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 60.0 / 1e6), astra63.long.?.output, 1e-18);
+    try std.testing.expectEqual(@as(u64, LONG_CONTEXT_ABOVE), astra63.long_above);
 
     const ds_flash = lookupPricing("deepseek-v4-flash").?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.15 / 1e6), ds_flash.standard.input, 1e-18);

@@ -92,7 +92,7 @@ hz logout grok                # Clear Grok OAuth session (or `hz logout <service
 
 The OpenAI provider defaults to **`gpt-6.2-sol`** (`1,050,000` context window, tiered pricing above `272,000` tokens), and the xAI Grok preset (`--provider grok` / `--provider xai`) defaults to **`grok-4.7-build-fast`** (`high` reasoning effort, `256,000` context window). `handz`'s unified built-in `ModelSpec` registry (`src/core/meter.zig`) provides automatic context windows, tiered/flat cost metering, and 3-rule compaction thresholds for:
 
-- **OpenAI:** `gpt-6.2-sol` (default), `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-{astra,sol,luna}`, `gpt-5.6-{sol,terra,luna}`, `gpt-5.4`, `gpt-5.2`, `gpt-5`, `gpt-5-mini`, `gpt-4.1`, `o3`, and `o4-mini`.
+- **OpenAI:** `gpt-6.2-sol` (default), `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-{astra,sol,luna}`, `gpt-5.6-{sol,terra,luna}`, `gpt-5.4`, `gpt-5.2`, `gpt-5`, `gpt-5-mini`, `gpt-4.1`, `o3`, and `o4-mini`.
 - **xAI Grok:** `grok-4.7-build-fast` (default, `256k` ctx, `200k` pricing cliff), `grok-4.7` (`256k` ctx, `200k` pricing cliff), `grok-4.6`, `grok-4.5`, and `grok-4` (`256k` ctx).
 - **Anthropic:** `claude-opus-5-5` (default), `claude-fable-5*`, `claude-opus-4-5..5`, `claude-sonnet-4-5..5-5`, and `claude-haiku-4-5`/`5-5` (with automatic dotted-slug normalization such as `anthropic/claude-sonnet-4.6`).
 - **Gemini, Qwen & Open-Weight Cloud/Local:** `gemini-4-*`, `gemini-3.8-flash`, `gemini-3.1-pro-preview`, `gemini-2.5-*`, `qwen4-max`, `qwen4-35b-a3b` (`262,144` ctx), `qwen3.8-{max,flash}`, `qwen-3.8-27b` (`131,072` ctx on `cerebras.ai`), `gpt-oss-120b`, `deepseek-*`, `kimi-*`, `glm-*`, `minimax-*`, `mistral-large-4`, and `devstral-2512`.
