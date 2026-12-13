@@ -2,6 +2,26 @@
 
 All notable changes to `handz` (`hz`) are documented in this file.
 
+## [0.0.4] - 2026-12-13
+
+Concurrent continuous-batching `EnginePlugin` ABI v2, zero-network local-GPU `hz mcp-serve --engine-plugin`, honest nullable cost metering (`CostState`), `gpt-6.3-astra` support, verified single-command `install.sh`, and portable `glibc 2.28` Linux releases (**1.28 MiB** stripped macOS ARM64 / **1.61 MiB** static Linux x86_64 / **766 KiB** stripped `-Dno-net` CLI+MCP+ACP).
+
+### Breaking / Behavioral Changes
+- **`EnginePlugin` C ABI v2 (`hz_engine_abi_version` required):** Prepended `request_id: u64` to `GenerateParams`, unified cancellation to `hz_engine_cancel(handle, request_id: u64)` (`0` = cancel all; non-zero = targeted request cancel), and required `hz_engine_abi_version() -> u32 == 2` verified before `create_fn` so incompatible plugins fail closed with `IncompatibleAbiVersion`.
+- **Honest nullable cost metering (`CostState`):** Replaced synthetic `$0.00` reporting with an explicit `CostState` tagged union (`.uninitialized | .known(f64) | .unknown`). OAuth subscriptions (`chatgpt`, `grok`), local inference (`127.0.0.1`, `localhost`, `::1`, `0.0.0.0`, `unix://`, `--engine-plugin`), omitted provider `usage`, and unverified/account-variable tiers (`ultrafast`, `scale`, Anthropic `batch`) serialize `"cost_usd": null` across CLI `--json`, `.state/meta.json`, `hz serve`, and `hz mcp-serve`, and omit `$` from footers and turn meters.
+- **Strict `--max-cost` enforcement:** Enforced before every model dispatch (`stepPrepareCall`, including split compaction and overflow continuations). Fails fast on unmetered lanes (without mutating known historical spend), rejects recovered transcripts missing valid `.state/meta.json`, and halts before tool commit if Call 1 yields unknown cost unless explicit `"pricing"` is configured.
+
+### New Capabilities
+- **Concurrent continuous batching in `SharedEngine`:** Added optional `hz_engine_max_concurrent(handle) -> u32` (default `1`, fail-closed `ConcurrentRequiresCancel` if `> 1` without `hz_engine_cancel`), replaced the binary lock with an event-driven cancelable counting semaphore (`acquireGenerate`/`releaseGenerate`), and added optional `hz_engine_session_end(handle, session_id_ptr, session_id_len)` for eager KV-slot reclamation.
+- **Zero-network local-GPU `hz mcp-serve --engine-plugin` (`-Dno-net=true`):** Enabled stdio `mcp-serve` under `-Dno-net=true` (extracting HTTP transport cleanly to `src/host/mcp_serve/http.zig`), wired `--engine-plugin` / `--engine-config` into both stdio and `--http` MCP server modes, and forwarded `max_turns`, `max_cost`, `max_output_tokens`, `bash_timeout_s`, `compaction`, and `stream` cleanly on resumed sessions via unified `TurnOverrides`.
+- **Verified single-command installer (`install.sh`) & `glibc 2.28` pin:** Added pure POSIX `/bin/sh` `install.sh` (auto OS/arch detection, `-static` default + `--gnu` opt-in, rate-limit-free `/releases/latest` redirect resolution, fail-closed `SHA256SUMS.txt` verification, symlink/dir guards, pre-`mv` native `--version` check, atomic install, `shellcheck`-clean) and pinned `linux-gnu`, `linux-arm64-gnu`, and `lib-linux-arm64` to `glibc 2.28`.
+- **Server-echoed billing-tier metering & `gpt-6.3-astra`:** Added `gpt-6.3-astra` (`1,050,000` ctx, tiered >272k) to `src/core/meter.zig`; parsed server-echoed `service_tier` (Responses & Chat Completions) and `usage.speed` (Anthropic) for exact `1×` standard, `2×` Anthropic `fast` / OpenAI `priority`, and `0.5×` OpenAI `flex` metering on official cloud API hosts (`api.openai.com`, `api.anthropic.com`, `api.x.ai`, `api.cerebras.ai`, `generativelanguage.googleapis.com`).
+
+### Reliability, Security & Hygiene Fixes
+- **Concurrency & lifecycle hardening:** Closed stack/`dlclose` cancel UAF window in `RunControl.cancel()`, removed stale ACP token-callback re-entrant `control.cancel()`, fixed `ManagedSession.requestCancel()` turn-generation race, ordered `hz serve` teardown strictly before `SharedEngine.deinit()`, guarded warm-pool evictions against resumed session reacquisition, single-sourced `JobManager.shared_engine`, and rejected `hz_run` / `hz_start` during MCP shutdown.
+- **Accounting & streaming fixes:** Fixed missing-usage `$0.00` bypass, accounted completed `WsChain` `earlier_usages` on interrupt/failure, aligned metering with `request_extra` overrides, merged Chat Completions streaming usage chunks by field presence, retained Responses `response.created` `service_tier`, and unified strict `errors.isLoopbackHost` vs. `errors.isLocalHost`.
+- **Turn-0 `<mcp_servers>` hygiene & tests:** Passed `include_mcp_servers` cleanly from host (removing the `native/store.zig` `build_options` layer leak), sorted/validated configured MCP servers deterministically, added deterministic `enter_log` synchronization in `tests/seams_e2e.py`, added `tests/install_sh_test.py` (10 suites) + `release.yml` real `dist/` installer verification, and expanded wire conformance to 18 suites.
+
 ## [0.0.3] - 2026-12-09
 
 Grok Premium/Ultra OAuth support, granular compile-time OAuth stripping, unified remote-compatible ChatGPT OAuth, stricter typo-proof CLI ergonomics, and compact MCP status polling (**1.26 MiB** stripped macOS ARM64 / **1.60 MiB** static Linux x86_64).
