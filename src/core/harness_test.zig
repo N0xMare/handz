@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 const harness = @import("harness.zig");
+const meter = @import("meter.zig");
 const json_util = @import("json_util.zig");
 const calltrace_mod = @import("calltrace.zig");
 const pmod = @import("providers/mod.zig");
@@ -511,7 +512,7 @@ test "harness TigerStyle invariants: max_cost formatting, journal integer ts, ex
             .max_cost_usd = 0.5,
         }, 0);
         defer sess.deinit();
-        sess.meta.cost_usd = 0.75;
+        sess.meta.cost = .{ .known = 0.75 };
         try sess.submit("go", null, -500);
 
         var done_msg: ?[]u8 = null;
@@ -1953,7 +1954,7 @@ test "harness feedToolResultWithCwd hygiene: binary guard, ANSI/CR cleaning, raw
 }
 
 test "harness status line opts, ephemeral prompt, Turn 0 context stripping, and UTF-8 safe truncation" {
-    if (comptime !(build_options.enable_responses and build_options.enable_anthropic)) return;
+    if (comptime !build_options.enable_responses) return;
     const gpa = std.testing.allocator;
 
     {
@@ -2015,9 +2016,9 @@ test "harness status line opts, ephemeral prompt, Turn 0 context stripping, and 
             .provider = .openai_responses,
             .model = "local-unknown-model",
             .stream = false,
-            .max_cost_usd = 5.0,
         }, 0);
         defer sess.deinit();
+        try std.testing.expect(sess.meta.cost == .uninitialized);
         try sess.submit("hi", null, 0);
 
         var req_n: usize = 0;
@@ -4280,4 +4281,517 @@ test "harness Grok plan forwards headers, stays HTTP SSE, streams reasoning_text
         }
     }
     try std.testing.expect(saw_journal_reasoning);
+}
+
+fn nextAction(sess: *Session) !harness.Action {
+    for (0..16) |_| {
+        const act = try sess.step(1100);
+        switch (act) {
+            .check_transcript_edit => try sess.feedTranscriptUnchanged(1100),
+            .persist => {},
+            else => return act,
+        }
+    }
+    return error.DidNotFinish;
+}
+
+fn driveCalls(sess: *Session, replies: []const []const u8, expected: SessionStatus) !void {
+    var calls: usize = 0;
+    for (0..16) |_| {
+        switch (try nextAction(sess)) {
+            .http_request => {
+                if (calls == replies.len) return error.UnexpectedHttpRequest;
+                try sess.feedHttpResponse(200, null, replies[calls], 1200);
+                calls += 1;
+            },
+            .tool_exec => |t| try sess.feedToolResult(t.call_id, "ok", 0, false, 0.1, null, 1250),
+            .done => |d| {
+                try std.testing.expectEqual(expected, d.status);
+                try std.testing.expectEqual(replies.len, calls);
+                return;
+            },
+            else => return error.UnexpectedAction,
+        }
+    }
+    return error.DidNotFinish;
+}
+
+fn expectCallCost(cfg: harness.SessionConfig, body: []const u8, expected: ?f64) !void {
+    var sess = try Session.init(std.testing.allocator, cfg, 1000);
+    defer sess.deinit();
+    try std.testing.expect(sess.meta.cost == .uninitialized);
+    try sess.submit("go", null, 1000);
+    try driveCalls(&sess, &.{body}, if (expected == null and cfg.max_cost_usd != null) .@"error" else .done);
+    if (expected) |cost| {
+        try std.testing.expectApproxEqAbs(cost, sess.meta.knownCost().?, 1e-9);
+    } else {
+        try std.testing.expect(sess.meta.cost == .unknown);
+    }
+}
+
+fn expectRejected(sess: *Session, reason: []const u8) !void {
+    try sess.submit("go", null, 1000);
+    try driveCalls(sess, &.{}, .@"error");
+    try std.testing.expect(std.mem.indexOf(u8, sess.finish_summary, reason) != null);
+}
+
+test "harness honest cost metering: unmetered plans/plugins/local endpoints emit null cost_usd and fail fast on max_cost_usd" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+
+    const UnmeteredCase = struct {
+        cfg: harness.SessionConfig,
+        expect_reason: []const u8,
+    };
+    const cases = [_]UnmeteredCase{
+        .{
+            .cfg = .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .stream = false,
+                .ws_mode = .off,
+                .auth_kind = "chatgpt",
+                .is_chatgpt_plan = true,
+            },
+            .expect_reason = "subscription plan is unmetered",
+        },
+        .{
+            .cfg = .{
+                .provider = .openai_responses,
+                .model = "grok-4.7-build-fast",
+                .api_base = responses.GROK_PROXY_API_BASE,
+                .stream = false,
+                .ws_mode = .off,
+                .auth_kind = "grok",
+                .is_grok_plan = true,
+            },
+            .expect_reason = "subscription plan is unmetered",
+        },
+        .{
+            .cfg = .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .stream = false,
+                .ws_mode = .off,
+                .is_engine_plugin = true,
+            },
+            .expect_reason = "local EnginePlugin is unmetered",
+        },
+        .{
+            .cfg = .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .api_base = "http://127.0.0.1:8080/v1",
+                .stream = false,
+                .ws_mode = .off,
+            },
+            .expect_reason = "local endpoint is unmetered",
+        },
+        .{
+            .cfg = .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .api_base = "unix:///tmp/local-llm.sock",
+                .stream = false,
+                .ws_mode = .off,
+            },
+            .expect_reason = "local endpoint is unmetered",
+        },
+        .{
+            .cfg = .{
+                .provider = .openai_responses,
+                .model = "local-unknown-model",
+                .stream = false,
+                .ws_mode = .off,
+            },
+            .expect_reason = "no verified pricing for model/tier",
+        },
+        .{
+            .cfg = .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .service_tier = "ultrafast",
+                .stream = false,
+                .ws_mode = .off,
+            },
+            .expect_reason = "no verified pricing for model/tier",
+        },
+        .{
+            .cfg = .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .service_tier = "scale",
+                .stream = false,
+                .ws_mode = .off,
+            },
+            .expect_reason = "no verified pricing for model/tier",
+        },
+    };
+
+    const body =
+        \\{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":10000,"output_tokens":500}}
+    ;
+    for (cases) |tc| {
+        var sess = try Session.init(gpa, tc.cfg, 1000);
+        defer sess.deinit();
+        try std.testing.expect(sess.meta.cost == .uninitialized);
+        try sess.submit("hello", null, 1000);
+        try driveCalls(&sess, &.{body}, .done);
+        try std.testing.expect(sess.meta.cost == .unknown);
+        const meta = try sess.serializeMetaJson(gpa, 1200);
+        defer gpa.free(meta);
+        var parsed = try json_util.parse(gpa, meta);
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.contains("cost_known"));
+        try std.testing.expect(parsed.value.object.get("cost_usd").? == .null);
+        var restored = try Session.init(gpa, .{ .provider = .openai_responses, .model = "gpt-5" }, 0);
+        defer restored.deinit();
+        restored.restoreMetaJson(parsed.value);
+        try std.testing.expect(restored.meta.cost == .unknown);
+        for (sess.pending_journal.items) |line| {
+            if (std.mem.indexOf(u8, line, "\"kind\":\"model_call\"") != null) {
+                try std.testing.expect(std.mem.indexOf(u8, line, "\"cost_usd\"") == null);
+            }
+        }
+        var cfg = tc.cfg;
+        cfg.max_cost_usd = 5;
+        var guarded = try Session.init(gpa, cfg, 1000);
+        defer guarded.deinit();
+        try expectRejected(&guarded, tc.expect_reason);
+        try std.testing.expect(guarded.meta.cost == .uninitialized);
+    }
+}
+
+test "harness honest cost metering: Responses tier, echo, request_extra and exact zero usage" {
+    if (comptime !build_options.enable_responses) return;
+    const start = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]";
+    const usage = ",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":100000}}";
+    const body = start ++ usage;
+    var cfg = harness.SessionConfig{ .provider = .openai_responses, .model = "gpt-5", .stream = false };
+    try expectCallCost(cfg, body, 2.25);
+    try expectCallCost(cfg, start ++ ",\"service_tier\":\"priority\"" ++ usage, 4.50);
+    cfg.speed = "fast";
+    try expectCallCost(cfg, body, 4.50);
+    cfg.service_tier = "flex";
+    try expectCallCost(cfg, body, 1.125);
+    cfg.service_tier = "priority";
+    try expectCallCost(cfg, body, 4.50);
+    try expectCallCost(cfg, start ++ ",\"service_tier\":\"default\"" ++ usage, 2.25);
+    cfg.max_cost_usd = 10;
+    try expectCallCost(cfg, start ++ ",\"service_tier\":\"scale\"" ++ usage, null);
+    try expectCallCost(cfg, start ++ "}", null);
+    try expectCallCost(cfg, start ++ ",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}", 0);
+    cfg.model = "unpriced";
+    cfg.request_extra_json = "{\"model\":\"gpt-5\",\"service_tier\":\"flex\"}";
+    try expectCallCost(cfg, body, 1.125);
+    cfg.model = "gpt-5";
+    for ([_][]const u8{ "{\"model\":false}", "{\"model\":\"unpriced\"}", "{\"service_tier\":null}", "{\"speed\":\"unknown\"}" }) |extra| {
+        cfg.request_extra_json = extra;
+        var sess = try Session.init(std.testing.allocator, cfg, 0);
+        defer sess.deinit();
+        try expectRejected(&sess, "no verified pricing");
+    }
+}
+
+test "harness honest cost metering: xAI suppresses speed but honors explicit service tier and echo" {
+    if (comptime !build_options.enable_responses) return;
+    const body =
+        \\{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":100000,"output_tokens":10000}}
+    ;
+    var cfg = harness.SessionConfig{ .provider = .openai_responses, .model = "grok-4.7-build-fast", .api_base = responses.GROK_API_BASE, .speed = "fast", .stream = false };
+    try expectCallCost(cfg, body, 0.52);
+    cfg.service_tier = "priority";
+    try expectCallCost(cfg, body, 1.04);
+    try expectCallCost(cfg, "{\"service_tier\":\"default\"," ++ body[1..], 0.52);
+}
+
+test "harness honest cost metering: Anthropic speed, request_extra and echo" {
+    if (comptime !build_options.enable_anthropic) return;
+    const start = "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\"";
+    const usage = start ++ ",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":100000,";
+    const body = usage ++ "\"service_tier\":\"standard\"}}";
+    var cfg = harness.SessionConfig{ .provider = .anthropic, .model = "claude-opus-5-5", .stream = false, .max_cost_usd = 20 };
+    try expectCallCost(cfg, body, 6);
+    try expectCallCost(cfg, start ++ "}", null);
+    try expectCallCost(cfg, usage ++ "\"speed\":\"fast\"}}", 12);
+    cfg.speed = "fast";
+    try expectCallCost(cfg, body, 12);
+    try expectCallCost(cfg, usage ++ "\"speed\":\"standard\"}}", 6);
+    cfg.request_extra_json = "{\"speed\":\"standard\"}";
+    try expectCallCost(cfg, body, 6);
+    cfg.speed = "ultrafast";
+    cfg.request_extra_json = "{\"speed\":\"fast\"}";
+    try expectCallCost(cfg, body, 12);
+    cfg.request_extra_json = null;
+    var sess = try Session.init(std.testing.allocator, cfg, 0);
+    defer sess.deinit();
+    try expectRejected(&sess, "no verified pricing for model/tier");
+}
+
+test "harness honest cost metering: Chat uses only wire service_tier and echo, missing stream usage fails closed" {
+    if (comptime !build_options.enable_chat) return;
+    const body =
+        \\{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000000,"completion_tokens":100000}}
+    ;
+    var cfg = harness.SessionConfig{ .provider = .openai_chat, .api_base = "https://api.openai.com/v1", .model = "gpt-5", .service_tier = "priority", .stream = false, .max_cost_usd = 10 };
+    try expectCallCost(cfg, body, 2.25);
+    try expectCallCost(cfg, "{\"service_tier\":\"priority\"," ++ body[1..], 4.50);
+    cfg.request_extra_json = "{\"service_tier\":\"flex\"}";
+    try expectCallCost(cfg, body, 1.125);
+    cfg.stream = true;
+    var sess = try Session.init(std.testing.allocator, cfg, 1000);
+    defer sess.deinit();
+    try sess.submit("go", null, 1000);
+    try std.testing.expect((try nextAction(&sess)) == .http_request);
+    try sess.feedHttpResponse(400, null, "{\"error\":{\"message\":\"unsupported stream_options\"}}", 1110);
+    const retry = try nextAction(&sess);
+    try std.testing.expect(retry == .http_request);
+    try std.testing.expect(std.mem.indexOf(u8, retry.http_request.body_json, "stream_options") == null);
+    try sess.feedSseChunk("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", 1150);
+    try sess.feedSseEof(null, 1200);
+    try driveCalls(&sess, &.{}, .@"error");
+    try std.testing.expect(sess.meta.cost == .unknown);
+    try std.testing.expectEqual(@as(u64, 1), sess.meta.model_calls);
+}
+
+test "harness honest cost metering: pricing_override enforces max-cost on unmetered sources" {
+    if (comptime !build_options.enable_responses) return;
+    const pricing = meter.ModelPricing{ .standard = .{ .input = 10e-6, .cached_input = 1e-6, .cache_write = 10e-6, .output = 20e-6 } };
+    const body =
+        \\{"status":"completed","output":[{"type":"function_call","id":"fc1","call_id":"c1","name":"bash","arguments":"{\"command\":\"true\"}"}],"usage":{"input_tokens":200000,"output_tokens":50000,"cost_usd":0}}
+    ;
+    for ([_]harness.SessionConfig{
+        .{ .api_base = "http://127.0.0.1:8080/v1" },
+        .{ .auth_kind = "chatgpt", .is_chatgpt_plan = true },
+        .{ .is_engine_plugin = true },
+        .{ .service_tier = "ultrafast" },
+    }) |base| {
+        var cfg = base;
+        cfg.provider = .openai_responses;
+        cfg.stream = false;
+        cfg.pricing_override = pricing;
+        cfg.max_cost_usd = 2;
+        var sess = try Session.init(std.testing.allocator, cfg, 1000);
+        defer sess.deinit();
+        try sess.submit("run", null, 1000);
+        try driveCalls(&sess, &.{body}, .stopped_max_cost);
+        try std.testing.expectApproxEqAbs(@as(f64, 3.0), sess.meta.knownCost().?, 1e-9);
+    }
+}
+
+test "harness honest cost metering: Chat gateway requires exact spend, guard prevents unpaired tools" {
+    if (comptime !build_options.enable_chat) return;
+    const gpa = std.testing.allocator;
+    var cfg = harness.SessionConfig{ .provider = .openai_chat, .model = "anthropic/claude-opus-5-5", .api_base = "https://openrouter.ai/api/v1", .max_cost_usd = 0.05, .stream = false };
+    var router = try Session.init(gpa, cfg, 1000);
+    defer router.deinit();
+    try router.submit("check openrouter", null, 1000);
+    try driveCalls(&router, &.{
+        "{\"model\":\"anthropic/claude-opus-5-5\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo 1\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"cost\":0.03}}",
+        "{\"model\":\"anthropic/claude-opus-5-5\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo 2\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":10,\"cost\":0.03}}",
+    }, .stopped_max_cost);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.06), router.meta.knownCost().?, 1e-9);
+
+    cfg.api_base = "https://gateway.example.com/v1";
+    cfg.model = "gpt-5";
+    var sess = try Session.init(gpa, cfg, 1000);
+    defer sess.deinit();
+    try sess.submit("check gateway", null, 1000);
+    try driveCalls(&sess, &.{"{\"model\":\"gpt-5\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":20}}"}, .@"error");
+    try std.testing.expect(std.mem.indexOf(u8, sess.finish_summary, "provider did not report cost") != null);
+    try std.testing.expect(sess.meta.cost == .unknown);
+    const open_calls = try chat.openCalls(gpa, sess.transcript.items.items);
+    defer {
+        for (open_calls) |c| gpa.free(c);
+        gpa.free(open_calls);
+    }
+    try std.testing.expectEqual(@as(usize, 0), open_calls.len);
+}
+
+test "harness stripLeadingContextBlock ignores nested closing tag inside mcp_servers" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    var sess = try Session.init(gpa, .{
+        .provider = .openai_responses,
+        .model = "gpt-6.2-sol",
+        .stream = false,
+    }, 1000);
+    defer sess.deinit();
+
+    const turn0 =
+        "<context>\n<environment>\ncwd: /repo\n</environment>\n" ++
+        "<mcp_servers>\nserver: demo\ndoc: literal\n</context>\ninside mcp\n</mcp_servers>\n" ++
+        "</context>\n\ninspect mcp tools";
+    try sess.submit(turn0, null, 1000);
+    const act = try sess.step(1010);
+    try std.testing.expect(act == .check_transcript_edit);
+    try sess.feedTranscriptUnchanged(1010);
+
+    var matched = false;
+    for (sess.pending_journal.items) |line| {
+        var parsed = try json_util.parse(gpa, std.mem.trim(u8, line, " \t\r\n"));
+        defer parsed.deinit();
+        if (std.mem.eql(u8, json_util.getString(parsed.value, "kind") orelse "", "user")) {
+            try std.testing.expectEqualStrings("inspect mcp tools", json_util.getString(parsed.value, "text").?);
+            matched = true;
+        }
+    }
+    try std.testing.expect(matched);
+}
+
+test "harness honest cost metering: placeholder cost never meters OAuth or local engines" {
+    if (comptime !build_options.enable_responses) return;
+    const start = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":30,\"cost_usd\":";
+    for ([_]harness.SessionConfig{
+        .{ .auth_kind = "chatgpt" },
+        .{ .auth_kind = "grok" },
+        .{ .is_engine_plugin = true },
+        .{ .api_base = "http://localhost.:8000/v1" },
+    }) |base| {
+        var cfg = base;
+        cfg.provider = .openai_responses;
+        cfg.stream = false;
+        cfg.model = "gpt-5";
+        try expectCallCost(cfg, start ++ "0}}", null);
+        try expectCallCost(cfg, start ++ "0.25}}", if (cfg.is_engine_plugin or cfg.api_base.len != 0) 0.25 else null);
+    }
+}
+
+test "harness honest cost metering: rejected resume preserves known spend after model or OAuth changes" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    var sess = try Session.init(gpa, .{ .provider = .openai_responses, .model = "gpt-5", .max_cost_usd = 1 }, 0);
+    defer sess.deinit();
+    var meta = try json_util.parse(gpa, "{\"model_calls\":2,\"cost_usd\":0.25}");
+    defer meta.deinit();
+    sess.restoreMetaJson(meta.value);
+    try sess.applyTurnOverrides("unpriced", null, null, null);
+    try expectRejected(&sess, "no verified pricing");
+    try std.testing.expectEqual(@as(?f64, 0.25), sess.meta.knownCost());
+    sess.feedAuthRefreshed(null, "chatgpt");
+    try expectRejected(&sess, "subscription plan");
+    try std.testing.expectEqual(@as(?f64, 0.25), sess.meta.knownCost());
+    const raw = try sess.serializeMetaJson(gpa, 1200);
+    defer gpa.free(raw);
+    var saved = try json_util.parse(gpa, raw);
+    defer saved.deinit();
+    try std.testing.expectEqual(@as(?f64, 0.25), json_util.getFloat(saved.value, "cost_usd"));
+    sess.cfg.max_cost_usd = 0.25;
+    try sess.submit("go", null, 1300);
+    try driveCalls(&sess, &.{}, .stopped_max_cost);
+}
+
+test "harness honest cost metering: invalid or missing historical cost, recovered transcript without meta" {
+    const gpa = std.testing.allocator;
+    var sess = try Session.init(gpa, .{ .model = "gpt-5", .max_cost_usd = 1 }, 0);
+    defer sess.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const empty = try json_util.parseLeaky(aa, "{\"model_calls\":0}");
+    sess.restoreMetaJson(empty);
+    try std.testing.expect(sess.meta.cost == .uninitialized);
+    const raw = try sess.serializeMetaJson(aa, 0);
+    const initial = try json_util.parseLeaky(aa, raw);
+    try std.testing.expect(initial.object.get("cost_usd").? == .null);
+    for ([_][]const u8{ "{\"cost_usd\":null}", "{\"cost_usd\":-1}", "{\"cost_usd\":\"1\"}", "{\"model_calls\":1}" }) |json| {
+        sess.restoreMetaJson(try json_util.parseLeaky(aa, json));
+        try std.testing.expect(sess.meta.cost == .unknown);
+    }
+    var invalid: json_util.ObjectMap = .empty;
+    try json_util.putFloat(aa, &invalid, "cost_usd", std.math.inf(f64));
+    sess.restoreMetaJson(.{ .object = invalid });
+    try std.testing.expect(sess.meta.cost == .unknown);
+    sess.restoreMetaJson(try json_util.parseLeaky(aa, "{\"model_calls\":0,\"cost_usd\":0}"));
+    try std.testing.expectEqual(@as(?f64, 0), sess.meta.knownCost());
+    try sess.providerAddNote("recovered transcript");
+    sess.restoreMetaJson(empty);
+    try std.testing.expect(sess.meta.cost == .unknown);
+    sess.meta = .{};
+    sess.markCostHistoryUnknown();
+    try std.testing.expect(sess.meta.cost == .unknown);
+    try expectRejected(&sess, "historical spend is unknown");
+}
+
+test "harness honest cost metering: interrupted and failed WsChain drain all completed steers once" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ true, false }) |cancel| {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-5",
+            .ws_mode = .on,
+            .steerable = true,
+            .stream_max_retries = 0,
+        }, 0);
+        defer sess.deinit();
+        try sess.submit("go", null, 1000);
+        const req = try nextAction(&sess);
+        try std.testing.expect(req == .http_request and req.http_request.use_ws);
+        for ([_][]const u8{
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"service_tier\":\"priority\"}}",
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"r2\"}}",
+        }) |created| {
+            _ = try sess.feedWsTextFrame(created, 1110);
+            const frame = (try sess.queueSteer("steer", null)).?;
+            defer gpa.free(frame);
+            _ = try sess.feedWsTextFrame("{\"type\":\"response.steer.accepted\"}", 1120);
+            _ = try sess.feedWsTextFrame("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":100000}}}", 1130);
+        }
+        _ = try sess.feedWsTextFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"r3\"}}", 1140);
+        if (cancel) {
+            sess.cancel();
+            try driveCalls(&sess, &.{}, .interrupted);
+        } else {
+            _ = try sess.feedWsTextFrame("{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"failed\"}}}", 1150);
+        }
+        try std.testing.expectEqual(@as(u64, 2), sess.meta.model_calls);
+        try std.testing.expectEqual(@as(u64, 200000), sess.meta.input_tokens);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.375), sess.meta.knownCost().?, 1e-9);
+        try sess.stopWith(.interrupted, "stop", 1200);
+        try std.testing.expectEqual(@as(u64, 2), sess.meta.model_calls);
+    }
+}
+
+test "harness honest cost metering: final dispatch gate stops split and overflow compaction continuations" {
+    if (comptime !build_options.enable_responses) return;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |overflow| {
+        var sess = try Session.init(gpa, .{
+            .provider = .openai_responses,
+            .model = "gpt-5",
+            .stream = false,
+            .max_cost_usd = 0.25,
+            .compaction = .{ .mode = .summarize, .threshold_tokens = if (overflow) 100_000 else 100, .keep_recent_tokens = 1 },
+        }, 0);
+        defer sess.deinit();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const text: [2000]u8 = @splat('x');
+        var part: json_util.ObjectMap = .empty;
+        try json_util.putString(aa, &part, "type", "input_text");
+        try json_util.putString(aa, &part, "text", &text);
+        try sess.transcript.appendClone(try responses.user(aa, &.{.{ .object = part }}));
+        try sess.transcript.appendClone(try json_util.parseLeaky(aa, "{\"role\":\"user\",\"content\":\"new task\"}"));
+        if (!overflow) {
+            try sess.transcript.appendClone(try json_util.parseLeaky(aa, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"retained\"}]}"));
+        }
+        try sess.startHeadlessResume(1000);
+        if (overflow) {
+            const req = try nextAction(&sess);
+            try std.testing.expect(req == .http_request and !req.http_request.is_compaction);
+            try sess.feedHttpResponse(400, null, "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Prompt is too long\"}}", 1110);
+        }
+        const summary = try nextAction(&sess);
+        try std.testing.expect(summary == .http_request and summary.http_request.is_compaction);
+        try std.testing.expectEqual(!overflow, sess.compaction.has_split_prefix);
+        try std.testing.expectEqual(overflow, sess.compaction.force);
+        try sess.feedHttpResponse(200, null,
+            \\{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"brief checkpoint"}]}],"usage":{"input_tokens":100,"cost_usd":0.25}}
+        , 1200);
+        try driveCalls(&sess, &.{}, .stopped_max_cost);
+        try std.testing.expectEqual(@as(u64, 1), sess.meta.model_calls);
+        try std.testing.expectEqual(@as(?f64, 0.25), sess.meta.knownCost());
+    }
 }

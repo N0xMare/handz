@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import os
+import pty
 import re
 import shlex
 import signal
@@ -79,6 +80,52 @@ def run_hz(args: list[str], *, env: dict[str, str], cwd: Path, stdin_text: str |
     )
 
 
+def run_hz_with_stderr_pty(
+    args: list[str],
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    timeout: int = 30,
+) -> tuple[int, str, str]:
+    master_fd, slave_fd = pty.openpty()
+    try:
+        proc = subprocess.Popen(
+            [str(HZ), *args],
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=slave_fd,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        err_chunks: list[bytes] = []
+
+        def _drain_pty() -> None:
+            while True:
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                err_chunks.append(data)
+
+        reader = threading.Thread(target=_drain_pty, daemon=True)
+        reader.start()
+        out_bytes, _ = proc.communicate(timeout=timeout)
+        reader.join(timeout=2.0)
+        return (
+            proc.returncode,
+            out_bytes.decode("utf-8", errors="replace"),
+            b"".join(err_chunks).decode("utf-8", errors="replace"),
+        )
+    finally:
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        os.close(master_fd)
+
+
 def base_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {
         k: v
@@ -95,7 +142,7 @@ def base_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
-    print("  [1/17] OpenAI Responses SSE + bash + mid-turn transcript edit + trace verify + AGENTS.md-only ...")
+    print("  [1/18] OpenAI Responses SSE + bash + mid-turn transcript edit + trace verify + AGENTS.md-only ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-resp-") as td:
         root = Path(td)
         home = root / "home"
@@ -197,7 +244,7 @@ def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
 
 
 def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
-    print("  [2/17] Anthropic raw HTTP/SSE + thinking + rolling cache_control + 529/429/cut retry + refusal ...")
+    print("  [2/18] Anthropic raw HTTP/SSE + thinking + rolling cache_control + 529/429/cut retry + refusal ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-ant-") as td:
         root = Path(td)
         home = root / "home"
@@ -279,7 +326,7 @@ def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
 
 
 def test_chat_completions_sse_vendor_fields_and_fast_shell_mode() -> None:
-    print("  [3/17] OpenAI Chat Completions SSE + Gemini thought_signature + OpenRouter reasoning_details + fast shell ...")
+    print("  [3/18] OpenAI Chat Completions SSE + Gemini thought_signature + OpenRouter reasoning_details + fast shell ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-chat-") as td:
         root = Path(td)
         home = root / "home"
@@ -323,7 +370,7 @@ def test_chat_completions_sse_vendor_fields_and_fast_shell_mode() -> None:
 
 
 def test_responses_websocket_and_http_fallback() -> None:
-    print("  [4/17] OpenAI Responses WebSocket mode + HTTP fallback on 404 ...")
+    print("  [4/18] OpenAI Responses WebSocket mode + HTTP fallback on 404 ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-ws-") as td:
         root = Path(td)
         home = root / "home"
@@ -521,7 +568,7 @@ class _FakeGrokAuth:
 
 
 def test_auth_login_keys_and_chatgpt_refresh() -> None:
-    print("  [5/17] Saved API keys + unified ChatGPT paste-URL & Grok RFC 8628 OAuth + status + auto-detect ...")
+    print("  [5/18] Saved API keys + unified ChatGPT paste-URL & Grok RFC 8628 OAuth + status + auto-detect ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-auth-") as td:
         root = Path(td)
         home = root / "home"
@@ -844,7 +891,7 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
 
 
 def test_hooks_pre_bash_blocking() -> None:
-    print("  [6/17] Lifecycle hooks: pre_bash blocks forbidden command and returns reason to model ...")
+    print("  [6/18] Lifecycle hooks: pre_bash blocks forbidden command and returns reason to model ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-hooks-") as td:
         root = Path(td)
         home = root / "home"
@@ -877,7 +924,7 @@ def test_hooks_pre_bash_blocking() -> None:
 
 
 def test_attach_immutable_blob_and_ephemeral_mode() -> None:
-    print("  [7/17] `hz attach` immutable blob + delete/overwrite KV stability + ephemeral mode cleanup ...")
+    print("  [7/18] `hz attach` immutable blob + delete/overwrite KV stability + ephemeral mode cleanup ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-attach-") as td:
         root = Path(td)
         home = root / "home"
@@ -970,7 +1017,7 @@ def test_attach_immutable_blob_and_ephemeral_mode() -> None:
 
 
 def test_virtual_memory_pager_sigint_depth_and_sqlite_hook() -> None:
-    print("  [8/17] 2-Stage Virtual Memory Pager + HANDZ_DEPTH guard + SIGINT cancel + SQLite FTS5 hook E2E ...")
+    print("  [8/18] 2-Stage Virtual Memory Pager + HANDZ_DEPTH guard + SIGINT cancel + SQLite FTS5 hook E2E ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-p8-") as td:
         root = Path(td)
 
@@ -1257,7 +1304,7 @@ def test_virtual_memory_pager_sigint_depth_and_sqlite_hook() -> None:
 
 
 def test_attach_anthropic_chat_and_resume_fork_confinement() -> None:
-    print("  [9/17] `hz attach` on Anthropic (base64) & Chat (image_url) + `--resume --fork` blob confinement ...")
+    print("  [9/18] `hz attach` on Anthropic (base64) & Chat (image_url) + `--resume --fork` blob confinement ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-attach-multi-") as td:
         root = Path(td)
         work = root / "work"
@@ -1380,7 +1427,7 @@ def test_attach_anthropic_chat_and_resume_fork_confinement() -> None:
 
 
 def test_virtual_memory_pager_anthropic_chat_resume_and_modes() -> None:
-    print("  [10/17] 2-Stage Pager on Anthropic & Chat (folded [harness]) + resumed rehydration + compaction modes ...")
+    print("  [10/18] 2-Stage Pager on Anthropic & Chat (folded [harness]) + resumed rehydration + compaction modes ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-pager-ext-") as td:
         root = Path(td)
         work = root / "work"
@@ -1687,7 +1734,7 @@ def test_virtual_memory_pager_anthropic_chat_resume_and_modes() -> None:
 
 
 def test_provider_bound_resume_and_same_provider_model_switch() -> None:
-    print("  [11/17] Provider-bound `--resume` rejection + same-provider `--model` switch E2E ...")
+    print("  [11/18] Provider-bound `--resume` rejection + same-provider `--model` switch E2E ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-pbound-") as td:
         root = Path(td)
         home = root / "home"
@@ -1774,7 +1821,7 @@ def test_provider_bound_resume_and_same_provider_model_switch() -> None:
 
 
 def test_on_session_start_lifecycle_hook() -> None:
-    print("  [12/17] `on_session_start` lifecycle hook payload & injected note E2E ...")
+    print("  [12/18] `on_session_start` lifecycle hook payload & injected note E2E ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-start-hook-") as td:
         root = Path(td)
         home = root / "home"
@@ -1824,7 +1871,7 @@ def test_on_session_start_lifecycle_hook() -> None:
 
 
 def test_cli_budget_hygiene_timeout_and_sigterm() -> None:
-    print("  [13/17] CLI flags (--max-turns, --max-cost, --context-window, --raw-output, --bash-timeout, SIGTERM) ...")
+    print("  [13/18] CLI flags (--max-turns, --max-cost, --context-window, --raw-output, --bash-timeout, SIGTERM) ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-flags-") as td:
         root = Path(td)
         work = root / "work"
@@ -2024,7 +2071,7 @@ def test_cli_budget_hygiene_timeout_and_sigterm() -> None:
 
 
 def test_ws_live_steer_and_reactive_401_oauth_refresh() -> None:
-    print("  [14/17] Live WebSocket `response.steer` E2E + Reactive HTTP 401 OAuth refresh E2E ...")
+    print("  [14/18] Live WebSocket `response.steer` E2E + Reactive HTTP 401 OAuth refresh E2E ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-ws-401-") as td:
         root = Path(td)
         work = root / "work"
@@ -2149,7 +2196,7 @@ def test_ws_live_steer_and_reactive_401_oauth_refresh() -> None:
 
 
 def test_sqlite_memory_hook_edge_cases() -> None:
-    print("  [15/17] `index_memory.py` edge cases (partial line, truncation reset, >512 KiB cap, bad FTS5, ephemeral) ...")
+    print("  [15/18] `index_memory.py` edge cases (partial line, truncation reset, >512 KiB cap, bad FTS5, ephemeral) ...")
     assert INDEX_MEMORY.is_file(), f"missing memory hook script: {INDEX_MEMORY}"
     with tempfile.TemporaryDirectory(prefix="hz-wire-mem-edge-") as td:
         root = Path(td)
@@ -2287,7 +2334,7 @@ def test_sqlite_memory_hook_edge_cases() -> None:
 
 
 def test_unix_socket_model_endpoint_and_keep_alive() -> None:
-    print("  [16/17] `AF_UNIX` model endpoint (`unix://<sock>`) + `SessionTransport` keep-alive connection reuse ...")
+    print("  [16/18] `AF_UNIX` model endpoint (`unix://<sock>`) + `SessionTransport` keep-alive connection reuse ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-unix-") as td:
         root = Path(td)
         home = root / "home"
@@ -2467,7 +2514,7 @@ def test_unix_socket_model_endpoint_and_keep_alive() -> None:
 
 
 def test_cli_strict_flag_errors_and_subcommands() -> None:
-    print("  [17/17] Strict CLI flag validation, corrupt session config, and `sessions`/`trace` subcommands ...")
+    print("  [17/18] Strict CLI flag validation, corrupt session config, and `sessions`/`trace` subcommands ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-cli-") as td:
         root = Path(td)
         home = root / "home"
@@ -2613,6 +2660,188 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
         assert sid not in r_list_after.stdout
 
 
+def test_honest_cost_metering() -> None:
+    print("  [18/18] Honest Cost Metering (unmetered local null, --max-cost fail-fast, explicit pricing, server cost_usd) ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-cost-") as td:
+        root = Path(td)
+        work = root / "work"
+        work.mkdir()
+
+        # 1. Local 127.0.0.1 mock without pricing: --json reports cost_usd=null, non-json TTY footer omits '$'.
+        home_unm = root / "home_unmetered"
+        home_unm.mkdir()
+        srv_unm = mp.FakeResponses([
+            [mp.say("Unmetered json ok.")],
+            [mp.say("Unmetered human ok.")],
+        ])
+        try:
+            r_json = run_hz(
+                [
+                    "-p", "check unmetered json", "--json", "--persist", "ephemeral",
+                    "--provider", "openai-responses", "--model", "gpt-6-astra",
+                    "--api-base", srv_unm.url + "/v1", "--auth", "none",
+                ],
+                env=base_env(home_unm),
+                cwd=work,
+            )
+            assert r_json.returncode == 0, f"unmetered --json failed: {r_json.stderr}\n{r_json.stdout}"
+            events = [json.loads(line) for line in r_json.stdout.splitlines() if line.strip()]
+            res_ev = events[-1]
+            assert res_ev["type"] == "result" and res_ev["status"] == "done"
+            usage = res_ev.get("usage")
+            assert isinstance(usage, dict) and "cost_usd" in usage and usage["cost_usd"] is None, (
+                f"expected cost_usd=null for local unmetered endpoint, got: {res_ev}"
+            )
+
+            rc_h, out_h, err_h = run_hz_with_stderr_pty(
+                [
+                    "-p", "check unmetered human footer", "--persist", "ephemeral",
+                    "--provider", "openai-responses", "--model", "gpt-6-astra",
+                    "--api-base", srv_unm.url + "/v1", "--auth", "none",
+                ],
+                env=base_env(home_unm),
+                cwd=work,
+            )
+            assert rc_h == 0, f"unmetered human run failed (rc={rc_h}): {err_h}\n{out_h}"
+            assert "Unmetered human ok." in out_h
+            assert "· done ·" in err_h, f"expected human footer on stderr PTY, got: {err_h!r}"
+            assert "$" not in err_h, f"unmetered human footer must omit '$', got: {err_h!r}"
+        finally:
+            srv_unm.close()
+
+        # 2. `--max-cost 1.00` against local 127.0.0.1 mock without pricing fails fast with 0 mock calls.
+        srv_fail = mp.FakeResponses([[mp.say("should never be called")]])
+        try:
+            r_mc_fail = run_hz(
+                [
+                    "-p", "fail fast unmetered max-cost", "--persist", "ephemeral",
+                    "--provider", "openai-responses", "--model", "gpt-6-astra",
+                    "--api-base", srv_fail.url + "/v1", "--auth", "none",
+                    "--max-cost", "1.00",
+                ],
+                env=base_env(home_unm),
+                cwd=work,
+            )
+            assert r_mc_fail.returncode != 0, (
+                f"expected non-zero exit for --max-cost on unmetered local endpoint, got 0\n"
+                f"stdout={r_mc_fail.stdout}\nstderr={r_mc_fail.stderr}"
+            )
+            assert len(srv_fail.requests) == 0, (
+                f"expected 0 HTTP calls on unmetered --max-cost fail-fast, got {len(srv_fail.requests)}"
+            )
+            assert "--max-cost" in (r_mc_fail.stderr + r_mc_fail.stdout), (
+                f"expected '--max-cost' in error output, got stderr={r_mc_fail.stderr!r} stdout={r_mc_fail.stdout!r}"
+            )
+        finally:
+            srv_fail.close()
+
+        # 3. Explicit `"pricing"` in HANDZ_HOME/config.json: positive float matching rates, '$' footer, and stopped_max_cost.
+        home_priced = root / "home_priced"
+        home_priced.mkdir()
+        (home_priced / "config.json").write_text(
+            json.dumps({"pricing": {"input": 10.0, "cached_input": 1.0, "output": 50.0}}),
+            encoding="utf-8",
+        )
+        # 900 plain * 10 + 300 cached * 1 + 80 out * 50 = 13,300 / 1e6 = $0.0133
+        priced_usage = {
+            "input_tokens": 1200,
+            "input_tokens_details": {"cached_tokens": 300},
+            "output_tokens": 80,
+        }
+        srv_priced = mp.FakeResponses([
+            {"output": [mp.say("Priced json ok.")], "usage": priced_usage},
+            {"output": [mp.say("Priced human ok.")], "usage": priced_usage},
+            {"output": [mp.call("bash", 1, command="echo over-budget")], "usage": priced_usage},
+            {"output": [mp.say("should never reach turn 2")], "usage": priced_usage},
+        ])
+        try:
+            r_pjson = run_hz(
+                [
+                    "-p", "check priced json", "--json", "--persist", "ephemeral",
+                    "--provider", "openai-responses", "--model", "gpt-6-astra",
+                    "--api-base", srv_priced.url + "/v1", "--auth", "none",
+                ],
+                env=base_env(home_priced),
+                cwd=work,
+            )
+            assert r_pjson.returncode == 0, f"priced --json failed: {r_pjson.stderr}\n{r_pjson.stdout}"
+            pev = json.loads(r_pjson.stdout.strip().splitlines()[-1])
+            assert pev["type"] == "result" and pev["status"] == "done"
+            pcost = pev["usage"]["cost_usd"]
+            assert isinstance(pcost, float) and pcost > 0.0 and abs(pcost - 0.0133) < 1e-6, (
+                f"expected cost_usd ~= 0.0133 from explicit pricing, got: {pev}"
+            )
+
+            rc_ph, out_ph, err_ph = run_hz_with_stderr_pty(
+                [
+                    "-p", "check priced human footer", "--persist", "ephemeral",
+                    "--provider", "openai-responses", "--model", "gpt-6-astra",
+                    "--api-base", srv_priced.url + "/v1", "--auth", "none",
+                ],
+                env=base_env(home_priced),
+                cwd=work,
+            )
+            assert rc_ph == 0, f"priced human run failed (rc={rc_ph}): {err_ph}\n{out_ph}"
+            assert "Priced human ok." in out_ph
+            assert "· done ·" in err_ph and "$" in err_ph, (
+                f"expected '$' in metered human footer, got: {err_ph!r}"
+            )
+
+            calls_before_cap = len(srv_priced.requests)
+            r_cap = run_hz(
+                [
+                    "-p", "check priced max-cost cap", "--json", "--persist", "ephemeral",
+                    "--provider", "openai-responses", "--model", "gpt-6-astra",
+                    "--api-base", srv_priced.url + "/v1", "--auth", "none",
+                    "--max-cost", "0.0001",
+                ],
+                env=base_env(home_priced),
+                cwd=work,
+            )
+            assert r_cap.returncode == 0, f"priced --max-cost failed: {r_cap.stderr}\n{r_cap.stdout}"
+            cap_ev = json.loads(r_cap.stdout.strip().splitlines()[-1])
+            assert cap_ev["type"] == "result" and cap_ev["status"] == "stopped_max_cost", (
+                f"expected stopped_max_cost, got: {cap_ev}"
+            )
+            assert len(srv_priced.requests) == calls_before_cap + 1, (
+                f"expected stop after 1 call once $0.0133 >= $0.0001, got {len(srv_priced.requests) - calls_before_cap} calls"
+            )
+        finally:
+            srv_priced.close()
+
+        # 4. Server-reported `usage.cost_usd: 0.042` is honored verbatim even on local 127.0.0.1 without pricing.
+        home_srv_cost = root / "home_server_cost"
+        home_srv_cost.mkdir()
+        srv_exact = mp.FakeResponses([
+            {
+                "output": [mp.say("Server cost ok.")],
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 25,
+                    "cost_usd": 0.042,
+                },
+            }
+        ])
+        try:
+            r_exact = run_hz(
+                [
+                    "-p", "check server reported cost", "--json", "--persist", "ephemeral",
+                    "--provider", "openai-responses", "--model", "custom-local-model",
+                    "--api-base", srv_exact.url + "/v1", "--auth", "none",
+                ],
+                env=base_env(home_srv_cost),
+                cwd=work,
+            )
+            assert r_exact.returncode == 0, f"server-reported cost run failed: {r_exact.stderr}\n{r_exact.stdout}"
+            exact_ev = json.loads(r_exact.stdout.strip().splitlines()[-1])
+            assert exact_ev["type"] == "result" and exact_ev["status"] == "done"
+            assert exact_ev["usage"]["cost_usd"] == 0.042, (
+                f"expected exact server-reported cost_usd=0.042, got: {exact_ev}"
+            )
+        finally:
+            srv_exact.close()
+
+
 if __name__ == "__main__":
     assert HZ.is_file(), f"Build hz first: {HZ} not found"
     print(f"Running wire conformance suite against {HZ} ...")
@@ -2634,4 +2863,5 @@ if __name__ == "__main__":
     test_sqlite_memory_hook_edge_cases()
     test_unix_socket_model_endpoint_and_keep_alive()
     test_cli_strict_flag_errors_and_subcommands()
-    print(f"ALL 17 WIRE CONFORMANCE SUITES PASSED in {time.monotonic() - t0:.2f}s!")
+    test_honest_cost_metering()
+    print(f"ALL 18 WIRE CONFORMANCE SUITES PASSED in {time.monotonic() - t0:.2f}s!")

@@ -158,6 +158,7 @@ const AcpSession = struct {
     steerable: bool,
     needs_context: bool,
     control: runner.RunControl,
+    engine_session: ?runner.WarmSession = null,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     running: std.atomic.Value(bool) = .init(false),
     worker_mutex: Io.Mutex = .init,
@@ -181,6 +182,8 @@ const AcpSession = struct {
 
     fn deinit(self: *AcpSession, allocator: Allocator, io: Io) void {
         self.cancelAndJoin(io);
+        // The engine uses the persisted UUID, not the ACP directory name.
+        if (self.engine_session) |*warm| warm.deinit();
         self.control.deinit();
         allocator.free(self.id);
         allocator.free(self.dir);
@@ -201,10 +204,7 @@ pub const AcpServer = struct {
     sessions_mutex: Io.Mutex = .init,
     sessions: std.StringHashMap(*AcpSession),
     default_overrides: cli.CliOverrides,
-    shared_engine: ?*native.engine_plugin.SharedEngine = null,
-    owns_shared_engine: bool = false,
-    shared_engine_path: ?[]u8 = null,
-    shared_engine_config: ?[]u8 = null,
+    shared_engine: ?native.engine_plugin.SharedEngine = null,
 
     pub fn init(
         allocator: Allocator,
@@ -225,43 +225,10 @@ pub const AcpServer = struct {
         };
     }
 
-    /// Loads one shared C-ABI engine plugin instance owned by this `AcpServer` so all
-    /// session turns reuse the same loaded engine handle without re-`dlopen`ing per session.
-    pub fn loadSharedEngine(self: *AcpServer, plugin_path: []const u8, config_json: ?[]const u8) !void {
-        const path_dup = try self.allocator.dupe(u8, plugin_path);
-        errdefer self.allocator.free(path_dup);
-
-        const cfg_dup: ?[]u8 = if (config_json) |c| try self.allocator.dupe(u8, c) else null;
-        errdefer if (cfg_dup) |c| self.allocator.free(c);
-
-        const eng_ptr = try self.allocator.create(native.engine_plugin.SharedEngine);
-        errdefer self.allocator.destroy(eng_ptr);
-        eng_ptr.* = try native.engine_plugin.SharedEngine.init(plugin_path, config_json orelse "{}");
-
-        self.unloadOwnedSharedEngine();
-        self.shared_engine = eng_ptr;
-        self.owns_shared_engine = true;
-        self.shared_engine_path = path_dup;
-        self.shared_engine_config = cfg_dup;
-    }
-
-    fn unloadOwnedSharedEngine(self: *AcpServer) void {
-        if (self.owns_shared_engine) {
-            if (self.shared_engine) |eng| {
-                self.shared_engine = null;
-                eng.deinit();
-                self.allocator.destroy(eng);
-            }
-            self.owns_shared_engine = false;
-        }
-        if (self.shared_engine_path) |p| {
-            self.allocator.free(p);
-            self.shared_engine_path = null;
-        }
-        if (self.shared_engine_config) |c| {
-            self.allocator.free(c);
-            self.shared_engine_config = null;
-        }
+    pub fn loadSharedEngine(self: *AcpServer, plugin_path: []const u8, config_json: ?[]const u8) bool {
+        std.debug.assert(self.shared_engine == null);
+        self.shared_engine = cli.loadSharedEngineOrReport(self.allocator, self.io, "hz acp", plugin_path, config_json) orelse return false;
+        return true;
     }
 
     /// Cancels all active sessions and any shared engine without joining threads.
@@ -277,9 +244,7 @@ pub const AcpServer = struct {
             }
         }
         // Cancel any shared engine after sessions are marked cancelled so in-flight generations unwind immediately.
-        if (self.shared_engine) |eng| {
-            eng.cancel();
-        }
+        if (self.shared_engine) |*eng| eng.cancelAllAndWake(self.io);
     }
 
     /// Zero-allocation bounded join loop matching `DaemonHub.joinAllWorkers()` so OOM can never skip joins.
@@ -334,7 +299,7 @@ pub const AcpServer = struct {
             self.allocator.destroy(sp.*);
         }
         self.sessions.deinit();
-        self.unloadOwnedSharedEngine();
+        if (self.shared_engine) |*eng| eng.deinit();
         self.allocator.free(self.home);
     }
 
@@ -494,24 +459,6 @@ pub const AcpServer = struct {
         var overrides = self.default_overrides;
         if (params) |p| overrides.applyJson(p);
 
-        if (self.shared_engine != null) {
-            if (overrides.provider == null) {
-                overrides.provider = if (comptime build_options.enable_chat)
-                    "openai-chat"
-                else
-                    core.providers.mod.defaultEnabledProvider().toString();
-            }
-            if (overrides.auth_mode == null) {
-                overrides.auth_mode = "none";
-            }
-            if (overrides.engine_plugin == null) {
-                overrides.engine_plugin = self.shared_engine_path;
-            }
-            if (overrides.engine_config == null) {
-                overrides.engine_config = self.shared_engine_config;
-            }
-        }
-
         const cfg_json = cli.buildSessionConfigJson(
             self.allocator,
             self.io,
@@ -621,18 +568,12 @@ pub const AcpServer = struct {
 
     const SinkBridge = struct {
         server: *AcpServer,
-        session: *AcpSession,
         session_id: []const u8,
         buf: Io.Writer.Allocating,
         streamed_any_text: bool = false,
 
         fn onEvent(ctx_ptr: *anyopaque, ev: *const harness.HarnessEvent) void {
             const self: *SinkBridge = @ptrCast(@alignCast(ctx_ptr));
-
-            // Re-assert cancellation if `session/cancel` arrived during runner startup before `ctrl.reset()`.
-            if (self.session.cancel_requested.load(.seq_cst)) {
-                self.session.control.cancel();
-            }
 
             switch (ev.kind) {
                 .stream_text_delta => {
@@ -712,13 +653,18 @@ pub const AcpServer = struct {
 
         var bridge = SinkBridge{
             .server = srv,
-            .session = sess,
             .session_id = wctx.client_session_id,
             .buf = .init(srv.allocator),
         };
         defer bridge.buf.deinit();
         const sink = runner.EventSink{ .ctx = @ptrCast(&bridge), .func = SinkBridge.onEvent };
 
+        if (srv.shared_engine != null and sess.engine_session == null) {
+            sess.engine_session = runner.WarmSession.init(srv.allocator, srv.io, srv.environ_map, sess.dir) catch |err| {
+                srv.emitPromptError(wctx.id_json, ERR_INTERNAL, @errorName(err));
+                return;
+            };
+        }
         const res = runner.runSession(srv.allocator, srv.io, .{
             .session_dir = sess.dir,
             .home_dir = srv.home,
@@ -730,7 +676,8 @@ pub const AcpServer = struct {
             .provider_override = wctx.provider_override,
             .sink = sink,
             .control = &sess.control,
-            .shared_engine = srv.shared_engine,
+            .shared_engine = if (srv.shared_engine) |*eng| eng else null,
+            .warm = if (sess.engine_session) |*warm| warm else null,
         });
 
         if (res) |out_val| {
@@ -805,6 +752,7 @@ pub const AcpServer = struct {
                 .cwd = sess.cwd,
                 .shell_mode = sess.shell_mode,
                 .include_project = sess.include_project,
+                .include_mcp_servers = build_options.enable_mcp_client,
                 .environ_map = self.environ_map,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return err;
@@ -1173,7 +1121,7 @@ pub fn parseAcpArgs(arena: Allocator, args: []const []const u8) ParseAcpArgsErro
             if (v.len == 0) return error.InvalidValue;
             overrides.engine_config = v;
         } else if (std.mem.eql(u8, a, "--no-stream")) {
-            overrides.no_stream = true;
+            overrides.stream = false;
         } else if (std.mem.eql(u8, a, "--steerable")) {
             overrides.steerable = true;
         } else if (std.mem.eql(u8, a, "--no-project-instructions")) {
@@ -1270,18 +1218,7 @@ pub fn cmdAcp(
     defer server.deinit();
 
     if (parsed_args.overrides.engine_plugin) |ep_path| {
-        server.loadSharedEngine(ep_path, parsed_args.overrides.engine_config) catch |err| {
-            var ebuf: [512]u8 = undefined;
-            var ew: Io.File.Writer = .initStreaming(.stderr(), io, &ebuf);
-            const ename = @errorName(err);
-            if (std.mem.eql(u8, ename, "StaticBuildCannotDlopen")) {
-                ew.interface.writeAll("hz acp: --engine-plugin requires a dynamically linked libc build on Linux (build with `zig build -Dlink-libc=true` or `zig build linux-gnu`)\n") catch {};
-            } else {
-                ew.interface.print("hz acp: failed to load engine plugin '{s}' ({s})\n", .{ ep_path, ename }) catch {};
-            }
-            ew.interface.flush() catch {};
-            return 1;
-        };
+        if (!server.loadSharedEngine(ep_path, parsed_args.overrides.engine_config)) return 1;
     }
 
     var stop_wakeup = stdio_rpc.StopWakeup.init();

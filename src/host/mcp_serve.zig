@@ -4,6 +4,7 @@ const core = @import("core");
 const native = @import("native");
 const cli = @import("cli.zig");
 const http_server = @import("http_server.zig");
+const http_transport = if (build_options.enable_net) @import("mcp_serve/http.zig") else struct {};
 const signal_guard = @import("signal_guard.zig");
 const stdio_rpc = @import("stdio_rpc.zig");
 
@@ -24,7 +25,6 @@ pub const MAX_RETAINED_FINISHED_JOBS: usize = 128;
 pub const MAX_WARM_SESSIONS: usize = 16;
 pub const DEFAULT_WARM_IDLE_TTL_MS: u64 = 10 * 60 * 1000;
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_CONCURRENT_CONNS: usize = http_server.MAX_CONCURRENT_CONNS;
 
 const MAX_STREAM_PREVIEW_BYTES: usize = 512;
 
@@ -32,22 +32,12 @@ const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
-const ERR_INTERNAL: i64 = -32603;
 
 pub const ToolRunArgs = struct {
     task: []const u8,
     cwd: ?[]const u8 = null,
-    model: ?[]const u8 = null,
-    provider: ?[]const u8 = null,
-    api_base: ?[]const u8 = null,
-    effort: ?[]const u8 = null,
-    shell_mode: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
-    auth: ?[]const u8 = null,
-    api_key_env: ?[]const u8 = null,
-    stream: ?bool = null,
     steerable: ?bool = null,
-    no_project_instructions: ?bool = null,
     raw_args: ?Value = null,
 };
 
@@ -104,15 +94,7 @@ pub const JobStatusSnapshot = struct {
     session_id: []u8,
     status: harness.SessionStatus,
     done: bool,
-    turns: u64,
-    tool_calls: u64,
-    model_calls: u64,
-    input_tokens: u64,
-    cached_tokens: u64 = 0,
-    cache_write_tokens: u64 = 0,
-    output_tokens: u64,
-    reasoning_tokens: u64 = 0,
-    cost_usd: f64,
+    meta: core.meter.Meta = .{},
     summary: []u8,
     last_event: ?JobEvent = null,
     recent_events: ?[]JobEvent = null,
@@ -139,8 +121,7 @@ const PreparedSession = struct {
     session_dir: []u8,
     message: ?[]u8,
     interactive: bool,
-    turn_overrides: cli.OwnedTurnOverrides = .{},
-    provider_override: ?core.providers.mod.ProviderKind = null,
+    turn_overrides: cli.TurnOverrides = .{},
     steerable: bool,
 
     fn deinit(self: *PreparedSession, allocator: Allocator) void {
@@ -156,16 +137,10 @@ const PreparedSession = struct {
 /// and persistent shells while preventing concurrent turns on the same session from colliding.
 const WarmPool = struct {
     const Entry = struct {
-        session_id: []u8,
-        warm: *runner.WarmSession,
-        in_use: bool = false,
+        session_id: []const u8,
+        warm: ?*runner.WarmSession,
+        state: enum { leased, idle, evicting },
         last_used_seq: u64 = 0,
-
-        fn destroy(self: Entry, allocator: Allocator) void {
-            self.warm.deinit();
-            allocator.destroy(self.warm);
-            allocator.free(self.session_id);
-        }
     };
 
     allocator: Allocator,
@@ -178,19 +153,15 @@ const WarmPool = struct {
     use_seq: u64 = 0,
 
     fn init(allocator: Allocator, io: Io, environ_map: ?*const std.process.Environ.Map) WarmPool {
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .environ_map = environ_map,
-        };
+        return .{ .allocator = allocator, .io = io, .environ_map = environ_map };
     }
 
     fn deinit(self: *WarmPool) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
         for (self.entries.items) |e| {
-            std.debug.assert(!e.in_use);
-            e.destroy(self.allocator);
+            std.debug.assert(e.state == .idle);
+            e.warm.?.deinit();
+            self.allocator.destroy(e.warm.?);
+            self.allocator.free(e.session_id);
         }
         self.entries.deinit(self.allocator);
     }
@@ -201,129 +172,92 @@ const WarmPool = struct {
         return self.entries.items.len;
     }
 
-    /// Exclusively leases a `WarmSession` for `session_id` (creating one if absent and capacity
-    /// permits). Returns `null` if that `session_id` is already leased by another active turn,
-    /// all pool slots are currently in use, or allocation fails (caller runs cleanly cold).
-    fn acquire(self: *WarmPool, session_id: []const u8, session_dir: []const u8) ?*runner.WarmSession {
-        if (session_id.len == 0 or self.max_entries == 0) return null;
+    fn newWarm(self: *WarmPool, session_dir: []const u8) !*runner.WarmSession {
+        const warm = try self.allocator.create(runner.WarmSession);
+        errdefer self.allocator.destroy(warm);
+        warm.* = try runner.WarmSession.init(self.allocator, self.io, self.environ_map, session_dir);
+        return warm;
+    }
 
-        {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            for (self.entries.items) |*e| {
-                if (std.mem.eql(u8, e.session_id, session_id)) {
-                    if (e.in_use) return null;
-                    e.in_use = true;
-                    self.use_seq += 1;
-                    e.last_used_seq = self.use_seq;
-                    return e.warm;
-                }
-            }
-        }
-
-        const sid_dup = self.allocator.dupe(u8, session_id) catch return null;
-        var sid_owned = true;
-        defer if (sid_owned) self.allocator.free(sid_dup);
-
-        const warm_ptr = self.allocator.create(runner.WarmSession) catch return null;
-        var warm_owned = true;
-        var warm_inited = false;
-        defer if (warm_owned) {
-            if (warm_inited) warm_ptr.deinit();
-            self.allocator.destroy(warm_ptr);
-        };
-        warm_ptr.* = runner.WarmSession.init(self.allocator, self.io, self.environ_map, session_dir) catch return null;
-        warm_inited = true;
-
-        var evicted: ?Entry = null;
-        defer if (evicted) |e| e.destroy(self.allocator);
-
+    /// Even a cold turn reserves its ID until release. Never run cold over a live lease
+    /// or a pending engine session_end for the same ID.
+    fn acquire(self: *WarmPool, session_id: []const u8, session_dir: []const u8) !?*runner.WarmSession {
+        var victim: ?Entry = null;
+        defer if (victim) |e| self.finishEviction(e);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        // Re-check in case another turn inserted the same `session_id` while unlocked.
-        for (self.entries.items) |*e| {
+        var oldest: ?usize = null;
+        var warm_count: usize = 0;
+        for (self.entries.items, 0..) |*e, i| {
             if (std.mem.eql(u8, e.session_id, session_id)) {
-                if (e.in_use) return null;
-                e.in_use = true;
-                self.use_seq += 1;
-                e.last_used_seq = self.use_seq;
+                if (e.state != .idle) return error.SessionBusy;
+                e.state = .leased;
                 return e.warm;
             }
+            if (e.state == .evicting or e.warm == null) continue;
+            warm_count += 1;
+            if (e.state == .idle and (oldest == null or e.last_used_seq < self.entries.items[oldest.?].last_used_seq)) oldest = i;
         }
-
-        if (self.entries.items.len >= self.max_entries) {
-            var victim_idx: ?usize = null;
-            var victim_expired = false;
-            var victim_seq: u64 = std.math.maxInt(u64);
-            for (self.entries.items, 0..) |e, idx| {
-                if (e.in_use) continue;
-                const exp = e.warm.isIdleExpired(self.io, self.idle_ttl_ms);
-                if (victim_idx == null or
-                    (exp and !victim_expired) or
-                    (exp == victim_expired and e.last_used_seq < victim_seq))
-                {
-                    victim_idx = idx;
-                    victim_expired = exp;
-                    victim_seq = e.last_used_seq;
-                }
-            }
-            const vidx = victim_idx orelse return null;
-            evicted = self.entries.swapRemove(vidx);
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const sid = try self.allocator.dupe(u8, session_id);
+        const full = warm_count >= self.max_entries;
+        const warm = if (!full or (oldest != null and self.max_entries != 0)) self.newWarm(session_dir) catch null else null;
+        if (full and warm != null) {
+            const e = &self.entries.items[oldest.?];
+            e.state = .evicting;
+            victim = e.*;
         }
-
-        self.use_seq += 1;
-        self.entries.append(self.allocator, .{
-            .session_id = sid_dup,
-            .warm = warm_ptr,
-            .in_use = true,
-            .last_used_seq = self.use_seq,
-        }) catch return null;
-
-        sid_owned = false;
-        warm_owned = false;
-        return warm_ptr;
+        self.entries.appendAssumeCapacity(.{ .session_id = sid, .warm = warm, .state = .leased });
+        return warm;
     }
 
-    fn release(self: *WarmPool, warm: *runner.WarmSession) void {
-        warm.touch(self.io);
+    fn release(self: *WarmPool, session_id: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (self.entries.items) |*e| {
-            if (e.warm == warm) {
-                std.debug.assert(e.in_use);
-                e.in_use = false;
+        for (self.entries.items, 0..) |*e, i| {
+            if (!std.mem.eql(u8, e.session_id, session_id)) continue;
+            std.debug.assert(e.state == .leased);
+            if (e.warm) |warm| {
+                warm.touch(self.io);
                 self.use_seq += 1;
                 e.last_used_seq = self.use_seq;
-                return;
+                e.state = .idle;
+            } else {
+                self.allocator.free(self.entries.swapRemove(i).session_id);
             }
+            return;
         }
+        unreachable;
     }
 
-    /// Evicts idle entries exceeding `idle_ttl_ms`, destroying `WarmSession`s outside `self.mutex`.
-    fn evictExpired(self: *WarmPool) void {
-        var pass: usize = 0;
-        while (pass < 64) : (pass += 1) {
-            var expired: [16]Entry = undefined;
-            var expired_len: usize = 0;
-            {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                var i: usize = 0;
-                while (i < self.entries.items.len and expired_len < expired.len) {
-                    const e = self.entries.items[i];
-                    if (!e.in_use and e.warm.isIdleExpired(self.io, self.idle_ttl_ms)) {
-                        expired[expired_len] = self.entries.swapRemove(i);
-                        expired_len += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            if (expired_len == 0) break;
-            for (expired[0..expired_len]) |e| e.destroy(self.allocator);
-            if (expired_len < expired.len) break;
+    fn finishEviction(self: *WarmPool, victim: Entry) void {
+        victim.warm.?.deinit();
+        self.allocator.destroy(victim.warm.?);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.entries.items, 0..) |e, i| {
+            if (e.session_id.ptr != victim.session_id.ptr) continue;
+            std.debug.assert(e.state == .evicting);
+            self.allocator.free(self.entries.swapRemove(i).session_id);
+            return;
         }
+        unreachable;
+    }
+
+    fn evictExpired(self: *WarmPool) void {
+        var expired: [MAX_WARM_SESSIONS]Entry = undefined;
+        var len: usize = 0;
+        self.mutex.lockUncancelable(self.io);
+        for (self.entries.items) |*e| {
+            if (e.state != .idle or !e.warm.?.isIdleExpired(self.io, self.idle_ttl_ms)) continue;
+            e.state = .evicting;
+            expired[len] = e.*;
+            len += 1;
+            if (len == expired.len) break;
+        }
+        self.mutex.unlock(self.io);
+        for (expired[0..len]) |e| self.finishEviction(e);
     }
 };
 
@@ -337,10 +271,8 @@ const AsyncJob = struct {
     environ_map: ?*const std.process.Environ.Map,
     message: ?[]u8,
     interactive: bool,
-    turn_overrides: cli.OwnedTurnOverrides = .{},
-    provider_override: ?core.providers.mod.ProviderKind = null,
+    turn_overrides: cli.TurnOverrides = .{},
     steerable: bool,
-    warm_pool: ?*WarmPool = null,
 
     control: runner.RunControl,
     cancel_requested: std.atomic.Value(bool) = .init(false),
@@ -353,15 +285,7 @@ const AsyncJob = struct {
     state_mutex: Io.Mutex = .init,
     status: harness.SessionStatus = .running,
     done: bool = false,
-    turns: u64 = 0,
-    tool_calls: u64 = 0,
-    model_calls: u64 = 0,
-    input_tokens: u64 = 0,
-    cached_tokens: u64 = 0,
-    cache_write_tokens: u64 = 0,
-    output_tokens: u64 = 0,
-    reasoning_tokens: u64 = 0,
-    cost_usd: f64 = 0.0,
+    meta: core.meter.Meta = .{},
     summary: []u8,
     recent_events: std.ArrayList(JobEvent) = .empty,
     /// Fixed preview buffer for the active coalesced streaming delta burst (zero `allocPrint` churn).
@@ -478,15 +402,11 @@ const AsyncJob = struct {
     }
 
     fn applyMetaLocked(self: *AsyncJob, meta: *const core.meter.Meta) void {
-        if (meta.turn > self.turns) self.turns = meta.turn;
-        if (meta.tool_calls > self.tool_calls) self.tool_calls = meta.tool_calls;
-        self.model_calls = meta.model_calls;
-        self.input_tokens = meta.input_tokens;
-        self.cached_tokens = meta.cached_tokens;
-        self.cache_write_tokens = meta.cache_write_tokens;
-        self.output_tokens = meta.output_tokens;
-        self.reasoning_tokens = meta.reasoning_tokens;
-        self.cost_usd = meta.cost_usd;
+        const turn = self.meta.turn;
+        const tool_calls = self.meta.tool_calls;
+        self.meta = meta.*;
+        self.meta.turn = @max(turn, meta.turn);
+        self.meta.tool_calls = @max(tool_calls, meta.tool_calls);
     }
 };
 
@@ -505,16 +425,11 @@ const JobSinkBridge = struct {
         const self: *JobSinkBridge = @ptrCast(@alignCast(ctx_ptr));
         const job = self.job;
 
-        // Re-assert cancellation if cancel arrived before runner.runSession called ctrl.reset().
-        if (job.cancel_requested.load(.seq_cst) and !job.control.isCancelled()) {
-            job.control.cancel();
-        }
-
         job.state_mutex.lockUncancelable(job.io);
         defer job.state_mutex.unlock(job.io);
 
-        if (ev.turn > job.turns) job.turns = ev.turn;
-        if (ev.kind == .tool_start) job.tool_calls += 1;
+        if (ev.turn > job.meta.turn) job.meta.turn = ev.turn;
+        if (ev.kind == .tool_start) job.meta.tool_calls += 1;
 
         var detail_buf: [320]u8 = undefined;
         const detail: []const u8 = switch (ev.kind) {
@@ -546,7 +461,7 @@ const JobSinkBridge = struct {
     }
 };
 
-fn jobWorkerMain(job: *AsyncJob) void {
+fn jobWorkerMain(mgr: *JobManager, job: *AsyncJob) void {
     // Runs LAST (LIFO) after `job.done = true` and `job.state_mutex.unlock`, signaling safe thread reap.
     defer job.worker_finished.store(true, .release);
 
@@ -554,7 +469,7 @@ fn jobWorkerMain(job: *AsyncJob) void {
         job.state_mutex.lockUncancelable(job.io);
         job.status = .interrupted;
         job.setSummaryLocked("Cancelled before start.");
-        job.appendEventLocked("done", job.turns, "interrupted");
+        job.appendEventLocked("done", job.meta.turn, "interrupted");
         job.done = true;
         job.state_mutex.unlock(job.io);
         return;
@@ -570,12 +485,6 @@ fn jobWorkerMain(job: *AsyncJob) void {
         .func = JobSinkBridge.onUsage,
     };
 
-    const leased_warm: ?*runner.WarmSession = if (job.warm_pool) |wp|
-        wp.acquire(job.session_id, job.session_dir)
-    else
-        null;
-    defer if (leased_warm) |w| job.warm_pool.?.release(w);
-
     var run_opts: runner.RunOptions = .{
         .session_dir = job.session_dir,
         .home_dir = job.home_dir,
@@ -583,14 +492,12 @@ fn jobWorkerMain(job: *AsyncJob) void {
         .message = job.message,
         .interactive = job.interactive,
         .steerable = job.steerable,
-        .provider_override = job.provider_override,
         .sink = sink,
         .usage_sink = usage_sink,
         .control = &job.control,
-        .warm = leased_warm,
     };
     job.turn_overrides.applyToRunOptions(&run_opts);
-    const res = runner.runSession(job.allocator, job.io, run_opts);
+    const res = mgr.runWithLease(job.session_id, run_opts);
 
     job.state_mutex.lockUncancelable(job.io);
     defer job.state_mutex.unlock(job.io);
@@ -604,18 +511,18 @@ fn jobWorkerMain(job: *AsyncJob) void {
         job.status = final_status;
         job.setSummaryLocked(out.summary);
         job.applyMetaLocked(&out.meta);
-        job.appendEventLocked("done", job.turns, final_status.toString());
+        job.appendEventLocked("done", job.meta.turn, final_status.toString());
     } else |err| {
         if (job.cancel_requested.load(.seq_cst)) {
             job.status = .interrupted;
             job.setSummaryLocked("Cancelled.");
-            job.appendEventLocked("done", job.turns, "interrupted");
+            job.appendEventLocked("done", job.meta.turn, "interrupted");
         } else {
             job.status = .@"error";
             var msg_buf: [160]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "runner error: {s}", .{@errorName(err)}) catch @errorName(err);
             job.setSummaryLocked(msg);
-            job.appendEventLocked("error", job.turns, msg);
+            job.appendEventLocked("error", job.meta.turn, msg);
         }
     }
     job.done = true;
@@ -627,6 +534,7 @@ pub const JobManager = struct {
     home: []u8,
     environ_map: ?*const std.process.Environ.Map,
     default_overrides: cli.CliOverrides,
+    shared_engine: ?*native.engine_plugin.SharedEngine = null,
     mutex: Io.Mutex = .init,
     jobs: std.StringHashMap(*AsyncJob),
     warm_pool: WarmPool,
@@ -657,17 +565,20 @@ pub const JobManager = struct {
     /// (safe to call from the signal watcher thread).
     pub fn cancelAll(self: *JobManager) void {
         self.cancelling_all.store(true, .seq_cst);
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        var it = self.jobs.valueIterator();
-        while (it.next()) |job_ptr| {
-            const job = job_ptr.*;
-            job.cancel_requested.store(true, .seq_cst);
-            job.control.cancel();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            var it = self.jobs.valueIterator();
+            while (it.next()) |job_ptr| {
+                const job = job_ptr.*;
+                job.cancel_requested.store(true, .seq_cst);
+                job.control.cancel();
+            }
+            for (self.sync_controls.items) |ctrl| {
+                ctrl.cancel();
+            }
         }
-        for (self.sync_controls.items) |ctrl| {
-            ctrl.cancel();
-        }
+        if (self.shared_engine) |eng| eng.cancelAllAndWake(self.io);
     }
 
     /// Cancels every active async and sync run in parallel, joins all worker threads, and frees resources.
@@ -702,6 +613,9 @@ pub const JobManager = struct {
         if (task_trimmed.len == 0) return error.EmptyTask;
 
         const steerable = args.steerable orelse (self.default_overrides.steerable or default_steerable);
+        var overrides = self.default_overrides;
+        if (args.raw_args) |rv| overrides.applyJson(rv);
+        overrides.steerable = steerable;
 
         if (args.session_id) |sid_raw| {
             const sid_trimmed = std.mem.trim(u8, sid_raw, " \t\r\n");
@@ -710,16 +624,9 @@ pub const JobManager = struct {
                     return error.SessionNotFound;
                 errdefer self.allocator.free(sdir);
 
-                const provider_override: ?core.providers.mod.ProviderKind = if (args.provider) |raw_p| blk: {
-                    const tp = std.mem.trim(u8, raw_p, " \t\r\n");
-                    if (tp.len > 0) {
-                        break :blk cli.resolveProviderKind(tp) orelse return error.UnknownProvider;
-                    }
-                    break :blk if (args.raw_args) |rv| try cli.parseJsonProviderOverride(rv) else null;
-                } else if (args.raw_args) |rv|
-                    try cli.parseJsonProviderOverride(rv)
-                else
-                    null;
+                var turn = cli.TurnOverrides.fromCli(overrides);
+                // Only the request can select a provider on resume, never the server default.
+                turn.provider_override = if (args.raw_args) |rv| try cli.parseJsonProviderOverride(rv) else null;
 
                 const sid = try self.allocator.dupe(u8, std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/")));
                 errdefer self.allocator.free(sid);
@@ -727,38 +634,12 @@ pub const JobManager = struct {
                 const msg = try self.allocator.dupe(u8, task_trimmed);
                 errdefer self.allocator.free(msg);
 
-                var turn_ovr: cli.TurnOverrides = if (args.raw_args) |rv| cli.TurnOverrides.parseJson(rv) else .{};
-                if (args.model) |m| turn_ovr.model = m;
-                if (args.effort) |e| turn_ovr.effort = e;
-                if (args.shell_mode) |sm| turn_ovr.shell_mode = core.prompt.ShellMode.fromString(sm);
-                if (turn_ovr.model == null) turn_ovr.model = self.default_overrides.model;
-                if (turn_ovr.effort == null) turn_ovr.effort = self.default_overrides.effort;
-                if (turn_ovr.speed == null) turn_ovr.speed = self.default_overrides.speed;
-                if (turn_ovr.service_tier == null) turn_ovr.service_tier = self.default_overrides.service_tier;
-                if (turn_ovr.shell_mode == null) {
-                    if (self.default_overrides.shell_mode) |sm| turn_ovr.shell_mode = core.prompt.ShellMode.fromString(sm);
-                }
-                if (turn_ovr.ws_mode == null) {
-                    if (self.default_overrides.ws_mode) |wm| turn_ovr.ws_mode = harness.WsMode.fromString(wm);
-                }
-                if (turn_ovr.persist_mode == null) {
-                    if (self.default_overrides.persist_mode) |pm| turn_ovr.persist_mode = store.PersistMode.fromString(pm);
-                }
-                if (turn_ovr.parallel_tools == null) turn_ovr.parallel_tools = self.default_overrides.parallel_tools;
-
-                const owned_ovr = try turn_ovr.dupeOwned(self.allocator);
-                errdefer {
-                    var tmp = owned_ovr;
-                    tmp.deinit(self.allocator);
-                }
-
                 return .{
                     .session_id = sid,
                     .session_dir = sdir,
                     .message = msg,
                     .interactive = true,
-                    .turn_overrides = owned_ovr,
-                    .provider_override = provider_override,
+                    .turn_overrides = try turn.dupe(self.allocator),
                     .steerable = steerable,
                 };
             }
@@ -774,19 +655,6 @@ pub const JobManager = struct {
             const n = try std.process.currentPath(self.io, &cwd_buf);
             break :blk cwd_buf[0..n];
         };
-
-        var overrides = self.default_overrides;
-        if (args.raw_args) |rv| overrides.applyJson(rv);
-        if (args.model) |m| overrides.model = m;
-        if (args.effort) |e| overrides.effort = e;
-        if (args.provider) |p| overrides.provider = p;
-        if (args.api_base) |u| overrides.api_base = u;
-        if (args.api_key_env) |k| overrides.api_key_env = k;
-        if (args.auth) |am| overrides.auth_mode = am;
-        if (args.shell_mode) |sm| overrides.shell_mode = sm;
-        if (args.stream) |st| overrides.no_stream = !st;
-        if (args.no_project_instructions) |npi| overrides.no_project_instructions = npi;
-        overrides.steerable = steerable;
 
         const cfg_json = try cli.buildSessionConfigJson(
             self.allocator,
@@ -809,6 +677,7 @@ pub const JobManager = struct {
             .cwd = cwd,
             .config_json = cfg_json,
             .include_project = !overrides.no_project_instructions,
+            .include_mcp_servers = build_options.enable_mcp_client,
             .environ_map = self.environ_map,
         });
         defer self.allocator.free(ctx_block);
@@ -829,7 +698,26 @@ pub const JobManager = struct {
         };
     }
 
+    fn runWithLease(self: *JobManager, session_id: []const u8, options: runner.RunOptions) !runner.RunOutcome {
+        var opts = options;
+        opts.shared_engine = self.shared_engine;
+        opts.warm = try self.warm_pool.acquire(session_id, opts.session_dir);
+        defer self.warm_pool.release(session_id);
+
+        // The runner ends cold headless sessions itself. For an interactive overflow
+        // turn, retain its actual engine UUID only until this lease is released.
+        var transient: ?runner.WarmSession = null;
+        if (opts.warm == null and opts.shared_engine != null and opts.interactive) {
+            transient = try runner.WarmSession.init(self.allocator, self.io, self.environ_map, opts.session_dir);
+            opts.warm = &transient.?;
+        }
+        defer if (transient) |*warm| warm.deinit();
+        return runner.runSession(self.allocator, self.io, opts);
+    }
+
     pub fn runSync(self: *JobManager, args: ToolRunArgs) !SyncRunResult {
+        if (self.cancelling_all.load(.seq_cst)) return error.ServerShuttingDown;
+        self.warm_pool.evictExpired();
         var prep = try self.prepareSession(args, false);
         defer prep.deinit(self.allocator);
 
@@ -839,9 +727,7 @@ pub const JobManager = struct {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (self.cancelling_all.load(.seq_cst)) {
-                control.cancel();
-            }
+            if (self.cancelling_all.load(.seq_cst)) return error.ServerShuttingDown;
             try self.sync_controls.append(self.allocator, &control);
         }
         defer {
@@ -855,9 +741,6 @@ pub const JobManager = struct {
             self.mutex.unlock(self.io);
         }
 
-        const leased_warm = self.warm_pool.acquire(prep.session_id, prep.session_dir);
-        defer if (leased_warm) |w| self.warm_pool.release(w);
-
         var run_opts: runner.RunOptions = .{
             .session_dir = prep.session_dir,
             .home_dir = self.home,
@@ -865,12 +748,10 @@ pub const JobManager = struct {
             .message = prep.message,
             .interactive = prep.interactive,
             .steerable = prep.steerable,
-            .provider_override = prep.provider_override,
             .control = &control,
-            .warm = leased_warm,
         };
         prep.turn_overrides.applyToRunOptions(&run_opts);
-        var outcome = try runner.runSession(self.allocator, self.io, run_opts);
+        var outcome = try self.runWithLease(prep.session_id, run_opts);
         errdefer outcome.deinit(self.allocator);
 
         const sid = try self.allocator.dupe(u8, prep.session_id);
@@ -890,6 +771,7 @@ pub const JobManager = struct {
     }
 
     pub fn startJob(self: *JobManager, args: ToolRunArgs) !StartJobResult {
+        if (self.cancelling_all.load(.seq_cst)) return error.ServerShuttingDown;
         self.reapAndEvictFinishedJobs();
 
         var prep = try self.prepareSession(args, true);
@@ -925,9 +807,7 @@ pub const JobManager = struct {
             .message = prep.message,
             .interactive = prep.interactive,
             .turn_overrides = prep.turn_overrides,
-            .provider_override = prep.provider_override,
             .steerable = prep.steerable,
-            .warm_pool = &self.warm_pool,
             .control = runner.RunControl.init(self.allocator, self.io),
             .status = .running,
             .summary = init_summary,
@@ -955,6 +835,8 @@ pub const JobManager = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
+        if (self.cancelling_all.load(.seq_cst)) return error.ServerShuttingDown;
+
         try self.jobs.put(map_key, job);
         map_key_owned = false;
         errdefer {
@@ -963,7 +845,7 @@ pub const JobManager = struct {
             }
         }
 
-        job.worker = try std.Thread.spawn(.{}, jobWorkerMain, .{job});
+        job.worker = try std.Thread.spawn(.{}, jobWorkerMain, .{ self, job });
         job_owned = false;
 
         return .{
@@ -1090,7 +972,7 @@ pub const JobManager = struct {
         try job.control.steer(text);
 
         job.state_mutex.lockUncancelable(self.io);
-        job.appendEventLocked("steer", job.turns, text);
+        job.appendEventLocked("steer", job.meta.turn, text);
         job.state_mutex.unlock(self.io);
     }
 
@@ -1140,15 +1022,7 @@ pub const JobManager = struct {
             .session_id = sid,
             .status = job.status,
             .done = job.done,
-            .turns = job.turns,
-            .tool_calls = job.tool_calls,
-            .model_calls = job.model_calls,
-            .input_tokens = job.input_tokens,
-            .cached_tokens = job.cached_tokens,
-            .cache_write_tokens = job.cache_write_tokens,
-            .output_tokens = job.output_tokens,
-            .reasoning_tokens = job.reasoning_tokens,
-            .cost_usd = job.cost_usd,
+            .meta = job.meta,
             .summary = sum,
             .last_event = last_event,
             .recent_events = recent_events,
@@ -1164,7 +1038,7 @@ pub const JobManager = struct {
         const already_done = job.done;
         if (!already_done) {
             job.cancel_requested.store(true, .seq_cst);
-            job.appendEventLocked("cancel_requested", job.turns, "cancelled via hz_cancel");
+            job.appendEventLocked("cancel_requested", job.meta.turn, "cancelled via hz_cancel");
         }
         const st = job.status;
         job.state_mutex.unlock(self.io);
@@ -1197,6 +1071,11 @@ pub const McpServer = struct {
             .io = io,
             .jobs = try JobManager.init(allocator, io, home, environ_map, default_overrides),
         };
+    }
+
+    pub fn setSharedEngine(self: *McpServer, engine: *native.engine_plugin.SharedEngine) void {
+        std.debug.assert(self.jobs.shared_engine == null);
+        self.jobs.shared_engine = engine;
     }
 
     pub fn cancelAllJobs(self: *McpServer) void {
@@ -1363,17 +1242,8 @@ pub const McpServer = struct {
         return .{
             .task = task,
             .cwd = json_util.getString(args_val, "cwd"),
-            .model = json_util.getString(args_val, "model"),
-            .provider = json_util.getString(args_val, "provider"),
-            .api_base = json_util.getString(args_val, "api_base"),
-            .effort = json_util.getString(args_val, "effort"),
-            .shell_mode = json_util.getString(args_val, "shell_mode"),
             .session_id = json_util.getString(args_val, "session_id"),
-            .auth = json_util.getString(args_val, "auth"),
-            .api_key_env = json_util.getString(args_val, "api_key_env"),
-            .stream = json_util.getBool(args_val, "stream"),
             .steerable = json_util.getBool(args_val, "steerable"),
-            .no_project_instructions = json_util.getBool(args_val, "no_project_instructions"),
             .raw_args = args_val,
         };
     }
@@ -1441,20 +1311,19 @@ pub const McpServer = struct {
     fn stringifyStatusPayload(
         allocator: Allocator,
         snap: *const JobStatusSnapshot,
-        snap_meta: core.meter.Meta,
         last_event: anytype,
     ) ![]u8 {
         return json_util.stringifyAny(allocator, .{
             .job_id = snap.job_id,
             .session_id = snap.session_id,
             .status = snap.status.toString(),
-            .turns = snap.turns,
-            .tool_calls = snap.tool_calls,
+            .turns = snap.meta.turn,
+            .tool_calls = snap.meta.tool_calls,
             .summary = snap.summary,
             .last_event = last_event,
             .recent_events = snap.recent_events,
             .done = snap.done,
-            .usage = cli.usageJson(snap_meta),
+            .usage = cli.usageJson(snap.meta),
         });
     }
 
@@ -1473,22 +1342,10 @@ pub const McpServer = struct {
         };
         defer snap.deinit(self.allocator);
 
-        const snap_meta: core.meter.Meta = .{
-            .turn = snap.turns,
-            .model_calls = snap.model_calls,
-            .tool_calls = snap.tool_calls,
-            .input_tokens = snap.input_tokens,
-            .cached_tokens = snap.cached_tokens,
-            .cache_write_tokens = snap.cache_write_tokens,
-            .output_tokens = snap.output_tokens,
-            .reasoning_tokens = snap.reasoning_tokens,
-            .cost_usd = snap.cost_usd,
-        };
-
         const text = if (snap.last_event) |le|
-            try stringifyStatusPayload(self.allocator, &snap, snap_meta, le)
+            try stringifyStatusPayload(self.allocator, &snap, le)
         else
-            try stringifyStatusPayload(self.allocator, &snap, snap_meta, null);
+            try stringifyStatusPayload(self.allocator, &snap, null);
         defer self.allocator.free(text);
         return try buildMcpToolResult(self.allocator, id_val, text, false);
     }
@@ -1608,14 +1465,11 @@ fn buildMcpToolErrorFromErr(allocator: Allocator, id_val: Value, err: anyerror) 
     const msg: []const u8 = switch (err) {
         error.EmptyTask => "argument 'task' must not be empty",
         error.SessionNotFound => "no unique session matches the given 'session_id'",
-        error.SessionBusy => "session is already locked by another active run",
         error.UnknownJob => "unknown job_id",
         error.JobNotRunning => "job is no longer running",
+        error.ServerShuttingDown => "server is shutting down",
         error.UnknownProvider => "unknown provider (expected openai-responses, anthropic, openai-chat, openai, grok, xai, openrouter, gemini, or cerebras)",
-        else => if (std.mem.eql(u8, @errorName(err), "ProviderSwitchNotSupported"))
-            "cannot switch provider on an existing session; start a new session or use the same provider"
-        else
-            @errorName(err),
+        else => cli.describeRunnerError(err),
     };
     return try buildMcpToolError(allocator, id_val, msg);
 }
@@ -1706,403 +1560,10 @@ fn runStdioLoop(allocator: Allocator, io: Io, mcp: *McpServer) !u8 {
     return if (sig != 0) signal_guard.signalExitCode(sig) else 0;
 }
 
-const ConnWorker = struct {
-    server: *HttpMcpServer,
-    conn: Io.net.Stream,
-    thread: ?std.Thread = null,
-    finished: std.atomic.Value(bool) = .init(false),
-};
-
-pub const HttpMcpServer = struct {
-    allocator: Allocator,
-    io: Io,
-    mcp: *McpServer,
-    net_server: Io.net.Server,
-    default_session_id: [36]u8,
-    token: ?[]u8 = null,
-    enforce_loopback_origin: bool = true,
-    stop: std.atomic.Value(bool) = .init(false),
-    active_conns: std.atomic.Value(usize) = .init(0),
-    max_concurrent_conns: usize = MAX_CONCURRENT_CONNS,
-    workers: std.ArrayList(*ConnWorker) = .empty,
-    open_fds: http_server.OpenFdTracker = .{},
-
-    pub fn init(
-        allocator: Allocator,
-        io: Io,
-        mcp: *McpServer,
-        bind_addr: Io.net.IpAddress,
-    ) !HttpMcpServer {
-        return initWithToken(allocator, io, mcp, bind_addr, null);
-    }
-
-    pub fn initWithToken(
-        allocator: Allocator,
-        io: Io,
-        mcp: *McpServer,
-        bind_addr: Io.net.IpAddress,
-        token: ?[]const u8,
-    ) !HttpMcpServer {
-        signal_guard.ignoreSigPipe();
-        const tok_dup: ?[]u8 = if (token) |t|
-            (if (t.len > 0) try allocator.dupe(u8, t) else null)
-        else
-            null;
-        errdefer if (tok_dup) |td| allocator.free(td);
-
-        const net_srv = try bind_addr.listen(io, .{ .reuse_address = true });
-        const hex32 = store.generateUuidHex32(io);
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .mcp = mcp,
-            .net_server = net_srv,
-            .default_session_id = json_util.formatUuid36(&hex32),
-            .token = tok_dup,
-        };
-    }
-
-    pub fn isAuthorized(self: *const HttpMcpServer, auth_header: ?[]const u8) bool {
-        return http_server.verifyBearerToken(self.token, auth_header);
-    }
-
-    pub fn port(self: *const HttpMcpServer) u16 {
-        return self.net_server.socket.address.getPort();
-    }
-
-    pub fn shutdown(self: *HttpMcpServer) void {
-        self.stop.store(true, .seq_cst);
-        self.mcp.cancelAllJobs();
-        self.open_fds.shutdownAll(self.io);
-        http_server.pokeTcpListener(self.io, self.net_server.socket.address);
-    }
-
-    /// Cancels active jobs, shuts down active client sockets, joins all HTTP connection worker
-    /// threads, and closes the listening socket.
-    pub fn deinit(self: *HttpMcpServer) void {
-        self.stop.store(true, .seq_cst);
-        self.mcp.cancelAllJobs();
-        self.open_fds.shutdownAll(self.io);
-        for (self.workers.items) |w| {
-            if (w.thread) |t| t.join();
-            self.allocator.destroy(w);
-        }
-        self.workers.deinit(self.allocator);
-        self.open_fds.deinit(self.allocator, self.io);
-        if (self.token) |t| self.allocator.free(t);
-        self.net_server.deinit(self.io);
-    }
-
-    fn reapFinishedWorkers(self: *HttpMcpServer) void {
-        var i: usize = 0;
-        while (i < self.workers.items.len) {
-            const w = self.workers.items[i];
-            if (w.thread != null and w.finished.load(.acquire)) {
-                w.thread.?.join();
-                self.allocator.destroy(w);
-                _ = self.workers.swapRemove(i);
-            } else {
-                i += 1;
-            }
-        }
-        self.mcp.jobs.reapAndEvictFinishedJobs();
-    }
-
-    pub fn serve(self: *HttpMcpServer) void {
-        while (!self.stop.load(.acquire)) {
-            switch (http_server.pollListenerReadable(self.net_server.socket.handle, 1_000)) {
-                .timeout => {
-                    if (self.stop.load(.acquire)) break;
-                    self.reapFinishedWorkers();
-                    continue;
-                },
-                .error_backoff => {
-                    if (self.stop.load(.acquire)) break;
-                    self.io.sleep(Io.Duration.fromMilliseconds(10), .awake) catch {};
-                    continue;
-                },
-                .ready => {
-                    if (self.stop.load(.acquire)) break;
-                },
-            }
-            const conn = self.net_server.accept(self.io) catch |err| {
-                if (self.stop.load(.acquire)) break;
-                if (err == error.ConnectionAborted) continue;
-                self.io.sleep(Io.Duration.fromMilliseconds(10), .awake) catch {};
-                continue;
-            };
-            if (self.stop.load(.acquire)) {
-                conn.close(self.io);
-                break;
-            }
-            self.reapFinishedWorkers();
-
-            if (self.active_conns.load(.seq_cst) >= self.max_concurrent_conns) {
-                http_server.rejectServerBusy(self.io, conn);
-                continue;
-            }
-
-            const worker = self.allocator.create(ConnWorker) catch {
-                http_server.rejectServerBusy(self.io, conn);
-                continue;
-            };
-            worker.* = .{
-                .server = self,
-                .conn = conn,
-            };
-            _ = self.active_conns.fetchAdd(1, .seq_cst);
-            worker.thread = std.Thread.spawn(.{}, connWorkerMain, .{worker}) catch {
-                std.debug.assert(self.active_conns.load(.acquire) > 0);
-                const prev = self.active_conns.fetchSub(1, .seq_cst);
-                std.debug.assert(prev > 0);
-                self.allocator.destroy(worker);
-                http_server.rejectServerBusy(self.io, conn);
-                continue;
-            };
-            self.workers.append(self.allocator, worker) catch {
-                worker.thread.?.join();
-                self.allocator.destroy(worker);
-            };
-        }
-    }
-
-    fn connWorkerMain(w: *ConnWorker) void {
-        const srv = w.server;
-        const fd = w.conn.socket.handle;
-        defer {
-            std.debug.assert(srv.active_conns.load(.acquire) > 0);
-            const prev = srv.active_conns.fetchSub(1, .seq_cst);
-            std.debug.assert(prev > 0);
-            w.finished.store(true, .release);
-        }
-
-        http_server.setTcpNoDelay(fd);
-        if (!srv.open_fds.register(srv.allocator, srv.io, fd, &srv.stop, "hz mcp-serve")) {
-            w.conn.close(srv.io);
-            return;
-        }
-        defer {
-            // Unregister BEFORE closing fd so `shutdown()`/`deinit()` never shuts down a closed/reused fd.
-            srv.open_fds.unregister(srv.io, fd);
-            std.debug.assert(!srv.open_fds.contains(srv.io, fd));
-            w.conn.close(srv.io);
-        }
-        srv.handleConnection(w.conn);
-    }
-
-    fn handleConnection(self: *HttpMcpServer, conn: Io.net.Stream) void {
-        var rbuf: [16 * 1024]u8 = undefined;
-        var wbuf: [16 * 1024]u8 = undefined;
-        var read_deadline = native.net_util.DeadlineIo.init(self.io, http_server.SOCKET_RECV_TIMEOUT_MS);
-        var sr = conn.reader(read_deadline.io(), &rbuf);
-        var sw = conn.writer(self.io, &wbuf);
-        var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
-
-        var req = http_srv.receiveHead() catch return;
-        self.handleHttpRequest(&req) catch |err| switch (err) {
-            error.OutOfMemory => http_server.writeStderrBestEffort(self.io, "hz mcp-serve: warning: out of memory handling HTTP request\n"),
-            else => {
-                // Intentional: peer socket may have closed before receiving the response.
-            },
-        };
-    }
-
-    fn handleHttpRequest(self: *HttpMcpServer, req: *std.http.Server.Request) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
-
-        // Snapshot head values BEFORE calling readerExpectContinue(), which invalidates head slices.
-        const head = try http_server.RequestHeadSnapshot.snapshot(aa, req);
-        const method = head.method;
-        const path = head.path;
-
-        if (self.token == null and self.enforce_loopback_origin) {
-            if (!http_server.isLoopbackRequestOriginAllowed(head.header("host"), head.header("origin"))) {
-                try http_server.respondJson(req, .forbidden, false, "{\"error\":\"forbidden_origin\"}");
-                return;
-            }
-        }
-
-        const client_sid: ?[]const u8 = if (head.header("mcp-session-id")) |v|
-            if (v.len > 0 and v.len <= 128 and http_server.isSafeHeaderValue(v)) v else null
-        else
-            null;
-
-        if (method == .GET and std.mem.eql(u8, path, "/health")) {
-            try http_server.respondJsonWithHeaders(
-                req,
-                .ok,
-                false,
-                &.{.{ .name = "Cache-Control", .value = "no-store" }},
-                "{\"ok\":true}",
-            );
-            return;
-        }
-
-        if (!self.isAuthorized(head.header("authorization"))) {
-            try http_server.respond(req, .unauthorized, false, &.{
-                .{ .name = "content-type", .value = "application/json" },
-                .{ .name = "www-authenticate", .value = "Bearer" },
-            }, "{\"error\":\"unauthorized\"}");
-            return;
-        }
-
-        if (!std.mem.eql(u8, path, "/mcp") and !std.mem.eql(u8, path, "/")) {
-            try http_server.respondJson(req, .not_found, false, "{\"error\":\"not found\"}");
-            return;
-        }
-
-        switch (method) {
-            .OPTIONS => try http_server.respond(req, .no_content, false, &.{.{ .name = "Allow", .value = "POST, DELETE, OPTIONS" }}, ""),
-            .DELETE => try http_server.respond(req, .no_content, false, &.{.{ .name = "Mcp-Session-Id", .value = client_sid orelse &self.default_session_id }}, ""),
-            .POST => try self.handleMcpPost(req, client_sid),
-            else => try http_server.respondJsonWithHeaders(
-                req,
-                .method_not_allowed,
-                false,
-                &.{.{ .name = "Allow", .value = "POST, DELETE, OPTIONS" }},
-                "{\"error\":\"method not allowed\"}",
-            ),
-        }
-    }
-
-    fn handleMcpPost(self: *HttpMcpServer, req: *std.http.Server.Request, client_sid: ?[]const u8) !void {
-        const body = http_server.readServerRequestBody(self.allocator, req, MAX_HTTP_BODY_BYTES) catch |err| switch (err) {
-            error.ExpectationFailed => {
-                try http_server.respondJson(req, .expectation_failed, false, "{\"error\":\"expectation failed\"}");
-                return;
-            },
-            error.PayloadTooLarge => {
-                try http_server.respondJson(req, .payload_too_large, false, "{\"error\":\"invalid request body\"}");
-                return;
-            },
-            error.WriteFailed => return,
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ReadFailed => {
-                try http_server.respondJson(req, .bad_request, false, "{\"error\":\"invalid request body\"}");
-                return;
-            },
-        };
-        defer self.allocator.free(body);
-
-        var outcome = self.mcp.handleJsonRpcDetailed(body) catch {
-            const err_sid: []const u8 = client_sid orelse &self.default_session_id;
-            const static_err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}";
-            const err_reply_owned = buildJsonRpcError(self.allocator, null, ERR_INTERNAL, "Internal error") catch null;
-            defer if (err_reply_owned) |er| self.allocator.free(er);
-            try http_server.respondJsonWithHeaders(
-                req,
-                .internal_server_error,
-                false,
-                &.{.{ .name = "Mcp-Session-Id", .value = err_sid }},
-                err_reply_owned orelse static_err,
-            );
-            return;
-        };
-        defer outcome.deinit(self.allocator);
-
-        var fresh_sid_buf: [36]u8 = undefined;
-        const session_id_hdr: []const u8 = if (client_sid) |cs| cs else if (outcome.is_initialize) blk: {
-            const hex32 = store.generateUuidHex32(self.io);
-            fresh_sid_buf = json_util.formatUuid36(&hex32);
-            break :blk &fresh_sid_buf;
-        } else &self.default_session_id;
-
-        if (outcome.reply) |reply| {
-            try http_server.respondJsonWithHeaders(
-                req,
-                .ok,
-                false,
-                &.{
-                    .{ .name = "Mcp-Session-Id", .value = session_id_hdr },
-                    .{ .name = "Cache-Control", .value = "no-cache" },
-                },
-                reply,
-            );
-        } else {
-            try http_server.respond(
-                req,
-                .accepted,
-                false,
-                &.{.{ .name = "Mcp-Session-Id", .value = session_id_hdr }},
-                "",
-            );
-        }
-    }
-};
-
 fn isInitializeObject(val: Value) bool {
     if (val != .object) return false;
     const method = json_util.getString(val, "method") orelse return false;
     return std.mem.eql(u8, method, "initialize");
-}
-
-pub fn requiresTokenForHttpBind(bind_host: []const u8, token: ?[]const u8, allow_unauthenticated: bool) bool {
-    if (allow_unauthenticated) return false;
-    if (token) |t| {
-        if (t.len > 0) return false;
-    }
-    return !native.net_util.isLoopbackHost(bind_host);
-}
-
-pub fn parseBindAddress(spec_raw: []const u8) !Io.net.IpAddress {
-    const spec = std.mem.trim(u8, spec_raw, " \t\r\n");
-    if (spec.len == 0) return error.InvalidAddress;
-
-    if (spec[0] == '[') {
-        const close_idx = std.mem.indexOfScalar(u8, spec, ']') orelse return error.InvalidAddress;
-        if (close_idx + 2 > spec.len or spec[close_idx + 1] != ':') return error.InvalidPort;
-        const host = spec[1..close_idx];
-        const port_val = std.fmt.parseInt(u16, spec[close_idx + 2 ..], 10) catch return error.InvalidPort;
-        return Io.net.IpAddress.parseIp6(host, port_val) catch return error.InvalidAddress;
-    }
-
-    if (spec[0] == ':') {
-        const port_val = std.fmt.parseInt(u16, spec[1..], 10) catch return error.InvalidPort;
-        return .{ .ip4 = .loopback(port_val) };
-    }
-
-    if (std.mem.lastIndexOfScalar(u8, spec, ':')) |colon| {
-        const host = spec[0..colon];
-        const port_str = spec[colon + 1 ..];
-        const port_val = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidPort;
-        if (host.len == 0 or std.ascii.eqlIgnoreCase(host, "localhost")) {
-            return .{ .ip4 = .loopback(port_val) };
-        }
-        return Io.net.IpAddress.parse(host, port_val) catch return error.InvalidAddress;
-    }
-
-    const port_val = std.fmt.parseInt(u16, spec, 10) catch return error.InvalidAddress;
-    return .{ .ip4 = .loopback(port_val) };
-}
-
-fn stripHostBrackets(host: []const u8) []const u8 {
-    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
-        return host[1 .. host.len - 1];
-    }
-    return host;
-}
-
-fn resolveBindHost(http_spec: ?[]const u8, host_opt: []const u8) []const u8 {
-    if (http_spec) |spec_raw| {
-        const spec = std.mem.trim(u8, spec_raw, " \t\r\n");
-        if (spec.len > 0 and spec[0] == '[') {
-            if (std.mem.indexOfScalar(u8, spec, ']')) |close_idx| {
-                return spec[1..close_idx];
-            }
-        } else if (spec.len > 0 and spec[0] == ':') {
-            return "127.0.0.1";
-        } else if (std.mem.lastIndexOfScalar(u8, spec, ':')) |colon| {
-            const h = spec[0..colon];
-            if (h.len == 0 or std.ascii.eqlIgnoreCase(h, "localhost")) return "127.0.0.1";
-            return h;
-        }
-        return "127.0.0.1";
-    }
-    const clean = stripHostBrackets(host_opt);
-    if (std.ascii.eqlIgnoreCase(clean, "localhost")) return "127.0.0.1";
-    return clean;
 }
 
 fn writeStderr(io: Io, text: []const u8) void {
@@ -2114,20 +1575,24 @@ fn writeStdout(io: Io, text: []const u8) void {
 }
 
 fn printMcpServeUsage(io: Io) void {
-    writeStdout(io,
-        \\hz mcp-serve - MCP delegation server (protocol 2025-06-18)
-        \\
-        \\Usage:
-        \\  hz mcp-serve                          Run over stdio (NDJSON JSON-RPC 2.0)
+    const http_usage = if (build_options.enable_net)
         \\  hz mcp-serve --http 127.0.0.1:8765    Run Streamable HTTP on HOST:PORT
         \\  hz mcp-serve --port 8765              Run Streamable HTTP on 127.0.0.1:PORT
         \\
-        \\Options:
+    else
+        "";
+    const http_options = if (build_options.enable_net)
         \\  --http HOST:PORT            Bind Streamable HTTP server (POST /mcp, POST /, GET /health)
         \\  --port PORT                 Bind Streamable HTTP server on 127.0.0.1:PORT
         \\  --host HOST                 Host to pair with --port (default 127.0.0.1)
         \\  --token SECRET              Require Authorization: Bearer <SECRET> for HTTP endpoints (except GET /health)
         \\  --allow-unauthenticated     Allow binding non-loopback HTTP host without --token
+        \\
+    else
+        "";
+    const options =
+        \\  --engine-plugin PATH        Load one shared C-ABI engine plugin (.dylib/.so) for all jobs
+        \\  --engine-config JSON        JSON config passed to --engine-plugin
         \\  --model MODEL               Default model override for delegated runs
         \\  --provider NAME             Default provider (openai-responses | anthropic | openai-chat | grok | openrouter | gemini | cerebras)
         \\  --api-base URL              Default provider API base URL
@@ -2139,14 +1604,19 @@ fn printMcpServeUsage(io: Io) void {
         \\  --no-project-instructions   Skip project AGENTS.md and skills by default
         \\  -h, --help                  Show this help
         \\
-    );
+    ;
+    const transport = if (build_options.enable_net) "" else ", stdio-only build";
+    writeStdout(io, "hz mcp-serve - MCP delegation server (protocol " ++ PROTOCOL_VERSION ++ transport ++ ")\n\n" ++
+        "Usage:\n  hz mcp-serve [options]                 Run over stdio (NDJSON JSON-RPC 2.0)\n" ++
+        http_usage ++ "\nOptions:\n" ++ http_options ++ options);
 }
 
-const McpServeFlags = struct {
+pub const McpServeFlags = struct {
     show_help: bool = false,
     http_spec: ?[]const u8 = null,
     port_opt: ?u16 = null,
     host_opt: []const u8 = "127.0.0.1",
+    host_set: bool = false,
     token_opt: ?[]const u8 = null,
     allow_unauthenticated: bool = false,
     defaults: cli.CliOverrides = .{},
@@ -2184,14 +1654,36 @@ fn parseMcpServeFlags(allocator: Allocator, io: Io, args: []const []const u8) !?
             };
         } else if (std.mem.eql(u8, arg, "--host")) {
             flags.host_opt = nextFlagValue(io, args, &i, "hz mcp-serve: option '--host' requires a value\n") orelse return null;
+            flags.host_set = true;
         } else if (std.mem.startsWith(u8, arg, "--host=")) {
             flags.host_opt = arg["--host=".len..];
+            flags.host_set = true;
         } else if (std.mem.eql(u8, arg, "--token")) {
             flags.token_opt = nextFlagValue(io, args, &i, "hz mcp-serve: --token requires a secret value\n") orelse return null;
         } else if (std.mem.startsWith(u8, arg, "--token=")) {
             flags.token_opt = arg["--token=".len..];
         } else if (std.mem.eql(u8, arg, "--allow-unauthenticated")) {
             flags.allow_unauthenticated = true;
+        } else if (std.mem.eql(u8, arg, "--engine-plugin") or std.mem.startsWith(u8, arg, "--engine-plugin=")) {
+            const val = if (std.mem.eql(u8, arg, "--engine-plugin"))
+                (nextFlagValue(io, args, &i, "hz mcp-serve: option '--engine-plugin' requires a value\n") orelse return null)
+            else
+                arg["--engine-plugin=".len..];
+            if (val.len == 0) {
+                writeStderr(io, "hz mcp-serve: option '--engine-plugin' requires a non-empty path\n");
+                return null;
+            }
+            flags.defaults.engine_plugin = val;
+        } else if (std.mem.eql(u8, arg, "--engine-config") or std.mem.startsWith(u8, arg, "--engine-config=")) {
+            const val = if (std.mem.eql(u8, arg, "--engine-config"))
+                (nextFlagValue(io, args, &i, "hz mcp-serve: option '--engine-config' requires a value\n") orelse return null)
+            else
+                arg["--engine-config=".len..];
+            if (val.len == 0) {
+                writeStderr(io, "hz mcp-serve: option '--engine-config' requires a non-empty JSON value\n");
+                return null;
+            }
+            flags.defaults.engine_config = val;
         } else if (std.mem.eql(u8, arg, "--model")) {
             flags.defaults.model = nextFlagValue(io, args, &i, "hz mcp-serve: option '--model' requires a value\n") orelse return null;
         } else if (std.mem.eql(u8, arg, "--provider")) {
@@ -2207,7 +1699,7 @@ fn parseMcpServeFlags(allocator: Allocator, io: Io, args: []const []const u8) !?
         } else if (std.mem.eql(u8, arg, "--api-key-env")) {
             flags.defaults.api_key_env = nextFlagValue(io, args, &i, "hz mcp-serve: option '--api-key-env' requires a value\n") orelse return null;
         } else if (std.mem.eql(u8, arg, "--no-stream")) {
-            flags.defaults.no_stream = true;
+            flags.defaults.stream = false;
         } else if (std.mem.eql(u8, arg, "--no-project-instructions")) {
             flags.defaults.no_project_instructions = true;
         } else {
@@ -2217,95 +1709,11 @@ fn parseMcpServeFlags(allocator: Allocator, io: Io, args: []const []const u8) !?
             return null;
         }
     }
+    if (flags.defaults.engine_config != null and flags.defaults.engine_plugin == null) {
+        writeStderr(io, "hz mcp-serve: --engine-config requires --engine-plugin\n");
+        return null;
+    }
     return flags;
-}
-
-fn runHttpMcpServe(
-    allocator: Allocator,
-    io: Io,
-    environ_map: ?*const std.process.Environ.Map,
-    flags: McpServeFlags,
-) !u8 {
-    const bind_addr: Io.net.IpAddress = if (flags.http_spec) |spec|
-        parseBindAddress(spec) catch {
-            const msg = try std.fmt.allocPrint(allocator, "hz mcp-serve: invalid --http address '{s}'\n", .{spec});
-            defer allocator.free(msg);
-            writeStderr(io, msg);
-            return 2;
-        }
-    else blk: {
-        const p = flags.port_opt.?;
-        const clean_host = stripHostBrackets(flags.host_opt);
-        if (std.ascii.eqlIgnoreCase(clean_host, "localhost")) {
-            break :blk .{ .ip4 = .loopback(p) };
-        }
-        break :blk Io.net.IpAddress.parse(clean_host, p) catch {
-            const msg = try std.fmt.allocPrint(allocator, "hz mcp-serve: invalid --host '{s}'\n", .{flags.host_opt});
-            defer allocator.free(msg);
-            writeStderr(io, msg);
-            return 2;
-        };
-    };
-
-    const bind_host = resolveBindHost(flags.http_spec, flags.host_opt);
-    if (requiresTokenForHttpBind(bind_host, flags.token_opt, flags.allow_unauthenticated)) {
-        const msg = try std.fmt.allocPrint(
-            allocator,
-            "hz mcp-serve: refusing to bind non-loopback host '{s}' without --token (pass --token SECRET or --allow-unauthenticated)\n",
-            .{bind_host},
-        );
-        defer allocator.free(msg);
-        writeStderr(io, msg);
-        return 2;
-    }
-
-    const home = try store.homeDir(allocator, environ_map);
-    defer allocator.free(home);
-
-    var mcp = try McpServer.init(allocator, io, home, environ_map, flags.defaults);
-    defer mcp.deinit();
-
-    var http_srv = try HttpMcpServer.initWithToken(allocator, io, &mcp, bind_addr, flags.token_opt);
-    defer http_srv.deinit();
-    if (flags.allow_unauthenticated and !native.net_util.isLoopbackHost(bind_host)) {
-        http_srv.enforce_loopback_origin = false;
-    }
-
-    // Watch for SIGINT/SIGTERM via zero-wakeup self-pipe so the accept loop exits cleanly,
-    // cancels running `hz_start` sessions, and shuts down active client sockets.
-    const StopBridge = struct {
-        fn onSignal(ctx: *anyopaque, _: u8) void {
-            const s: *HttpMcpServer = @ptrCast(@alignCast(ctx));
-            s.shutdown();
-        }
-    };
-    var sig_guard = signal_guard.SignalGuard.init(.{
-        .stop_flag = &http_srv.stop,
-        .on_signal = .{
-            .ctx = @ptrCast(&http_srv),
-            .func = StopBridge.onSignal,
-        },
-    });
-    sig_guard.install();
-    defer sig_guard.deinit();
-
-    const notice = switch (http_srv.net_server.socket.address) {
-        .ip6 => try std.fmt.allocPrint(
-            allocator,
-            "hz mcp-serve listening on http://[{s}]:{d}/mcp (protocol {s})\n",
-            .{ bind_host, http_srv.port(), PROTOCOL_VERSION },
-        ),
-        .ip4 => try std.fmt.allocPrint(
-            allocator,
-            "hz mcp-serve listening on http://{s}:{d}/mcp (protocol {s})\n",
-            .{ bind_host, http_srv.port(), PROTOCOL_VERSION },
-        ),
-    };
-    defer allocator.free(notice);
-    writeStderr(io, notice);
-
-    http_srv.serve();
-    return 0;
 }
 
 pub fn cmdMcpServe(
@@ -2320,17 +1728,34 @@ pub fn cmdMcpServe(
         return 0;
     }
 
-    if (flags.http_spec != null or flags.port_opt != null) {
-        return runHttpMcpServe(allocator, io, environ_map, flags);
+    if (comptime !build_options.enable_net) {
+        if (flags.http_spec != null or flags.port_opt != null or flags.host_set or flags.token_opt != null or flags.allow_unauthenticated) {
+            writeStderr(io, "hz mcp-serve: HTTP transport is disabled in this build (-Dno-net=true); run without --http/--port for stdio mode\n");
+            return 2;
+        }
     }
 
     const home = try store.homeDir(allocator, environ_map);
     defer allocator.free(home);
 
+    // Declare shared engine BEFORE `mcp` so LIFO defers cancel & join all background
+    // `hz_start` worker threads before destroying the engine.
+    var shared_engine_storage: ?native.engine_plugin.SharedEngine = null;
+    defer if (shared_engine_storage) |*eng| eng.deinit();
+    if (flags.defaults.engine_plugin) |ep_path| {
+        shared_engine_storage = cli.loadSharedEngineOrReport(allocator, io, "hz mcp-serve", ep_path, flags.defaults.engine_config) orelse return 2;
+    }
+
     var mcp = try McpServer.init(allocator, io, home, environ_map, flags.defaults);
     defer mcp.deinit();
+    if (shared_engine_storage) |*eng| mcp.setSharedEngine(eng);
 
-    return try runStdioLoop(allocator, io, &mcp);
+    if (comptime build_options.enable_net) {
+        if (flags.http_spec != null or flags.port_opt != null) {
+            return http_transport.runHttpMcpServe(allocator, io, &mcp, flags);
+        }
+    }
+    return runStdioLoop(allocator, io, &mcp);
 }
 
 fn testDrainHttpRequest(allocator: Allocator, io: Io, conn: Io.net.Stream) void {
@@ -2479,7 +1904,7 @@ test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 t
 }
 
 test "mcp_serve hz_run and handz_run alias against local mock OpenAI Responses HTTP server" {
-    if (comptime !build_options.enable_responses) return;
+    if (comptime !(build_options.enable_net and build_options.enable_responses)) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2605,7 +2030,7 @@ test "mcp_serve hz_run and handz_run alias against local mock OpenAI Responses H
 }
 
 test "mcp_serve hz_start -> hz_steer -> hz_status -> hz_cancel async job lifecycle" {
-    if (comptime !build_options.enable_responses) return;
+    if (comptime !(build_options.enable_net and build_options.enable_responses)) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2915,6 +2340,7 @@ fn testHttpRequestWithAuth(
 }
 
 test "mcp_serve Streamable HTTP GET /health, POST /mcp, POST / round-trip over ephemeral loopback port" {
+    if (comptime !build_options.enable_net) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2930,12 +2356,12 @@ test "mcp_serve Streamable HTTP GET /health, POST /mcp, POST / round-trip over e
     var mcp = try McpServer.init(gpa, io, home, null, .{});
     defer mcp.deinit();
 
-    const bind_addr = try parseBindAddress("127.0.0.1:0");
-    var http_srv = try HttpMcpServer.init(gpa, io, &mcp, bind_addr);
+    const bind_addr = try http_transport.parseBindAddress("127.0.0.1:0");
+    var http_srv = try http_transport.HttpMcpServer.init(gpa, io, &mcp, bind_addr);
     defer http_srv.deinit();
 
     const port_num = http_srv.port();
-    var srv_thread = try std.Thread.spawn(.{}, HttpMcpServer.serve, .{&http_srv});
+    var srv_thread = try std.Thread.spawn(.{}, http_transport.HttpMcpServer.serve, .{&http_srv});
     defer {
         http_srv.shutdown();
         srv_thread.join();
@@ -3181,14 +2607,15 @@ test "mcp_serve serveStdioReader emits -32700 on oversized line and keeps framin
 }
 
 test "mcp_serve resolveBindHost handles IPv4, localhost, IPv6 brackets, and port-only specs" {
-    try std.testing.expectEqualStrings("0.0.0.0", resolveBindHost("0.0.0.0:8765", "127.0.0.1"));
-    try std.testing.expectEqualStrings("::1", resolveBindHost("[::1]:8765", "127.0.0.1"));
-    try std.testing.expectEqualStrings("127.0.0.1", resolveBindHost("localhost:8765", "0.0.0.0"));
-    try std.testing.expectEqualStrings("127.0.0.1", resolveBindHost(":8765", "0.0.0.0"));
-    try std.testing.expectEqualStrings("127.0.0.1", resolveBindHost("8765", "0.0.0.0"));
-    try std.testing.expectEqualStrings("0.0.0.0", resolveBindHost(null, "0.0.0.0"));
-    try std.testing.expectEqualStrings("::1", resolveBindHost(null, "::1"));
-    try std.testing.expectEqualStrings("127.0.0.1", resolveBindHost(null, "localhost"));
+    if (comptime !build_options.enable_net) return;
+    try std.testing.expectEqualStrings("0.0.0.0", http_transport.resolveBindHost("0.0.0.0:8765", "127.0.0.1"));
+    try std.testing.expectEqualStrings("::1", http_transport.resolveBindHost("[::1]:8765", "127.0.0.1"));
+    try std.testing.expectEqualStrings("127.0.0.1", http_transport.resolveBindHost("localhost:8765", "0.0.0.0"));
+    try std.testing.expectEqualStrings("127.0.0.1", http_transport.resolveBindHost(":8765", "0.0.0.0"));
+    try std.testing.expectEqualStrings("127.0.0.1", http_transport.resolveBindHost("8765", "0.0.0.0"));
+    try std.testing.expectEqualStrings("0.0.0.0", http_transport.resolveBindHost(null, "0.0.0.0"));
+    try std.testing.expectEqualStrings("::1", http_transport.resolveBindHost(null, "::1"));
+    try std.testing.expectEqualStrings("127.0.0.1", http_transport.resolveBindHost(null, "localhost"));
 }
 
 test "mcp_serve single-parse handleJsonRpcDetailed detects initialize cleanly without substring false positives" {
@@ -3229,6 +2656,7 @@ test "mcp_serve single-parse handleJsonRpcDetailed detects initialize cleanly wi
 }
 
 test "mcp_serve Streamable HTTP --token bearer auth enforces 401/200 and allows GET /health" {
+    if (comptime !build_options.enable_net) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3244,12 +2672,12 @@ test "mcp_serve Streamable HTTP --token bearer auth enforces 401/200 and allows 
     var mcp = try McpServer.init(gpa, io, home, null, .{});
     defer mcp.deinit();
 
-    const bind_addr = try parseBindAddress("127.0.0.1:0");
-    var http_srv = try HttpMcpServer.initWithToken(gpa, io, &mcp, bind_addr, "mcp-top-secret");
+    const bind_addr = try http_transport.parseBindAddress("127.0.0.1:0");
+    var http_srv = try http_transport.HttpMcpServer.initWithToken(gpa, io, &mcp, bind_addr, "mcp-top-secret");
     defer http_srv.deinit();
 
     const port_num = http_srv.port();
-    var srv_thread = try std.Thread.spawn(.{}, HttpMcpServer.serve, .{&http_srv});
+    var srv_thread = try std.Thread.spawn(.{}, http_transport.HttpMcpServer.serve, .{&http_srv});
     defer {
         http_srv.shutdown();
         srv_thread.join();
@@ -3311,20 +2739,21 @@ test "mcp_serve Streamable HTTP --token bearer auth enforces 401/200 and allows 
 }
 
 test "mcp_serve non-loopback HTTP bind fails closed without --token or --allow-unauthenticated and caps concurrent conns" {
+    if (comptime !build_options.enable_net) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    try std.testing.expect(!requiresTokenForHttpBind("127.0.0.1", null, false));
-    try std.testing.expect(!requiresTokenForHttpBind("localhost", null, false));
-    try std.testing.expect(!requiresTokenForHttpBind("::1", null, false));
+    try std.testing.expect(!http_transport.requiresTokenForHttpBind("127.0.0.1", null, false));
+    try std.testing.expect(!http_transport.requiresTokenForHttpBind("localhost", null, false));
+    try std.testing.expect(!http_transport.requiresTokenForHttpBind("::1", null, false));
 
-    try std.testing.expect(requiresTokenForHttpBind("0.0.0.0", null, false));
-    try std.testing.expect(requiresTokenForHttpBind("0.0.0.0", "", false));
-    try std.testing.expect(requiresTokenForHttpBind("::", null, false));
-    try std.testing.expect(requiresTokenForHttpBind("10.0.0.5", null, false));
+    try std.testing.expect(http_transport.requiresTokenForHttpBind("0.0.0.0", null, false));
+    try std.testing.expect(http_transport.requiresTokenForHttpBind("0.0.0.0", "", false));
+    try std.testing.expect(http_transport.requiresTokenForHttpBind("::", null, false));
+    try std.testing.expect(http_transport.requiresTokenForHttpBind("10.0.0.5", null, false));
 
-    try std.testing.expect(!requiresTokenForHttpBind("0.0.0.0", "secret", false));
-    try std.testing.expect(!requiresTokenForHttpBind("0.0.0.0", null, true));
+    try std.testing.expect(!http_transport.requiresTokenForHttpBind("0.0.0.0", "secret", false));
+    try std.testing.expect(!http_transport.requiresTokenForHttpBind("0.0.0.0", null, true));
 
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--http", "0.0.0.0:0" }));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--host", "0.0.0.0", "--port", "0" }));
@@ -3343,13 +2772,13 @@ test "mcp_serve non-loopback HTTP bind fails closed without --token or --allow-u
     var mcp = try McpServer.init(gpa, io, home, null, .{});
     defer mcp.deinit();
 
-    const bind_addr = try parseBindAddress("127.0.0.1:0");
-    var http_srv = try HttpMcpServer.init(gpa, io, &mcp, bind_addr);
+    const bind_addr = try http_transport.parseBindAddress("127.0.0.1:0");
+    var http_srv = try http_transport.HttpMcpServer.init(gpa, io, &mcp, bind_addr);
     defer http_srv.deinit();
     http_srv.max_concurrent_conns = 1;
 
     const port_num = http_srv.port();
-    var srv_thread = try std.Thread.spawn(.{}, HttpMcpServer.serve, .{&http_srv});
+    var srv_thread = try std.Thread.spawn(.{}, http_transport.HttpMcpServer.serve, .{&http_srv});
     defer {
         http_srv.shutdown();
         srv_thread.join();
@@ -3403,7 +2832,9 @@ test "mcp_serve: empty JSON object returns -32600, bracketed [::1] strips cleanl
     try std.testing.expectEqual(Value.null, ep.value.object.get("id").?);
     try std.testing.expectEqual(@as(i64, ERR_INVALID_REQUEST), json_util.getInt(ep.value.object.get("error").?, "code").?);
 
-    try std.testing.expectEqualStrings("::1", resolveBindHost(null, "[::1]"));
+    if (comptime build_options.enable_net) {
+        try std.testing.expectEqualStrings("::1", http_transport.resolveBindHost(null, "[::1]"));
+    }
 
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--http"}));
     try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--port"}));
@@ -3436,6 +2867,12 @@ test "mcp_serve: cancelAll cancels in-flight runSync controls registered on JobM
     mgr.cancelAll();
     try std.testing.expect(ctrl.isCancelled());
     try std.testing.expect(mgr.cancelling_all.load(.acquire));
+    try std.testing.expectError(error.ServerShuttingDown, mgr.runSync(.{ .task = "rejected during shutdown" }));
+    try std.testing.expectError(error.ServerShuttingDown, mgr.startJob(.{
+        .task = "rejected during shutdown",
+        .cwd = home,
+    }));
+    try std.testing.expectEqual(@as(usize, 0), mgr.jobs.count());
 }
 
 test "mcp_serve: JobManager reaps finished worker threads and caps retained finished jobs" {
@@ -3535,8 +2972,10 @@ test "mcp_serve: tools/list exposes runtime overrides and resumed sessions forwa
     }
 
     var mcp = try McpServer.init(gpa, io, home, null, .{
-        .speed = "standard",
-        .parallel_tools = 2,
+        .model = "default-local",
+        .effort = "high",
+        .shell_mode = "fast",
+        .stream = false,
     });
     defer mcp.deinit();
 
@@ -3573,15 +3012,13 @@ test "mcp_serve: tools/list exposes runtime overrides and resumed sessions forwa
 
     var raw_resume = try json_util.parse(
         gpa,
-        "{\"task\":\"follow-up\",\"session_id\":\"x\",\"speed\":\"fast\",\"service_tier\":\"priority\",\"shell_mode\":\"persistent\",\"ws_mode\":\"off\",\"persist_mode\":\"ephemeral\",\"parallel_tools\":4}",
+        "{\"task\":\"follow-up\",\"model\":\"gpt-6.2-astra\",\"effort\":\"medium\",\"max_output_tokens\":2048,\"stream\":true,\"speed\":\"fast\",\"service_tier\":\"priority\",\"shell_mode\":\"persistent\",\"ws_mode\":\"off\",\"persist_mode\":\"ephemeral\",\"parallel_tools\":4,\"max_turns\":7,\"max_cost\":1.25,\"bash_timeout_s\":45,\"compaction\":\"mask_only\",\"compaction_threshold\":32000}",
     );
     defer raw_resume.deinit();
 
     var prep_resumed = try mcp.jobs.prepareSession(.{
         .task = "follow-up",
         .session_id = prep_new.session_id,
-        .model = "gpt-6.2-astra",
-        .effort = "medium",
         .raw_args = raw_resume.value,
     }, true);
     defer prep_resumed.deinit(gpa);
@@ -3595,14 +3032,35 @@ test "mcp_serve: tools/list exposes runtime overrides and resumed sessions forwa
     try std.testing.expectEqual(harness.WsMode.off, prep_resumed.turn_overrides.ws_mode.?);
     try std.testing.expectEqual(store.PersistMode.ephemeral, prep_resumed.turn_overrides.persist_mode.?);
     try std.testing.expectEqual(@as(u8, 4), prep_resumed.turn_overrides.parallel_tools.?);
+    try std.testing.expectEqual(@as(?u64, 7), prep_resumed.turn_overrides.max_turns);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25), prep_resumed.turn_overrides.max_cost_usd.?, 1e-9);
+    try std.testing.expectEqual(@as(?u32, 45), prep_resumed.turn_overrides.bash_timeout_s);
+    try std.testing.expectEqual(@as(?core.compaction.CompactionMode, .mask_only), prep_resumed.turn_overrides.compaction_mode);
+    try std.testing.expectEqual(@as(?u64, 32000), prep_resumed.turn_overrides.compaction_threshold);
+
+    var run_opts: runner.RunOptions = .{
+        .session_dir = prep_resumed.session_dir,
+        .home_dir = home,
+    };
+    prep_resumed.turn_overrides.applyToRunOptions(&run_opts);
+    try std.testing.expectEqual(@as(?u64, 2048), run_opts.max_output_tokens_override);
+    try std.testing.expectEqual(@as(?bool, true), run_opts.stream_override);
+    try std.testing.expectEqual(@as(?u64, 7), run_opts.max_turns_override);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25), run_opts.max_cost_override.?, 1e-9);
+    try std.testing.expectEqual(@as(?u32, 45), run_opts.bash_timeout_override);
+    try std.testing.expectEqual(@as(?core.compaction.CompactionMode, .mask_only), run_opts.compaction_mode_override);
+    try std.testing.expectEqual(@as(?u64, 32000), run_opts.compaction_threshold_override);
 
     var prep_fallback = try mcp.jobs.prepareSession(.{
         .task = "fallback defaults",
         .session_id = prep_new.session_id,
     }, true);
     defer prep_fallback.deinit(gpa);
-    try std.testing.expectEqualStrings("standard", prep_fallback.turn_overrides.speed.?);
-    try std.testing.expectEqual(@as(u8, 2), prep_fallback.turn_overrides.parallel_tools.?);
+    try std.testing.expectEqualStrings("default-local", prep_fallback.turn_overrides.model.?);
+    try std.testing.expectEqualStrings("high", prep_fallback.turn_overrides.effort.?);
+    try std.testing.expectEqual(core.prompt.ShellMode.fast, prep_fallback.turn_overrides.shell_mode.?);
+    try std.testing.expectEqual(@as(?bool, false), prep_fallback.turn_overrides.stream);
+    try std.testing.expect(prep_fallback.turn_overrides.max_output_tokens == null);
 }
 
 test "mcp_serve WarmPool enforces exclusive leases, LRU eviction, and TTL expiry" {
@@ -3614,28 +3072,29 @@ test "mcp_serve WarmPool enforces exclusive leases, LRU eviction, and TTL expiry
     pool.max_entries = 2;
     pool.idle_ttl_ms = 60_000;
 
-    // Acquire s1: succeeds; concurrent second acquire for s1 returns null (no collision).
-    const w1 = pool.acquire("s1", "/tmp/s1").?;
-    try std.testing.expect(pool.acquire("s1", "/tmp/s1") == null);
+    const w1 = (try pool.acquire("s1", "/tmp/s1")).?;
+    try std.testing.expectError(error.SessionBusy, pool.acquire("s1", "/tmp/s1"));
     try std.testing.expectEqual(@as(usize, 1), pool.count());
 
-    // Acquire s2 while s1 is in use: fills pool to max_entries=2; s3 cannot evict in-use entries.
-    const w2 = pool.acquire("s2", "/tmp/s2").?;
-    try std.testing.expect(pool.acquire("s3", "/tmp/s3") == null);
+    try std.testing.expect(try pool.acquire("s2", "/tmp/s2") != null);
+    try std.testing.expect(try pool.acquire("s3", "/tmp/s3") == null);
+    try std.testing.expectError(error.SessionBusy, pool.acquire("s3", "/tmp/s3"));
+    pool.release("s3");
     try std.testing.expectEqual(@as(usize, 2), pool.count());
 
-    // Release s1 and reacquire s1: returns exact same WarmSession pointer.
-    pool.release(w1);
-    const w1_again = pool.acquire("s1", "/tmp/s1").?;
-    try std.testing.expectEqual(w1, w1_again);
-
-    // Release s2 (making it the only idle entry), then acquire s3 -> evicts idle s2 while preserving in-use s1.
-    pool.release(w2);
-    const w3 = pool.acquire("s3", "/tmp/s3").?;
+    pool.release("s1");
+    try std.testing.expectEqual(w1, (try pool.acquire("s1", "/tmp/s1")).?);
+    pool.release("s2");
+    try std.testing.expect(try pool.acquire("s3", "/tmp/s3") != null);
     try std.testing.expectEqual(@as(usize, 2), pool.count());
+    pool.release("s1");
+    pool.release("s3");
 
-    pool.release(w1_again);
-    pool.release(w3);
+    // Between detaching a victim and returning from session_end, even a cold resume is unsafe.
+    pool.entries.items[0].state = .evicting;
+    const victim = pool.entries.items[0];
+    try std.testing.expectError(error.SessionBusy, pool.acquire(victim.session_id, victim.warm.?.session_dir));
+    pool.finishEviction(victim);
 
     // Expire all idle entries with ttl=0.
     pool.idle_ttl_ms = 0;
@@ -3644,6 +3103,7 @@ test "mcp_serve WarmPool enforces exclusive leases, LRU eviction, and TTL expiry
 }
 
 test "mcp_serve unauthenticated HTTP rejects non-loopback Host and Origin with 403 forbidden_origin" {
+    if (comptime !build_options.enable_net) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3659,12 +3119,12 @@ test "mcp_serve unauthenticated HTTP rejects non-loopback Host and Origin with 4
     var mcp = try McpServer.init(gpa, io, home, null, .{});
     defer mcp.deinit();
 
-    const bind_addr = try parseBindAddress("127.0.0.1:0");
-    var http_srv = try HttpMcpServer.init(gpa, io, &mcp, bind_addr);
+    const bind_addr = try http_transport.parseBindAddress("127.0.0.1:0");
+    var http_srv = try http_transport.HttpMcpServer.init(gpa, io, &mcp, bind_addr);
     defer http_srv.deinit();
 
     const port_num = http_srv.port();
-    var srv_thread = try std.Thread.spawn(.{}, HttpMcpServer.serve, .{&http_srv});
+    var srv_thread = try std.Thread.spawn(.{}, http_transport.HttpMcpServer.serve, .{&http_srv});
     defer {
         http_srv.shutdown();
         srv_thread.join();
@@ -3736,7 +3196,7 @@ test "mcp_serve unauthenticated HTTP rejects non-loopback Host and Origin with 4
 }
 
 test "mcp_serve hz_status reports live non-zero usage while async job is still running" {
-    if (comptime !build_options.enable_responses) return;
+    if (comptime !(build_options.enable_net and build_options.enable_responses)) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3866,7 +3326,7 @@ test "mcp_serve hz_status reports live non-zero usage while async job is still r
     try std.testing.expectEqual(@as(i64, 300), json_util.getInt(usage, "cached_tokens").?);
     try std.testing.expectEqual(@as(i64, 80), json_util.getInt(usage, "output_tokens").?);
     try std.testing.expectEqual(@as(i64, 25), json_util.getInt(usage, "reasoning_tokens").?);
-    try std.testing.expect(json_util.getFloat(usage, "cost_usd").? > 0.0);
+    try std.testing.expect(usage.object.get("cost_usd").? == .null);
 
     // Cleanly cancel the stalled turn 2 before teardown.
     const cancel_req = try std.fmt.allocPrint(
@@ -3881,7 +3341,7 @@ test "mcp_serve hz_status reports live non-zero usage while async job is still r
 }
 
 test "mcp_serve B2: resuming existing session rejects cross-provider switches and unknown providers while allowing same/omitted provider" {
-    if (comptime !build_options.enable_responses) return;
+    if (comptime !(build_options.enable_net and build_options.enable_responses)) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -4212,4 +3672,321 @@ test "mcp_serve hz_status compact default returns last_event (or null) and omits
         const res = p.value.object.get("result").?;
         try std.testing.expectEqual(true, json_util.getBool(res, "isError").?);
     }
+}
+
+test "mcp_serve parseMcpServeFlags handles --engine-plugin/--engine-config, validation, and -Dno-net HTTP rejection" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Space-separated --engine-plugin and --engine-config populate default CliOverrides.
+    {
+        const f = (try parseMcpServeFlags(gpa, io, &.{
+            "--engine-plugin",
+            "/opt/libqwengine_hz.so",
+            "--engine-config",
+            "{\"gpu\":0}",
+            "--model",
+            "qwen3-local",
+        })).?;
+        try std.testing.expectEqualStrings("/opt/libqwengine_hz.so", f.defaults.engine_plugin.?);
+        try std.testing.expectEqualStrings("{\"gpu\":0}", f.defaults.engine_config.?);
+        try std.testing.expectEqualStrings("qwen3-local", f.defaults.model.?);
+    }
+
+    // 2. Equals-separated --engine-plugin= and --engine-config= forms work identically.
+    {
+        const f = (try parseMcpServeFlags(gpa, io, &.{
+            "--engine-plugin=/opt/libqwengine_hz.dylib",
+            "--engine-config={\"threads\":8}",
+        })).?;
+        try std.testing.expectEqualStrings("/opt/libqwengine_hz.dylib", f.defaults.engine_plugin.?);
+        try std.testing.expectEqualStrings("{\"threads\":8}", f.defaults.engine_config.?);
+    }
+
+    // 3. --engine-config without --engine-plugin is rejected with exit 2; --help still succeeds.
+    try std.testing.expect((try parseMcpServeFlags(gpa, io, &.{ "--engine-config", "{}" })) == null);
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--engine-config", "{}" }));
+    {
+        const f_help = (try parseMcpServeFlags(gpa, io, &.{ "--engine-config", "{}", "--help" })).?;
+        try std.testing.expect(f_help.show_help);
+    }
+
+    // 4. Missing or empty --engine-plugin / --engine-config values fail with exit 2.
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--engine-plugin"}));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--engine-plugin", "" }));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--engine-plugin="}));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--engine-config"}));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--engine-plugin", "/tmp/p.so", "--engine-config", "" }));
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--engine-plugin", "/tmp/p.so", "--engine-config=" }));
+
+    // 5. Missing engine plugin shared library fails cleanly at startup with exit 2.
+    try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--engine-plugin", "/nonexistent/libqwengine_hz.so" }));
+
+    // 6. Under -Dno-net=true, any HTTP transport flag fails cleanly with exit 2.
+    if (comptime !build_options.enable_net) {
+        try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--http", "127.0.0.1:8765" }));
+        try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--port", "8765" }));
+        try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--host", "127.0.0.1" }));
+        try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{ "--token", "secret" }));
+        try std.testing.expectEqual(@as(u8, 2), try cmdMcpServe(gpa, io, null, &.{"--allow-unauthenticated"}));
+    }
+}
+
+test "mcp_serve hz_status emits null before usage and for unmetered models, numeric cost when known" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const rh = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-mcp-cost-test-{s}", .{&rh});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+
+    var mcp = try McpServer.init(gpa, io, home, null, .{});
+    defer mcp.deinit();
+
+    const job = try gpa.create(AsyncJob);
+    job.* = .{
+        .allocator = gpa,
+        .io = io,
+        .job_id = try gpa.dupe(u8, "job-cost"),
+        .session_id = try gpa.dupe(u8, "sess-cost"),
+        .session_dir = try gpa.dupe(u8, home),
+        .home_dir = try gpa.dupe(u8, home),
+        .environ_map = null,
+        .message = null,
+        .interactive = false,
+        .steerable = false,
+        .control = runner.RunControl.init(gpa, io),
+        .status = .done,
+        .done = true,
+        .summary = try gpa.dupe(u8, "ok"),
+    };
+    try mcp.jobs.jobs.put(try gpa.dupe(u8, "job-cost"), job);
+
+    {
+        const rep = (try mcp.handleJsonRpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_status\",\"arguments\":{\"job_id\":\"job-cost\"}}}",
+        )).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        const payload_text = json_util.getString(json_util.getArray(res, "content").?[0], "text").?;
+        try std.testing.expect(std.mem.indexOf(u8, payload_text, "\"cost_usd\":null") != null);
+        var inner = try json_util.parse(gpa, payload_text);
+        defer inner.deinit();
+        const usage = inner.value.object.get("usage").?;
+        try std.testing.expectEqual(Value.null, usage.object.get("cost_usd").?);
+    }
+
+    {
+        const unmetered_meta: core.meter.Meta = .{
+            .turn = 1,
+            .model_calls = 1,
+            .input_tokens = 250,
+            .output_tokens = 60,
+            .cost = .unknown,
+        };
+        job.state_mutex.lockUncancelable(io);
+        job.applyMetaLocked(&unmetered_meta);
+        job.state_mutex.unlock(io);
+
+        const rep = (try mcp.handleJsonRpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_status\",\"arguments\":{\"job_id\":\"job-cost\"}}}",
+        )).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        const payload_text = json_util.getString(json_util.getArray(res, "content").?[0], "text").?;
+        try std.testing.expect(std.mem.indexOf(u8, payload_text, "\"cost_usd\":null") != null);
+        var inner = try json_util.parse(gpa, payload_text);
+        defer inner.deinit();
+        const usage = inner.value.object.get("usage").?;
+        try std.testing.expectEqual(Value.null, usage.object.get("cost_usd").?);
+    }
+
+    {
+        const metered_meta: core.meter.Meta = .{
+            .turn = 2,
+            .model_calls = 2,
+            .input_tokens = 500,
+            .output_tokens = 120,
+            .cost = .{ .known = 0.07 },
+        };
+        job.state_mutex.lockUncancelable(io);
+        job.applyMetaLocked(&metered_meta);
+        job.state_mutex.unlock(io);
+
+        const rep = (try mcp.handleJsonRpc(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hz_status\",\"arguments\":{\"job_id\":\"job-cost\"}}}",
+        )).?;
+        defer gpa.free(rep);
+        var p = try json_util.parse(gpa, rep);
+        defer p.deinit();
+        const res = p.value.object.get("result").?;
+        const payload_text = json_util.getString(json_util.getArray(res, "content").?[0], "text").?;
+        var inner = try json_util.parse(gpa, payload_text);
+        defer inner.deinit();
+        const usage = inner.value.object.get("usage").?;
+        try std.testing.expectApproxEqAbs(@as(f64, 0.07), json_util.getFloat(usage, "cost_usd").?, 1e-9);
+    }
+}
+
+test "mcp_serve net-free hz_run, hz_start, and hz_cancel via SharedEngine" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const ep = native.engine_plugin;
+    const provider = comptime core.providers.mod.defaultEnabledProvider();
+    const Fake = struct {
+        io: Io,
+        block: bool = false,
+        entered: Io.Event = .unset,
+        cancelled: Io.Event = .unset,
+        request_id: u64 = 0,
+        cancelled_id: u64 = 0,
+        max_tokens: u32 = 0,
+        ended: usize = 0,
+        session_hash: [32]u8 = @splat(0),
+
+        fn abiVersion() callconv(.c) u32 {
+            return 2;
+        }
+        fn version() callconv(.c) [*:0]const u8 {
+            return "in-process-test";
+        }
+        fn create(_: [*]const u8, _: usize) callconv(.c) ?ep.HzEngineHandle {
+            return null;
+        }
+        fn destroy(_: ep.HzEngineHandle) callconv(.c) void {}
+        fn maxConcurrent(_: ep.HzEngineHandle) callconv(.c) u32 {
+            return 2;
+        }
+        fn cancel(handle: ep.HzEngineHandle, id: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(handle));
+            if (id != 0 and id != self.request_id) return;
+            self.cancelled_id = id;
+            self.cancelled.set(self.io);
+        }
+        fn sessionEnd(handle: ep.HzEngineHandle, ptr: [*]const u8, len: usize) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(handle));
+            std.debug.assert(std.mem.eql(u8, &self.session_hash, &json_util.sha256Bytes(ptr[0..len])));
+            self.ended += 1;
+        }
+        fn generate(handle: ep.HzEngineHandle, params: *const ep.GenerateParams, result: *ep.GenerateResult) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(handle));
+            self.session_hash = json_util.sha256Bytes(params.session_id_ptr[0..params.session_id_len]);
+            self.max_tokens = params.max_tokens;
+            if (self.block) {
+                self.request_id = params.request_id;
+                self.entered.set(self.io);
+                self.cancelled.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch return -2;
+                result.status = -2;
+                return -2;
+            }
+            const response = switch (provider) {
+                .openai_responses =>
+                \\{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"local ok"}]}],"usage":{"input_tokens":10,"output_tokens":2}}
+                ,
+                .openai_chat =>
+                \\{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"local ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}
+                ,
+                .anthropic =>
+                \\{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"local ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}
+                ,
+            };
+            result.response_json_ptr = response.ptr;
+            result.response_json_len = response.len;
+            result.status = 0;
+            return 0;
+        }
+
+        fn call(a: Allocator, server: *McpServer, name: []const u8, args: anytype) !Value {
+            const req = try json_util.stringifyAny(a, .{
+                .jsonrpc = "2.0",
+                .id = @as(i64, 1),
+                .method = "tools/call",
+                .params = .{ .name = name, .arguments = args },
+            });
+            const reply = (try server.handleJsonRpc(req)).?;
+            defer server.allocator.free(reply);
+            const res = (try json_util.parseLeaky(a, reply)).object.get("result").?;
+            try std.testing.expectEqual(false, json_util.getBool(res, "isError").?);
+            return json_util.parseLeaky(a, json_util.getString(json_util.getArray(res, "content").?[0], "text").?);
+        }
+    };
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, "/tmp/hz-mcp-engine-{s}", .{&store.generateUuidHex32(io)});
+    try store.ensureDir(io, home);
+    defer store.deleteTreeAuto(io, home);
+
+    var state = Fake{ .io = io };
+    const plugin = ep.EnginePlugin{
+        .lib = undefined,
+        .abi_version_fn = Fake.abiVersion,
+        .version_fn = Fake.version,
+        .create_fn = Fake.create,
+        .destroy_fn = Fake.destroy,
+        .max_concurrent_fn = Fake.maxConcurrent,
+        .cancel_fn = Fake.cancel,
+        .generate_fn = Fake.generate,
+        .session_end_fn = Fake.sessionEnd,
+    };
+    var fake_eng = ep.SharedEngine{
+        .plugin = plugin,
+        .handle = &state,
+        .max_concurrent = try ep.SharedEngine.validateMaxConcurrent(&plugin, &state),
+    };
+    var mcp = try McpServer.init(gpa, io, home, null, .{
+        .provider = provider.toString(),
+        .model = "local-test",
+        .engine_plugin = "in-process-test",
+        .no_project_instructions = true,
+    });
+    defer mcp.deinit();
+    mcp.setSharedEngine(&fake_eng);
+
+    const first = try Fake.call(a, &mcp, "hz_run", .{ .task = "first", .cwd = home });
+    try std.testing.expectEqualStrings("done", json_util.getString(first, "status").?);
+    try std.testing.expectEqualStrings("local ok", json_util.getString(first, "summary").?);
+    try std.testing.expectEqual(Value.null, first.object.get("usage").?.object.get("cost_usd").?);
+    try std.testing.expectEqual(@as(usize, 0), state.ended);
+    const sid = json_util.getString(first, "session_id").?;
+
+    mcp.jobs.warm_pool.idle_ttl_ms = 0;
+    mcp.jobs.warm_pool.max_entries = 0;
+    const resumed = try Fake.call(a, &mcp, "hz_run", .{ .task = "again", .session_id = sid, .max_output_tokens = @as(u64, 512), .stream = false });
+    try std.testing.expectEqualStrings("replied", json_util.getString(resumed, "status").?);
+    try std.testing.expectEqual(@as(u32, 512), state.max_tokens);
+    try std.testing.expectEqual(@as(usize, 2), state.ended);
+
+    state.block = true;
+    mcp.jobs.warm_pool.max_entries = 1;
+    const started = try Fake.call(a, &mcp, "hz_start", .{ .task = "wait", .cwd = home });
+    const job_id = json_util.getString(started, "job_id").?;
+    const args = .{ .job_id = job_id };
+    try state.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    const live = try Fake.call(a, &mcp, "hz_status", args);
+    try std.testing.expectEqualStrings("running", json_util.getString(live, "status").?);
+    try std.testing.expectEqual(Value.null, live.object.get("usage").?.object.get("cost_usd").?);
+    const cancelled = try Fake.call(a, &mcp, "hz_cancel", args);
+    try std.testing.expect(json_util.getBool(cancelled, "cancelled").?);
+    try std.testing.expect(state.request_id != 0);
+    try std.testing.expectEqual(state.request_id, state.cancelled_id);
+    const job = mcp.jobs.jobs.get(job_id).?;
+    if (job.worker) |worker| {
+        worker.join();
+        job.worker = null;
+    }
+    const final = try Fake.call(a, &mcp, "hz_status", args);
+    try std.testing.expect(json_util.getBool(final, "done").?);
+    try std.testing.expectEqualStrings("interrupted", json_util.getString(final, "status").?);
+    try std.testing.expectEqual(Value.null, final.object.get("usage").?.object.get("cost_usd").?);
 }

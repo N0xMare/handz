@@ -8,11 +8,13 @@
 """
 
 import concurrent.futures
+import http.client
 import http.server
 import json
 import os
 import pathlib
 import re
+import signal
 import socket
 import socketserver
 import stat
@@ -688,6 +690,50 @@ def test_seam4_system1_hooks_and_overrides():
     return metrics
 
 
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = 15.0):
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._sock_path)
+
+
+def unix_http_request(
+    sock_path: str,
+    method: str,
+    path: str,
+    body: dict | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, dict | str]:
+    conn = UnixHTTPConnection(sock_path, timeout=timeout)
+    try:
+        headers = {}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            return resp.status, json.loads(raw)
+        except json.JSONDecodeError:
+            return resp.status, raw
+    finally:
+        conn.close()
+
+
+def parse_sse_turn_end(sse_raw: str) -> dict:
+    lines = sse_raw.splitlines()
+    for idx, line in enumerate(lines):
+        if line == "event: turn_end" and idx + 1 < len(lines) and lines[idx + 1].startswith("data: "):
+            return json.loads(lines[idx + 1][len("data: "):])
+    raise AssertionError(f"missing event: turn_end in SSE stream:\n{sse_raw[:600]}")
+
+
 # ---------------------------------------------------------------------------
 # Seam 5: Real dlopen EnginePlugin (libmock_engine_plugin.dylib)
 # ---------------------------------------------------------------------------
@@ -898,6 +944,344 @@ def test_seam5_engine_plugin():
             except subprocess.TimeoutExpired:
                 acp_proc.kill()
                 acp_proc.wait()
+
+        # 4. Concurrent B=4 continuous batching on `hz serve --socket ... --engine-plugin`
+        home_b4 = root / "home_serve_b4"
+        home_b4.mkdir()
+        b4_sock = f"/tmp/hz-seam5-b4-{os.getpid()}.sock"
+        if os.path.exists(b4_sock):
+            os.unlink(b4_sock)
+        b4_stats = root / "b4_stats.jsonl"
+        b4_sess_end = root / "b4_session_end.log"
+        b4_cfg = {
+            "max_concurrent": 4,
+            "delay_ms": 200,
+            "skip_tool": True,
+            "stats_log": str(b4_stats),
+            "session_end_log": str(b4_sess_end),
+        }
+        b4_proc = subprocess.Popen(
+            [
+                str(plugin_hz), "serve", "--socket", b4_sock, "--json",
+                "--engine-plugin", str(MOCK_PLUGIN),
+                "--engine-config", json.dumps(b4_cfg),
+            ],
+            cwd=str(work),
+            env=base_env(home_b4),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            b4_ready_line = b4_proc.stdout.readline()
+            assert b4_ready_line, f"hz serve B=4 closed early; stderr={b4_proc.stderr.read() if b4_proc.stderr else ''}"
+            b4_ready = json.loads(b4_ready_line)
+            assert b4_ready.get("socket") == b4_sock, f"unexpected ready payload: {b4_ready}"
+
+            barrier = threading.Barrier(4)
+
+            def run_b4_slot(idx: int) -> tuple[str, dict]:
+                st_c, created = unix_http_request(
+                    b4_sock,
+                    "POST",
+                    "/sessions",
+                    {
+                        "cwd": str(work),
+                        "provider": "openai-chat",
+                        "auth": "none",
+                        "persist_mode": "ephemeral",
+                    },
+                )
+                assert st_c == 201 and isinstance(created, dict), f"B=4 create slot {idx} failed: {st_c} {created}"
+                sid = created["id"]
+                barrier.wait(timeout=10.0)
+                st_t, turn_ack = unix_http_request(
+                    b4_sock,
+                    "POST",
+                    f"/sessions/{sid}/turns",
+                    {"text": f"batch request {idx}"},
+                )
+                assert st_t == 202, f"B=4 turn slot {idx} failed: {st_t} {turn_ack}"
+                st_e, sse_raw = unix_http_request(b4_sock, "GET", f"/sessions/{sid}/events", timeout=15.0)
+                assert st_e == 200 and isinstance(sse_raw, str), f"B=4 events slot {idx} failed: {st_e} {sse_raw}"
+                return sid, parse_sse_turn_end(sse_raw)
+
+            t_b4 = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                b4_results = list(pool.map(run_b4_slot, range(4)))
+            b4_wall_ms = (time.perf_counter() - t_b4) * 1000.0
+
+            for idx, (sid, te) in enumerate(b4_results):
+                assert te.get("status") in ("done", "replied"), f"B=4 slot {idx} ({sid}) bad status: {te}"
+                assert "Mock plugin complete." in te.get("summary", ""), f"B=4 slot {idx} missing summary: {te}"
+                usage = te.get("usage")
+                assert isinstance(usage, dict) and "cost_usd" in usage and usage["cost_usd"] is None, (
+                    f"B=4 slot {idx} local EnginePlugin must report cost_usd=null: {te}"
+                )
+
+            assert b4_stats.is_file(), "B=4 mock plugin did not write stats_log"
+            b4_rows = [json.loads(l) for l in b4_stats.read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert len(b4_rows) == 4, f"expected 4 stats rows, got {b4_rows}"
+            assert all(r["status"] == 0 for r in b4_rows), f"unexpected B=4 plugin statuses: {b4_rows}"
+            b4_peak = max(r["peak_concurrent"] for r in b4_rows)
+            assert b4_peak >= 2, f"expected concurrent continuous batching (peak_concurrent >= 2), got {b4_rows}"
+        finally:
+            b4_proc.send_signal(signal.SIGTERM)
+            try:
+                b4_rc = b4_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                b4_proc.kill()
+                b4_rc = b4_proc.wait()
+            if os.path.exists(b4_sock):
+                os.unlink(b4_sock)
+
+        assert b4_rc == 0, f"hz serve B=4 exited with rc={b4_rc}; stderr={b4_proc.stderr.read() if b4_proc.stderr else ''}"
+        assert b4_sess_end.is_file(), "B=4 mock plugin did not write session_end_log"
+        b4_ended = [l.strip() for l in b4_sess_end.read_text(encoding="utf-8").splitlines() if l.strip()]
+        b4_engine_sids = {r["session_id"] for r in b4_rows}
+        assert len(b4_engine_sids) == 4 and set(b4_ended) == b4_engine_sids, (
+            f"expected exact 1-to-1 B=4 engine session IDs {b4_engine_sids} in session_end_log, got {b4_ended}"
+        )
+        metrics["plugin_b4_wall_ms"] = round(b4_wall_ms, 1)
+        metrics["plugin_b4_peak_concurrent"] = b4_peak
+        metrics["plugin_b4_session_ends"] = len(b4_ended)
+        print(
+            f"    hz serve B=4 EnginePlugin    | 4x200ms wall={b4_wall_ms:5.1f}ms | "
+            f"peak_concurrent={b4_peak} | session_ends={len(b4_ended)} | cost_usd=null",
+            flush=True,
+        )
+
+        def wait_for_enter_count(enter_path: pathlib.Path, expected: int, timeout_s: float = 10.0) -> list[str]:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if enter_path.is_file():
+                    lines = [l.strip() for l in enter_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+                    if len(lines) >= expected:
+                        return lines
+                time.sleep(0.01)
+            actual = enter_path.read_text(encoding="utf-8").splitlines() if enter_path.is_file() else []
+            raise AssertionError(f"timed out waiting for {expected} generate entries in {enter_path} (got {len(actual)}: {actual})")
+
+        # 5. Targeted per-request cancel under concurrent B=2 (`hz_engine_cancel(handle, req_id)` zero blast radius)
+        home_b2 = root / "home_serve_b2"
+        home_b2.mkdir()
+        b2_stats = root / "b2_stats.jsonl"
+        b2_enter = root / "b2_enter.log"
+        b2_cfg = {
+            "max_concurrent": 2,
+            "delay_ms": 2000,
+            "skip_tool": True,
+            "enter_log": str(b2_enter),
+            "stats_log": str(b2_stats),
+        }
+        b2_proc = subprocess.Popen(
+            [
+                str(plugin_hz), "serve", "--host", "127.0.0.1", "--port", "0", "--json",
+                "--engine-plugin", str(MOCK_PLUGIN),
+                "--engine-config", json.dumps(b2_cfg),
+            ],
+            cwd=str(work),
+            env=base_env(home_b2),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            b2_ready_line = b2_proc.stdout.readline()
+            assert b2_ready_line, f"hz serve B=2 closed early; stderr={b2_proc.stderr.read() if b2_proc.stderr else ''}"
+            b2_url = json.loads(b2_ready_line)["url"]
+
+            def b2_post(path: str, payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"{b2_url}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            sid_a = b2_post("/sessions", {"cwd": str(work), "provider": "openai-chat", "auth": "none"})["id"]
+            sid_b = b2_post("/sessions", {"cwd": str(work), "provider": "openai-chat", "auth": "none"})["id"]
+
+            b2_post(f"/sessions/{sid_a}/turns", {"text": "slow session A"})
+            b2_post(f"/sessions/{sid_b}/turns", {"text": "slow session B"})
+            wait_for_enter_count(b2_enter, 2, timeout_s=10.0)
+
+            tc_target0 = time.perf_counter()
+            b2_post(f"/sessions/{sid_a}/cancel", {})
+            with urllib.request.urlopen(f"{b2_url}/sessions/{sid_a}/events", timeout=15.0) as ra:
+                sse_a = ra.read().decode("utf-8")
+            targeted_cancel_ms = (time.perf_counter() - tc_target0) * 1000.0
+            te_a = parse_sse_turn_end(sse_a)
+
+            with urllib.request.urlopen(f"{b2_url}/sessions/{sid_b}/events", timeout=15.0) as rb:
+                sse_b = rb.read().decode("utf-8")
+            te_b = parse_sse_turn_end(sse_b)
+
+            assert te_a.get("status") == "interrupted", f"expected Session A interrupted, got: {te_a}"
+            assert targeted_cancel_ms < 1500.0, f"targeted cancel of Session A did not beat 2000ms delay: {targeted_cancel_ms:.1f}ms"
+            assert te_b.get("status") in ("done", "replied"), f"Session B was disturbed by Session A cancel: {te_b}"
+            assert "Mock plugin complete." in te_b.get("summary", ""), f"Session B missing summary: {te_b}"
+            b_usage = te_b.get("usage")
+            assert isinstance(b_usage, dict) and "cost_usd" in b_usage and b_usage["cost_usd"] is None, (
+                f"Session B must report cost_usd=null: {te_b}"
+            )
+
+            assert b2_stats.is_file(), "B=2 mock plugin did not write stats_log"
+            b2_rows = [json.loads(l) for l in b2_stats.read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert len(b2_rows) == 2, f"expected 2 B=2 stats rows, got {b2_rows}"
+            assert sorted(r["status"] for r in b2_rows) == [-2, 0], f"expected [-2, 0] statuses, got {b2_rows}"
+            assert max(r["peak_concurrent"] for r in b2_rows) >= 2, f"expected B=2 overlap, got {b2_rows}"
+            metrics["plugin_b2_targeted_cancel_ms"] = round(targeted_cancel_ms, 1)
+            print(
+                f"    hz serve B=2 targeted cancel | cancel_A={targeted_cancel_ms:5.1f}ms (interrupted) | "
+                f"session_B={te_b['status']} undisturbed",
+                flush=True,
+            )
+        finally:
+            b2_proc.send_signal(signal.SIGTERM)
+            try:
+                b2_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                b2_proc.kill()
+                b2_proc.wait()
+
+        # 6. `hz mcp-serve --engine-plugin` over stdio: initialize + hz_run + parallel B=2 hz_start + targeted hz_cancel
+        home_mcp = root / "home_mcp_plugin"
+        home_mcp.mkdir()
+        mcp_stats = root / "mcp_stats.jsonl"
+        mcp_enter = root / "mcp_enter.log"
+        mcp_sess_end = root / "mcp_session_end.log"
+        mcp_cfg = {
+            "max_concurrent": 2,
+            "delay_ms": 1500,
+            "skip_tool": True,
+            "enter_log": str(mcp_enter),
+            "stats_log": str(mcp_stats),
+            "session_end_log": str(mcp_sess_end),
+        }
+        t_mcp0 = time.perf_counter()
+        mcp_proc = subprocess.Popen(
+            [
+                str(plugin_hz), "mcp-serve",
+                "--engine-plugin", str(MOCK_PLUGIN),
+                "--engine-config", json.dumps(mcp_cfg),
+            ],
+            cwd=str(work),
+            env=base_env(home_mcp),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert mcp_proc.stdin is not None and mcp_proc.stdout is not None
+        mcp_rc = -1
+        try:
+            def mcp_rpc(req_id: int, method: str, params: dict | None = None) -> dict:
+                msg: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
+                if params is not None:
+                    msg["params"] = params
+                mcp_proc.stdin.write(json.dumps(msg) + "\n")
+                mcp_proc.stdin.flush()
+                line = mcp_proc.stdout.readline()
+                assert line, (
+                    f"hz mcp-serve --engine-plugin closed early on id={req_id}; "
+                    f"stderr={mcp_proc.stderr.read() if mcp_proc.stderr else ''}"
+                )
+                resp = json.loads(line)
+                assert resp.get("id") == req_id, f"unexpected response id: {resp}"
+                return resp
+
+            def mcp_tool_call(req_id: int, tool_name: str, arguments: dict) -> dict:
+                resp = mcp_rpc(req_id, "tools/call", {"name": tool_name, "arguments": arguments})
+                result = resp["result"]
+                assert result.get("isError") is False, f"{tool_name} returned error: {resp}"
+                return json.loads(result["content"][0]["text"])
+
+            r_init = mcp_rpc(1, "initialize", {"protocolVersion": "2025-06-18"})
+            assert r_init["result"]["serverInfo"]["name"] == "handz"
+            mcp_proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            mcp_proc.stdin.flush()
+
+            run_obj = mcp_tool_call(2, "hz_run", {"task": "sync engine plugin run", "cwd": str(work)})
+            assert run_obj.get("status") == "done", f"unexpected hz_run plugin status: {run_obj}"
+            assert "Mock plugin complete." in run_obj.get("summary", ""), f"unexpected hz_run summary: {run_obj}"
+            run_usage = run_obj.get("usage")
+            assert isinstance(run_usage, dict) and "cost_usd" in run_usage and run_usage["cost_usd"] is None, (
+                f"hz_run local EnginePlugin must report cost_usd=null: {run_obj}"
+            )
+
+            j1 = mcp_tool_call(3, "hz_start", {"task": "parallel plugin job 1", "cwd": str(work)})
+            j2 = mcp_tool_call(4, "hz_start", {"task": "parallel plugin job 2", "cwd": str(work)})
+            job1_id, job2_id = j1["job_id"], j2["job_id"]
+
+            # Wait deterministically until hz_run (1) + both hz_start jobs (2, 3) have entered hz_engine_generate.
+            wait_for_enter_count(mcp_enter, 3, timeout_s=10.0)
+            rpc_id = 10
+
+            can1 = mcp_tool_call(rpc_id, "hz_cancel", {"job_id": job1_id})
+            rpc_id += 1
+            assert can1.get("cancelled") is True, f"expected job1 cancelled=true: {can1}"
+
+            st1: dict = {}
+            st2: dict = {}
+            poll_deadline = time.monotonic() + 15.0
+            while time.monotonic() < poll_deadline:
+                st1 = mcp_tool_call(rpc_id, "hz_status", {"job_id": job1_id})
+                rpc_id += 1
+                st2 = mcp_tool_call(rpc_id, "hz_status", {"job_id": job2_id})
+                rpc_id += 1
+                if st1.get("done") and st2.get("done"):
+                    break
+                time.sleep(0.02)
+
+            assert st1.get("done") is True and st1.get("status") == "interrupted", (
+                f"expected Job 1 interrupted: {st1}"
+            )
+            assert st2.get("done") is True and st2.get("status") == "done", (
+                f"expected Job 2 done undisturbed: {st2}"
+            )
+            assert "Mock plugin complete." in st2.get("summary", ""), f"Job 2 missing summary: {st2}"
+            for label, st_obj in (("job1", st1), ("job2", st2)):
+                u_obj = st_obj.get("usage")
+                assert isinstance(u_obj, dict) and "cost_usd" in u_obj and u_obj["cost_usd"] is None, (
+                    f"mcp-serve {label} local EnginePlugin must report cost_usd=null: {st_obj}"
+                )
+
+            mcp_proc.stdin.close()
+            mcp_rc = mcp_proc.wait(timeout=10)
+        finally:
+            if mcp_proc.stdin and not mcp_proc.stdin.closed:
+                mcp_proc.stdin.close()
+            if mcp_proc.poll() is None:
+                mcp_proc.kill()
+                mcp_rc = mcp_proc.wait()
+
+        assert mcp_rc == 0, (
+            f"hz mcp-serve --engine-plugin exited with rc={mcp_rc}; "
+            f"stderr={mcp_proc.stderr.read() if mcp_proc.stderr else ''}"
+        )
+        assert mcp_stats.is_file(), "mcp-serve mock plugin did not write stats_log"
+        mcp_rows = [json.loads(l) for l in mcp_stats.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(mcp_rows) == 3, f"expected 3 mcp-serve stats rows (hz_run + 2 hz_start), got {mcp_rows}"
+        assert sorted(r["status"] for r in mcp_rows) == [-2, 0, 0], f"unexpected mcp-serve plugin statuses: {mcp_rows}"
+        assert max(r["peak_concurrent"] for r in mcp_rows) >= 2, f"expected B=2 overlap in mcp-serve, got {mcp_rows}"
+        assert mcp_sess_end.is_file(), "mcp-serve mock plugin did not write session_end_log"
+        mcp_ended = [l.strip() for l in mcp_sess_end.read_text(encoding="utf-8").splitlines() if l.strip()]
+        mcp_engine_sids = {r["session_id"] for r in mcp_rows}
+        assert len(mcp_engine_sids) == 3 and set(mcp_ended) == mcp_engine_sids, (
+            f"expected exact 1-to-1 mcp-serve engine session IDs {mcp_engine_sids} in session_end_log, got {mcp_ended}"
+        )
+        mcp_wall_ms = (time.perf_counter() - t_mcp0) * 1000.0
+        metrics["plugin_mcp_serve_wall_ms"] = round(mcp_wall_ms, 1)
+        metrics["plugin_mcp_session_ends"] = len(mcp_ended)
+        print(
+            f"    hz mcp-serve --engine-plugin | hz_run + B=2 hz_start + targeted hz_cancel wall={mcp_wall_ms:5.1f}ms | "
+            f"session_ends={len(mcp_ended)} | cost_usd=null",
+            flush=True,
+        )
     return metrics
 
 

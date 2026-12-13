@@ -1578,9 +1578,9 @@ def test_phase1_host_resilience_regressions() -> None:
             assert live_usage["cached_tokens"] == 300, f"unexpected live cached_tokens: {live_usage}"
             assert live_usage["output_tokens"] == 80, f"unexpected live output_tokens: {live_usage}"
             assert live_usage["reasoning_tokens"] == 25, f"unexpected live reasoning_tokens: {live_usage}"
-            # gpt-6-astra: 900*10/1e6 + 300*1/1e6 + 80*50/1e6 = 0.0133
-            assert live_usage["cost_usd"] > 0.0 and abs(live_usage["cost_usd"] - 0.0133) < 1e-6, (
-                f"unexpected live cost_usd: {live_usage}"
+            # Honest Cost Metering: local loopback mock without pricing or server-reported cost_usd emits JSON null.
+            assert "cost_usd" in live_usage and live_usage["cost_usd"] is None, (
+                f"expected unmetered local cost_usd=null in live usage: {live_usage}"
             )
 
             release_turn2.set()
@@ -1637,9 +1637,9 @@ def test_phase1_host_resilience_regressions() -> None:
             assert final_usage["cached_tokens"] == 1200, f"unexpected final cached_tokens: {final_usage}"
             assert final_usage["output_tokens"] == 120, f"unexpected final output_tokens: {final_usage}"
             assert final_usage["reasoning_tokens"] == 35, f"unexpected final reasoning_tokens: {final_usage}"
-            # Turn 2: 600*10/1e6 + 900*1/1e6 + 40*50/1e6 = 0.0089; cumulative = 0.0222
-            assert final_usage["cost_usd"] > 0.0 and abs(final_usage["cost_usd"] - 0.0222) < 1e-6, (
-                f"unexpected final cost_usd: {final_usage}"
+            # Honest Cost Metering: local loopback mock without pricing or server-reported cost_usd emits JSON null.
+            assert "cost_usd" in final_usage and final_usage["cost_usd"] is None, (
+                f"expected unmetered local cost_usd=null in final usage: {final_usage}"
             )
         finally:
             release_turn2.set()

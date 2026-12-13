@@ -75,12 +75,10 @@ pub const RunControl = struct {
     /// Protected by `mutex`. Only non-null while a live `WsClient` is open; cleared under `mutex`
     /// BEFORE `client.deinit()`, so `cancel()` never races destruction.
     active_ws: NetWsClientPtr = null,
-    /// Protected by `mutex`. Only non-null while inside `executeEnginePluginRequest`; cleared under
-    /// `mutex` in `defer` before returning or closing the engine.
+    /// Protected by `mutex`. While registered, ID zero means waiting for a slot;
+    /// a nonzero ID targets the current generation.
     active_engine: ?*engine_plugin.SharedEngine = null,
-    /// Protected by `mutex`. Non-null while waiting to acquire a busy `SharedEngine` so `cancel()`
-    /// immediately wakes the condvar waiter.
-    waiting_engine: ?*engine_plugin.SharedEngine = null,
+    active_engine_request_id: u64 = 0,
     /// Protected by `mutex`. Non-empty only while a parallel bash batch is executing; cleared under
     /// `mutex` before worker handles go out of scope.
     active_parallel_procs: []exec.ActiveProcess = &.{},
@@ -178,26 +176,24 @@ pub const RunControl = struct {
         self.socket_guard.abort(self.io);
         self.active_proc.cancel();
 
-        var waiting_eng: ?*engine_plugin.SharedEngine = null;
-        {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            if (comptime build_options.enable_net) {
-                if (self.active_ws) |client| {
-                    client.close();
-                }
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (comptime build_options.enable_net) {
+            if (self.active_ws) |client| {
+                client.close();
             }
-            if (self.active_engine) |eng| {
-                eng.cancel();
-            }
-            waiting_eng = self.waiting_engine;
-            for (self.active_parallel_procs) |*ap| {
-                ap.cancel();
-            }
-            self.signalWakeupLocked();
         }
-        if (waiting_eng) |weng| {
-            weng.wakeWaiters(self.io);
+        for (self.active_parallel_procs) |*ap| {
+            ap.cancel();
+        }
+        self.signalWakeupLocked();
+        // Keep the engine registered until cancel/wake returns. The engine mutex is a leaf lock.
+        if (self.active_engine) |eng| {
+            if (self.active_engine_request_id != 0) {
+                eng.cancelRequest(self.active_engine_request_id);
+            } else {
+                eng.wakeWaiters(self.io);
+            }
         }
     }
 
@@ -356,6 +352,7 @@ pub const CachedSessionState = struct {
         self.sess.cfg.auth_kind = "none";
         self.sess.cfg.is_chatgpt_plan = false;
         self.sess.cfg.is_grok_plan = false;
+        self.sess.cfg.is_engine_plugin = false;
         self.sess.cfg.api_base = self.loaded.scfg.api_base;
         self.sess.cfg.grok_client_version = self.loaded.base_scfg.grok_client_version;
     }
@@ -393,6 +390,8 @@ pub const WarmSession = struct {
     last_api_base: []u8 = &.{},
     log_handles: SessionLogHandles = .{},
     cached_session: ?*CachedSessionState = null,
+    bound_engine: ?*engine_plugin.SharedEngine = null,
+    engine_session_id: []u8 = &.{},
     last_used_ns: i96,
 
     pub fn init(
@@ -424,7 +423,29 @@ pub const WarmSession = struct {
         }
     }
 
+    pub fn bindSharedEngine(self: *WarmSession, eng: *engine_plugin.SharedEngine, session_id: []const u8) Allocator.Error!void {
+        if (self.bound_engine == eng and std.mem.eql(u8, self.engine_session_id, session_id)) return;
+        const id = try self.allocator.dupe(u8, session_id);
+        self.releaseSharedEngineBinding(true);
+        self.bound_engine = eng;
+        self.engine_session_id = id;
+    }
+
+    fn releaseSharedEngineBinding(self: *WarmSession, end_engine_session: bool) void {
+        if (self.bound_engine) |eng| {
+            if (end_engine_session) eng.sessionEnd(self.engine_session_id);
+            self.bound_engine = null;
+            self.allocator.free(self.engine_session_id);
+            self.engine_session_id = &.{};
+        }
+    }
+
     pub fn deinit(self: *WarmSession) void {
+        self.deinitWithSessionEnd(true);
+    }
+
+    pub fn deinitWithSessionEnd(self: *WarmSession, end_engine_session: bool) void {
+        self.releaseSharedEngineBinding(end_engine_session);
         self.evictSession();
         self.resetShell();
         self.persistent_ws.deinit(self.allocator);
@@ -588,7 +609,7 @@ pub const RunOptions = struct {
     api_base_override: ?[]const u8 = null,
     api_key_env_override: ?[]const u8 = null,
     auth_mode_override: ?harness.AuthMode = null,
-    no_stream_override: ?bool = null,
+    stream_override: ?bool = null,
     max_output_tokens_override: ?u64 = null,
     extra_headers_override: ?[]const pmod.Header = null,
     engine_plugin_path: ?[]const u8 = null,
@@ -846,8 +867,6 @@ const SessionRuntime = struct {
                 ctrl.mutex.lockUncancelable(self.io);
                 ctrl.ws_in_recv = false;
                 ctrl.active_ws = null;
-                ctrl.active_engine = null;
-                ctrl.waiting_engine = null;
                 ctrl.active_parallel_procs = &.{};
                 ctrl.mutex.unlock(self.io);
             }
@@ -867,6 +886,14 @@ const SessionRuntime = struct {
         }
         self.local_log_handles.close(self.io);
         if (self.active_state) |cs| {
+            if (self.activeEngine()) |eng| {
+                const should_end = (self.owned_engine != null) or
+                    (self.warm_opt == null and !self.opts.interactive) or
+                    (cs.persist_mode == .ephemeral);
+                if (should_end) {
+                    eng.sessionEnd(cs.sess.cfg.session_id);
+                }
+            }
             cs.deinit();
             self.stateAllocator().destroy(cs);
             self.active_state = null;
@@ -1252,8 +1279,12 @@ const SessionRuntime = struct {
         cs.sess.cfg.shell_mode = self.opts.shell_mode_override orelse base.shell_mode;
         cs.sess.cfg.ws_mode = if (active_eng != null) .off else (self.opts.ws_mode_override orelse base.ws_mode);
         cs.sess.cfg.skip_body_json = (active_eng != null);
+        cs.sess.cfg.is_engine_plugin = (active_eng != null);
+        if (self.opts.shared_engine) |eng| {
+            try w.bindSharedEngine(eng, cs.sess.cfg.session_id);
+        }
         cs.sess.cfg.raw_output = self.opts.raw_output_override orelse base.raw_output;
-        cs.sess.cfg.stream = if (self.opts.no_stream_override) |ns| !ns else base.stream;
+        cs.sess.cfg.stream = self.opts.stream_override orelse base.stream;
         cs.sess.cfg.max_output_tokens = if (self.opts.max_output_tokens_override) |mot|
             (if (mot > 0) mot else base.max_output_tokens)
         else
@@ -1364,6 +1395,9 @@ const SessionRuntime = struct {
         if (active_eng != null) {
             cs.loaded.scfg.ws_mode = .off;
             cs.loaded.scfg.skip_body_json = true;
+            cs.loaded.scfg.is_engine_plugin = true;
+        } else {
+            cs.loaded.scfg.is_engine_plugin = false;
         }
 
         cs.sess = try harness.Session.init(state_alloc, cs.loaded.scfg, store.nowMs(self.io));
@@ -1372,12 +1406,23 @@ const SessionRuntime = struct {
         self.active_state = cs;
         cs_owned = false;
 
+        if (self.warm_opt) |w| {
+            if (self.opts.shared_engine) |eng| {
+                if (cs.persist_mode != .ephemeral) {
+                    try w.bindSharedEngine(eng, cs.sess.cfg.session_id);
+                }
+            }
+        }
+
         self.bindRunLocalPointers();
 
         self.resumed = if (cs.persist_mode != .ephemeral)
             try config.loadPriorState(self.allocator, self.io, self.opts.session_dir, prior_meta_load.value, &cs.sess, &cs.stat_cache)
         else
             false;
+        if (self.resumed and prior_meta_load.value == null and cs.sess.transcript.items.items.len != 0) {
+            cs.sess.markCostHistoryUnknown();
+        }
         if (self.resumed and !cs.sess.cfg.ephemeral) {
             _ = try config.rehydrateToolOutputPathsFromOffset(
                 self.allocator,
@@ -2205,6 +2250,8 @@ const SessionRuntime = struct {
             }
         } else |_| {}
 
+        // An owned engine ends with the turn even when the harness state stays warm.
+        if (self.owned_engine) |*eng| eng.sessionEnd(cs.sess.cfg.session_id);
         cs.detachRunLocalPointers();
         w.evictSession();
         w.cached_session = cs;
@@ -3823,6 +3870,10 @@ test "cross-provider resume fails closed with error.ProviderSwitchNotSupported w
     try std.testing.expect(sctx.saw_model.load(.acquire));
 }
 
+fn testEngineAbiVersion() callconv(.c) u32 {
+    return engine_plugin.ENGINE_ABI_VERSION;
+}
+
 test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees result, and supports lock-free cancel" {
     if (comptime !build_options.enable_responses) return;
     const alloc = std.testing.allocator;
@@ -3831,9 +3882,12 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
     const MockState = struct {
         calls: std.atomic.Value(usize) = .init(0),
         frees: std.atomic.Value(usize) = .init(0),
-        cancel_called: std.atomic.Value(bool) = .init(false),
+        cancel_called: Io.Event = .unset,
+        last_cancel_req_id: std.atomic.Value(u64) = .init(0),
+        session_end_calls: std.atomic.Value(usize) = .init(0),
         block_for_cancel: bool = false,
-        in_generate: std.atomic.Value(bool) = .init(false),
+        entered: Io.Event = .unset,
+        timed_out: bool = false,
         io: Io,
 
         fn versionFn() callconv(.c) [*:0]const u8 {
@@ -3843,9 +3897,14 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
             return null;
         }
         fn destroyFn(_: engine_plugin.HzEngineHandle) callconv(.c) void {}
-        fn cancelFn(h: engine_plugin.HzEngineHandle) callconv(.c) void {
+        fn cancelFn(h: engine_plugin.HzEngineHandle, req_id: u64) callconv(.c) void {
             const st: *@This() = @ptrCast(@alignCast(h));
-            st.cancel_called.store(true, .release);
+            st.last_cancel_req_id.store(req_id, .release);
+            st.cancel_called.set(st.io);
+        }
+        fn sessionEndFn(h: engine_plugin.HzEngineHandle, _: [*]const u8, len: usize) callconv(.c) void {
+            const st: *@This() = @ptrCast(@alignCast(h));
+            if (len > 0) _ = st.session_end_calls.fetchAdd(1, .acq_rel);
         }
         fn freeResultFn(h: engine_plugin.HzEngineHandle, out: *engine_plugin.GenerateResult) callconv(.c) void {
             const st: *@This() = @ptrCast(@alignCast(h));
@@ -3859,14 +3918,18 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
             out: *engine_plugin.GenerateResult,
         ) callconv(.c) c_int {
             const st: *@This() = @ptrCast(@alignCast(h));
+            if (params.request_id == 0) {
+                out.status = -1;
+                return -1;
+            }
             const n = st.calls.fetchAdd(1, .acq_rel) + 1;
-            st.in_generate.store(true, .release);
-            defer st.in_generate.store(false, .release);
-
             if (st.block_for_cancel) {
-                while (!st.cancel_called.load(.acquire)) {
-                    st.io.sleep(.fromMilliseconds(2), .awake) catch {};
-                }
+                st.entered.set(st.io);
+                st.cancel_called.waitTimeout(st.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+                    st.timed_out = true;
+                    out.status = -1;
+                    return -1;
+                };
                 if (params.on_token) |cb| {
                     const tok = "partial";
                     _ = cb(params.user_data, tok.ptr, tok.len, 0);
@@ -3940,12 +4003,14 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
     var shared = engine_plugin.SharedEngine{
         .plugin = .{
             .lib = undefined,
+            .abi_version_fn = testEngineAbiVersion,
             .version_fn = MockState.versionFn,
             .create_fn = MockState.createFn,
             .destroy_fn = MockState.destroyFn,
             .generate_fn = MockState.generateFn,
             .free_result_fn = MockState.freeResultFn,
             .cancel_fn = MockState.cancelFn,
+            .session_end_fn = MockState.sessionEndFn,
         },
         .handle = @ptrCast(&st),
     };
@@ -3980,40 +4045,47 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
     try std.testing.expectEqual(@as(usize, 2), st.frees.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), dtrack.text_deltas);
     try std.testing.expectEqual(@as(usize, 1), dtrack.reasoning_deltas);
+    try std.testing.expectEqual(@as(usize, 1), st.session_end_calls.load(.acquire));
 
     st.block_for_cancel = true;
-    st.cancel_called.store(false, .release);
+    st.last_cancel_req_id.store(0, .release);
     var ctrl = RunControl.init(alloc, io);
     defer ctrl.deinit();
 
     const Canceller = struct {
         st: *MockState,
         ctrl: *RunControl,
-        io: Io,
+        timed_out: bool = false,
+
         fn run(ctx: *@This()) void {
-            while (!ctx.st.in_generate.load(.acquire)) {
-                ctx.io.sleep(.fromMilliseconds(1), .awake) catch {};
-            }
+            ctx.st.entered.waitTimeout(ctx.st.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+                ctx.timed_out = true;
+                return;
+            };
             ctx.ctrl.cancel();
         }
     };
-    var cctx = Canceller{ .st = &st, .ctrl = &ctrl, .io = io };
-    var cancel_future = try io.concurrent(Canceller.run, .{&cctx});
-
-    var cancel_outcome = try runSession(alloc, io, .{
-        .session_dir = tmp_dir,
-        .home_dir = tmp_dir,
-        .message = "cancel me",
-        .persist_mode_override = .ephemeral,
-        .shared_engine = &shared,
-        .control = &ctrl,
-    });
+    var cctx = Canceller{ .st = &st, .ctrl = &ctrl };
+    var cancel_outcome = blk: {
+        var cancel_future = try io.concurrent(Canceller.run, .{&cctx});
+        defer cancel_future.await(io);
+        break :blk try runSession(alloc, io, .{
+            .session_dir = tmp_dir,
+            .home_dir = tmp_dir,
+            .message = "cancel me",
+            .persist_mode_override = .ephemeral,
+            .shared_engine = &shared,
+            .control = &ctrl,
+        });
+    };
     defer cancel_outcome.deinit(alloc);
-    cancel_future.await(io);
-
-    try std.testing.expect(st.cancel_called.load(.acquire));
+    if (cctx.timed_out or st.timed_out) return error.TestTimeout;
+    try std.testing.expect(st.cancel_called.isSet());
+    try std.testing.expect(st.last_cancel_req_id.load(.acquire) > 0);
     try std.testing.expectEqual(harness.SessionStatus.interrupted, cancel_outcome.status);
     try std.testing.expect(ctrl.active_engine == null);
+    try std.testing.expectEqual(@as(u64, 0), ctrl.active_engine_request_id);
+    try std.testing.expectEqual(@as(usize, 2), st.session_end_calls.load(.acquire));
 
     {
         const Neg2Engine = struct {
@@ -4037,6 +4109,7 @@ test "SharedEngine zero-HTTP execution streams tokens, runs bash tool, frees res
         var n2_shared = engine_plugin.SharedEngine{
             .plugin = .{
                 .lib = undefined,
+                .abi_version_fn = testEngineAbiVersion,
                 .version_fn = MockState.versionFn,
                 .create_fn = MockState.createFn,
                 .destroy_fn = MockState.destroyFn,
@@ -4256,6 +4329,7 @@ test "EnginePlugin zero-reparse reads BuiltRequest directly and surfaces Generat
         var shared = engine_plugin.SharedEngine{
             .plugin = .{
                 .lib = undefined,
+                .abi_version_fn = testEngineAbiVersion,
                 .version_fn = NoUsageRespEngine.versionFn,
                 .create_fn = NoUsageRespEngine.createFn,
                 .destroy_fn = NoUsageRespEngine.destroyFn,
@@ -4317,6 +4391,7 @@ test "EnginePlugin zero-reparse reads BuiltRequest directly and surfaces Generat
         var shared = engine_plugin.SharedEngine{
             .plugin = .{
                 .lib = undefined,
+                .abi_version_fn = testEngineAbiVersion,
                 .version_fn = ZeroUsageChatEngine.versionFn,
                 .create_fn = ZeroUsageChatEngine.createFn,
                 .destroy_fn = ZeroUsageChatEngine.destroyFn,
@@ -5371,6 +5446,7 @@ test "WarmSession reuses full harness.Session + WireCache across turns and inval
     var shared = engine_plugin.SharedEngine{
         .plugin = .{
             .lib = undefined,
+            .abi_version_fn = testEngineAbiVersion,
             .version_fn = PrefixEngine.versionFn,
             .create_fn = PrefixEngine.createFn,
             .destroy_fn = PrefixEngine.destroyFn,
@@ -5390,6 +5466,8 @@ test "WarmSession reuses full harness.Session + WireCache across turns and inval
             .session_dir = session_dir,
             .home_dir = tmp_root,
             .message = "turn 1 msg",
+            .stream_override = false,
+            .max_output_tokens_override = 512,
             .interactive = true,
             .shared_engine = &shared,
             .warm = &warm,
@@ -5397,6 +5475,8 @@ test "WarmSession reuses full harness.Session + WireCache across turns and inval
         defer out1.deinit(alloc);
         try std.testing.expectEqual(harness.SessionStatus.replied, out1.status);
         try std.testing.expect(warm.cached_session != null);
+        try std.testing.expectEqual(false, warm.cached_session.?.sess.cfg.stream);
+        try std.testing.expectEqual(@as(?u64, 512), warm.cached_session.?.sess.cfg.max_output_tokens);
         try std.testing.expectEqual(@as(u64, 0), warm.cached_session.?.reuse_count);
         try std.testing.expectEqual(@as(usize, 0), eng_state.last_stable_prefix.load(.acquire));
     }
@@ -5408,6 +5488,8 @@ test "WarmSession reuses full harness.Session + WireCache across turns and inval
             .session_dir = session_dir,
             .home_dir = tmp_root,
             .message = "turn 2 msg",
+            .stream_override = true,
+            .max_output_tokens_override = 1024,
             .interactive = true,
             .shared_engine = &shared,
             .warm = &warm,
@@ -5415,6 +5497,8 @@ test "WarmSession reuses full harness.Session + WireCache across turns and inval
         defer out2.deinit(alloc);
         try std.testing.expectEqual(harness.SessionStatus.replied, out2.status);
         try std.testing.expect(warm.cached_session != null);
+        try std.testing.expectEqual(true, warm.cached_session.?.sess.cfg.stream);
+        try std.testing.expectEqual(@as(?u64, 1024), warm.cached_session.?.sess.cfg.max_output_tokens);
         try std.testing.expectEqual(@as(u64, 1), warm.cached_session.?.reuse_count);
         try std.testing.expect(eng_state.last_stable_prefix.load(.acquire) >= 1);
         try std.testing.expectEqual(rebuilds_after_t1, warm.cached_session.?.sess.tools_stats_rebuilds);
@@ -5471,6 +5555,24 @@ test "WarmSession reuses full harness.Session + WireCache across turns and inval
         try std.testing.expect(warm.cached_session != null);
         try std.testing.expectEqual(@as(u64, 0), warm.cached_session.?.reuse_count);
     }
+
+    // Neither missing nor unreadable metadata makes existing history free.
+    const meta_path = try std.fmt.allocPrint(alloc, "{s}/.state/meta.json", .{session_dir});
+    defer alloc.free(meta_path);
+    try Io.Dir.cwd().deleteFile(io, meta_path);
+    for ([_]?[]const u8{ null, "{" }) |meta| {
+        if (meta) |bytes| try store.writeFileAtomicOpts(alloc, io, meta_path, bytes, false, false);
+        var rt = SessionRuntime.init(alloc, io, .{
+            .session_dir = session_dir,
+            .home_dir = tmp_root,
+            .shared_engine = &shared,
+            .warm = &warm,
+        });
+        defer rt.deinit();
+        try rt.initAndRestore();
+        try std.testing.expect(rt.resumed);
+        try std.testing.expect(rt.sess().meta.cost == .unknown);
+    }
 }
 
 test "UsageSink receives live monotonic token and call-count updates across a multi-turn run" {
@@ -5522,6 +5624,7 @@ test "UsageSink receives live monotonic token and call-count updates across a mu
     var shared = engine_plugin.SharedEngine{
         .plugin = .{
             .lib = undefined,
+            .abi_version_fn = testEngineAbiVersion,
             .version_fn = TwoTurnEngine.versionFn,
             .create_fn = TwoTurnEngine.createFn,
             .destroy_fn = TwoTurnEngine.destroyFn,
@@ -5648,6 +5751,7 @@ test "WarmSession does not stash Turn-1 structural overrides and cold resume dra
     var shared = engine_plugin.SharedEngine{
         .plugin = .{
             .lib = undefined,
+            .abi_version_fn = testEngineAbiVersion,
             .version_fn = InspectEngine.versionFn,
             .create_fn = InspectEngine.createFn,
             .destroy_fn = InspectEngine.destroyFn,
@@ -5749,6 +5853,7 @@ test "runSession cold restore on corrupt transcript.json returns error.CorruptTr
     var shared = engine_plugin.SharedEngine{
         .plugin = .{
             .lib = undefined,
+            .abi_version_fn = testEngineAbiVersion,
             .version_fn = DummyEngine.versionFn,
             .create_fn = DummyEngine.createFn,
             .destroy_fn = DummyEngine.destroyFn,
@@ -6096,4 +6201,279 @@ test "runner Grok OAuth routes api.x.ai to proxy base, forwards client version, 
     try std.testing.expectEqualStrings("2.3.4", testWsFindHeader(api_mock.req1_head.?, "x-grok-client-version").?);
     try std.testing.expectEqualStrings("xai-grok-cli", testWsFindHeader(api_mock.req1_head.?, "X-XAI-Token-Auth").?);
     try std.testing.expectEqualStrings("Bearer grok-fresh-tok", testWsFindHeader(api_mock.req2_head.?, "Authorization").?);
+}
+
+test "SharedEngine concurrent batching runs parallel sessions, cancels 1 request without disturbing siblings, sets is_engine_plugin, and fires sessionEnd on WarmSession close" {
+    if (comptime !build_options.enable_responses) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ConcurrentEngine = struct {
+        io: Io,
+        in_generate: std.atomic.Value(u32) = .init(0),
+        all_entered: Io.Event = .unset,
+        cancel_seen: Io.Event = .unset,
+        timed_out: std.atomic.Value(bool) = .init(false),
+        victim_req_id: std.atomic.Value(u64) = .init(0),
+        cancel_calls: std.atomic.Value(u32) = .init(0),
+        last_cancel_req_id: std.atomic.Value(u64) = .init(0),
+        session_end_calls: std.atomic.Value(u32) = .init(0),
+        direct_reply: std.atomic.Value(bool) = .init(false),
+
+        fn versionFn() callconv(.c) [*:0]const u8 {
+            return "concurrent-batch-1.0";
+        }
+        fn createFn(_: [*]const u8, _: usize) callconv(.c) ?engine_plugin.HzEngineHandle {
+            return null;
+        }
+        fn destroyFn(_: engine_plugin.HzEngineHandle) callconv(.c) void {}
+        fn maxConcFn(_: engine_plugin.HzEngineHandle) callconv(.c) u32 {
+            return 4;
+        }
+        fn cancelFn(h: engine_plugin.HzEngineHandle, req_id: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(h));
+            self.last_cancel_req_id.store(req_id, .seq_cst);
+            _ = self.cancel_calls.fetchAdd(1, .seq_cst);
+            self.cancel_seen.set(self.io);
+        }
+        fn sessionEndFn(h: engine_plugin.HzEngineHandle, _: [*]const u8, len: usize) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(h));
+            if (len > 0) _ = self.session_end_calls.fetchAdd(1, .seq_cst);
+        }
+        fn generateFn(
+            h: engine_plugin.HzEngineHandle,
+            params: *const engine_plugin.GenerateParams,
+            out: *engine_plugin.GenerateResult,
+        ) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(h));
+            if (self.direct_reply.load(.acquire)) {
+                const resp =
+                    "{\"id\":\"r_direct\",\"status\":\"completed\"," ++
+                    "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"warm direct ok\"}]}]," ++
+                    "\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}";
+                out.status = 0;
+                out.response_json_ptr = resp.ptr;
+                out.response_json_len = resp.len;
+                return 0;
+            }
+
+            if (params.items_ptr) |items| {
+                for (items[0..params.item_count]) |it| {
+                    if (std.mem.indexOf(u8, it.json_ptr[0..it.json_len], "VICTIM_REQ") != null) {
+                        self.victim_req_id.store(params.request_id, .seq_cst);
+                        break;
+                    }
+                }
+            }
+            const now_in = self.in_generate.fetchAdd(1, .seq_cst) + 1;
+            defer _ = self.in_generate.fetchSub(1, .seq_cst);
+            if (now_in == 3) self.all_entered.set(self.io);
+            self.cancel_seen.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {
+                self.timed_out.store(true, .seq_cst);
+                out.status = -1;
+                return -1;
+            };
+            const cancelled_id = self.last_cancel_req_id.load(.seq_cst);
+            if (cancelled_id == 0 or cancelled_id == params.request_id) {
+                out.status = -2;
+                return -2;
+            }
+
+            const resp =
+                "{\"id\":\"r_sib\",\"status\":\"completed\"," ++
+                "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"sibling ok\"}]}]," ++
+                "\"usage\":{\"input_tokens\":20,\"output_tokens\":5}}";
+            out.status = 0;
+            out.response_json_ptr = resp.ptr;
+            out.response_json_len = resp.len;
+            return 0;
+        }
+    };
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_root = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-conc-eng-{s}", .{&hex});
+    defer alloc.free(tmp_root);
+    defer Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    try store.ensureDir(io, tmp_root);
+
+    var eng_st = ConcurrentEngine{ .io = io };
+    var shared = engine_plugin.SharedEngine{
+        .plugin = .{
+            .lib = undefined,
+            .abi_version_fn = testEngineAbiVersion,
+            .version_fn = ConcurrentEngine.versionFn,
+            .create_fn = ConcurrentEngine.createFn,
+            .destroy_fn = ConcurrentEngine.destroyFn,
+            .generate_fn = ConcurrentEngine.generateFn,
+            .cancel_fn = ConcurrentEngine.cancelFn,
+            .max_concurrent_fn = ConcurrentEngine.maxConcFn,
+            .session_end_fn = ConcurrentEngine.sessionEndFn,
+        },
+        .handle = @ptrCast(&eng_st),
+        .max_concurrent = 4,
+    };
+
+    var ctrl1 = RunControl.init(alloc, io);
+    defer ctrl1.deinit();
+
+    const WorkerArgs = struct {
+        alloc: Allocator,
+        io: Io,
+        dir: []const u8,
+        msg: []const u8,
+        shared: *engine_plugin.SharedEngine,
+        ctrl: ?*RunControl = null,
+        status: harness.SessionStatus = .@"error",
+        summary: []u8 = &.{},
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            if (runSession(ctx.alloc, ctx.io, .{
+                .session_dir = ctx.dir,
+                .home_dir = ctx.dir,
+                .message = ctx.msg,
+                .provider_override = .openai_responses,
+                .persist_mode_override = .ephemeral,
+                .shared_engine = ctx.shared,
+                .control = ctx.ctrl,
+            })) |out_val| {
+                var out = out_val;
+                ctx.status = out.status;
+                ctx.summary = out.summary;
+                out.summary = &.{};
+                out.deinit(ctx.alloc);
+            } else |e| {
+                ctx.err = e;
+            }
+        }
+    };
+
+    var w1 = WorkerArgs{ .alloc = alloc, .io = io, .dir = tmp_root, .msg = "VICTIM_REQ", .shared = &shared, .ctrl = &ctrl1 };
+    var w2 = WorkerArgs{ .alloc = alloc, .io = io, .dir = tmp_root, .msg = "SIBLING_A", .shared = &shared };
+    var w3 = WorkerArgs{ .alloc = alloc, .io = io, .dir = tmp_root, .msg = "SIBLING_B", .shared = &shared };
+    defer if (w1.summary.len > 0) alloc.free(w1.summary);
+    defer if (w2.summary.len > 0) alloc.free(w2.summary);
+    defer if (w3.summary.len > 0) alloc.free(w3.summary);
+
+    {
+        const t1 = try std.Thread.spawn(.{}, WorkerArgs.run, .{&w1});
+        errdefer t1.join();
+        const t2 = try std.Thread.spawn(.{}, WorkerArgs.run, .{&w2});
+        errdefer t2.join();
+        const t3 = try std.Thread.spawn(.{}, WorkerArgs.run, .{&w3});
+        errdefer t3.join();
+
+        eng_st.all_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+            eng_st.cancel_seen.set(io);
+            return error.TestTimeout;
+        };
+        ctrl1.cancel();
+        t1.join();
+        t2.join();
+        t3.join();
+    }
+    if (eng_st.timed_out.load(.seq_cst)) return error.TestTimeout;
+    try std.testing.expect(eng_st.victim_req_id.load(.acquire) != 0);
+    try std.testing.expect(w1.err == null);
+    try std.testing.expect(w2.err == null);
+    try std.testing.expect(w3.err == null);
+    try std.testing.expectEqual(harness.SessionStatus.interrupted, w1.status);
+    try std.testing.expectEqual(harness.SessionStatus.done, w2.status);
+    try std.testing.expectEqualStrings("sibling ok", w2.summary);
+    try std.testing.expectEqual(harness.SessionStatus.done, w3.status);
+    try std.testing.expectEqualStrings("sibling ok", w3.summary);
+    try std.testing.expectEqual(@as(u32, 1), eng_st.cancel_calls.load(.acquire));
+    try std.testing.expectEqual(eng_st.victim_req_id.load(.acquire), eng_st.last_cancel_req_id.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 3), eng_st.session_end_calls.load(.acquire));
+
+    // A warm session owns the engine session across turns until eviction.
+    eng_st.direct_reply.store(true, .release);
+    const warm_dir = try std.fmt.allocPrint(alloc, "{s}/warm_sess", .{tmp_root});
+    defer alloc.free(warm_dir);
+    try store.ensureDir(io, warm_dir);
+    const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{warm_dir});
+    defer alloc.free(cfg_path);
+    try store.writeFileAtomicOpts(
+        alloc,
+        io,
+        cfg_path,
+        "{\"provider\":\"openai-responses\",\"model\":\"local-qwen\",\"auth\":\"none\",\"persist_mode\":\"fast\"}\n",
+        false,
+        false,
+    );
+
+    const ends_before_warm = eng_st.session_end_calls.load(.acquire);
+    {
+        var warm = try WarmSession.init(alloc, io, null, warm_dir);
+        defer warm.deinit();
+
+        var o1 = try runSession(alloc, io, .{
+            .session_dir = warm_dir,
+            .home_dir = tmp_root,
+            .message = "warm turn 1",
+            .interactive = true,
+            .shared_engine = &shared,
+            .warm = &warm,
+        });
+        defer o1.deinit(alloc);
+        try std.testing.expectEqual(harness.SessionStatus.replied, o1.status);
+        try std.testing.expect(warm.cached_session != null);
+        try std.testing.expectEqual(ends_before_warm, eng_st.session_end_calls.load(.acquire));
+
+        var o2 = try runSession(alloc, io, .{
+            .session_dir = warm_dir,
+            .home_dir = tmp_root,
+            .message = "warm turn 2",
+            .interactive = true,
+            .shared_engine = &shared,
+            .warm = &warm,
+        });
+        defer o2.deinit(alloc);
+        try std.testing.expectEqual(harness.SessionStatus.replied, o2.status);
+        try std.testing.expectEqual(@as(u64, 1), warm.cached_session.?.reuse_count);
+        try std.testing.expectEqual(ends_before_warm, eng_st.session_end_calls.load(.acquire));
+    }
+    try std.testing.expectEqual(ends_before_warm + 1, eng_st.session_end_calls.load(.acquire));
+
+    // A stale pool entry must not end a session already resumed by another worker.
+    {
+        var warm2 = try WarmSession.init(alloc, io, null, warm_dir);
+        defer warm2.deinitWithSessionEnd(false);
+
+        var rt = SessionRuntime.init(alloc, io, .{
+            .session_dir = warm_dir,
+            .home_dir = tmp_root,
+            .message = "check flag",
+            .interactive = true,
+            .shared_engine = &shared,
+            .warm = &warm2,
+        });
+        defer rt.deinit();
+        try rt.initAndRestore();
+        try std.testing.expect(rt.activeCfg().is_engine_plugin);
+        try std.testing.expect(warm2.bound_engine == &shared);
+        try std.testing.expectEqualStrings(rt.activeCfg().session_id, warm2.engine_session_id);
+    }
+    try std.testing.expectEqual(ends_before_warm + 1, eng_st.session_end_calls.load(.acquire));
+
+    var other_st = ConcurrentEngine{ .io = io };
+    var other = engine_plugin.SharedEngine{ .plugin = shared.plugin, .handle = @ptrCast(&other_st) };
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{});
+        var warm = try WarmSession.init(failing.allocator(), io, null, warm_dir);
+        defer warm.deinit();
+        try warm.bindSharedEngine(&shared, "first");
+        try warm.bindSharedEngine(&shared, "second");
+        try std.testing.expectEqual(ends_before_warm + 2, eng_st.session_end_calls.load(.acquire));
+        try warm.bindSharedEngine(&other, "second");
+        try std.testing.expectEqual(ends_before_warm + 3, eng_st.session_end_calls.load(.acquire));
+        failing.fail_index = failing.alloc_index;
+        try warm.bindSharedEngine(&other, "second");
+        try std.testing.expectError(error.OutOfMemory, warm.bindSharedEngine(&other, "third"));
+        try std.testing.expectEqualStrings("second", warm.engine_session_id);
+        try std.testing.expectEqual(@as(u32, 0), other_st.session_end_calls.load(.acquire));
+    }
+    try std.testing.expectEqual(@as(u32, 1), other_st.session_end_calls.load(.acquire));
 }

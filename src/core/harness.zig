@@ -306,6 +306,7 @@ pub const Session = struct {
     built_req: ?pmod.BuiltRequest = null,
     ws_create_frame: ?[]u8 = null,
     active_stream: StreamUnion = .none,
+    active_billing: RequestBilling = .{},
     active_req_num: ?u64 = null,
     active_req_start_ms: i64 = 0,
     active_response_started: bool = false,
@@ -384,6 +385,125 @@ pub const Session = struct {
             s.cfg.context_window = (try s.resolveModelSpec()).context_window;
         }
         return s;
+    }
+
+    pub fn isSubscriptionPlan(self: *const Session) bool {
+        return self.cfg.is_chatgpt_plan or
+            self.cfg.is_grok_plan or
+            std.ascii.eqlIgnoreCase(self.cfg.auth_kind, "chatgpt") or
+            std.ascii.eqlIgnoreCase(self.cfg.auth_kind, "grok");
+    }
+
+    pub fn markCostHistoryUnknown(self: *Session) void {
+        self.meta.cost = .unknown;
+    }
+
+    const RequestBilling = struct {
+        source: enum { subscription, plugin, local, official, gateway } = .gateway,
+        pricing: ?meter.ModelPricing = null,
+        tier: meter.BillingTier = .standard,
+
+        fn provablyUnmeteredReason(self: RequestBilling) ?[]const u8 {
+            return switch (self.source) {
+                .subscription => "subscription plan is unmetered",
+                .plugin => "local EnginePlugin is unmetered",
+                .local => "local endpoint is unmetered",
+                .official => if (self.pricing == null or self.tier == .unmetered) "no verified pricing for model/tier" else null,
+                .gateway => null,
+            };
+        }
+    };
+
+    fn requestedBillingTier(self: *const Session, extra: ?Value) meter.BillingTier {
+        const cfg = &self.cfg;
+        if (extra) |v| {
+            if (v.object.contains("service_tier")) {
+                const tier = json_util.getString(v, "service_tier") orelse return .unmetered;
+                if (cfg.provider != .anthropic) return meter.classifyOpenAiTier(tier) orelse .unmetered;
+                if (!std.ascii.eqlIgnoreCase(tier, "standard")) return .unmetered;
+            }
+            if (v.object.contains("speed")) {
+                const speed = json_util.getString(v, "speed") orelse return .unmetered;
+                return (if (cfg.provider == .anthropic) meter.classifyAnthropicSpeed(speed) else meter.classifyOpenAiTier(speed)) orelse .unmetered;
+            }
+        }
+        return switch (cfg.provider) {
+            .openai_responses => if (comptime build_options.enable_responses) blk: {
+                const is_xai = cfg.is_grok_plan or responses.isXaiEndpoint(cfg.effectiveApiBase());
+                const tier = responses.resolveEffectiveServiceTier(cfg.service_tier, cfg.speed, is_xai);
+                break :blk meter.classifyOpenAiTier(tier) orelse .standard;
+            } else unreachable,
+            .anthropic => meter.classifyAnthropicSpeed(cfg.speed) orelse .standard,
+            .openai_chat => .standard,
+        };
+    }
+
+    fn requestBilling(self: *Session, extra: ?Value) !RequestBilling {
+        if (self.isSubscriptionPlan()) return .{ .source = .subscription };
+        if (self.cfg.is_engine_plugin) return .{ .source = .plugin };
+        const base = self.cfg.effectiveApiBase();
+        if (errors.isLocalApiBase(base)) return .{ .source = .local };
+        if (!meter.isOfficialCloudApiHost(base)) return .{};
+        const pricing = blk: {
+            if (extra) |v| {
+                if (v.object.get("model")) |model| {
+                    break :blk if (model == .string) meter.lookupPricingForHost(base, model.string) else null;
+                }
+            }
+            break :blk (try self.resolveModelSpec()).pricing;
+        };
+        return .{ .source = .official, .pricing = pricing, .tier = self.requestedBillingTier(extra) };
+    }
+
+    fn accountUsage(self: *Session, usage: meter.Usage, latency_s: f64) ?f64 {
+        const billing = self.active_billing;
+        const allow_reported = switch (billing.source) {
+            .subscription => false,
+            .plugin, .local => (usage.reported_cost_usd orelse 0) > 0,
+            .official, .gateway => true,
+        };
+        return self.meta.accountWithDefaultPricing(
+            usage,
+            billing.pricing,
+            self.cfg.pricing_override,
+            allow_reported,
+            usage.billing_tier orelse billing.tier,
+            latency_s,
+        );
+    }
+
+    fn activeMaxCostUsd(self: *const Session) ?f64 {
+        const mc = self.cfg.max_cost_usd orelse return null;
+        if (!std.math.isFinite(mc) or mc <= 0.0) return null;
+        return mc;
+    }
+
+    fn failUnmetered(self: *Session, reason: []const u8, now_ms: i64) !void {
+        const msg = try std.fmt.allocPrint(self.gpa, "--max-cost cannot be enforced: {s}; configure \"pricing\" in config.json or omit --max-cost", .{reason});
+        defer self.gpa.free(msg);
+        try self.finishWith(.@"error", msg, now_ms);
+    }
+
+    fn checkMaxCostBeforeCall(self: *Session, now_ms: i64, billing: RequestBilling) !bool {
+        const mc = self.activeMaxCostUsd() orelse return false;
+        if (self.meta.cost == .unknown) {
+            try self.failUnmetered("historical spend is unknown", now_ms);
+            return true;
+        }
+        if ((self.meta.knownCost() orelse 0) >= mc) {
+            var cost_buf: [48]u8 = undefined;
+            const msg = try std.fmt.allocPrint(self.gpa, "max_cost_usd={s} reached", .{json_util.formatCompactFloat(&cost_buf, mc)});
+            defer self.gpa.free(msg);
+            try self.finishWith(.stopped_max_cost, msg, now_ms);
+            return true;
+        }
+        if (self.cfg.pricing_override == null) {
+            if (billing.provablyUnmeteredReason()) |reason| {
+                try self.failUnmetered(reason, now_ms);
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn deinit(self: *Session) void {
@@ -465,6 +585,15 @@ pub const Session = struct {
         if (self.ws_create_frame) |f| {
             self.gpa.free(f);
             self.ws_create_frame = null;
+        }
+        if (comptime build_options.enable_responses) {
+            if (self.active_stream == .ws) {
+                // A successful chain transfers usage to WsCompleted. An abandoned chain
+                // still owns every completed response, including the one awaiting a steer.
+                const chain = &self.active_stream.ws;
+                for (chain.earlier_usages.items) |u| _ = self.accountUsage(u, 0);
+                if (chain.has_last) _ = self.accountUsage(chain.last_usage, 0);
+            }
         }
         self.active_stream.deinit();
         self.active_req_num = null;
@@ -798,14 +927,11 @@ pub const Session = struct {
                 return null;
             }
         }
-        if (self.cfg.max_cost_usd) |mc| {
-            if (self.meta.cost_usd >= mc) {
-                var cost_buf: [48]u8 = undefined;
-                const msg = try std.fmt.allocPrint(self.gpa, "max_cost_usd={s} reached", .{json_util.formatCompactFloat(&cost_buf, mc)});
-                defer self.gpa.free(msg);
-                try self.finishWith(.stopped_max_cost, msg, now_ms);
-                return null;
-            }
+        if (self.activeMaxCostUsd() != null) {
+            var arena = std.heap.ArenaAllocator.init(self.gpa);
+            defer arena.deinit();
+            const extra = try self.cfg.requestExtra(arena.allocator());
+            if (try self.checkMaxCostBeforeCall(now_ms, try self.requestBilling(extra))) return null;
         }
         self.phase = .before_call_check_edit;
         return .{ .check_transcript_edit = .before_call };
@@ -851,16 +977,6 @@ pub const Session = struct {
     }
 
     fn finishBeforeCallSetup(self: *Session, now_ms: i64) !void {
-        if (self.cfg.max_cost_usd) |mc| {
-            if (self.meta.cost_usd >= mc) {
-                var cost_buf: [48]u8 = undefined;
-                const msg = try std.fmt.allocPrint(self.gpa, "max_cost_usd={s} reached", .{json_util.formatCompactFloat(&cost_buf, mc)});
-                defer self.gpa.free(msg);
-                try self.finishWith(.stopped_max_cost, msg, now_ms);
-                return;
-            }
-        }
-
         if (self.progress_reminder) |*rem| {
             if (rem.note(now_ms)) |note_txt| {
                 try self.providerAddNote(note_txt);
@@ -887,7 +1003,14 @@ pub const Session = struct {
             try self.markInterrupted(now_ms);
             return null;
         }
-        return try self.buildAndStartModelRequest(now_ms);
+        self.clearActiveRequest();
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const aa = scratch.allocator();
+        const extra = try self.cfg.requestExtra(aa);
+        self.active_billing = try self.requestBilling(extra);
+        if (try self.checkMaxCostBeforeCall(now_ms, self.active_billing)) return null;
+        return try self.buildAndStartModelRequest(now_ms, aa, extra);
     }
 
     fn buildAwaitingHttpAction(self: *const Session) Action {
@@ -1489,6 +1612,7 @@ pub const Session = struct {
             .completed => |*comp| {
                 defer comp.response.deinit();
                 const latency_s = @as(f64, @floatFromInt(@max(@as(i64, 0), now_ms - self.active_req_start_ms))) / 1000.0;
+                self.active_stream.deinit();
                 try self.handleModelResponse(&comp.response, comp.earlier_usages, latency_s, now_ms);
                 return null;
             },
@@ -1830,15 +1954,10 @@ pub const Session = struct {
         } };
     }
 
-    fn buildAndStartModelRequest(self: *Session, now_ms: i64) !?Action {
-        self.clearActiveRequest();
+    fn buildAndStartModelRequest(self: *Session, now_ms: i64, aa: Allocator, extra: ?Value) !?Action {
         self.active_summary_buf.clearRetainingCapacity();
         for (self.pending_summaries.items) |ps| self.gpa.free(ps);
         self.pending_summaries.clearRetainingCapacity();
-
-        var scratch = std.heap.ArenaAllocator.init(self.gpa);
-        defer scratch.deinit();
-        const aa = scratch.allocator();
 
         const tools_cache: ?*const CachedToolsStats = if (self.compaction.active)
             null
@@ -1877,13 +1996,8 @@ pub const Session = struct {
             .image_loader_ctx = self.cfg.image_loader_ctx,
             .image_loader_fn = self.cfg.image_loader_fn,
             .wire_cache = &self.transcript.wire_cache,
+            .request_extra = extra,
         };
-
-        if (self.cfg.request_extra_json) |ej| {
-            if (json_util.parseLeaky(aa, ej)) |v| {
-                req_ctx.request_extra = v;
-            } else |_| {}
-        }
 
         var comp_items_arr: [1]Value = undefined;
         if (self.compaction.active) {
@@ -1995,7 +2109,7 @@ pub const Session = struct {
 
         if (fail.is_network and !fail.response_started) {
             if (fail.net_kind == .tls_cert_error) return .exhausted_non_local;
-            const local = fail.net_kind == .connection_refused and errors.isLocalHost(self.cfg.effectiveApiBase());
+            const local = fail.net_kind == .connection_refused and errors.isLocalApiBase(self.cfg.effectiveApiBase());
             if (local and self.req_retries >= 2) return .exhausted_local;
             if (self.req_retries < req_limit) {
                 const wait_ms = self.backoffDelayMs(self.req_retries);
@@ -2332,16 +2446,21 @@ pub const Session = struct {
         now_ms: i64,
     ) !void {
         const wire_msg_count = if (self.built_req) |br| br.wire_message_count else 0;
+        for (earlier_usages) |u| _ = self.accountUsage(u, 0);
+        const cost_opt = self.accountUsage(resp.usage, latency_s);
         try self.recordModelResponseTrace(resp, latency_s, now_ms);
         self.clearActiveRequest();
-
-        const spec = try self.resolveModelSpec();
-        for (earlier_usages) |eu| {
-            _ = self.meta.accountWithDefaultPricing(eu, spec.pricing, self.cfg.pricing_override, 0.0);
-        }
-        const cost_opt = self.meta.accountWithDefaultPricing(resp.usage, spec.pricing, self.cfg.pricing_override, latency_s);
         self.context_est = null;
         try self.journalModelCall(resp, cost_opt, latency_s, now_ms);
+
+        if (self.activeMaxCostUsd() != null and self.meta.cost == .unknown) {
+            if (self.compaction.active) {
+                self.meta.last_context_tokens = self.compaction.saved_last_context;
+                self.context_est = self.compaction.saved_context_est;
+            }
+            try self.failUnmetered("provider did not report cost and no verified pricing applies", now_ms);
+            return;
+        }
 
         if (self.compaction.active) {
             try self.handleCompactionResponse(resp, now_ms);
@@ -2436,7 +2555,7 @@ pub const Session = struct {
         try json_util.putInt(aa.allocator(), &jo, "cache_write_tokens", clampI64(resp.usage.cache_write_tokens));
         try json_util.putInt(aa.allocator(), &jo, "output_tokens", clampI64(resp.usage.output_tokens));
         try json_util.putInt(aa.allocator(), &jo, "reasoning_tokens", clampI64(resp.usage.reasoning_tokens));
-        if (cost_opt) |c| try json_util.putFloat(aa.allocator(), &jo, "cost_usd", c);
+        if (cost_opt) |c| try json_util.putFloat(aa.allocator(), &jo, "cost_usd", meter.round6(c));
         try json_util.putFloat(aa.allocator(), &jo, "latency_s", meter.round1(latency_s));
         const js = try json_util.stringify(aa.allocator(), Value{ .object = jo });
         try self.appendJournal(now_ms, "model_call", js);
@@ -2460,6 +2579,7 @@ pub const Session = struct {
             try std.fmt.allocPrint(self.gpa, "## Current Task (Early Messages)\n{s}", .{trimmed})
         else
             try self.gpa.dupe(u8, trimmed);
+        errdefer self.gpa.free(part);
         try self.compaction.parts.append(self.gpa, part);
 
         if (self.compaction.stage == 0 and self.compaction.has_split_prefix) {
@@ -3375,11 +3495,13 @@ pub const Session = struct {
 
     pub fn appendJournal(self: *Session, now_ms: i64, kind: []const u8, fields_json_obj: []const u8) !void {
         const line = try events.formatJournalLine(self.gpa, now_ms, self.meta.turn, kind, fields_json_obj);
+        errdefer self.gpa.free(line);
         try self.pending_journal.append(self.gpa, line);
     }
 
     fn appendJournalError(self: *Session, now_ms: i64, kind: []const u8, err_text: []const u8) !void {
         const line = try events.formatJournalErrorLine(self.gpa, now_ms, self.meta.turn, kind, err_text);
+        errdefer self.gpa.free(line);
         try self.pending_journal.append(self.gpa, line);
     }
 
@@ -3431,7 +3553,6 @@ pub const Session = struct {
             try json_util.putValue(a, &m, "finish_summary", .null);
         }
         try self.meta.putUsageFields(a, &m);
-        try json_util.putBool(a, &m, "cost_known", self.meta.cost_known);
         try json_util.putInt(a, &m, "last_context_tokens", clampI64(self.meta.last_context_tokens));
         if (self.meta.last_cached_tokens) |lct| {
             try json_util.putInt(a, &m, "last_cached_tokens", clampI64(lct));
@@ -3480,8 +3601,12 @@ pub const Session = struct {
         if (json_util.getInt(pm, "cache_write_tokens")) |v| self.meta.cache_write_tokens = @intCast(@max(0, v));
         if (json_util.getInt(pm, "output_tokens")) |v| self.meta.output_tokens = @intCast(@max(0, v));
         if (json_util.getInt(pm, "reasoning_tokens")) |v| self.meta.reasoning_tokens = @intCast(@max(0, v));
-        if (json_util.getFloat(pm, "cost_usd")) |v| self.meta.cost_usd = v;
-        if (json_util.getBool(pm, "cost_known")) |v| self.meta.cost_known = v;
+        self.meta.cost = if (json_util.getFloat(pm, "cost_usd")) |v|
+            if (std.math.isFinite(v) and v >= 0) .{ .known = v } else .unknown
+        else if (pm.object.contains("cost_usd") or self.meta.model_calls > 0 or self.transcript.items.items.len > 0)
+            .unknown
+        else
+            .uninitialized;
         if (json_util.getInt(pm, "last_context_tokens")) |v| self.meta.last_context_tokens = @intCast(@max(0, v));
         if (json_util.getInt(pm, "last_cached_tokens")) |v| {
             if (v >= 0) self.meta.last_cached_tokens = @intCast(v);

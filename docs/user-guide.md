@@ -1,10 +1,29 @@
 # `handz` User Guide
 
-This guide covers building `hz`, authenticating providers (cloud and local GPU), everyday CLI workflows & budget flags, the 2-stage virtual memory pager, `hz attach` multimodal images, live `transcript.json` editing, host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`), lifecycle hooks, cross-session SQLite FTS5 memory, and co-located `EnginePlugin` setups. For the execution threat model, host hardening, and vulnerability reporting, see **[SECURITY.md](../SECURITY.md)**.
+This guide covers installing and building `hz`, authenticating providers (cloud and local GPU), everyday CLI workflows & budget flags, honest cost metering, the 2-stage virtual memory pager, `hz attach` multimodal images, live `transcript.json` editing, host surfaces (`serve`, `acp`, `mcp-serve`, `mcp`), lifecycle hooks, cross-session SQLite FTS5 memory, and co-located `EnginePlugin` setups. For the execution threat model, host hardening, and vulnerability reporting, see **[SECURITY.md](../SECURITY.md)**.
 
 ---
 
-## 1. Building `hz`
+## 1. Installing & Building `hz`
+
+### Verified Installer (`install.sh`)
+
+`install.sh` downloads the matching release tarball for macOS (`arm64`, `x86_64`) or Linux (`x86_64`, `aarch64`), verifies it fail-closed against `SHA256SUMS.txt`, and installs `hz` atomically into `~/.local/bin`:
+
+```sh
+# Latest release (Linux defaults to static binary; installs to ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh
+
+# Linux dynamic glibc binary (pinned to glibc 2.28; required for --engine-plugin dlopen)
+curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh -s -- --gnu
+
+# Pin a version and custom install directory (env equivalents: HANDZ_VERSION, HANDZ_FLAVOR, HANDZ_INSTALL_DIR)
+curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh -s -- --version v0.0.4 --dir /usr/local/bin
+```
+
+Pass `HANDZ_BASE_URL` to install from an air-gapped mirror serving release tarballs and `SHA256SUMS.txt` (requires `--version` / `HANDZ_VERSION`).
+
+### Building from Source
 
 Requires **Zig 0.17.1** (zero external dependencies).
 
@@ -27,6 +46,9 @@ zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=chat -Dno-net=true 
 
 # Zero-network air-gapped ACP editor binary with dlopen EnginePlugin
 zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,acp -Dproviders=chat -Dno-net=true -Dlink-libc=true
+
+# Zero-network local-GPU MCP subagent binary with dlopen EnginePlugin
+zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,mcp-serve -Dproviders=chat -Dno-net=true -Dlink-libc=true
 ```
 
 ### Build Only What You Use
@@ -177,7 +199,7 @@ hz trace <id> --verify
 | `--effort` | `off`, `low`, `medium`, `high`, `xhigh`, `max` | Mapped automatically to vendor-native reasoning fields. |
 | `--max-tokens` | positive integer | Caps per-turn output tokens (`max_completion_tokens` / `max_tokens` / `max_output_tokens`). |
 | `--max-turns` | positive integer | Caps turns per run (displayed in the turn meter as `turn X/N` or `turn X (Y/N this run)` on resumed sessions). |
-| `--max-cost` | positive USD float | Caps total session spend in USD (displayed as `$X.XX/$Y.YY` in the turn meter). |
+| `--max-cost` | positive USD float | Caps total metered session spend in USD (displayed as `$X.XX/$Y.YY` in the turn meter). Fails cleanly on unmetered runs (OAuth, local inference, `ultrafast`/`scale`) unless `"pricing"` is configured. |
 | `--bash-timeout` | `1..86400` (default `120`) | Sets the default `bash` tool timeout in seconds and advertises it in the `bash` tool schema. |
 | `--context-window` | positive integer | Overrides the model's context window (tokens) for both the turn meter and automatic compaction trigger (useful for self-hosted local models). |
 | `--compaction` | `auto` (default), `mask_only`, `summarize`, `off` | Controls the 2-stage virtual memory pager (see Section 4). |
@@ -238,6 +260,14 @@ Each durable session lives in `~/.handz/sessions/<id>/` with `config.json`, `ses
 - **Live `transcript.json` editing:** Both you and the agent (via `bash`) can edit `transcript.json` between or during turns (keep in mind that editing earlier items invalidates prefix KV caching from that point forward). `handz` checks `FileStatSig` (O(1) stat) and SHA-256 before each model call, adopts valid edits, logs the diff in `calltrace`, and automatically rolls back to `transcript.last_good.json` if an edit causes a provider rejection.
 - **Project instructions & custom pricing:** `handz` loads `AGENTS.md` (walking upward to git root, never reading `CLAUDE.md`) and strips `<context>...</context>` from Turn 0 `log/journal.jsonl`. Override cost metering in `config.json` via `"pricing": {"input": 0.35, "cached_input": 0.35, "output": 0.75}` (USD per 1M tokens — `"pricing_per_million"` is an alias, and optional `"cache_write"`, `"long"`, and `"long_above"` fields are supported) or legacy raw per-token `"pricing_per_token"`.
 
+### Honest Cost Metering
+
+`handz` reports USD cost only when it can be measured honestly — never fabricating `$0.00` or guessing subscription/custom-tier rates:
+
+- **Unmetered lanes (`"cost_usd": null`):** OAuth subscriptions (`chatgpt`, `grok`) and local inference (`127.0.0.1`, `localhost`, `::1`, `0.0.0.0`, `unix://`, `--engine-plugin`) are unmetered by default (`"cost_usd": null` in JSON/status/meta; `$` omitted from the turn meter and CLI footer).
+- **Direct API-key cloud metering:** Calls authenticated by API key on the five official `https://` cloud endpoints (`api.openai.com`, `api.anthropic.com`, `api.x.ai`, `api.cerebras.ai`, `generativelanguage.googleapis.com`) use built-in rates multiplied by the server-echoed billing tier/speed (`1×` standard/`default`, `2×` Anthropic `fast` / OpenAI `priority`, `0.5×` OpenAI `flex`, and unmetered / `"cost_usd": null` for `ultrafast`, `scale`, Anthropic `batch`, any unrecognized tier, or omitted `usage`). Custom remote gateways (e.g., OpenRouter) are metered whenever they return server-reported cost (`usage.reported_cost_usd`).
+- **`--max-cost` enforcement:** Checked before every model call (including compaction continuations). Fails fast before Call 1 on provably unmetered lanes (OAuth, local inference, unpriced models on official hosts, recovered transcripts missing valid `.state/meta.json`) without erasing known historical spend, and halts after Call 1 if a remote gateway omits reported cost or echoes an unmetered tier — unless explicit `"pricing"` is configured in `~/.handz/config.json`.
+
 ---
 
 ## 5. Host Surfaces
@@ -257,7 +287,7 @@ hz serve --host 127.0.0.1 --port 8765 --token "$HZ_TOKEN"
 hz serve --host 0.0.0.0 --port 8765 --token "$HZ_TOKEN"
 ```
 
-Endpoints: `GET /health` (unauthenticated liveness probe), `POST /sessions`, `GET /sessions`, `GET /sessions/<id>`, `POST /sessions/<id>/turns` (`{"text": "..."}`), `PATCH/PUT /sessions/<id>/config`, `GET /sessions/<id>/events` (SSE), `POST /sessions/<id>/steer`, `POST /sessions/<id>/cancel`, `GET /sessions/<id>/transcript`.
+Endpoints: `GET /health` (unauthenticated liveness probe), `POST /sessions`, `GET /sessions`, `GET /sessions/<id>`, `POST /sessions/<id>/turns` (`{"text": "...", "model": ..., "effort": ..., "speed": ..., "service_tier": ..., "max_turns": ..., "max_cost": ..., "max_output_tokens": ..., "bash_timeout_s": ..., "compaction": ..., "stream": ...}`), `PATCH/PUT /sessions/<id>/config`, `GET /sessions/<id>/events` (SSE), `POST /sessions/<id>/steer`, `POST /sessions/<id>/cancel`, `GET /sessions/<id>/transcript`.
 
 - **Bounded SSE event window:** Each managed session retains up to **`4,096`** recent events in memory (`MAX_SESSION_EVENTS`). Subscribers can resume via `?since=<seq>` (or the `Last-Event-ID` header); if the requested sequence predates the oldest retained event, `hz serve` first emits an `event: history_truncated` SSE frame (`data: {"dropped_through":<N>,"next_seq":<N+1>}`) before streaming from the oldest retained sequence.
 - **Warm session reuse & safe `AF_UNIX` sockets:** `hz serve` lazily attaches a stat-gated `WarmSession` to each managed session (keeping `harness.Session` / `WireCache`, HTTP/WS keep-alive, and `PersistentShell` warm across turns with a `5 min` idle TTL, invalidated cleanly on external disk edits or `PATCH/PUT /sessions/<id>/config`). `--socket` uses `BoundUnixListener` to acquire an exclusive `0600` `<socket>.lock` lifetime lock before unlinking stale paths (failing closed if a live daemon owns the path) and verifies the bound `(dev, ino)` before unlinking on shutdown.
@@ -274,14 +304,16 @@ hz acp --engine-plugin /path/to/libqwengine_hz.so --engine-config '{"ctx":131072
 
 ```sh
 hz mcp-serve                                            # Stdio MCP server (16 MiB bounded NDJSON)
+hz mcp-serve --engine-plugin /path/to/libqwengine_hz.so --engine-config '{"ctx":131072,"greedy":true}'
 hz mcp-serve --http 127.0.0.1:8766                      # Loopback Streamable HTTP MCP server
 hz mcp-serve --http 0.0.0.0:8766 --token "$HZ_TOKEN"    # Non-loopback HTTP (requires --token or --allow-unauthenticated)
 ```
 
 Exposes `hz_run`, `hz_start`, `hz_status`, `hz_steer`, and `hz_cancel`:
 
+- **In-process local-GPU MCP subagent (`--engine-plugin`):** `hz mcp-serve` supports `--engine-plugin <path> [--engine-config <json>]` in both stdio mode (including zero-network `-Dno-net=true -Dsurfaces=cli,mcp-serve -Dlink-libc=true` builds) and `--http` Streamable HTTP mode, loading one shared in-process `SharedEngine` reused across `hz_run` and `hz_start` calls without upstream provider HTTP overhead.
 - **Runtime override schema fields:** Alongside `task`, `cwd`, `model`, `provider`, `api_base`, `effort`, `shell_mode`, `session_id`, `auth`, `api_key_env`, `stream`, `steerable`, and `no_project_instructions`, both `hz_run` and `hz_start` accept `speed` (`standard|fast|ultrafast`), `service_tier` (`default|flex|priority|ultrafast|scale`), `max_turns`, `max_cost`, `parallel_tools` (`1..8`), `compaction` (`auto|mask_only|summarize|off`), `persist_mode` (`durable|fast|ephemeral`), `ws_mode` (`auto|on|off`), `max_output_tokens`, and `bash_timeout_s`.
-- **Compact `hz_status`, live usage & warm pooling:** By default, `hz_status` returns compact progress including live incremental `usage` counters (`turns`, `model_calls`, `tool_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cost_usd`) and `last_event` (the latest event object or `null`), omitting `recent_events` to keep polling responses small. Pass `"include_events": true` to return both `last_event` and the full `recent_events` array. Resumed `session_id` calls share a bounded exclusive-lease `WarmPool` (up to `16` warm `WarmSession`s, `10 min` idle TTL) to keep `harness.Session` / `WireCache` and connections hot without concurrent collisions.
+- **Compact `hz_status`, live usage & warm pooling:** By default, `hz_status` returns compact progress including live incremental `usage` counters (`turns`, `model_calls`, `tool_calls`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, nullable `cost_usd`) and `last_event` (the latest event object or `null`), omitting `recent_events` to keep polling responses small. Pass `"include_events": true` to return both `last_event` and the full `recent_events` array. Resumed `session_id` calls share a bounded exclusive-lease `WarmPool` (up to `16` warm `WarmSession`s, `10 min` idle TTL) to keep `harness.Session` / `WireCache` and connections hot without concurrent collisions.
 - **HTTP hardening:** When `--token <SECRET>` is set, all HTTP endpoints except `GET /health` require `Authorization: Bearer <SECRET>` (constant-time SHA-256 comparison). Unauthenticated loopback HTTP binds enforce the `Host`/`Origin` `403` guard against DNS rebinding and cross-origin browser requests; non-loopback HTTP binds without `--token` fail closed with exit code `2` unless `--allow-unauthenticated` is passed.
 
 ### Lean MCP Client & CodeMode Bridge (`hz mcp`)
@@ -346,7 +378,7 @@ See [examples/sqlite-memory-hook/README.md](../examples/sqlite-memory-hook/READM
 
 ### Zero-HTTP Co-Located GPU Inference (`--engine-plugin`)
 
-Load a C-ABI `hz_engine_*` shared library directly in-process (zero HTTP/TCP to the GPU). `hz_engine_generate` uses a clean per-item `GenerateParams` ABI (no legacy v1 fallback) passing `session_id_ptr`/`session_id_len`, `prompt_ptr`/`prompt_len`/`prompt_sha256[32]`, `items_ptr`/`item_count` of `WireItem{json_ptr, json_len, sha256[32]}`, and `stable_prefix_count` directly from `BuiltRequest`, enabling O(1) engine-side KV prefix reuse without full-body JSON re-serialization:
+Load a C-ABI `hz_engine_*` shared library directly in-process (zero HTTP/TCP to the GPU). `hz_engine_generate` uses a per-item `GenerateParams` ABI (`request_id`, `session_id_ptr`/`session_id_len`, `prompt_ptr`/`prompt_len`/`prompt_sha256[32]`, `items_ptr`/`item_count` of `WireItem{json_ptr, json_len, sha256[32]}`, and `stable_prefix_count` directly from `BuiltRequest`) with per-request `hz_engine_cancel(handle, request_id)` and optional `hz_engine_max_concurrent` / `hz_engine_session_end`, enabling O(delta) incremental tokenization and O(1) KV prefix reuse without full-body JSON re-serialization:
 
 ```sh
 # Standalone zero-network CLI invocation
@@ -361,6 +393,11 @@ hz serve --socket /tmp/hz-gpu.sock \
 
 # Share one in-process VRAM model across ACP editor sessions/turns (zero HTTP)
 hz acp \
+  --engine-plugin /path/to/libqwengine_hz.so \
+  --engine-config '{"ctx":131072,"greedy":true}'
+
+# Share one in-process VRAM model across MCP subagent delegations (stdio, including -Dno-net=true, or --http)
+hz mcp-serve \
   --engine-plugin /path/to/libqwengine_hz.so \
   --engine-config '{"ctx":131072,"greedy":true}'
 ```

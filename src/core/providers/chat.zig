@@ -1392,41 +1392,28 @@ pub fn digest(gpa: Allocator, resp: *const mod.ModelResponse, keep_reasoning: bo
 }
 
 pub fn parseUsage(u_val: ?Value) meter.Usage {
-    const u = u_val orelse return .{};
-    if (u != .object) return .{};
+    var usage = meter.Usage{};
+    if (u_val) |u| mergeUsage(&usage, u);
+    return usage;
+}
 
-    const prompt_details: Value = if (u.object.get("prompt_tokens_details")) |d|
-        (if (d == .object) d else .null)
-    else
-        .null;
-    const comp_details: Value = if (u.object.get("completion_tokens_details")) |d|
-        (if (d == .object) d else .null)
-    else
-        .null;
-
-    const cached_detail = common.getOptU64(prompt_details, "cached_tokens");
-    const cached_hit = common.getOptU64(u, "prompt_cache_hit_tokens");
-    const cached: ?u64 = if (cached_detail) |cd|
-        (if (cd > 0) cd else (cached_hit orelse cd))
-    else
-        cached_hit;
-
-    const written_detail = common.getU64(prompt_details, "cache_write_tokens");
-    const written = if (written_detail > 0) written_detail else common.getU64(u, "cache_write_tokens");
-
-    const cost: ?f64 = if (json_util.getFloat(u, "cost")) |c|
-        (if (std.math.isFinite(c) and c >= 0.0) c else null)
-    else
-        null;
-
-    return .{
-        .input_tokens = common.getU64(u, "prompt_tokens"),
-        .cached_tokens = cached,
-        .cache_write_tokens = written,
-        .output_tokens = common.getU64(u, "completion_tokens"),
-        .reasoning_tokens = common.getU64(comp_details, "reasoning_tokens"),
-        .reported_cost_usd = cost,
-    };
+fn mergeUsage(usage: *meter.Usage, u: Value) void {
+    if (u != .object) return;
+    usage.has_usage = true;
+    if (common.getOptU64(u, "prompt_tokens")) |v| usage.input_tokens = v;
+    if (common.getOptU64(u, "completion_tokens")) |v| usage.output_tokens = v;
+    const prompt: Value = u.object.get("prompt_tokens_details") orelse .null;
+    const completion: Value = u.object.get("completion_tokens_details") orelse .null;
+    const cached = common.getOptU64(prompt, "cached_tokens");
+    const hit = common.getOptU64(u, "prompt_cache_hit_tokens");
+    if (cached != null or hit != null) usage.cached_tokens = if ((cached orelse 0) > 0) cached else hit orelse cached;
+    const written = common.getOptU64(prompt, "cache_write_tokens");
+    const write = common.getOptU64(u, "cache_write_tokens");
+    if (written != null or write != null) usage.cache_write_tokens = if ((written orelse 0) > 0) written.? else write orelse 0;
+    if (common.getOptU64(completion, "reasoning_tokens")) |v| usage.reasoning_tokens = v;
+    if (json_util.getFloat(u, "cost") orelse json_util.getFloat(u, "cost_usd")) |c| {
+        if (std.math.isFinite(c) and c >= 0.0) usage.reported_cost_usd = c;
+    }
 }
 
 fn buildStreamFailureInfo(gpa: Allocator, err_val: Value) Allocator.Error!mod.StreamFailureInfo {
@@ -1570,10 +1557,13 @@ pub fn parseNonStreamJson(
         incomplete_val = .{ .object = io };
     }
 
+    var usage = parseUsage(parsed.object.get("usage"));
+    usage.billing_tier = meter.classifyOpenAiTier(json_util.getString(parsed, "service_tier"));
+
     return .{
         .arena = arena,
         .output = .{ .object = out },
-        .usage = parseUsage(parsed.object.get("usage")),
+        .usage = usage,
         .model = json_util.getString(parsed, "model"),
         .status = if (is_length) .incomplete else .completed,
         .stop_reason = finish_reason,
@@ -1736,6 +1726,7 @@ const FastToolCallDelta = struct {
 
 const FastChatDelta = struct {
     model: ?[]const u8 = null,
+    service_tier: ?[]const u8 = null,
     content: ?[]const u8 = null,
     reasoning_content: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
@@ -1774,10 +1765,11 @@ fn tryScanFastChatDelta(
             } else {
                 return null;
             }
-        } else if (std.mem.eql(u8, key, "model")) {
+        } else if (std.mem.eql(u8, key, "model") or std.mem.eql(u8, key, "service_tier")) {
             const vp = scanner.peekNextTokenType() catch return null;
             if (vp == .string) {
-                out.model = json_util.scanSimpleKey(&scanner) orelse return null;
+                const value = json_util.scanSimpleKey(&scanner) orelse return null;
+                if (std.mem.eql(u8, key, "model")) out.model = value else out.service_tier = value;
             } else if (vp == .null) {
                 _ = scanner.next() catch return null;
             } else {
@@ -2163,6 +2155,10 @@ pub const StreamAssembler = struct {
         }
     }
 
+    fn applyServiceTier(self: *StreamAssembler, raw: ?[]const u8) void {
+        if (meter.classifyOpenAiTier(raw)) |tier| self.usage.billing_tier = tier;
+    }
+
     fn applyTextOrReasoningDelta(
         self: *StreamAssembler,
         reasoning_content: ?[]const u8,
@@ -2269,6 +2265,7 @@ pub const StreamAssembler = struct {
         var args_buf: [1024]u8 = undefined;
         if (tryScanFastChatDelta(ev.data, &content_buf, &rc_buf, &r_buf, &args_buf)) |fast| {
             try self.applyModel(fast.model);
+            self.applyServiceTier(fast.service_tier);
             try self.applyTextOrReasoningDelta(fast.reasoning_content, fast.reasoning, fast.content);
             if (fast.tool_call) |tc| {
                 _ = try self.applyToolCallFields(tc.index, tc.id, tc.name, tc.arguments);
@@ -2297,9 +2294,8 @@ pub const StreamAssembler = struct {
 
         const aa = self.arena.allocator();
         try self.applyModel(json_util.getString(chunk, "model"));
-        if (chunk.object.get("usage")) |u_val| {
-            if (isTruthy(u_val)) self.usage = parseUsage(u_val);
-        }
+        self.applyServiceTier(json_util.getString(chunk, "service_tier"));
+        if (chunk.object.get("usage")) |u| mergeUsage(&self.usage, u);
 
         const choices = json_util.getArray(chunk, "choices") orelse return;
         for (choices) |choice| {
@@ -3510,5 +3506,88 @@ test "chat P1/P2 fixes: dot-boundary host matching, multi-type reasoning_details
         const google = tcs[0].object.get("extra_content").?.object.get("google").?;
         try std.testing.expectEqualStrings("sig_keep", json_util.getString(google, "thought_signature").?);
         try std.testing.expectEqual(@as(?bool, true), json_util.getBool(google, "extra_flag"));
+    }
+}
+
+test "chat parses top-level service_tier across non-streaming and streaming responses" {
+    const gpa = std.testing.allocator;
+
+    // Non-streaming: priority -> fast_2x, scale -> unmetered, whitespace/absent -> null.
+    {
+        var fail: ?mod.StreamFailureInfo = null;
+        defer if (fail) |*fi| fi.deinit(gpa);
+
+        var r_prio = try parseNonStreamJson(
+            gpa,
+            "{\"model\":\"gpt-5\",\"service_tier\":\"priority\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}",
+            &fail,
+        );
+        defer r_prio.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), r_prio.usage.billing_tier);
+
+        var r_scale = try parseNonStreamJson(
+            gpa,
+            "{\"model\":\"gpt-5\",\"service_tier\":\"scale\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}",
+            &fail,
+        );
+        defer r_scale.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .unmetered), r_scale.usage.billing_tier);
+
+        var r_blank = try parseNonStreamJson(
+            gpa,
+            "{\"model\":\"gpt-5\",\"service_tier\":\"  \",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}",
+            &fail,
+        );
+        defer r_blank.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, null), r_blank.usage.billing_tier);
+    }
+
+    // Streaming: early fast-scanned delta carries "service_tier":"priority" and is preserved across final usage chunk.
+    {
+        var sa = StreamAssembler.init(gpa, null);
+        defer sa.deinit();
+        try sa.feed(
+            "data: {\"model\":\"gpt-5\",\"service_tier\":\"priority\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5}}\n\n" ++
+                "data: [DONE]\n\n",
+        );
+        var resp = try sa.finish();
+        defer resp.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), resp.usage.billing_tier);
+        try std.testing.expectEqual(@as(u64, 50), resp.usage.input_tokens);
+    }
+
+    // Streaming: final usage chunk carries "service_tier":"scale" -> .unmetered.
+    {
+        var sa = StreamAssembler.init(gpa, null);
+        defer sa.deinit();
+        try sa.feed(
+            "data: {\"model\":\"gpt-5\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+                "data: {\"service_tier\":\"scale\",\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5}}\n\n" ++
+                "data: [DONE]\n\n",
+        );
+        var resp = try sa.finish();
+        defer resp.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .unmetered), resp.usage.billing_tier);
+    }
+}
+
+test "chat merges separate stream token and cost chunks in either order" {
+    const tokens = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":35,\"completion_tokens\":8,\"prompt_cache_hit_tokens\":14}}\n\n";
+    const cost = "data: {\"choices\":[],\"usage\":{\"cost\":0.125}}\n\n";
+    for ([_][]const u8{ tokens ++ cost, cost ++ tokens }) |chunks| {
+        var sa = StreamAssembler.init(std.testing.allocator, null);
+        defer sa.deinit();
+        try sa.feed("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n");
+        try sa.feed(chunks);
+        try sa.feed("data: [DONE]\n\n");
+        var resp = try sa.finish();
+        defer resp.deinit();
+        try std.testing.expect(resp.usage.has_usage);
+        try std.testing.expectEqual(@as(u64, 35), resp.usage.input_tokens);
+        try std.testing.expectEqual(@as(u64, 8), resp.usage.output_tokens);
+        try std.testing.expectEqual(@as(?u64, 14), resp.usage.cached_tokens);
+        try std.testing.expectEqual(@as(?f64, 0.125), resp.usage.reported_cost_usd);
     }
 }

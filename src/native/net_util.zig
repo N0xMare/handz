@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const core = @import("core");
 const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -51,36 +52,8 @@ pub fn timeoutSecondsToMs(timeout_s: f64) u32 {
     return @intFromFloat(ms_f);
 }
 
-/// Returns true if `host` refers to a loopback address:
-/// - `"localhost"` (case-insensitive, with optional trailing `.`)
-/// - `"::1"`, `"[::1]"`, `"0:0:0:0:0:0:0:1"`
-/// - Any valid IPv4 address in the RFC 1122 `127.0.0.0/8` block (`127.x.y.z`, each octet `0..255`).
 pub fn isLoopbackHost(host: []const u8) bool {
-    var h = std.mem.trim(u8, host, " \t");
-    if (h.len == 0) return false;
-    if (h.len >= 2 and h[0] == '[' and h[h.len - 1] == ']') {
-        h = h[1 .. h.len - 1];
-        if (h.len == 0) return false;
-    }
-
-    const without_dot = std.mem.trimEnd(u8, h, ".");
-    if (std.ascii.eqlIgnoreCase(without_dot, "localhost")) return true;
-    if (std.mem.eql(u8, h, "::1") or std.mem.eql(u8, h, "0:0:0:0:0:0:0:1")) return true;
-
-    if (std.mem.startsWith(u8, h, "127.")) {
-        var octets: usize = 0;
-        var it = std.mem.splitScalar(u8, h, '.');
-        while (it.next()) |part| {
-            if (part.len == 0 or part.len > 3) return false;
-            for (part) |c| {
-                if (!std.ascii.isDigit(c)) return false;
-            }
-            _ = std.fmt.parseInt(u8, part, 10) catch return false;
-            octets += 1;
-        }
-        return octets == 4;
-    }
-    return false;
+    return core.errors.isLoopbackHost(std.mem.trim(u8, host, " \t"));
 }
 
 /// Returns the non-empty `no_proxy` or `NO_PROXY` value from `environ_map` (or `""`).
@@ -287,6 +260,10 @@ test "isLoopbackHost covers localhost, IPv6 ::1, full 127.0.0.0/8, and rejects i
     try std.testing.expect(isLoopbackHost("LOCALHOST"));
     try std.testing.expect(isLoopbackHost("LOCALHOST."));
     try std.testing.expect(isLoopbackHost("  localhost  "));
+    try std.testing.expect(!isLoopbackHost("0.0.0.0"));
+    try std.testing.expect(!isLoopbackHost("[::]"));
+    try std.testing.expect(core.errors.isLocalHost("0.0.0.0"));
+    try std.testing.expect(core.errors.isLocalHost("[::]"));
     try std.testing.expect(isLoopbackHost("::1"));
     try std.testing.expect(isLoopbackHost("[::1]"));
     try std.testing.expect(isLoopbackHost("0:0:0:0:0:0:0:1"));

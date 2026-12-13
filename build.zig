@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     const providers_opt = b.option([]const u8, "providers", "Enabled model providers: 'all' (default), 'none', or comma-separated subset of responses,anthropic,chat") orelse "all";
     const oauth_opt = b.option([]const u8, "oauth", "Enabled OAuth login providers: 'all' (default), 'none', or comma-separated subset of chatgpt,grok") orelse "all";
     const no_tls = b.option(bool, "no-tls", "Disable TLS/X.509 (https:// and wss://); keep http:// and unix://") orelse false;
-    const no_net = b.option(bool, "no-net", "Disable all networking (TCP/HTTP/TLS/WS/DNS/OAuth/network servers); local EnginePlugin + bash + optional stdio acp") orelse false;
+    const no_net = b.option(bool, "no-net", "Disable all networking (TCP/HTTP/TLS/WS/DNS/OAuth/network servers); local EnginePlugin + bash + optional stdio acp / mcp-serve") orelse false;
     const link_libc = b.option(bool, "link-libc", "Dynamically link libc (required on Linux for --engine-plugin dlopen)") orelse false;
     const test_filters = b.option([]const []const u8, "test-filter", "Filter unit tests by name substring (repeatable)") orelse &.{};
 
@@ -30,12 +30,12 @@ pub fn build(b: *std.Build) void {
     else
         .{ .serve = true, .acp = true, .mcp_serve = true, .mcp_client = true };
 
-    // Network-bound surfaces (serve, mcp-serve, mcp) require `enable_net`; pure-stdio surfaces
-    // (`acp`) work cleanly even under `-Dno-net=true` alongside `--engine-plugin`.
+    // Network-bound surfaces (serve, mcp) require `enable_net`; pure-stdio surfaces
+    // (`acp`, `mcp-serve`) work cleanly even under `-Dno-net=true` alongside `--engine-plugin`.
     const surfaces = SurfaceFlags{
         .serve = raw_surfaces.serve and !cli_only and enable_net,
         .acp = raw_surfaces.acp and !cli_only,
-        .mcp_serve = raw_surfaces.mcp_serve and !cli_only and enable_net,
+        .mcp_serve = raw_surfaces.mcp_serve and !cli_only,
         .mcp_client = raw_surfaces.mcp_client and !cli_only and enable_net,
     };
     const effective_cli_only = !(surfaces.serve or surfaces.acp or surfaces.mcp_serve or surfaces.mcp_client);
@@ -222,7 +222,7 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     // Cross-compiled Linux targets:
     //   static  x86_64-linux-none  / aarch64-linux-none
-    //   dynamic x86_64-linux-gnu   / aarch64-linux-gnu (EnginePlugin dlopen-capable)
+    //   dynamic x86_64-linux-gnu   / aarch64-linux-gnu (glibc 2.28, EnginePlugin dlopen-capable)
     // -------------------------------------------------------------------------
     const linux_none_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
@@ -240,12 +240,13 @@ pub fn build(b: *std.Build) void {
         .cpu_arch = .x86_64,
         .os_tag = .linux,
         .abi = .gnu,
+        .glibc_version = .{ .major = 2, .minor = 28, .patch = 0 },
     });
     const linux_gnu_exe = addHzExecutable(b, linux_gnu_target, optimize, strip, true, build_options_mod);
     const install_linux_gnu = b.addInstallArtifact(linux_gnu_exe, .{
         .dest_dir = .{ .override = .{ .custom = "linux-x86_64-gnu" } },
     });
-    const linux_gnu_step = b.step("linux-gnu", "Cross-compile dynamic x86_64-linux-gnu hz binary (EnginePlugin dlopen; zig-out/linux-x86_64-gnu/hz)");
+    const linux_gnu_step = b.step("linux-gnu", "Cross-compile dynamic x86_64-linux-gnu (glibc 2.28) hz binary (EnginePlugin dlopen; zig-out/linux-x86_64-gnu/hz)");
     linux_gnu_step.dependOn(&install_linux_gnu.step);
 
     const linux_arm64_none_target = b.resolveTargetQuery(.{
@@ -264,12 +265,13 @@ pub fn build(b: *std.Build) void {
         .cpu_arch = .aarch64,
         .os_tag = .linux,
         .abi = .gnu,
+        .glibc_version = .{ .major = 2, .minor = 28, .patch = 0 },
     });
     const linux_arm64_gnu_exe = addHzExecutable(b, linux_arm64_gnu_target, optimize, strip, true, build_options_mod);
     const install_linux_arm64_gnu = b.addInstallArtifact(linux_arm64_gnu_exe, .{
         .dest_dir = .{ .override = .{ .custom = "linux-aarch64-gnu" } },
     });
-    const linux_arm64_gnu_step = b.step("linux-arm64-gnu", "Cross-compile dynamic aarch64-linux-gnu hz binary (EnginePlugin dlopen; zig-out/linux-aarch64-gnu/hz)");
+    const linux_arm64_gnu_step = b.step("linux-arm64-gnu", "Cross-compile dynamic aarch64-linux-gnu (glibc 2.28) hz binary (EnginePlugin dlopen; zig-out/linux-aarch64-gnu/hz)");
     linux_arm64_gnu_step.dependOn(&install_linux_arm64_gnu.step);
 
     // -------------------------------------------------------------------------

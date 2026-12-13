@@ -168,6 +168,17 @@ pub const SessionConfig = struct {
     /// `BuiltRequest` while still populating `wire_items`, `wire_digests`, `stable_prefix_count`,
     /// `tools_json`, and `system_prompt` (for `EnginePlugin` and WebSocket hosts).
     skip_body_json: bool = false,
+    /// True when requests are served in-process by a local `EnginePlugin` rather than a billed API.
+    is_engine_plugin: bool = false,
+
+    pub fn requestExtra(self: *const SessionConfig, arena: Allocator) Allocator.Error!?Value {
+        const json = self.request_extra_json orelse return null;
+        const extra = json_util.parseLeaky(arena, json) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return if (extra == .object) extra else null;
+    }
 
     pub fn effectiveApiBase(self: *const SessionConfig) []const u8 {
         return if (self.api_base.len > 0) self.api_base else self.provider.defaultApiBase();
@@ -267,6 +278,7 @@ pub fn applySessionConfigJson(aa: Allocator, cfg: *SessionConfig, val: Value) Co
     if (json_util.getBool(val, "stream")) |b| cfg.stream = b;
     if (json_util.getBool(val, "is_chatgpt_plan")) |b| cfg.is_chatgpt_plan = b;
     if (json_util.getBool(val, "is_grok_plan")) |b| cfg.is_grok_plan = b;
+    if (json_util.getBool(val, "is_engine_plugin")) |b| cfg.is_engine_plugin = b;
     try applyOptStringField(aa, obj, "grok_client_version", &cfg.grok_client_version);
     if (json_util.getBool(val, "prompt_cache_key")) |b| cfg.prompt_cache_key = b;
 

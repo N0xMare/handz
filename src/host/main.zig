@@ -426,7 +426,7 @@ fn parseRunFlagsDetailed(
             } else if (std.mem.eql(u8, a, "--engine-config")) {
                 flags.overrides.engine_config = try requireFlagValue(arena, args, &i, a, err_msg_out);
             } else if (std.mem.eql(u8, a, "--no-stream")) {
-                flags.overrides.no_stream = true;
+                flags.overrides.stream = false;
             } else if (std.mem.eql(u8, a, "--no-project-instructions")) {
                 flags.overrides.no_project_instructions = true;
             } else if (std.mem.eql(u8, a, "--header")) {
@@ -566,7 +566,7 @@ test "cli flag parsing handles budget, compaction, bash-timeout bounds, context-
     try std.testing.expectEqual(@as(?u64, 131_072), f.overrides.context_window);
     try std.testing.expectEqual(@as(?core.compaction.CompactionMode, .mask_only), f.overrides.compaction_mode);
     try std.testing.expectEqual(@as(?u64, 64_000), f.overrides.compaction_threshold);
-    try std.testing.expect(f.overrides.raw_output);
+    try std.testing.expect(f.overrides.raw_output.?);
 
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "-p", "edge", "--max-turns", "0" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(arena.allocator(), &.{ "-p", "edge", "--max-turns", "abc" }));
@@ -820,7 +820,7 @@ test "cli flag parsing handles cross-provider --resume flags cleanly" {
     try std.testing.expectEqualStrings("https://api.cerebras.ai/v1", f.overrides.api_base.?);
     try std.testing.expectEqualStrings("CEREBRAS_API_KEY", f.overrides.api_key_env.?);
     try std.testing.expectEqualStrings("api_key", f.overrides.auth_mode.?);
-    try std.testing.expect(f.overrides.no_stream);
+    try std.testing.expectEqual(@as(?bool, false), f.overrides.stream);
     try std.testing.expectEqual(@as(?u64, 4096), f.overrides.max_output_tokens);
     try std.testing.expectEqual(@as(usize, 1), f.overrides.headers.len);
     try std.testing.expectEqualStrings("X-Resume-Trace", f.overrides.headers[0].name);

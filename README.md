@@ -10,13 +10,18 @@ Built in zero-dependency, pure **Zig 0.17.1 (`std`-only)** under the MIT license
 - **2-stage virtual memory & budget meter:** Automatically evicts old large tool outputs into lossless file pointers before falling back to pointer-backed summarization, while enforcing `--max-turns`, `--max-cost`, and reporting per-turn cache hit rate.
 - **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering; OpenAI & xAI Grok), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — with provider-bound sessions, zero-config single-credential auto-detect, and seamless same-provider `--model` switching on `--resume`.
 - **Purpose-built for inference speeds exceeding 5k tok/s:** Fast shell execution (in-process NOFORK helpers, direct `$PATH` spawn, or warm persistent Bash), automatic terminal output hygiene, immutable `hz attach` image blobs, and an optional zero-HTTP `dlopen` per-item `EnginePlugin` seam for O(1) KV prefix reuse.
-- **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), and MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`) — with compile-time flags to strip unused surfaces, providers, OAuth lanes (`-Doauth=all|chatgpt|grok|none`), TLS, or networking.
-- **Tiny footprint:** `669 KiB`–`1.60 MiB` stripped native binaries (`750`–`898 KiB` self-hosted local-GPU), `324`–`439 KiB` WASM core (`133`–`176 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
+- **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), and MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`) — with in-process `--engine-plugin` support on CLI, daemon, ACP, and `hz mcp-serve` (both stdio, including `-Dno-net=true`, and `--http`), plus compile-time flags to strip unused surfaces, providers, OAuth lanes (`-Doauth=all|chatgpt|grok|none`), TLS, or networking.
+- **Tiny footprint:** `669 KiB`–`1.61 MiB` stripped native binaries (`750`–`898 KiB` self-hosted local-GPU), `324`–`450 KiB` WASM core (`133`–`180 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
 
 See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/user-guide.md](docs/user-guide.md)** for workflows and flags, **[docs/benchmarks.md](docs/benchmarks.md)** for live GPU/cloud traces, and **[SECURITY.md](SECURITY.md)** for the threat model and hardening controls.
 
 ## Install
 
+- **Verified installer (macOS & Linux):**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh
+  ```
+  Verifies `SHA256SUMS.txt` (fail-closed) and installs `hz` atomically to `~/.local/bin` (pass `sh -s -- --gnu` on Linux for dynamic glibc builds supporting `--engine-plugin` `dlopen`; see [docs/user-guide.md](docs/user-guide.md) for `--version` / `--dir`).
 - **Prebuilt binaries (GitHub Releases):** Download release tarballs for `macos-arm64`, `macos-x86_64`, `linux-x86_64-{static,gnu}`, `linux-aarch64-{static,gnu}`, `libhandz` (C ABI shared/static + `handz.h`), or `handz.wasm` / `handz-wasi.wasm`, verify integrity via `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` or `shasum -a 256 -c SHA256SUMS.txt`), extract `hz`, and place it on your `$PATH`.
 - **Build from source (Zig 0.17.1):**
   ```sh
@@ -60,7 +65,7 @@ hz -p "refactor parser" \
 # 4. Daemon, editor ACP, and MCP CodeMode surfaces
 hz serve --socket ~/.handz/daemon.sock    # 0600 AF_UNIX daemon (or --host/--port + --token)
 hz acp                                    # Supports --engine-plugin <path> for in-process inference
-hz mcp-serve                              # Stdio or --http HOST:PORT [--token SECRET]
+hz mcp-serve                              # Stdio (including -Dno-net=true) or --http HOST:PORT [--token SECRET] (both support --engine-plugin)
 hz mcp socket myserver                    # Warm 0600 AF_UNIX multiplexed MCP bridge
 ```
 
@@ -70,8 +75,8 @@ Full methodology, live host-surface traces, effort sweeps, growing-context curve
 
 | Metric | Measured Result |
 | --- | --- |
-| Binary size (`ReleaseSmall`, stripped) | **1.26 MiB** macOS ARM64 (`1.45 MiB` raw) / **1.60 MiB** static x86_64 Linux / **1.30 MiB** static ARM64 Linux full; **750 KiB** macOS / **898 KiB** Linux self-hosted local-GPU; **669 KiB** macOS / **802 KiB** Linux zero-network (`-Dno-net`) |
-| WASM core (`handz.wasm`, `ReleaseSmall`) | **439 KiB** (**176 KiB** gz) all 3 providers / **324–334 KiB** (**133–137 KiB** gz) single-provider (`442 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
+| Binary size (`ReleaseSmall`, stripped) | **1.28 MiB** macOS ARM64 (`1.47 MiB` raw) / **1.61 MiB** static x86_64 Linux / **1.30 MiB** static ARM64 Linux full; **750 KiB** macOS / **898 KiB** Linux self-hosted local-GPU; **669 KiB** macOS / **802 KiB** Linux zero-network CLI (`766 KiB` macOS `-Dno-net` CLI+MCP+ACP) |
+| WASM core (`handz.wasm`, `ReleaseSmall`) | **450 KiB** (**180 KiB** gz) all 3 providers / **324–334 KiB** (**133–137 KiB** gz) single-provider (`453 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
 | Cold startup & peak RSS (Xeon 6960P Linux) | **2.05 ms** cold start (52.5× faster than Python stdlib); **3.40 MiB** own `VmHWM` (`1.63 MiB/agent` in `hz serve` at `B=8`) |
 | 3-Tier Bash Router (`nl -ba \| sed -n`) | **39 µs** Tier-1 NOFORK / **122 µs** PersistentShell / `11,071 µs` cold bash (**284×**) |
 | Live RTX PRO 6000 Blackwell (`qwengine` ~1,000 tok/s) | `-Dno-net` in-process `EnginePlugin` passed 15/15 `minidb`; **0.56 ms** harness gap; **2.30–3.14 ms** mid-decode CUDA-graph cancel |
@@ -89,7 +94,7 @@ Full methodology, live host-surface traces, effort sweeps, growing-context curve
 Verification suites (run in CI on both `macos-latest` and `ubuntu-latest`):
 - `zig build check` (`fmt-check`, `lint`, `test`, `sim-smoke`) & `zig build test` across compile-time provider, surface, networking, and libc profiles
 - `zig build sim -Doptimize=ReleaseSafe -- --seeds 10000` (10,000-seed deterministic VOPR-lite fault-injection simulator)
-- `python3 tests/wire_conformance.py` (17 suites), `tests/host_surfaces_e2e.py` (5 suites), `tests/seams_e2e.py` (5 suites), `tests/abi_smoke.py`, `tests/examples_smoke.py`
+- `python3 tests/wire_conformance.py` (18 suites), `tests/host_surfaces_e2e.py` (5 suites), `tests/seams_e2e.py` (5 suites), `tests/abi_smoke.py`, `tests/examples_smoke.py`, `tests/install_sh_test.py` (10 suites)
 
 ## References
 

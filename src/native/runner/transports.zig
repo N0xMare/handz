@@ -547,102 +547,70 @@ pub fn executeEnginePluginRequest(
         .sess = sess,
     };
 
-    const params = engine_plugin.GenerateParams{
-        .session_id_ptr = extracted.session_id.ptr,
-        .session_id_len = extracted.session_id.len,
-        .prompt_ptr = extracted.prompt.ptr,
-        .prompt_len = extracted.prompt.len,
-        .prompt_sha256 = extracted.prompt_sha256,
-        .items_ptr = if (extracted.items.len > 0) extracted.items.ptr else null,
-        .item_count = extracted.items.len,
-        .stable_prefix_count = extracted.stable_prefix_count,
-        .tools_json_ptr = extracted.tools_json.ptr,
-        .tools_json_len = extracted.tools_json.len,
-        .max_tokens = extracted.max_tokens,
-        .temperature = extracted.temperature,
-        .on_token = EngineTokenCtx.onToken,
-        .user_data = @ptrCast(&tctx),
-    };
-
-    if (tctx_in.control) |ctrl| {
-        if (ctrl.isCancelled()) {
-            sess.cancel();
-            return;
-        }
-        ctrl.mutex.lockUncancelable(io);
-        ctrl.waiting_engine = eng;
-        ctrl.mutex.unlock(io);
-    }
-    defer if (tctx_in.control) |ctrl| {
-        ctrl.mutex.lockUncancelable(io);
-        ctrl.waiting_engine = null;
-        ctrl.mutex.unlock(io);
-    };
-
-    const CancelCheck = struct {
-        fn check(ctx_ptr: ?*anyopaque) bool {
-            const ctrl: *const runner.RunControl = @ptrCast(@alignCast(ctx_ptr orelse return false));
-            return ctrl.isCancelled();
-        }
-    };
-
-    // Serialize `generate_fn` per SharedEngine handle with cancelable condvar wait while keeping
-    // `eng.cancel()` strictly lock-free.
-    const acquired = eng.acquireGenerate(
-        io,
-        if (tctx_in.control) |ctrl| @ptrCast(ctrl) else null,
-        if (tctx_in.control != null) CancelCheck.check else null,
-    );
-    if (tctx_in.control) |ctrl| {
-        ctrl.mutex.lockUncancelable(io);
-        ctrl.waiting_engine = null;
-        ctrl.mutex.unlock(io);
-    }
-    if (!acquired) {
-        sess.cancel();
-        return;
-    }
-    defer eng.releaseGenerate(io);
-
-    // Re-check cancellation immediately after acquiring engine, and only register
-    // `ctrl.active_engine` while owning the engine. LIFO defer clears `ctrl.active_engine`
-    // under `ctrl.mutex` BEFORE `eng.releaseGenerate(io)` runs.
-    if (tctx_in.control) |ctrl| {
-        if (ctrl.isCancelled()) {
-            sess.cancel();
-            return;
-        }
-        ctrl.mutex.lockUncancelable(io);
-        const cancelled = ctrl.isCancelled();
-        if (!cancelled) {
-            ctrl.active_engine = eng;
-        }
-        ctrl.mutex.unlock(io);
-        if (cancelled) {
-            sess.cancel();
-            return;
-        }
-    }
-    defer if (tctx_in.control) |ctrl| {
-        ctrl.mutex.lockUncancelable(io);
-        ctrl.active_engine = null;
-        ctrl.mutex.unlock(io);
-    };
-
+    // Keep the slot through free_result_fn, but unregister cancellation as soon as generate returns.
+    var acquired = false;
+    defer if (acquired) eng.releaseGenerate(io);
     var result = std.mem.zeroes(engine_plugin.GenerateResult);
-    const call_rc = eng.plugin.generate_fn(eng.handle, &params, &result);
+    const call_rc = generate: {
+        if (tctx_in.control) |ctrl| {
+            ctrl.mutex.lockUncancelable(io);
+            ctrl.active_engine = eng;
+            ctrl.active_engine_request_id = 0;
+            ctrl.mutex.unlock(io);
+        }
+        defer if (tctx_in.control) |ctrl| {
+            ctrl.mutex.lockUncancelable(io);
+            ctrl.active_engine = null;
+            ctrl.active_engine_request_id = 0;
+            ctrl.mutex.unlock(io);
+        };
+
+        if (tctx_in.control) |ctrl| {
+            if (ctrl.isCancelled()) {
+                sess.cancel();
+                return;
+            }
+        }
+        const req_id = eng.acquireGenerate(io, if (tctx_in.control) |ctrl| &ctrl.cancelled else null) orelse {
+            sess.cancel();
+            return;
+        };
+        acquired = true;
+        if (tctx_in.control) |ctrl| {
+            ctrl.mutex.lockUncancelable(io);
+            const cancelled = ctrl.isCancelled();
+            if (!cancelled) ctrl.active_engine_request_id = req_id;
+            ctrl.mutex.unlock(io);
+            if (cancelled) {
+                sess.cancel();
+                return;
+            }
+        }
+
+        const params = engine_plugin.GenerateParams{
+            .request_id = req_id,
+            .session_id_ptr = extracted.session_id.ptr,
+            .session_id_len = extracted.session_id.len,
+            .prompt_ptr = extracted.prompt.ptr,
+            .prompt_len = extracted.prompt.len,
+            .prompt_sha256 = extracted.prompt_sha256,
+            .items_ptr = if (extracted.items.len > 0) extracted.items.ptr else null,
+            .item_count = extracted.items.len,
+            .stable_prefix_count = extracted.stable_prefix_count,
+            .tools_json_ptr = extracted.tools_json.ptr,
+            .tools_json_len = extracted.tools_json.len,
+            .max_tokens = extracted.max_tokens,
+            .temperature = extracted.temperature,
+            .on_token = EngineTokenCtx.onToken,
+            .user_data = @ptrCast(&tctx),
+        };
+        break :generate eng.plugin.generate_fn(eng.handle, &params, &result);
+    };
     defer if (result.response_json_ptr != null) {
         if (eng.plugin.free_result_fn) |free_fn| {
             free_fn(eng.handle, &result);
         }
     };
-
-    // Clear active_engine immediately after generate_fn finishes (still holding `eng.mutex`).
-    if (tctx_in.control) |ctrl| {
-        ctrl.mutex.lockUncancelable(io);
-        ctrl.active_engine = null;
-        ctrl.mutex.unlock(io);
-    }
 
     if (tctx.cancelled or
         result.status == -2 or

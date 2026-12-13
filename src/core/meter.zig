@@ -574,13 +574,82 @@ pub fn deployment(allocator: Allocator, model: []const u8, accounts: []const Acc
     return allocator.dupe(u8, model);
 }
 
+pub const BillingTier = enum {
+    standard,
+    fast_2x,
+    flex_half,
+    unmetered,
+};
+
+pub fn tierMultiplier(tier: BillingTier) ?f64 {
+    return switch (tier) {
+        .standard => 1.0,
+        .fast_2x => 2.0,
+        .flex_half => 0.5,
+        .unmetered => null,
+    };
+}
+
+pub fn classifyOpenAiTier(raw: ?[]const u8) ?BillingTier {
+    const s = std.mem.trim(u8, raw orelse return null, " \t\r\n");
+    if (s.len == 0) return null;
+    if (std.ascii.eqlIgnoreCase(s, "default") or
+        std.ascii.eqlIgnoreCase(s, "auto") or
+        std.ascii.eqlIgnoreCase(s, "standard"))
+    {
+        return .standard;
+    }
+    if (std.ascii.eqlIgnoreCase(s, "priority") or std.ascii.eqlIgnoreCase(s, "fast")) {
+        return .fast_2x;
+    }
+    if (std.ascii.eqlIgnoreCase(s, "flex")) {
+        return .flex_half;
+    }
+    return .unmetered;
+}
+
+pub fn classifyAnthropicSpeed(raw: ?[]const u8) ?BillingTier {
+    const s = std.mem.trim(u8, raw orelse return null, " \t\r\n");
+    if (s.len == 0) return null;
+    if (std.ascii.eqlIgnoreCase(s, "standard") or
+        std.ascii.eqlIgnoreCase(s, "default"))
+    {
+        return .standard;
+    }
+    if (std.ascii.eqlIgnoreCase(s, "fast")) {
+        return .fast_2x;
+    }
+    return .unmetered;
+}
+
+const OFFICIAL_CLOUD_API_HOSTS = [_][]const u8{
+    "api.openai.com",
+    "api.anthropic.com",
+    "api.x.ai",
+    "api.cerebras.ai",
+    "generativelanguage.googleapis.com",
+};
+
+pub fn isOfficialCloudApiHost(api_base: []const u8) bool {
+    var buf: [256]u8 = undefined;
+    const host = errors.strictHttpsHost(api_base, &buf) orelse return false;
+    for (OFFICIAL_CLOUD_API_HOSTS) |official| {
+        if (std.ascii.eqlIgnoreCase(host, official)) return true;
+    }
+    return false;
+}
+
+pub const isLocalApiBase = errors.isLocalApiBase;
+
 pub const Usage = struct {
+    has_usage: bool = false,
     input_tokens: u64 = 0,
     cached_tokens: ?u64 = null,
     cache_write_tokens: u64 = 0,
     output_tokens: u64 = 0,
     reasoning_tokens: u64 = 0,
     reported_cost_usd: ?f64 = null,
+    billing_tier: ?BillingTier = null,
 
     pub fn cachedTokensOrZero(self: Usage) u64 {
         return self.cached_tokens orelse 0;
@@ -595,6 +664,12 @@ pub const StatusLineOpts = struct {
     max_cost_usd: ?f64 = null,
 };
 
+pub const CostState = union(enum) {
+    uninitialized,
+    known: f64,
+    unknown,
+};
+
 pub const Meta = struct {
     turn: u64 = 0,
     t0_ms: i64 = 0,
@@ -604,8 +679,7 @@ pub const Meta = struct {
     cache_write_tokens: u64 = 0,
     output_tokens: u64 = 0,
     reasoning_tokens: u64 = 0,
-    cost_usd: f64 = 0.0,
-    cost_known: bool = true,
+    cost: CostState = .uninitialized,
     last_context_tokens: u64 = 0,
     last_cached_tokens: ?u64 = null,
     model_latency_s: f64 = 0.0,
@@ -615,14 +689,15 @@ pub const Meta = struct {
     bash_calls: u64 = 0,
     transcript_edits: u64 = 0,
 
-    pub fn account(
-        self: *Meta,
-        usage: Usage,
-        model: []const u8,
-        pricing_override: ?ModelPricing,
-        latency_s: f64,
-    ) ?f64 {
-        return self.accountForHost(usage, "", model, pricing_override, latency_s);
+    pub fn knownCost(self: Meta) ?f64 {
+        return switch (self.cost) {
+            .known => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn costKnown(self: Meta) bool {
+        return self.cost == .known;
     }
 
     fn isValidRates(r: RateTier) bool {
@@ -638,78 +713,32 @@ pub const Meta = struct {
         return true;
     }
 
-    /// Cost accounting precedence:
-    /// 1. Explicit `pricing_override` (from `config.json`)
-    /// 2. Server-reported `usage.reported_cost_usd` (e.g. OpenRouter exact billed cost)
-    /// 3. `(host, model)` override table (`HOST_MODELS`), falling back to slug `BUILTIN_MODELS`
-    pub fn accountForHost(
-        self: *Meta,
-        usage: Usage,
-        api_base: []const u8,
-        model: []const u8,
-        pricing_override: ?ModelPricing,
-        latency_s: f64,
-    ) ?f64 {
-        std.debug.assert(std.math.isFinite(self.cost_usd) and self.cost_usd >= 0.0);
-        const default_pricing: ?ModelPricing = if (pricing_override == null and
-            (usage.reported_cost_usd == null or !std.math.isFinite(usage.reported_cost_usd.?) or usage.reported_cost_usd.? < 0.0))
-            lookupPricingForHost(api_base, model)
-        else
-            null;
-        const res = self.accountWithDefaultPricing(usage, default_pricing, pricing_override, latency_s);
-        std.debug.assert(std.math.isFinite(self.cost_usd) and self.cost_usd >= 0.0);
-        return res;
-    }
-
     pub fn accountWithDefaultPricing(
         self: *Meta,
         usage: Usage,
         default_pricing: ?ModelPricing,
         pricing_override: ?ModelPricing,
+        allow_reported_cost: bool,
+        effective_tier: BillingTier,
         latency_s: f64,
     ) ?f64 {
-        std.debug.assert(std.math.isFinite(self.cost_usd) and self.cost_usd >= 0.0);
-        var cost: f64 = 0.0;
-        var has_cost = false;
-        if (pricing_override) |p| {
-            if (isValidPricing(p)) {
-                const c = computeTieredCost(usage, p);
-                if (std.math.isFinite(c) and c >= 0.0) {
-                    cost = c;
-                    has_cost = true;
-                } else {
-                    self.cost_known = false;
-                }
-            } else {
-                self.cost_known = false;
+        const cost: ?f64 = blk: {
+            if (pricing_override) |p| {
+                if (usage.has_usage and isValidPricing(p)) break :blk validCost(computeTieredCost(usage, p));
             }
-        } else if (usage.reported_cost_usd) |rc| {
-            if (std.math.isFinite(rc) and rc >= 0.0) {
-                cost = rc;
-                has_cost = true;
-            } else if (default_pricing) |p| {
-                const c = computeTieredCost(usage, p);
-                if (std.math.isFinite(c) and c >= 0.0) {
-                    cost = c;
-                    has_cost = true;
-                } else {
-                    self.cost_known = false;
-                }
-            } else {
-                self.cost_known = false;
+            if (usage.reported_cost_usd) |rc| {
+                if (allow_reported_cost and validCost(rc) != null) break :blk rc;
             }
-        } else if (default_pricing) |p| {
-            const c = computeTieredCost(usage, p);
-            if (std.math.isFinite(c) and c >= 0.0) {
-                cost = c;
-                has_cost = true;
-            } else {
-                self.cost_known = false;
-            }
-        } else {
-            self.cost_known = false;
-        }
-        std.debug.assert(std.math.isFinite(cost) and cost >= 0.0);
+            const p = default_pricing orelse break :blk null;
+            if (!usage.has_usage or !isValidPricing(p)) break :blk null;
+            const mult = tierMultiplier(effective_tier) orelse break :blk null;
+            break :blk validCost(computeTieredCost(usage, p) * mult);
+        };
+        self.cost = if (cost) |c| switch (self.cost) {
+            .uninitialized => .{ .known = c },
+            .known => |prev| if (validCost(prev + c)) |sum| .{ .known = sum } else .unknown,
+            .unknown => .unknown,
+        } else .unknown;
 
         self.model_calls +|= 1;
         self.input_tokens +|= usage.input_tokens;
@@ -717,20 +746,17 @@ pub const Meta = struct {
         self.cache_write_tokens +|= usage.cache_write_tokens;
         self.output_tokens +|= usage.output_tokens;
         self.reasoning_tokens +|= usage.reasoning_tokens;
-        if (has_cost) {
-            const next_cost = round6(self.cost_usd + cost);
-            if (std.math.isFinite(next_cost) and next_cost >= self.cost_usd) {
-                self.cost_usd = next_cost;
-            }
-        }
         self.last_context_tokens = usage.input_tokens;
         self.last_cached_tokens = usage.cached_tokens;
         if (std.math.isFinite(latency_s) and latency_s >= 0.0) {
             const next_lat = round1(self.model_latency_s + latency_s);
             if (std.math.isFinite(next_lat)) self.model_latency_s = next_lat;
         }
-        std.debug.assert(std.math.isFinite(self.cost_usd) and self.cost_usd >= 0.0);
-        return if (has_cost) round6(cost) else null;
+        return cost;
+    }
+
+    fn validCost(c: f64) ?f64 {
+        return if (std.math.isFinite(c) and c >= 0) c else null;
     }
 
     fn computeTieredCost(usage: Usage, p: ModelPricing) f64 {
@@ -794,9 +820,9 @@ pub const Meta = struct {
         const out_s = formatCommas(&out_buf, self.output_tokens);
         try out.print(allocator, " | total in {s} out {s}", .{ in_s, out_s });
 
-        if (self.cost_known) {
+        if (self.knownCost()) |v| {
             var cost_val_buf: [32]u8 = undefined;
-            const cost_s = json_util.formatFixed(&cost_val_buf, self.cost_usd, 2);
+            const cost_s = json_util.formatFixed(&cost_val_buf, v, 2);
             try out.print(allocator, " | ${s}", .{cost_s});
             if (opts.max_cost_usd) |mc| {
                 if (std.math.isFinite(mc) and mc > 0.0) {
@@ -824,7 +850,11 @@ pub const Meta = struct {
         try json_util.putInt(allocator, out, "cache_write_tokens", clampI64(self.cache_write_tokens));
         try json_util.putInt(allocator, out, "output_tokens", clampI64(self.output_tokens));
         try json_util.putInt(allocator, out, "reasoning_tokens", clampI64(self.reasoning_tokens));
-        try json_util.putFloat(allocator, out, "cost_usd", self.cost_usd);
+        if (self.knownCost()) |v| {
+            try json_util.putFloat(allocator, out, "cost_usd", round6(v));
+        } else {
+            try json_util.putValue(allocator, out, "cost_usd", .null);
+        }
     }
 
     pub fn toUsageObject(self: *const Meta, allocator: Allocator) !json_util.ObjectMap {
@@ -833,6 +863,7 @@ pub const Meta = struct {
             for (out.keys()) |k| allocator.free(k);
             out.deinit(allocator);
         }
+        try out.ensureTotalCapacity(allocator, 9);
         try json_util.putInt(allocator, &out, "turns", clampI64(self.turn));
         try self.putUsageFields(allocator, &out);
         return out;
@@ -844,7 +875,8 @@ fn clampI64(v: u64) i64 {
 }
 
 pub fn round6(v: f64) f64 {
-    return @round(v * 1e6) / 1e6;
+    const scaled = v * 1e6;
+    return if (std.math.isFinite(scaled)) @round(scaled) / 1e6 else v;
 }
 
 pub fn round1(v: f64) f64 {
@@ -882,12 +914,13 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
     try std.testing.expectEqualStrings("gw/gpt-6-astra@team-a", dep);
 
     var m = Meta{ .turn = 1, .t0_ms = 0 };
-    const c = m.account(.{
+    const c = m.accountWithDefaultPricing(.{
+        .has_usage = true,
         .input_tokens = 1000,
         .cached_tokens = 850,
         .cache_write_tokens = 50,
         .output_tokens = 40,
-    }, "claude-opus-5-5", null, 1.2);
+    }, lookupPricing("claude-opus-5-5"), null, true, .standard, 1.2);
     try std.testing.expect(c != null);
     try std.testing.expectApproxEqAbs(@as(f64, 0.00162), c.?, 1e-9);
     try std.testing.expectEqual(@as(?u64, 850), m.last_cached_tokens);
@@ -900,8 +933,8 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
     );
 
     var unk = Meta{ .turn = 2, .t0_ms = 0 };
-    try std.testing.expect(unk.account(.{ .input_tokens = 500, .output_tokens = 10 }, "local-qwen4-35b-a3b", null, 0.1) == null);
-    try std.testing.expect(!unk.cost_known);
+    try std.testing.expect(unk.accountWithDefaultPricing(.{ .has_usage = true, .input_tokens = 500, .output_tokens = 10 }, lookupPricing("local-qwen4-35b-a3b"), null, true, .standard, 0.1) == null);
+    try std.testing.expect(!unk.costKnown());
     try std.testing.expectEqual(@as(?u64, null), unk.last_cached_tokens);
     const unk_line = try unk.formatStatusLineWithOpts(gpa, .{ .max_cost_usd = 5.0 }, 0);
     defer gpa.free(unk_line);
@@ -909,7 +942,7 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
     try std.testing.expect(std.mem.indexOf(u8, unk_line, "cached") == null);
 
     var bust = Meta{ .turn = 3, .t0_ms = 0 };
-    _ = bust.account(.{ .input_tokens = 4000, .cached_tokens = 0, .output_tokens = 20 }, "claude-opus-5-5", null, 0.5);
+    _ = bust.accountWithDefaultPricing(.{ .has_usage = true, .input_tokens = 4000, .cached_tokens = 0, .output_tokens = 20 }, lookupPricing("claude-opus-5-5"), null, true, .standard, 0.5);
     const bust_line = try bust.formatStatusLine(gpa, 200_000, 60_000);
     defer gpa.free(bust_line);
     try std.testing.expect(std.mem.indexOf(u8, bust_line, "(0% cached)") != null);
@@ -921,8 +954,7 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
         .last_cached_tokens = 17_146,
         .input_tokens = 52_100,
         .output_tokens = 2_140,
-        .cost_usd = 0.06,
-        .cost_known = true,
+        .cost = .{ .known = 0.06 },
     };
     const budget_line = try budget.formatStatusLineWithOpts(gpa, .{
         .context_window = 131_072,
@@ -971,8 +1003,7 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
         .last_context_tokens = 123_456,
         .input_tokens = 2_500_000,
         .output_tokens = 45_000,
-        .cost_usd = 12.345,
-        .cost_known = true,
+        .cost = .{ .known = 12.345 },
     };
     const skew_line = try rich.formatStatusLine(gpa, null, 5_000);
     defer gpa.free(skew_line);
@@ -981,27 +1012,28 @@ test "meter pricing, baseModel, deployment, and budget-aware status lines" {
 
 test "host+model pricing disambiguates open-weight hosts and respects reported_cost_usd" {
     const sample = Usage{
+        .has_usage = true,
         .input_tokens = 1_000_000,
         .cached_tokens = 500_000,
         .output_tokens = 1_000_000,
     };
 
     var cb = Meta{ .turn = 1, .t0_ms = 0 };
-    const cb_cost = cb.accountForHost(sample, "https://api.cerebras.ai/v1", "gpt-oss-120b", null, 0.5).?;
+    const cb_cost = cb.accountWithDefaultPricing(sample, lookupPricingForHost("https://api.cerebras.ai/v1", "gpt-oss-120b"), null, true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 1.10), cb_cost, 1e-6);
 
     var groq = Meta{ .turn = 1, .t0_ms = 0 };
-    const groq_cost = groq.accountForHost(sample, "https://api.groq.com/openai/v1", "gpt-oss-120b", null, 0.5).?;
+    const groq_cost = groq.accountWithDefaultPricing(sample, lookupPricingForHost("https://api.groq.com/openai/v1", "gpt-oss-120b"), null, true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.7125), groq_cost, 1e-6);
 
     var or_meta = Meta{ .turn = 1, .t0_ms = 0 };
     var reported = sample;
     reported.reported_cost_usd = 0.42;
-    const or_cost = or_meta.accountForHost(reported, "https://openrouter.ai/api/v1", "gpt-oss-120b", null, 0.5).?;
+    const or_cost = or_meta.accountWithDefaultPricing(reported, lookupPricingForHost("https://openrouter.ai/api/v1", "gpt-oss-120b"), null, true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.42), or_cost, 1e-6);
 
     var ov_meta = Meta{ .turn = 1, .t0_ms = 0 };
-    const ov_cost = ov_meta.accountForHost(reported, "https://openrouter.ai/api/v1", "gpt-oss-120b", flat(1.0, 1.0, 1.0, 2.0), 0.5).?;
+    const ov_cost = ov_meta.accountWithDefaultPricing(reported, lookupPricingForHost("https://openrouter.ai/api/v1", "gpt-oss-120b"), flat(1.0, 1.0, 1.0, 2.0), true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 3.0), ov_cost, 1e-6);
 
     const spec = lookupModelForHost("https://api.cerebras.ai/v1", "qwen-3.8-27b");
@@ -1063,14 +1095,15 @@ test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped 
     try std.testing.expect(local_qwen.pricing == null);
 
     var local_meta = Meta{ .turn = 1, .t0_ms = 0 };
-    try std.testing.expect(local_meta.accountForHost(
-        .{ .input_tokens = 1000, .output_tokens = 200 },
-        "http://127.0.0.1:8080/v1",
-        "qwen-3.8-27b",
+    try std.testing.expect(local_meta.accountWithDefaultPricing(
+        .{ .has_usage = true, .input_tokens = 1000, .output_tokens = 200 },
+        local_qwen.pricing,
         null,
+        true,
+        .standard,
         0.2,
     ) == null);
-    try std.testing.expect(!local_meta.cost_known);
+    try std.testing.expect(!local_meta.costKnown());
 
     const q4 = lookupModelForHost("", "qwen4-35b-a3b");
     try std.testing.expectEqual(@as(?u64, 262_144), q4.context_window);
@@ -1085,19 +1118,21 @@ test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped 
     try std.testing.expectEqual(@as(?u64, 200_000), lookupContextWindow("o4-mini"));
 
     var m_gpt5 = Meta{ .turn = 1, .t0_ms = 0 };
-    const c_gpt5 = m_gpt5.account(.{
+    const c_gpt5 = m_gpt5.accountWithDefaultPricing(.{
+        .has_usage = true,
         .input_tokens = 1_000_000,
         .cached_tokens = 400_000,
         .output_tokens = 100_000,
-    }, "gpt-5", null, 0.5).?;
+    }, lookupPricing("gpt-5"), null, true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 1.80), c_gpt5, 1e-6);
 
     var m_o3 = Meta{ .turn = 1, .t0_ms = 0 };
-    const c_o3 = m_o3.account(.{
+    const c_o3 = m_o3.accountWithDefaultPricing(.{
+        .has_usage = true,
         .input_tokens = 1_000_000,
         .cached_tokens = 500_000,
         .output_tokens = 250_000,
-    }, "o3", null, 0.5).?;
+    }, lookupPricing("o3"), null, true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 3.25), c_o3, 1e-6);
     try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "o3", null, null, reserve));
 
@@ -1105,48 +1140,46 @@ test "model registry: OpenAI GPT-5/4.1/o-series, qwen4-35b-a3b, and host-scoped 
     try std.testing.expectEqual(@as(u64, 244_800), effectiveCompactionThreshold("", "gpt-5.4", null, null, reserve));
 
     var m54_std = Meta{ .turn = 1, .t0_ms = 0 };
-    const c54_std = m54_std.account(.{
+    const c54_std = m54_std.accountWithDefaultPricing(.{
+        .has_usage = true,
         .input_tokens = 100_000,
         .cached_tokens = 50_000,
         .output_tokens = 10_000,
-    }, "gpt-5.4", null, 0.5).?;
+    }, lookupPricing("gpt-5.4"), null, true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.2875), c54_std, 1e-6);
 
     var m54_long = Meta{ .turn = 1, .t0_ms = 0 };
-    const c54_long = m54_long.account(.{
+    const c54_long = m54_long.accountWithDefaultPricing(.{
+        .has_usage = true,
         .input_tokens = 300_000,
         .cached_tokens = 100_000,
         .output_tokens = 10_000,
-    }, "gpt-5.4", null, 0.5).?;
+    }, lookupPricing("gpt-5.4"), null, true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(@as(f64, 1.275), c54_long, 1e-6);
 }
 
 test "meter rejects negative/NaN/Inf costs & pricing, saturates u64 tokens, and honors pricing_override cliff" {
     var m = Meta{ .turn = 1, .t0_ms = 0 };
-    _ = m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100, .reported_cost_usd = 0.50 }, "", "unknown-model", null, 0.2);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
-
-    try std.testing.expect(m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100, .reported_cost_usd = -10.0 }, "", "unknown-model", null, -1.0) == null);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
+    _ = m.accountWithDefaultPricing(.{ .reported_cost_usd = 0.50 }, null, null, true, .standard, 0.2);
+    try std.testing.expectEqual(@as(f64, 0.50), m.knownCost().?);
+    for ([_]f64{ -10.0, std.math.nan(f64), std.math.inf(f64) }) |bad| {
+        try std.testing.expect(m.accountWithDefaultPricing(.{ .reported_cost_usd = bad }, null, null, true, .standard, bad) == null);
+        try std.testing.expect(m.cost == .unknown);
+    }
     try std.testing.expectApproxEqAbs(@as(f64, 0.2), m.model_latency_s, 1e-9);
-
-    try std.testing.expect(m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100, .reported_cost_usd = std.math.nan(f64) }, "", "unknown-model", null, std.math.nan(f64)) == null);
-    try std.testing.expect(std.math.isFinite(m.cost_usd));
-    try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
-
     const bad_pricing = ModelPricing{
         .standard = .{ .input = -1.0, .cached_input = 0.0, .cache_write = 0.0, .output = std.math.inf(f64) },
     };
-    try std.testing.expect(m.accountForHost(.{ .input_tokens = 1000, .output_tokens = 100 }, "", "gpt-5", bad_pricing, 0.1) == null);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.50), m.cost_usd, 1e-9);
+    try std.testing.expect(m.accountWithDefaultPricing(.{ .has_usage = true }, null, bad_pricing, true, .standard, 0.1) == null);
 
     var sat = Meta{ .input_tokens = std.math.maxInt(u64) - 5, .cached_tokens = std.math.maxInt(u64) - 2 };
-    _ = sat.accountForHost(.{
+    _ = sat.accountWithDefaultPricing(.{
+        .has_usage = true,
         .input_tokens = 100,
         .cached_tokens = 50,
         .cache_write_tokens = std.math.maxInt(u64),
         .output_tokens = 10,
-    }, "", "gpt-5", null, 0.1);
+    }, lookupPricing("gpt-5"), null, true, .standard, 0.1);
     try std.testing.expectEqual(std.math.maxInt(u64), sat.input_tokens);
     try std.testing.expectEqual(std.math.maxInt(u64), sat.cached_tokens);
 
@@ -1208,7 +1241,7 @@ test "Meta.toUsageObject emits all usage keys and clamps u64 values to i64" {
         .cache_write_tokens = 50,
         .output_tokens = 300,
         .reasoning_tokens = 75,
-        .cost_usd = 0.125,
+        .cost = .{ .known = 0.125 },
     };
     const obj = try m.toUsageObject(arena.allocator());
     const v = json_util.Value{ .object = obj };
@@ -1247,17 +1280,181 @@ test "grok-4.7-build-fast pricing (2x grok-4.7), 256k context window, and 180k c
     try std.testing.expectApproxEqAbs(p_base.long.?.cache_write * 2.0, p_fast.long.?.cache_write, 1e-18);
     try std.testing.expectApproxEqAbs(p_base.long.?.output * 2.0, p_fast.long.?.output, 1e-18);
 
-    const std_usage = Usage{ .input_tokens = 100_000, .cached_tokens = 40_000, .output_tokens = 10_000 };
+    const std_usage = Usage{ .has_usage = true, .input_tokens = 100_000, .cached_tokens = 40_000, .output_tokens = 10_000 };
     var m_base = Meta{ .turn = 1, .t0_ms = 0 };
     var m_fast = Meta{ .turn = 1, .t0_ms = 0 };
-    const c_base = m_base.account(std_usage, "grok-4.7", null, 0.5).?;
-    const c_fast = m_fast.account(std_usage, "grok-4.7-build-fast", null, 0.5).?;
+    const c_base = m_base.accountWithDefaultPricing(std_usage, lookupPricing("grok-4.7"), null, true, .standard, 0.5).?;
+    const c_fast = m_fast.accountWithDefaultPricing(std_usage, lookupPricing("grok-4.7-build-fast"), null, true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(c_base * 2.0, c_fast, 1e-9);
 
-    const long_usage = Usage{ .input_tokens = 250_000, .cached_tokens = 100_000, .output_tokens = 20_000 };
+    const long_usage = Usage{ .has_usage = true, .input_tokens = 250_000, .cached_tokens = 100_000, .output_tokens = 20_000 };
     var ml_base = Meta{ .turn = 1, .t0_ms = 0 };
     var ml_fast = Meta{ .turn = 1, .t0_ms = 0 };
-    const cl_base = ml_base.account(long_usage, "grok-4.7", null, 0.5).?;
-    const cl_fast = ml_fast.account(long_usage, "grok-4.7-build-fast", null, 0.5).?;
+    const cl_base = ml_base.accountWithDefaultPricing(long_usage, lookupPricing("grok-4.7"), null, true, .standard, 0.5).?;
+    const cl_fast = ml_fast.accountWithDefaultPricing(long_usage, lookupPricing("grok-4.7-build-fast"), null, true, .standard, 0.5).?;
     try std.testing.expectApproxEqAbs(cl_base * 2.0, cl_fast, 1e-9);
+}
+
+test "billing tiers, host classifiers, honest cost accounting, and null cost_usd on unmetered Meta" {
+    // tierMultiplier
+    try std.testing.expectEqual(@as(?f64, 1.0), tierMultiplier(.standard));
+    try std.testing.expectEqual(@as(?f64, 2.0), tierMultiplier(.fast_2x));
+    try std.testing.expectEqual(@as(?f64, 0.5), tierMultiplier(.flex_half));
+    try std.testing.expectEqual(@as(?f64, null), tierMultiplier(.unmetered));
+
+    // classifyOpenAiTier
+    try std.testing.expectEqual(@as(?BillingTier, null), classifyOpenAiTier(null));
+    try std.testing.expectEqual(@as(?BillingTier, null), classifyOpenAiTier(""));
+    try std.testing.expectEqual(@as(?BillingTier, null), classifyOpenAiTier("   "));
+    try std.testing.expectEqual(@as(?BillingTier, .standard), classifyOpenAiTier("default"));
+    try std.testing.expectEqual(@as(?BillingTier, .standard), classifyOpenAiTier("AUTO"));
+    try std.testing.expectEqual(@as(?BillingTier, .standard), classifyOpenAiTier("Standard"));
+    try std.testing.expectEqual(@as(?BillingTier, .fast_2x), classifyOpenAiTier("priority"));
+    try std.testing.expectEqual(@as(?BillingTier, .fast_2x), classifyOpenAiTier("FAST"));
+    try std.testing.expectEqual(@as(?BillingTier, .flex_half), classifyOpenAiTier("flex"));
+    try std.testing.expectEqual(@as(?BillingTier, .unmetered), classifyOpenAiTier("ultrafast"));
+    try std.testing.expectEqual(@as(?BillingTier, .unmetered), classifyOpenAiTier("scale"));
+    try std.testing.expectEqual(@as(?BillingTier, .unmetered), classifyOpenAiTier("custom_tier"));
+
+    // classifyAnthropicSpeed
+    try std.testing.expectEqual(@as(?BillingTier, null), classifyAnthropicSpeed(null));
+    try std.testing.expectEqual(@as(?BillingTier, null), classifyAnthropicSpeed(""));
+    try std.testing.expectEqual(@as(?BillingTier, null), classifyAnthropicSpeed(" \t\r\n"));
+    try std.testing.expectEqual(@as(?BillingTier, .standard), classifyAnthropicSpeed("standard"));
+    try std.testing.expectEqual(@as(?BillingTier, .standard), classifyAnthropicSpeed("DEFAULT"));
+    try std.testing.expectEqual(@as(?BillingTier, .fast_2x), classifyAnthropicSpeed("fast"));
+    try std.testing.expectEqual(@as(?BillingTier, .fast_2x), classifyAnthropicSpeed("FAST"));
+    try std.testing.expectEqual(@as(?BillingTier, .unmetered), classifyAnthropicSpeed("priority"));
+    try std.testing.expectEqual(@as(?BillingTier, .unmetered), classifyAnthropicSpeed("ultrafast"));
+    try std.testing.expectEqual(@as(?BillingTier, .unmetered), classifyAnthropicSpeed("batch"));
+
+    // isOfficialCloudApiHost
+    try std.testing.expect(isOfficialCloudApiHost("https://api.openai.com/v1"));
+    try std.testing.expect(isOfficialCloudApiHost("https://API.OPENAI.COM:443/v1"));
+    try std.testing.expect(isOfficialCloudApiHost("https://api.anthropic.com"));
+    try std.testing.expect(isOfficialCloudApiHost("https://api.x.ai/v1"));
+    try std.testing.expect(isOfficialCloudApiHost("https://api.cerebras.ai/v1"));
+    try std.testing.expect(isOfficialCloudApiHost("https://generativelanguage.googleapis.com/v1beta/openai"));
+    try std.testing.expect(!isOfficialCloudApiHost("http://api.openai.com/v1"));
+    try std.testing.expect(!isOfficialCloudApiHost("https://api.openai.com:8443/v1"));
+    try std.testing.expect(!isOfficialCloudApiHost("https://user@api.openai.com/v1"));
+    try std.testing.expect(!isOfficialCloudApiHost("https://user:pass@api.openai.com/v1"));
+    try std.testing.expect(!isOfficialCloudApiHost("https://api.openai.com/v1?x=1"));
+    try std.testing.expect(!isOfficialCloudApiHost("https://api.openai.com/v1#frag"));
+    try std.testing.expect(!isOfficialCloudApiHost("https://api.openai.com.evil.com/v1"));
+    try std.testing.expect(!isOfficialCloudApiHost("https://openrouter.ai/api/v1"));
+    try std.testing.expect(!isOfficialCloudApiHost("https://cli-chat-proxy.grok.com/v1"));
+    try std.testing.expect(!isOfficialCloudApiHost("http://127.0.0.1:8080/v1"));
+    try std.testing.expect(!isOfficialCloudApiHost("unix:///tmp/llm.sock"));
+    try std.testing.expect(!isOfficialCloudApiHost(""));
+
+    try std.testing.expect(isLocalApiBase("http://localhost.:8080/v1"));
+    try std.testing.expect(isLocalApiBase("http://[0:0:0:0:0:0:0:1]:8181"));
+    try std.testing.expect(isLocalApiBase("0:0:0:0:0:0:0:1"));
+    try std.testing.expect(isLocalApiBase("http://[::]:8000"));
+    try std.testing.expect(isLocalApiBase("http://127.255.0.3"));
+    try std.testing.expect(!isLocalApiBase("http://127.256.0.3"));
+    try std.testing.expect(isLocalApiBase("unix:///tmp/qwengine.sock"));
+    try std.testing.expect(isLocalApiBase("UNIX:///tmp/qwengine.sock"));
+    try std.testing.expect(isLocalApiBase("http+unix:///tmp/qwengine.sock"));
+    try std.testing.expect(isLocalApiBase("http://127.0.0.1:8080/v1"));
+    try std.testing.expect(isLocalApiBase("https://127.0.0.1/v1"));
+    try std.testing.expect(isLocalApiBase("http://127.0.1.1:8000/v1"));
+    try std.testing.expect(isLocalApiBase("http://localhost:11434/v1"));
+    try std.testing.expect(isLocalApiBase("http://LOCALHOST/v1"));
+    try std.testing.expect(isLocalApiBase("http://[::1]:8080/v1"));
+    try std.testing.expect(isLocalApiBase("localhost:8080"));
+    try std.testing.expect(isLocalApiBase("127.0.0.1:8080"));
+    try std.testing.expect(isLocalApiBase("::1"));
+    try std.testing.expect(isLocalApiBase("[::1]"));
+    try std.testing.expect(!isLocalApiBase("http://127.0.0.1.evil.com/v1"));
+    try std.testing.expect(!isLocalApiBase("https://localhost.evil.com/v1"));
+    try std.testing.expect(!isLocalApiBase("https://127.0.0.1@api.openai.com/v1"));
+    try std.testing.expect(!isLocalApiBase("https://api.openai.com/v1"));
+    try std.testing.expect(!isLocalApiBase("https://openrouter.ai/api/v1"));
+    try std.testing.expect(!isLocalApiBase(""));
+
+    // accountWithDefaultPricing precedence & multipliers
+    const sample = Usage{ .has_usage = true, .input_tokens = 1_000_000, .output_tokens = 100_000 };
+    const p = lookupPricing("gpt-5").?; // input 1.25/M, output 10/M => 1.25 + 1.00 = 2.25
+
+    var m_std = Meta{};
+    try std.testing.expectApproxEqAbs(@as(f64, 2.25), m_std.accountWithDefaultPricing(sample, p, null, true, .standard, 0.1).?, 1e-6);
+    try std.testing.expect(m_std.costKnown());
+
+    var m_fast = Meta{};
+    try std.testing.expectApproxEqAbs(@as(f64, 4.50), m_fast.accountWithDefaultPricing(sample, p, null, true, .fast_2x, 0.1).?, 1e-6);
+    try std.testing.expect(m_fast.costKnown());
+
+    var m_flex = Meta{};
+    try std.testing.expectApproxEqAbs(@as(f64, 1.125), m_flex.accountWithDefaultPricing(sample, p, null, true, .flex_half, 0.1).?, 1e-6);
+    try std.testing.expect(m_flex.costKnown());
+
+    var m_unm_tier = Meta{};
+    try std.testing.expect(m_unm_tier.accountWithDefaultPricing(sample, p, null, true, .unmetered, 0.1) == null);
+    try std.testing.expect(!m_unm_tier.costKnown());
+    try std.testing.expect(m_unm_tier.cost == .unknown);
+
+    var m_disallowed = Meta{};
+    try std.testing.expect(m_disallowed.accountWithDefaultPricing(sample, null, null, true, .standard, 0.1) == null);
+    try std.testing.expect(!m_disallowed.costKnown());
+
+    // Explicit pricing_override applies at 1.0x even when no built-in pricing & tier=.unmetered.
+    var m_ovr = Meta{};
+    const ovr = flat(2.0, 0.5, 2.0, 10.0); // 2.0 + 1.0 = 3.0
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), m_ovr.accountWithDefaultPricing(sample, null, ovr, false, .unmetered, 0.1).?, 1e-6);
+    try std.testing.expect(m_ovr.costKnown());
+
+    // Server-reported cost applies even when no built-in pricing & tier=.unmetered.
+    var rep = sample;
+    rep.reported_cost_usd = 0.77;
+    var m_rep = Meta{};
+    try std.testing.expectApproxEqAbs(@as(f64, 0.77), m_rep.accountWithDefaultPricing(rep, null, null, true, .unmetered, 0.1).?, 1e-6);
+    try std.testing.expect(m_rep.costKnown());
+
+    // Once an earlier call is unmetered, the cumulative cost stays unknown.
+    try std.testing.expect(m_disallowed.accountWithDefaultPricing(rep, p, null, false, .standard, 0.1) != null);
+    try std.testing.expect(!m_disallowed.costKnown());
+
+    // Meta.putUsageFields / toUsageObject emits JSON null for unknown cost.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const unk_obj = try m_unm_tier.toUsageObject(arena.allocator());
+    const cost_val = unk_obj.get("cost_usd").?;
+    try std.testing.expect(cost_val == .null);
+}
+
+test "meter distinguishes absent and zero usage, accumulates sub-micro costs and rounds only at output" {
+    const p = flat(0.1, 0.1, 0.1, 0.1);
+    var m = Meta{};
+    try std.testing.expect(m.cost == .uninitialized);
+    try std.testing.expect(m.knownCost() == null);
+    try std.testing.expectEqual(@as(?f64, 0), m.accountWithDefaultPricing(.{ .has_usage = true }, p, null, true, .standard, 0));
+    for (0..12) |_| {
+        _ = m.accountWithDefaultPricing(.{ .has_usage = true, .input_tokens = 1 }, p, null, true, .standard, 0);
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 1.2e-6), m.knownCost().?, 1e-15);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const usage = try m.toUsageObject(arena.allocator());
+    try std.testing.expectEqual(@as(f64, 1e-6), usage.get("cost_usd").?.float);
+    try std.testing.expect(m.accountWithDefaultPricing(.{}, p, p, true, .standard, 0) == null);
+    try std.testing.expect(m.cost == .unknown);
+    _ = m.accountWithDefaultPricing(.{ .reported_cost_usd = 1 }, null, null, true, .standard, 0);
+    try std.testing.expect(m.cost == .unknown);
+    var recovered = Meta{ .cost = .unknown };
+    _ = recovered.accountWithDefaultPricing(.{ .has_usage = true }, p, null, true, .standard, 0);
+    try std.testing.expect(recovered.cost == .unknown);
+}
+
+test "meter toUsageObject releases keys on allocation failure" {
+    const Check = struct {
+        fn run(allocator: Allocator) !void {
+            const meta = Meta{};
+            var obj = try meta.toUsageObject(allocator);
+            defer obj.deinit(allocator);
+            for (obj.keys()) |key| allocator.free(key);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

@@ -9,7 +9,7 @@
 - **Command interception & recursion limits:**
   - `pre_bash` hooks in `~/.handz/config.json` can inspect, rewrite, or block commands before execution (`pre_bash` defaults to `on_error: "block"` so hook failures fail closed).
   - Nested `hz -p` invocations propagate `HANDZ_DEPTH` into child shell environments and fail closed with exit code `2` once `HANDZ_DEPTH >= HANDZ_MAX_DEPTH` (default `3`, clamped to `1..16`), preventing recursive agent fork bombs.
-- **Air-gapped & minimal-OAuth builds:** Compile with `-Dno-net=true` (and `-Dproviders=chat -Dlink-libc=true`) to strip all TCP/HTTP/TLS/WebSocket/DNS/OAuth networking at compile time for strictly local `--engine-plugin` deployments. Compile with `-Doauth=all|chatgpt|grok|none` to strip unused OAuth code paths (OAuth is automatically disabled whenever `responses` or `net` is compiled out).
+- **Air-gapped & minimal-OAuth builds:** Compile with `-Dno-net=true` (e.g. `-Dsurfaces=cli,mcp-serve,acp -Dproviders=chat -Dlink-libc=true`) to strip all TCP/HTTP/TLS/WebSocket/DNS/OAuth networking at compile time for strictly local `--engine-plugin` CLI and stdio ACP/MCP deployments. Compile with `-Doauth=all|chatgpt|grok|none` to strip unused OAuth code paths (OAuth is automatically disabled whenever `responses` or `net` is compiled out).
 
 ## Network & Host Surface Hardening
 
@@ -35,6 +35,7 @@
   - `forkSession` verifies `.state/blobs` realpath confinement inside the source session directory and opens the directory and each blob entry with `O_NOFOLLOW` + `O_NONBLOCK` + `O_CLOEXEC`, re-verifying regular-file `fstat` and image magic bytes before copying.
   - Wire image materialization (`loadImageBlob`) and pending attachment drains (`drainPendingAttachments`) strictly enforce realpath confinement to the session's `workdir` and `.state/blobs/` directory.
 - **Cross-origin HTTP redirects:** Hop-by-hop `GET` redirect following (capped at 3 hops) automatically strips `Authorization` and `Cookie` headers whenever the target scheme, host, or port differs from the previous origin.
+- **Verified release installer (`install.sh`):** Downloads release tarballs and `SHA256SUMS.txt` with explicit timeouts, enforces fail-closed SHA-256 verification (refusing to install if neither `sha256sum` nor `shasum` is available or on missing/duplicate/mismatched checksums), rejects symlinked archive directories/binaries and directory destinations, validates native staged binaries (`--version`) before atomic `mv` replacement, and cleans up temporary staging files on exit/signal.
 
 ## Reporting a Vulnerability
 

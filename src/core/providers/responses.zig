@@ -15,14 +15,8 @@ pub const GROK_API_BASE = "https://api.x.ai/v1";
 pub const GROK_DEFAULT_CLIENT_VERSION = "1.0.106";
 
 fn uriHostEquals(api_base: []const u8, expected: []const u8) bool {
-    const uri = std.Uri.parse(api_base) catch return false;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
-    if (uri.user != null or uri.password != null) return false;
-    if (uri.port) |p| if (p != 443) return false;
-    if (uri.query != null or uri.fragment != null) return false;
-    const host_comp = uri.host orelse return false;
     var buf: [256]u8 = undefined;
-    const host = host_comp.toRaw(&buf) catch return false;
+    const host = errors.strictHttpsHost(api_base, &buf) orelse return false;
     return std.ascii.eqlIgnoreCase(host, expected);
 }
 
@@ -532,6 +526,17 @@ fn prepareWireMessagesDom(aa: Allocator, ctx: mod.RequestContext) Allocator.Erro
     };
 }
 
+pub fn resolveEffectiveServiceTier(service_tier: ?[]const u8, speed: ?[]const u8, is_xai: bool) ?[]const u8 {
+    const tier = std.mem.trim(u8, service_tier orelse "", " \t\r\n");
+    if (tier.len != 0) return if (std.ascii.eqlIgnoreCase(tier, "fast")) "priority" else tier;
+    if (is_xai) return null;
+    const sp = std.mem.trim(u8, speed orelse return null, " \t\r\n");
+    if (sp.len == 0) return null;
+    if (std.ascii.eqlIgnoreCase(sp, "fast")) return "priority";
+    if (std.ascii.eqlIgnoreCase(sp, "standard")) return "default";
+    return sp;
+}
+
 fn buildRequestBodyParams(
     aa: Allocator,
     ctx: mod.RequestContext,
@@ -567,21 +572,7 @@ fn buildRequestBodyParams(
     try json_util.putValue(aa, &body_obj, "include", .{ .array = include_arr });
     try json_util.putBool(aa, &body_obj, "stream", want_stream);
 
-    const effective_tier: ?[]const u8 = if (ctx.service_tier) |st|
-        (if (std.ascii.eqlIgnoreCase(st, "fast")) "priority" else st)
-    else if (!is_xai)
-        if (common.nonEmpty(ctx.speed)) |sp|
-            (if (std.ascii.eqlIgnoreCase(sp, "fast"))
-                "priority"
-            else if (std.ascii.eqlIgnoreCase(sp, "standard"))
-                "default"
-            else
-                sp)
-        else
-            null
-    else
-        null;
-    if (effective_tier) |st| {
+    if (resolveEffectiveServiceTier(ctx.service_tier, ctx.speed, is_xai)) |st| {
         try json_util.putString(aa, &body_obj, "service_tier", st);
     }
     if (ctx.prompt_cache_key) {
@@ -809,6 +800,7 @@ pub fn parseUsage(u_val: ?Value) meter.Usage {
     if (u != .object) return .{};
 
     var usage = meter.Usage{
+        .has_usage = true,
         .input_tokens = common.getU64(u, "input_tokens"),
         .output_tokens = common.getU64(u, "output_tokens"),
     };
@@ -829,6 +821,19 @@ pub fn parseUsage(u_val: ?Value) meter.Usage {
             usage.reported_cost_usd = cost;
         }
     }
+    usage.billing_tier = meter.classifyOpenAiTier(json_util.getString(u, "service_tier"));
+    return usage;
+}
+
+fn createdTier(event: Value) ?meter.BillingTier {
+    const resp = event.object.get("response") orelse return null;
+    return meter.classifyOpenAiTier(json_util.getString(resp, "service_tier"));
+}
+
+fn parseResponseUsage(resp_obj: Value, created_tier: ?meter.BillingTier) meter.Usage {
+    if (resp_obj != .object) return .{};
+    var usage = parseUsage(resp_obj.object.get("usage"));
+    usage.billing_tier = meter.classifyOpenAiTier(json_util.getString(resp_obj, "service_tier")) orelse usage.billing_tier orelse created_tier;
     return usage;
 }
 
@@ -843,19 +848,31 @@ pub fn addUsage(a: meter.Usage, b: meter.Usage) meter.Usage {
     else
         (a.cached_tokens orelse 0) +| (b.cached_tokens orelse 0);
 
+    const billing_tier: ?meter.BillingTier = if (a.billing_tier == null)
+        b.billing_tier
+    else if (b.billing_tier == null)
+        a.billing_tier
+    else if (a.billing_tier.? == b.billing_tier.?)
+        a.billing_tier
+    else
+        .unmetered;
+
     return .{
+        .has_usage = a.has_usage or b.has_usage,
         .input_tokens = a.input_tokens +| b.input_tokens,
         .cached_tokens = cached,
         .cache_write_tokens = a.cache_write_tokens +| b.cache_write_tokens,
         .output_tokens = a.output_tokens +| b.output_tokens,
         .reasoning_tokens = a.reasoning_tokens +| b.reasoning_tokens,
         .reported_cost_usd = cost,
+        .billing_tier = billing_tier,
     };
 }
 
 fn buildModelResponseFromObject(
     gpa: Allocator,
     resp_obj: Value,
+    usage: meter.Usage,
     default_status: mod.ResponseStatus,
     override_output: ?[]const Value,
     steered_texts: []const []const u8,
@@ -915,8 +932,6 @@ fn buildModelResponseFromObject(
         }
         steered_slice = buf;
     }
-
-    const usage = if (resp_obj == .object) parseUsage(resp_obj.object.get("usage")) else meter.Usage{};
 
     return .{
         .arena = arena,
@@ -1056,7 +1071,7 @@ pub fn parseNonStreamJson(
         if (out_val != .array) return error.StreamInterrupted;
     }
 
-    return try buildModelResponseFromObject(gpa, parsed.value, status, null, &.{});
+    return try buildModelResponseFromObject(gpa, parsed.value, parseResponseUsage(parsed.value, null), status, null, &.{});
 }
 
 const IndexedItem = struct {
@@ -1172,6 +1187,7 @@ pub const StreamAssembler = struct {
     parser: sse.Parser,
     arena: std.heap.ArenaAllocator,
     items: std.ArrayList(IndexedItem) = .empty,
+    created_tier: ?meter.BillingTier = null,
     completed_response: ?Value = null,
     completed_status: mod.ResponseStatus = .completed,
     done: bool = false,
@@ -1252,7 +1268,9 @@ pub const StreamAssembler = struct {
             });
         }
 
-        if (std.mem.eql(u8, kind, "response.output_item.done")) {
+        if (std.mem.eql(u8, kind, "response.created")) {
+            self.created_tier = createdTier(d);
+        } else if (std.mem.eql(u8, kind, "response.output_item.done")) {
             if (d.object.get("item")) |item_val| {
                 if (item_val == .object) {
                     const out_idx = json_util.getInt(d, "output_index") orelse @as(i64, @intCast(self.items.items.len));
@@ -1305,6 +1323,7 @@ pub const StreamAssembler = struct {
 
         if (self.failed) return error.StreamFailure;
         const final_resp = self.completed_response orelse return error.StreamInterrupted;
+        const usage = parseResponseUsage(final_resp, self.created_tier);
 
         if (self.items.items.len > 0) {
             std.sort.heap(IndexedItem, self.items.items, {}, IndexedItem.lessThan);
@@ -1313,10 +1332,10 @@ pub const StreamAssembler = struct {
             for (self.items.items, 0..) |entry, i| {
                 sorted_vals[i] = entry.item;
             }
-            return try buildModelResponseFromObject(self.gpa, final_resp, self.completed_status, sorted_vals, &.{});
+            return try buildModelResponseFromObject(self.gpa, final_resp, usage, self.completed_status, sorted_vals, &.{});
         }
 
-        return try buildModelResponseFromObject(self.gpa, final_resp, self.completed_status, null, &.{});
+        return try buildModelResponseFromObject(self.gpa, final_resp, usage, self.completed_status, null, &.{});
     }
 };
 
@@ -1365,6 +1384,7 @@ pub const WsChain = struct {
     consumed: std.ArrayList([]u8) = .empty,
     items: std.ArrayList(IndexedItem) = .empty,
 
+    created_tier: ?meter.BillingTier = null,
     has_last: bool = false,
     last_response: ?Value = null,
     last_status: mod.ResponseStatus = .completed,
@@ -1502,6 +1522,7 @@ pub const WsChain = struct {
         var model_resp = try buildModelResponseFromObject(
             self.gpa,
             resp_obj,
+            self.last_usage,
             self.last_status,
             self.output.items,
             self.consumed.items,
@@ -1618,7 +1639,8 @@ pub const WsChain = struct {
             }
         }
 
-        const this_usage = if (resp_val == .object) parseUsage(resp_val.object.get("usage")) else meter.Usage{};
+        const this_usage = parseResponseUsage(resp_val, self.created_tier);
+        self.created_tier = null;
         if (self.has_last) {
             try self.earlier_usages.append(self.gpa, self.last_usage);
         }
@@ -1690,6 +1712,7 @@ pub const WsChain = struct {
             }
         } else {
             if (std.mem.eql(u8, kind, "response.created")) {
+                self.created_tier = createdTier(d);
                 try self.onResponseCreated(d, &frames_to_send);
             }
 
@@ -2205,7 +2228,7 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
 
         try std.testing.expect((try chain.queueSteer("early steer")) == null);
 
-        var step1 = try chain.feedServerJson("{\"type\":\"response.created\",\"response\":{\"id\":\"resp1\"}}", null);
+        var step1 = try chain.feedServerJson("{\"type\":\"response.created\",\"response\":{\"id\":\"resp1\",\"service_tier\":\"priority\"}}", null);
         defer step1.deinit(gpa);
         try std.testing.expect(step1 == .send_frames);
         try std.testing.expectEqual(@as(usize, 1), step1.send_frames.len);
@@ -2265,6 +2288,9 @@ test "responses WsChain: create frame, early + mid-turn steer chaining, usage ac
         try std.testing.expectEqual(@as(u64, 3), done.response.usage.output_tokens);
         try std.testing.expectEqual(@as(usize, 1), done.earlier_usages.len);
         try std.testing.expectEqual(@as(u64, 100), done.earlier_usages[0].input_tokens);
+        try std.testing.expect(done.earlier_usages[0].has_usage);
+        try std.testing.expect(done.earlier_usages[0].billing_tier == .fast_2x);
+        try std.testing.expect(done.response.usage.billing_tier == null);
         try std.testing.expectEqual(@as(u64, 220), done.total_usage.input_tokens);
         try std.testing.expectEqual(@as(u64, 8), done.total_usage.output_tokens);
     }
@@ -2984,5 +3010,130 @@ test "responses Grok/xAI host matching, proxy headers, speed suppression, steera
         try std.testing.expect(col.saw_done);
         try std.testing.expectEqual(@as(usize, 6 + 1 + 1200), col.reasoning.items.len);
         try std.testing.expect(std.mem.startsWith(u8, col.reasoning.items, "first \n"));
+    }
+}
+
+test "responses parses top-level service_tier across non-stream, SSE, WsChain, and addUsage" {
+    const gpa = std.testing.allocator;
+
+    // Non-streaming JSON
+    {
+        var fail: ?mod.StreamFailureInfo = null;
+        defer if (fail) |*fi| fi.deinit(gpa);
+
+        var r_prio = try parseNonStreamJson(
+            gpa,
+            "{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"service_tier\":\"priority\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}",
+            &fail,
+        );
+        defer r_prio.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), r_prio.usage.billing_tier);
+
+        var r_flex = try parseNonStreamJson(
+            gpa,
+            "{\"id\":\"r2\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"service_tier\":\"flex\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}",
+            &fail,
+        );
+        defer r_flex.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .flex_half), r_flex.usage.billing_tier);
+
+        var r_def = try parseNonStreamJson(
+            gpa,
+            "{\"id\":\"r3\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"service_tier\":\"default\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}",
+            &fail,
+        );
+        defer r_def.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .standard), r_def.usage.billing_tier);
+
+        var r_scale = try parseNonStreamJson(
+            gpa,
+            "{\"id\":\"r4\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"service_tier\":\"scale\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}",
+            &fail,
+        );
+        defer r_scale.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .unmetered), r_scale.usage.billing_tier);
+
+        var r_absent = try parseNonStreamJson(
+            gpa,
+            "{\"id\":\"r5\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}",
+            &fail,
+        );
+        defer r_absent.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, null), r_absent.usage.billing_tier);
+    }
+
+    // SSE response.completed and response.incomplete
+    {
+        var sa = StreamAssembler.init(gpa);
+        defer sa.deinit();
+        try sa.feed(
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_sse\",\"status\":\"completed\",\"service_tier\":\"priority\",\"output\":[],\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}}\n\n",
+            null,
+        );
+        var resp = try sa.finish(null);
+        defer resp.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), resp.usage.billing_tier);
+    }
+    {
+        var sa = StreamAssembler.init(gpa);
+        defer sa.deinit();
+        try sa.feed(
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r_inc\",\"status\":\"incomplete\",\"service_tier\":\"flex\",\"output\":[],\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}}\n\n",
+            null,
+        );
+        var resp = try sa.finish(null);
+        defer resp.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .flex_half), resp.usage.billing_tier);
+    }
+
+    // WsChain preserves per-response billing_tier on earlier_usages & response.usage
+    {
+        var chain = WsChain.init(gpa);
+        defer chain.deinit();
+        _ = try chain.feedServerJson("{\"type\":\"response.created\",\"response\":{\"id\":\"w1\"}}", null);
+        const sf = (try chain.queueSteer("more")).?;
+        gpa.free(sf);
+        _ = try chain.feedServerJson("{\"type\":\"response.steer.accepted\"}", null);
+        _ = try chain.feedServerJson(
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"w1\",\"status\":\"completed\",\"service_tier\":\"priority\",\"output\":[],\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}}",
+            null,
+        );
+        _ = try chain.feedServerJson("{\"type\":\"response.created\",\"response\":{\"id\":\"w2\"}}", null);
+        var step = try chain.feedServerJson(
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"w2\",\"status\":\"completed\",\"service_tier\":\"default\",\"output\":[],\"usage\":{\"input_tokens\":60,\"output_tokens\":6}}}",
+            null,
+        );
+        defer step.deinit(gpa);
+        try std.testing.expect(step == .completed);
+        try std.testing.expectEqual(@as(usize, 1), step.completed.earlier_usages.len);
+        try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), step.completed.earlier_usages[0].billing_tier);
+        try std.testing.expectEqual(@as(?meter.BillingTier, .standard), step.completed.response.usage.billing_tier);
+        try std.testing.expectEqual(@as(?meter.BillingTier, .unmetered), step.completed.total_usage.billing_tier);
+    }
+
+    // addUsage preserves matching / one-sided billing_tier and marks mixed tiers unmetered
+    const u_none = meter.Usage{ .input_tokens = 10 };
+    const u_fast = meter.Usage{ .input_tokens = 10, .billing_tier = .fast_2x };
+    const u_std = meter.Usage{ .input_tokens = 10, .billing_tier = .standard };
+    try std.testing.expectEqual(@as(?meter.BillingTier, null), addUsage(u_none, u_none).billing_tier);
+    try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), addUsage(u_none, u_fast).billing_tier);
+    try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), addUsage(u_fast, u_none).billing_tier);
+    try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), addUsage(u_fast, u_fast).billing_tier);
+    try std.testing.expectEqual(@as(?meter.BillingTier, .unmetered), addUsage(u_fast, u_std).billing_tier);
+}
+
+test "responses created tier survives missing terminal echo, but not an explicit override" {
+    for ([_][]const u8{
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"output\":[],\"service_tier\":\"flex\"}}\n\n",
+    }, 0..) |terminal, i| {
+        var sa = StreamAssembler.init(std.testing.allocator);
+        defer sa.deinit();
+        try sa.feed("data: {\"type\":\"response.created\",\"response\":{\"service_tier\":\"priority\"}}\n\n", null);
+        try sa.feed(terminal, null);
+        var resp = try sa.finish(null);
+        defer resp.deinit();
+        try std.testing.expectEqual(i == 0, resp.usage.has_usage);
+        try std.testing.expectEqual(@as(?meter.BillingTier, if (i == 0) .fast_2x else .flex_half), resp.usage.billing_tier);
     }
 }

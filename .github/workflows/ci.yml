@@ -76,8 +76,38 @@ jobs:
       - name: "Unit tests (profile: cli, none, no-net)"
         run: zig build test -Dsurfaces=cli -Dproviders=none -Dno-net=true
 
-      - name: "Unit tests (profile: stdio acp, no-net)"
-        run: zig build test -Dsurfaces=cli,acp -Dproviders=chat -Dno-net=true
+      - name: "Unit tests (profile: stdio mcp-serve + acp, no-net)"
+        run: zig build test -Dsurfaces=cli,mcp-serve,acp -Dproviders=chat -Dno-net=true
+
+      - name: "Build & stdio smoke (profile: stdio mcp-serve + acp, no-net, dlopen-capable)"
+        run: |
+          zig build --prefix zig-out/no-net -Dsurfaces=cli,mcp-serve,acp -Dproviders=chat -Dno-net=true -Dlink-libc=true -Doptimize=ReleaseSmall
+          zig build mock-plugin -Doptimize=ReleaseFast
+          if ./zig-out/no-net/bin/hz mcp-serve --http 127.0.0.1:0 2>/dev/null; then
+            echo "expected -Dno-net mcp-serve --http to fail" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os, subprocess, sys, tempfile
+          ext = ".dylib" if sys.platform == "darwin" else ".so"
+          plugin = os.path.abspath(f"zig-out/test-plugins/libmock_engine_plugin{ext}")
+          with tempfile.TemporaryDirectory() as td:
+              env = os.environ.copy()
+              env["HANDZ_HOME"] = td
+              inp = "\n".join([
+                  json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+                  json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "hz_run", "arguments": {"task": "smoke", "cwd": td, "persist_mode": "ephemeral"}}}),
+              ]) + "\n"
+              r = subprocess.run(
+                  ["./zig-out/no-net/bin/hz", "mcp-serve", "--engine-plugin", plugin, "--engine-config", '{"max_concurrent":2,"skip_tool":true}'],
+                  input=inp, env=env, capture_output=True, text=True, timeout=30,
+              )
+              assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr}"
+              lines = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+              payload = json.loads(lines[1]["result"]["content"][0]["text"])
+              assert payload["status"] == "done" and payload["usage"]["cost_usd"] is None, payload
+              print("no-net stdio mcp-serve --engine-plugin smoke PASS")
+          PY
 
       - name: Unit tests (ReleaseSafe on Linux)
         if: matrix.os == 'ubuntu-latest'
@@ -108,6 +138,12 @@ jobs:
 
       - name: 5-seam E2E & performance suite
         run: python3 tests/seams_e2e.py
+
+      - name: Installer E2E suite & shellcheck
+        run: |
+          sh -n install.sh
+          if command -v shellcheck >/dev/null 2>&1; then shellcheck -s sh install.sh; fi
+          python3 tests/install_sh_test.py
 
       - name: C ABI & WASM smoke test
         run: python3 tests/abi_smoke.py

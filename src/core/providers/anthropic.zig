@@ -1520,10 +1520,7 @@ pub const StreamAssembler = struct {
     stop_reason: ?[]const u8 = null,
     stop_details: ?Value = null,
     input_transformations: ?Value = null,
-    raw_input_tokens: u64 = 0,
-    cache_read_tokens: ?u64 = null,
-    cache_write_tokens: u64 = 0,
-    output_tokens: u64 = 0,
+    usage: meter.Usage = .{},
     blocks: std.ArrayList(BlockState) = .empty,
     failure_info: ?mod.StreamFailureInfo = null,
     done: bool = false,
@@ -1597,10 +1594,7 @@ pub const StreamAssembler = struct {
             stop,
             self.stop_details,
             self.input_transformations,
-            self.raw_input_tokens,
-            self.cache_read_tokens,
-            self.cache_write_tokens,
-            self.output_tokens,
+            self.usage,
         );
     }
 
@@ -1657,16 +1651,7 @@ pub const StreamAssembler = struct {
         if (msg.object.get("input_transformations")) |itf| {
             if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
         }
-        if (msg.object.get("usage")) |u| {
-            if (u == .object) {
-                self.raw_input_tokens = common.getU64(u, "input_tokens");
-                if (common.getOptU64(u, "cache_read_input_tokens")) |cr| {
-                    self.cache_read_tokens = cr;
-                }
-                self.cache_write_tokens = common.getU64(u, "cache_creation_input_tokens");
-                self.output_tokens = common.getU64(u, "output_tokens");
-            }
-        }
+        self.usage = parseMessageUsage(msg);
     }
 
     fn onContentBlockStart(self: *StreamAssembler, aa: Allocator, payload: Value, cb: ?mod.StreamCallback, raw: []const u8) anyerror!void {
@@ -1741,24 +1726,7 @@ pub const StreamAssembler = struct {
         if (payload.object.get("input_transformations")) |itf| {
             if (itf != .null) self.input_transformations = try json_util.clone(aa, itf);
         }
-        if (payload.object.get("usage")) |u| {
-            if (u == .object) {
-                if (json_util.getInt(u, "output_tokens")) |_| {
-                    self.output_tokens = common.getU64(u, "output_tokens");
-                }
-                if (json_util.getInt(u, "input_tokens")) |_| {
-                    const v = common.getU64(u, "input_tokens");
-                    if (v > 0 or self.raw_input_tokens == 0) self.raw_input_tokens = v;
-                }
-                if (common.getOptU64(u, "cache_read_input_tokens")) |v| {
-                    if (v > 0 or (self.cache_read_tokens orelse 0) == 0) self.cache_read_tokens = v;
-                }
-                if (json_util.getInt(u, "cache_creation_input_tokens")) |_| {
-                    const v = common.getU64(u, "cache_creation_input_tokens");
-                    if (v > 0 or self.cache_write_tokens == 0) self.cache_write_tokens = v;
-                }
-            }
-        }
+        if (payload.object.get("usage")) |u| mergeUsage(&self.usage, u);
     }
 
     fn onSseEvent(ctx: *FeedCtx, ev: sse.Event) anyerror!void {
@@ -1937,19 +1905,6 @@ pub fn parseNonStreamJson(
     else
         null;
 
-    var raw_in: u64 = 0;
-    var cache_read: ?u64 = null;
-    var cache_write: u64 = 0;
-    var out_tok: u64 = 0;
-    if (parsed.object.get("usage")) |u| {
-        if (u == .object) {
-            raw_in = common.getU64(u, "input_tokens");
-            cache_read = common.getOptU64(u, "cache_read_input_tokens");
-            cache_write = common.getU64(u, "cache_creation_input_tokens");
-            out_tok = common.getU64(u, "output_tokens");
-        }
-    }
-
     return buildModelResponse(
         &resp_arena,
         output_val,
@@ -1957,11 +1912,54 @@ pub fn parseNonStreamJson(
         stop,
         stop_details,
         input_tx,
-        raw_in,
-        cache_read,
-        cache_write,
-        out_tok,
+        parseMessageUsage(parsed),
     );
+}
+
+fn parseMessageUsage(msg: Value) meter.Usage {
+    var usage = meter.Usage{};
+    if (msg.object.get("usage")) |u| mergeUsage(&usage, u);
+    if (usage.billing_tier == null) usage.billing_tier = meter.classifyAnthropicSpeed(json_util.getString(msg, "speed"));
+    return usage;
+}
+
+// Anthropic's input_tokens excludes cached reads/writes until the final response is assembled.
+fn mergeUsage(usage: *meter.Usage, u: Value) void {
+    if (u != .object) return;
+    usage.has_usage = true;
+    if (common.getOptU64(u, "output_tokens")) |v| usage.output_tokens = v;
+    if (common.getOptU64(u, "input_tokens")) |v| {
+        if (v > 0) usage.input_tokens = v;
+    }
+    if (common.getOptU64(u, "cache_read_input_tokens")) |v| {
+        if (v > 0 or usage.cached_tokens == null) usage.cached_tokens = v;
+    }
+    if (common.getOptU64(u, "cache_creation_input_tokens")) |v| {
+        if (v > 0) usage.cache_write_tokens = v;
+    }
+    if (json_util.getFloat(u, "cost_usd")) |c| {
+        if (std.math.isFinite(c) and c >= 0.0) usage.reported_cost_usd = c;
+    }
+    usage.billing_tier = mergeBillingTier(usage.billing_tier, parseUsageBillingTier(u));
+}
+
+fn parseUsageBillingTier(u: Value) ?meter.BillingTier {
+    if (u != .object) return null;
+    if (json_util.getString(u, "service_tier")) |st| {
+        const trimmed = std.mem.trim(u8, st, " \t\r\n");
+        if (trimmed.len > 0 and !std.ascii.eqlIgnoreCase(trimmed, "standard")) {
+            return .unmetered;
+        }
+    }
+    return meter.classifyAnthropicSpeed(json_util.getString(u, "speed"));
+}
+
+fn mergeBillingTier(cur: ?meter.BillingTier, next: ?meter.BillingTier) ?meter.BillingTier {
+    const n = next orelse return cur;
+    if (cur) |c| {
+        if (c == .unmetered or n == .unmetered) return .unmetered;
+    }
+    return n;
 }
 
 fn buildModelResponse(
@@ -1971,10 +1969,7 @@ fn buildModelResponse(
     stop: []const u8,
     stop_details: ?Value,
     input_transformations: ?Value,
-    raw_input_tokens: u64,
-    cache_read_tokens: ?u64,
-    cache_write_tokens: u64,
-    output_tokens: u64,
+    raw_usage: meter.Usage,
 ) Allocator.Error!mod.ModelResponse {
     // Caller holds `errdefer resp_arena.deinit()`; we move `resp_arena.*` only after all allocations succeed.
     const ra = resp_arena.allocator();
@@ -2008,17 +2003,12 @@ fn buildModelResponse(
 
     const model_s: ?[]const u8 = if (model) |m| try ra.dupe(u8, m) else null;
     const stop_s = try ra.dupe(u8, stop);
-    const cache_read_val = cache_read_tokens orelse 0;
+    var usage = raw_usage;
+    usage.input_tokens +|= usage.cachedTokensOrZero() +| usage.cache_write_tokens;
     return .{
         .arena = resp_arena.*,
         .output = output,
-        .usage = .{
-            .input_tokens = raw_input_tokens +| cache_read_val +| cache_write_tokens,
-            .cached_tokens = cache_read_tokens,
-            .cache_write_tokens = cache_write_tokens,
-            .output_tokens = output_tokens,
-            .reasoning_tokens = 0,
-        },
+        .usage = usage,
         .model = model_s,
         .status = if (is_incomplete) .incomplete else .completed,
         .stop_reason = stop_s,
@@ -3214,4 +3204,120 @@ test "anthropic P1 fixes: dotted Claude slug normalization, >u32 SSE index safet
     defer resp.deinit();
     try std.testing.expectEqual(@as(usize, 1), resp.output.array.items.len);
     try std.testing.expect(resp.usage.input_tokens >= @as(u64, std.math.maxInt(i64)));
+}
+
+test "anthropic parses speed and service_tier across non-stream and merged SSE usage" {
+    const gpa = std.testing.allocator;
+
+    // Non-streaming JSON
+    {
+        var fail: ?mod.StreamFailureInfo = null;
+        defer if (fail) |*fi| fi.deinit(gpa);
+
+        var r_fast = try parseNonStreamJson(
+            gpa,
+            "{\"type\":\"message\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"service_tier\":\"standard\",\"speed\":\"fast\"}}",
+            &fail,
+        );
+        defer r_fast.deinit();
+        try std.testing.expect(r_fast.usage.has_usage);
+        try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), r_fast.usage.billing_tier);
+
+        var r_std_speed = try parseNonStreamJson(
+            gpa,
+            "{\"type\":\"message\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"speed\":\"standard\"}}",
+            &fail,
+        );
+        defer r_std_speed.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .standard), r_std_speed.usage.billing_tier);
+
+        // service_tier="standard" alone does not override caller speed (leaves billing_tier null).
+        var r_std_tier = try parseNonStreamJson(
+            gpa,
+            "{\"type\":\"message\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"service_tier\":\"standard\"}}",
+            &fail,
+        );
+        defer r_std_tier.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, null), r_std_tier.usage.billing_tier);
+
+        // Non-standard service_tier (e.g. "batch") marks unmetered even if speed="fast" is present.
+        var r_batch = try parseNonStreamJson(
+            gpa,
+            "{\"type\":\"message\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"service_tier\":\"batch\",\"speed\":\"fast\"}}",
+            &fail,
+        );
+        defer r_batch.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .unmetered), r_batch.usage.billing_tier);
+
+        var r_unk_speed = try parseNonStreamJson(
+            gpa,
+            "{\"type\":\"message\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"speed\":\"ultrafast\"}}",
+            &fail,
+        );
+        defer r_unk_speed.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .unmetered), r_unk_speed.usage.billing_tier);
+    }
+
+    // Streaming: message_start sets speed="fast", message_delta omits speed -> preserved!
+    {
+        var sa = StreamAssembler.init(gpa);
+        defer sa.deinit();
+        try sa.feed(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":40,\"output_tokens\":1,\"speed\":\"fast\"}}}\n\n" ++
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n" ++
+                "data: {\"type\":\"message_stop\"}\n\n",
+            null,
+        );
+        var resp = try sa.finish(null);
+        defer resp.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), resp.usage.billing_tier);
+    }
+
+    // Streaming: message_start omits speed, message_delta sets speed="fast" -> picked up!
+    {
+        var sa = StreamAssembler.init(gpa);
+        defer sa.deinit();
+        try sa.feed(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":40,\"output_tokens\":1}}}\n\n" ++
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10,\"speed\":\"fast\"}}\n\n" ++
+                "data: {\"type\":\"message_stop\"}\n\n",
+            null,
+        );
+        var resp = try sa.finish(null);
+        defer resp.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .fast_2x), resp.usage.billing_tier);
+    }
+
+    // Streaming: message_start has service_tier="batch" (.unmetered), message_delta has speed="standard" -> stays .unmetered!
+    {
+        var sa = StreamAssembler.init(gpa);
+        defer sa.deinit();
+        try sa.feed(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":40,\"service_tier\":\"batch\"}}}\n\n" ++
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10,\"speed\":\"standard\"}}\n\n" ++
+                "data: {\"type\":\"message_stop\"}\n\n",
+            null,
+        );
+        var resp = try sa.finish(null);
+        defer resp.deinit();
+        try std.testing.expectEqual(@as(?meter.BillingTier, .unmetered), resp.usage.billing_tier);
+    }
+}
+
+test "anthropic streaming recognizes usage in start or delta, including explicit zero" {
+    const start = "data: {\"type\":\"message_start\",\"message\":{}}\n\n";
+    const delta = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n";
+    for ([_][]const u8{
+        start ++ delta,
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0}}}\n\n" ++ delta,
+        start ++ "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n",
+    }, 0..) |events, i| {
+        var sa = StreamAssembler.init(std.testing.allocator);
+        defer sa.deinit();
+        try sa.feed(events, null);
+        try sa.feed("data: {\"type\":\"message_stop\"}\n\n", null);
+        var resp = try sa.finish(null);
+        defer resp.deinit();
+        try std.testing.expectEqual(i != 0, resp.usage.has_usage);
+    }
 }

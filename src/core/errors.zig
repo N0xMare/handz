@@ -564,15 +564,42 @@ pub fn urlHost(url: []const u8) []const u8 {
     return authority;
 }
 
-pub fn isLocalHost(api_base: []const u8) bool {
-    if (std.mem.startsWith(u8, api_base, "unix://") or std.mem.startsWith(u8, api_base, "http+unix://")) {
-        return true;
+pub fn strictHttpsHost(api_base: []const u8, buf: []u8) ?[]const u8 {
+    const uri = std.Uri.parse(api_base) catch return null;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or (uri.port orelse 443) != 443 or
+        uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return null;
+    const host = uri.host orelse return null;
+    return std.fmt.bufPrint(buf, "{f}", .{std.fmt.alt(host, .formatRaw)}) catch null;
+}
+
+pub fn isLoopbackHost(host: []const u8) bool {
+    const h = if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host[1 .. host.len - 1] else host;
+    if (std.ascii.eqlIgnoreCase(h, "localhost") or std.ascii.eqlIgnoreCase(h, "localhost.") or
+        std.mem.eql(u8, h, "::1") or std.mem.eql(u8, h, "0:0:0:0:0:0:0:1")) return true;
+    if (!std.mem.startsWith(u8, h, "127.")) return false;
+    var it = std.mem.splitScalar(u8, h[4..], '.');
+    for (0..3) |_| {
+        const octet = it.next() orelse return false;
+        if (octet.len == 0 or octet.len > 3) return false;
+        for (octet) |c| if (!std.ascii.isDigit(c)) return false;
+        _ = std.fmt.parseUnsigned(u8, octet, 10) catch return false;
     }
-    const host = urlHost(api_base);
-    return std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.mem.eql(u8, host, "::1") or
-        std.mem.eql(u8, host, "0.0.0.0") or
-        std.mem.startsWith(u8, host, "127.");
+    return it.next() == null;
+}
+
+pub fn isLocalHost(host: []const u8) bool {
+    if (isLoopbackHost(host)) return true;
+    const h = if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host[1 .. host.len - 1] else host;
+    return std.mem.eql(u8, h, "0.0.0.0") or std.mem.eql(u8, h, "::") or std.mem.eql(u8, h, "0:0:0:0:0:0:0:0");
+}
+
+pub fn isLocalApiBase(api_base: []const u8) bool {
+    const base = std.mem.trim(u8, api_base, " \t\r\n");
+    if (std.mem.indexOf(u8, base, "://") == null) return isLocalHost(base) or isLocalHost(urlHost(base));
+    if (json_util.startsWithIgnoreCase(base, "unix://") or json_util.startsWithIgnoreCase(base, "http+unix://")) return true;
+    const uri = std.Uri.parse(base) catch return false;
+    var buf: [256]u8 = undefined;
+    return isLocalHost((uri.host orelse return false).toRaw(&buf) catch return false);
 }
 
 pub const FailureContext = struct {
@@ -716,9 +743,9 @@ test "errors scanners classify provider failures" {
     try std.testing.expectEqual(@as(?f64, 3.5), parseRetryAfter("3.5", 1000.0));
     try std.testing.expectEqual(@as(?f64, null), parseRetryAfter("nan", 1000.0));
     try std.testing.expectEqual(@as(?f64, 10.0), parseRetryAfter("Thu, 01 Jan 1970 00:00:20 GMT", 10.0));
-    try std.testing.expect(isLocalHost("http://127.0.0.1:8080/v1"));
-    try std.testing.expect(isLocalHost("unix:///tmp/qwengine.sock"));
-    try std.testing.expect(!isLocalHost("https://api.openai.com/v1"));
+    try std.testing.expect(isLocalApiBase("http://127.0.0.1:8080/v1"));
+    try std.testing.expect(isLocalApiBase("unix:///tmp/qwengine.sock"));
+    try std.testing.expect(!isLocalApiBase("https://api.openai.com/v1"));
 
     const retried_txt = try formatFailureText(gpa, .{
         .api_base = "https://api.openai.com/v1",
@@ -797,4 +824,15 @@ test "errors scanners classify provider failures" {
     defer gpa.free(d_json);
     try std.testing.expect(std.unicode.utf8ValidateSlice(d_json));
     try std.testing.expect(d_json.len <= 400);
+}
+
+test "strictHttpsHost decodes into caller storage and rejects non-default origins" {
+    var buf: [64]u8 = undefined;
+    const host = strictHttpsHost("https://api%2Eopenai.com:443/v1", &buf).?;
+    try std.testing.expectEqualStrings("api.openai.com", host);
+    try std.testing.expect(&host[0] == &buf[0]);
+    try std.testing.expect(strictHttpsHost("https://api.openai.com", buf[0..3]) == null);
+    for ([_][]const u8{ "http://a", "https://user@a", "https://a:443/?", "https://a/#", "https://a:444" }) |base| {
+        try std.testing.expect(strictHttpsHost(base, &buf) == null);
+    }
 }

@@ -155,7 +155,6 @@ pub const ManagedSession = struct {
     dropped_through_seq: u64 = 0,
     next_seq: u64 = 1,
     turn_gen: u64 = 0,
-    cancel_requested_gen: std.atomic.Value(u64) = .init(0),
     last_status: harness.SessionStatus = .idle,
     last_summary: []u8 = &.{},
     worker: ?std.Thread = null,
@@ -164,6 +163,7 @@ pub const ManagedSession = struct {
     /// lazily initialized on first turn and evicted after `DaemonHub.warm_idle_ttl_ms`.
     /// Heap-allocated so its address never moves after `init` and can be deinited outside locks.
     warm: ?*runner.WarmSession = null,
+    evicting_warm: bool = false,
     /// Protected by `DaemonHub.mutex`. Counts active borrowers (HTTP handlers, SSE streams,
     /// worker joiners) so idle session eviction never destroys a session while referenced.
     active_refs: usize = 0,
@@ -250,11 +250,9 @@ pub const ManagedSession = struct {
 
     pub fn requestCancel(self: *ManagedSession) void {
         self.mutex.lockUncancelable(self.io);
-        const gen = self.turn_gen;
-        self.mutex.unlock(self.io);
-        if (gen > 0) {
-            self.cancel_requested_gen.store(gen, .seq_cst);
-        }
+        defer self.mutex.unlock(self.io);
+        // Linearize cancellation with startTurn's generation increment and reset.
+        if (!self.running.load(.seq_cst)) return;
         self.control.cancel();
     }
 
@@ -621,9 +619,7 @@ pub const DaemonHub = struct {
 
         // Cancel the shared engine after all sessions are marked cancelled so any in-flight
         // generation unwinds immediately and no session starts a new generation afterwards.
-        if (self.shared_engine) |eng| {
-            eng.cancel();
-        }
+        if (self.shared_engine) |eng| eng.cancelAllAndWake(self.io);
 
         // Pass 2: join every session's worker thread without holding `self.mutex` across `join()`.
         const max_sessions = self.sessionCount();
@@ -824,6 +820,39 @@ pub const DaemonHub = struct {
         self.sweepMaintenanceExcluding(null);
     }
 
+    // Keep the ID reserved until the engine's session_end callback returns. A concurrent
+    // borrower pins the same ManagedSession and waits in startTurn, never a replacement.
+    const Eviction = struct { sess: *ManagedSession, warm: ?*runner.WarmSession };
+
+    fn reserveEvictionLocked(sess: *ManagedSession) Eviction {
+        sess.active_refs += 1;
+        sess.evicting_warm = true;
+        const warm = sess.warm;
+        sess.warm = null;
+        return .{ .sess = sess, .warm = warm };
+    }
+
+    fn finishEviction(self: *DaemonHub, eviction: Eviction, remove: bool) void {
+        const sess = eviction.sess;
+        if (eviction.warm) |w| {
+            w.deinit();
+            self.allocator.destroy(w);
+        }
+        self.mutex.lockUncancelable(self.io);
+        sess.mutex.lockUncancelable(self.io);
+        sess.evicting_warm = false;
+        sess.cond.broadcast(self.io);
+        sess.mutex.unlock(self.io);
+        sess.active_refs -= 1;
+        const victim = if (remove and sess.active_refs == 0) self.sessions.fetchRemove(sess.id) else null;
+        self.mutex.unlock(self.io);
+        if (victim) |kv| {
+            self.allocator.free(kv.key);
+            sess.deinit();
+            self.allocator.destroy(sess);
+        }
+    }
+
     fn sweepMaintenanceExcluding(self: *DaemonHub, exclude: ?*const ManagedSession) void {
         const WorkerJoin = struct { sess: *ManagedSession, thread: std.Thread };
         var pass: usize = 0;
@@ -860,7 +889,7 @@ pub const DaemonHub = struct {
 
         pass = 0;
         while (pass < 64) : (pass += 1) {
-            var expired: [16]*runner.WarmSession = undefined;
+            var expired: [16]Eviction = undefined;
             var expired_len: usize = 0;
             {
                 self.mutex.lockUncancelable(self.io);
@@ -869,11 +898,10 @@ pub const DaemonHub = struct {
                 while (it.next()) |s_ptr| {
                     const s = s_ptr.*;
                     s.mutex.lockUncancelable(self.io);
-                    if (!s.running.load(.seq_cst) and s.worker == null) {
+                    if (!s.evicting_warm and !s.running.load(.seq_cst) and s.worker == null) {
                         if (s.warm) |w| {
                             if (w.isIdleExpired(self.io, self.warm_idle_ttl_ms)) {
-                                s.warm = null;
-                                expired[expired_len] = w;
+                                expired[expired_len] = reserveEvictionLocked(s);
                                 expired_len += 1;
                             }
                         }
@@ -883,16 +911,13 @@ pub const DaemonHub = struct {
                 }
             }
             if (expired_len == 0) break;
-            for (expired[0..expired_len]) |w| {
-                w.deinit();
-                self.allocator.destroy(w);
-            }
+            for (expired[0..expired_len]) |s| self.finishEviction(s, false);
             if (expired_len < expired.len) break;
         }
 
         pass = 0;
         while (pass < 64) : (pass += 1) {
-            var victims: [16]*ManagedSession = undefined;
+            var victims: [16]Eviction = undefined;
             var victims_len: usize = 0;
             {
                 self.mutex.lockUncancelable(self.io);
@@ -900,7 +925,7 @@ pub const DaemonHub = struct {
 
                 while (victims_len < victims.len) {
                     var idle_count: usize = 0;
-                    var oldest_key: ?[]const u8 = null;
+                    var oldest: ?*ManagedSession = null;
                     var oldest_seq: u64 = std.math.maxInt(u64);
 
                     var it = self.sessions.iterator();
@@ -915,28 +940,21 @@ pub const DaemonHub = struct {
                         idle_count += 1;
                         if (exclude != null and s == exclude.?) continue;
                         const seq = s.last_access_seq.load(.acquire);
-                        if (oldest_key == null or seq < oldest_seq) {
-                            oldest_key = entry.key_ptr.*;
+                        if (oldest == null or seq < oldest_seq) {
+                            oldest = s;
                             oldest_seq = seq;
                         }
                     }
 
                     if (idle_count <= self.max_idle_sessions) break;
-                    const vkey = oldest_key orelse break;
-                    if (self.sessions.fetchRemove(vkey)) |kv| {
-                        self.allocator.free(kv.key);
-                        victims[victims_len] = kv.value;
-                        victims_len += 1;
-                    } else {
-                        break;
-                    }
+                    const victim = oldest orelse break;
+                    victim.mutex.lockUncancelable(self.io);
+                    victims[victims_len] = reserveEvictionLocked(victim);
+                    victim.mutex.unlock(self.io);
+                    victims_len += 1;
                 }
             }
-            if (victims_len == 0) break;
-            for (victims[0..victims_len]) |s| {
-                s.deinit();
-                self.allocator.destroy(s);
-            }
+            for (victims[0..victims_len]) |s| self.finishEviction(s, true);
             if (victims_len < victims.len) break;
         }
     }
@@ -948,7 +966,7 @@ pub const DaemonHub = struct {
         text: []u8,
         images_json: ?[]u8,
         steerable: bool,
-        overrides: cli.OwnedTurnOverrides = .{},
+        overrides: cli.TurnOverrides = .{},
 
         fn deinit(self: *TurnWorkerCtx, allocator: Allocator) void {
             allocator.free(self.text);
@@ -983,7 +1001,7 @@ pub const DaemonHub = struct {
             sess.mutex.unlock(hub.io);
         }
 
-        if (sess.cancel_requested_gen.load(.seq_cst) >= my_gen or hub.shutting_down.load(.seq_cst)) {
+        if (sess.control.isCancelled() or hub.shutting_down.load(.seq_cst)) {
             sess.recordTurnEnd(my_gen, .interrupted, "Interrupted.", "", .{}, null);
             return;
         }
@@ -1062,6 +1080,7 @@ pub const DaemonHub = struct {
             sess.mutex.lockUncancelable(self.io);
             defer sess.mutex.unlock(self.io);
 
+            while (sess.evicting_warm) sess.cond.waitUncancelable(self.io, &sess.mutex);
             if (sess.running.load(.seq_cst)) {
                 return error.AlreadyRunning;
             }
@@ -1110,7 +1129,7 @@ pub const DaemonHub = struct {
 
         wctx.text = try self.allocator.dupe(u8, opts.text);
         if (opts.images_json) |im| wctx.images_json = try self.allocator.dupe(u8, im);
-        wctx.overrides = try opts.overrides.dupeOwned(self.allocator);
+        wctx.overrides = try opts.overrides.dupe(self.allocator);
 
         // Hold `sess.mutex` while spawning & storing `sess.worker` so the worker thread
         // cannot clear `sess.running` before `sess.worker` is stored.
@@ -1450,7 +1469,7 @@ pub const DaemonHub = struct {
                 .model_calls = ds.model_calls,
                 .input_tokens = ds.input_tokens,
                 .output_tokens = ds.output_tokens,
-                .cost_usd = ds.cost_usd,
+                .cost_usd = if (ds.cost_usd) |cost| Value{ .float = cost } else Value.null,
                 .updated_s = ds.updated_s,
                 .running = is_run,
                 .status = st_str,
@@ -1958,7 +1977,6 @@ pub const DaemonServer = struct {
     is_unix: bool,
     bound_ip: ?Io.net.IpAddress = null,
     url: []u8,
-    shared_engine: ?native.engine_plugin.SharedEngine = null,
 
     stopping: std.atomic.Value(bool) = .init(false),
     accept_thread: ?std.Thread = null,
@@ -2033,13 +2051,10 @@ pub const DaemonServer = struct {
         return if (self.bound_ip) |ip| ip.getPort() else 0;
     }
 
-    /// Loads one shared C-ABI engine plugin instance owned by this `DaemonServer` and attaches
-    /// it to `self.hub` so all session turns reuse the same loaded engine handle.
-    pub fn loadSharedEngine(self: *DaemonServer, plugin_path: []const u8, config_json: ?[]const u8) !void {
-        var eng = try native.engine_plugin.SharedEngine.init(plugin_path, config_json orelse "{}");
-        errdefer eng.deinit();
-        self.shared_engine = eng;
-        self.hub.shared_engine = &self.shared_engine.?;
+    /// Startup only. The command owns the engine and outlives the hub's warm sessions.
+    pub fn loadSharedEngine(self: *DaemonServer, engine: *native.engine_plugin.SharedEngine) void {
+        std.debug.assert(self.hub.shared_engine == null);
+        self.hub.shared_engine = engine;
     }
 
     pub fn serveLoop(self: *DaemonServer) void {
@@ -2152,13 +2167,6 @@ pub const DaemonServer = struct {
         self.conn_mutex.unlock(self.io);
         self.open_fds.deinit(self.allocator, self.io);
 
-        self.hub.joinAllWorkers();
-        if (self.shared_engine) |*eng| {
-            self.hub.shared_engine = null;
-            eng.deinit();
-            self.shared_engine = null;
-        }
-
         switch (self.listener) {
             .tcp => |*s| s.deinit(self.io),
             .unix => |*u| u.cleanup(self.allocator, self.io),
@@ -2245,6 +2253,9 @@ pub fn cmdServe(
     const home = try store.homeDir(allocator, environ_map);
     defer allocator.free(home);
 
+    var shared_engine: ?native.engine_plugin.SharedEngine = null;
+    defer if (shared_engine) |*eng| eng.deinit();
+
     var hub = try DaemonHub.init(allocator, io, home, environ_map, flags.token);
     defer hub.deinit();
     if (flags.allow_unauthenticated and !native.net_util.isLoopbackHost(flags.host)) {
@@ -2263,15 +2274,8 @@ pub fn cmdServe(
     defer srv.deinit();
 
     if (flags.engine_plugin) |ep_path| {
-        srv.loadSharedEngine(ep_path, flags.engine_config) catch |err| {
-            const ename = @errorName(err);
-            if (std.mem.eql(u8, ename, "StaticBuildCannotDlopen")) {
-                logServeStderr(io, "hz serve: --engine-plugin requires a dynamically linked libc build on Linux (build with `zig build -Dlink-libc=true` or `zig build linux-gnu`)\n", .{});
-            } else {
-                logServeStderr(io, "hz serve: failed to load engine plugin '{s}' ({s})\n", .{ ep_path, ename });
-            }
-            return 1;
-        };
+        shared_engine = cli.loadSharedEngineOrReport(allocator, io, "hz serve", ep_path, flags.engine_config) orelse return 1;
+        srv.loadSharedEngine(&shared_engine.?);
     }
 
     // Watch for SIGINT/SIGTERM via zero-wakeup self-pipe so the accept loop exits cleanly
@@ -3588,7 +3592,7 @@ test "ManagedSession direct SSE event formatting emits valid single-line JSON an
         .bash_calls = 1,
         .input_tokens = 100,
         .output_tokens = 25,
-        .cost_usd = 0.00125,
+        .cost = .{ .known = 0.00125 },
     }, null);
 
     try std.testing.expectEqual(@as(usize, 5), sess.retainedCount());
@@ -3827,5 +3831,158 @@ test "daemon routes enforce acquire-before-parse, empty create body, and reject 
         defer ev_resp.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), ev_resp.status);
         try std.testing.expect(std.mem.indexOf(u8, ev_resp.body, "ProviderSwitchNotSupported") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ev_resp.body, "\"cost_usd\":null") != null);
     }
+}
+
+test "hz serve honest cost display emits cost_usd null for unmetered sessions and turn_end SSE events" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var hub = try DaemonHub.init(gpa, io, "/tmp/hz-srv-cost-unused", null, null);
+    defer hub.deinit();
+
+    const summaries = [_]store.SessionMetaSummary{
+        .{
+            .id = @constCast("s-metered"),
+            .path = @constCast("/tmp/hz-srv-cost-unused/sessions/s-metered"),
+            .cwd = @constCast("/tmp"),
+            .created = @constCast("2026-01-01"),
+            .title = @constCast("cloud"),
+            .model = @constCast("gpt-6.2-sol"),
+            .provider = @constCast("openai-responses"),
+            .turns = 1,
+            .model_calls = 1,
+            .input_tokens = 100,
+            .output_tokens = 20,
+            .cost_usd = 0.12,
+            .updated_s = 10,
+        },
+        .{
+            .id = @constCast("s-local"),
+            .path = @constCast("/tmp/hz-srv-cost-unused/sessions/s-local"),
+            .cwd = @constCast("/tmp"),
+            .created = @constCast("2026-01-01"),
+            .title = @constCast("local gpu"),
+            .model = @constCast("qwen3-local"),
+            .provider = @constCast("openai-chat"),
+            .turns = 1,
+            .model_calls = 1,
+            .input_tokens = 100,
+            .output_tokens = 20,
+            .cost_usd = null,
+            .updated_s = 11,
+        },
+    };
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const encoded = try hub.buildListSessionsJson(arena.allocator(), &summaries, null);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"cost_usd\":null") != null);
+
+    var parsed = try json_util.parse(gpa, encoded);
+    defer parsed.deinit();
+    const arr = json_util.getArray(parsed.value, "sessions").?;
+    try std.testing.expectEqual(@as(usize, 2), arr.len);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.12), json_util.getFloat(arr[0], "cost_usd").?, 1e-9);
+    try std.testing.expectEqual(Value.null, arr[1].object.get("cost_usd").?);
+
+    const sess = try ManagedSession.init(gpa, io, "s-sse", "/tmp/hz-srv-cost-unused/sessions/s-sse", "/tmp");
+    defer {
+        sess.deinit();
+        gpa.destroy(sess);
+    }
+
+    sess.recordTurnEnd(1, .done, "cloud ok", "gpt-6.2-sol", .{
+        .turn = 1,
+        .model_calls = 1,
+        .input_tokens = 50,
+        .output_tokens = 10,
+        .cost = .{ .known = 0.05 },
+    }, null);
+    sess.recordTurnEnd(2, .done, "local ok", "qwen3-local", .{
+        .turn = 2,
+        .model_calls = 2,
+        .input_tokens = 100,
+        .output_tokens = 25,
+        .cost = .unknown,
+    }, null);
+
+    try std.testing.expectEqual(@as(usize, 2), sess.events.items.len);
+    const ev0 = try sess.events.items[0].formatDataJsonAlloc(gpa);
+    defer gpa.free(ev0);
+    var p0 = try json_util.parse(gpa, ev0);
+    defer p0.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 0.05), json_util.getFloat(p0.value.object.get("usage").?, "cost_usd").?, 1e-9);
+
+    const ev1 = try sess.events.items[1].formatDataJsonAlloc(gpa);
+    defer gpa.free(ev1);
+    try std.testing.expect(std.mem.indexOf(u8, ev1, "\"cost_usd\":null") != null);
+    var p1 = try json_util.parse(gpa, ev1);
+    defer p1.deinit();
+    try std.testing.expectEqual(Value.null, p1.value.object.get("usage").?.object.get("cost_usd").?);
+}
+
+test "ManagedSession stale cancel cannot cross the reset for the next turn" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var hub = try DaemonHub.init(gpa, io, ".", null, null);
+    defer hub.deinit();
+    const sess = try ManagedSession.init(gpa, io, "test", ".", ".");
+    defer gpa.destroy(sess);
+    defer sess.deinit();
+    sess.turn_gen = 1;
+    sess.running.store(true, .seq_cst);
+
+    // Pause the cancel inside RunControl after it marks the flag but before it can
+    // reach the engine. The generation lock must still exclude startTurn's reset.
+    {
+        sess.control.mutex.lockUncancelable(io);
+        const cancel = std.Thread.spawn(.{}, ManagedSession.requestCancel, .{sess}) catch |err| {
+            sess.control.mutex.unlock(io);
+            return err;
+        };
+        defer cancel.join();
+        defer sess.control.mutex.unlock(io);
+        for (0..2000) |_| {
+            if (sess.control.isCancelled()) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try std.testing.expect(sess.control.isCancelled());
+        if (sess.mutex.tryLock()) {
+            sess.mutex.unlock(io);
+            return error.TestUnexpectedResult;
+        }
+    }
+    sess.running.store(false, .seq_cst);
+    hub.shutting_down.store(true, .seq_cst); // Short-circuit before runner I/O.
+    try std.testing.expectEqual(@as(u64, 2), try hub.startTurn(sess, .{ .text = "second" }));
+    try std.testing.expect(!sess.control.isCancelled());
+}
+
+test "DaemonHub keeps an evicting session pinned through a concurrent reacquisition" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const home = try makeTempRoot(gpa, io, "hz-srv-evict-pin");
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+    var hub = try DaemonHub.init(gpa, io, home, null, null);
+    defer hub.deinit();
+    const created = try hub.createSession(home, true, .{});
+    const sess = created.session;
+    const warm = try gpa.create(runner.WarmSession);
+    warm.* = runner.WarmSession.init(gpa, io, null, sess.dir) catch |err| {
+        gpa.destroy(warm);
+        return err;
+    };
+    sess.warm = warm;
+    const eviction = DaemonHub.reserveEvictionLocked(sess);
+    const resumed = (try hub.acquireSession(created.id)).?;
+    defer hub.releaseSession(resumed);
+    try std.testing.expect(resumed == sess and resumed.evicting_warm);
+    hub.finishEviction(eviction, true);
+    try std.testing.expect(hub.getManagedSession(created.id) == resumed);
+    try std.testing.expect(!resumed.evicting_warm and resumed.warm == null);
 }

@@ -297,7 +297,7 @@ pub const ConfigLoadOptions = struct {
     api_base_override: ?[]const u8 = null,
     api_key_env_override: ?[]const u8 = null,
     auth_mode_override: ?harness.AuthMode = null,
-    no_stream_override: ?bool = null,
+    stream_override: ?bool = null,
     max_output_tokens_override: ?u64 = null,
     extra_headers_override: ?[]const pmod.Header = null,
 };
@@ -368,7 +368,10 @@ pub fn applyConfigFile(
         extra.persist_mode = .ephemeral;
     }
     if (json_util.getString(v, "engine_plugin")) |s| {
-        if (s.len > 0) extra.engine_plugin_path = try aa.dupe(u8, s);
+        if (s.len > 0) {
+            extra.engine_plugin_path = try aa.dupe(u8, s);
+            cfg.is_engine_plugin = true;
+        }
     }
     if (v.object.get("engine_config")) |ecv| {
         switch (ecv) {
@@ -569,7 +572,10 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
     if (opts.service_tier_override) |st| scfg.service_tier = try ca.dupe(u8, st);
     if (opts.parallel_tools_override) |pt| extra.parallel_tools = clampParallelTools(pt);
     if (opts.engine_plugin_path) |ep| {
-        if (ep.len > 0) extra.engine_plugin_path = try ca.dupe(u8, ep);
+        if (ep.len > 0) {
+            extra.engine_plugin_path = try ca.dupe(u8, ep);
+            scfg.is_engine_plugin = true;
+        }
     }
     if (opts.engine_config_json) |ec| extra.engine_config_json = try ca.dupe(u8, ec);
     if (opts.persist_mode_override) |pm| extra.persist_mode = pm;
@@ -589,9 +595,7 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
     if (opts.raw_output_override) |ro| {
         scfg.raw_output = ro;
     }
-    if (opts.no_stream_override) |ns| {
-        scfg.stream = !ns;
-    }
+    if (opts.stream_override) |stream| scfg.stream = stream;
     if (opts.max_output_tokens_override) |mot| {
         if (mot > 0) scfg.max_output_tokens = mot;
     }

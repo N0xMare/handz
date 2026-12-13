@@ -1024,11 +1024,7 @@ pub fn discoverSkills(
                 try names.append(aa, try aa.dupe(u8, ent.name));
             }
         }
-        std.sort.insertion([]const u8, names.items, {}, struct {
-            fn lt(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lt);
+        std.sort.insertion([]const u8, names.items, {}, lessThanStr);
 
         for (names.items) |dname| {
             const skill_path = try std.fmt.allocPrint(aa, "{s}/{s}/SKILL.md", .{ root_path, dname });
@@ -1160,6 +1156,10 @@ pub fn parseShellModeFromConfigJson(allocator: Allocator, cfg_json: []const u8) 
     return parseShellModeOpt(allocator, cfg_json) orelse .fast;
 }
 
+fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
 pub const SessionContextOptions = struct {
     home: []const u8,
     cwd: []const u8,
@@ -1168,6 +1168,7 @@ pub const SessionContextOptions = struct {
     /// Optional raw session `config.json` text used to resolve `shell_mode` when `shell_mode == null`.
     config_json: ?[]const u8 = null,
     include_project: bool = true,
+    include_mcp_servers: bool = true,
     environ_map: ?*const std.process.Environ.Map = null,
 };
 
@@ -1183,24 +1184,35 @@ pub fn buildContextBlockForSession(
     defer arena.deinit();
     const aa = arena.allocator();
 
-    var mcp_names: std.ArrayList([]const u8) = .empty;
     var settings_shell_mode: ?prompt_mod.ShellMode = null;
-
-    if (try loadSettingsRaw(aa, io, opts.home)) |sraw| {
-        if (json_util.parseLeaky(aa, sraw)) |sp_val| {
-            if (json_util.getObject(sp_val, "mcp_servers")) |ms| {
-                var it = ms.iterator();
-                while (it.next()) |e| {
-                    if (e.value_ptr.* == .object) {
-                        try mcp_names.append(aa, e.key_ptr.*);
+    const mcp_names: []const []const u8 = blk: {
+        if (try loadSettingsRaw(aa, io, opts.home)) |sraw| {
+            if (json_util.parseLeaky(aa, sraw)) |sp_val| {
+                if (json_util.getString(sp_val, "shell_mode")) |sm| {
+                    settings_shell_mode = prompt_mod.ShellMode.fromString(sm);
+                }
+                if (opts.include_mcp_servers) {
+                    if (json_util.getObject(sp_val, "mcp_servers")) |ms| {
+                        var names_list: std.ArrayList([]const u8) = .empty;
+                        var it = ms.iterator();
+                        while (it.next()) |e| {
+                            if (e.value_ptr.* != .object) continue;
+                            const url_raw = json_util.getString(e.value_ptr.*, "url");
+                            const cmd_raw = json_util.getString(e.value_ptr.*, "command");
+                            const has_url = url_raw != null and url_raw.?.len > 0;
+                            const has_cmd = cmd_raw != null and cmd_raw.?.len > 0;
+                            if (has_url or has_cmd) {
+                                try names_list.append(aa, e.key_ptr.*);
+                            }
+                        }
+                        std.mem.sort([]const u8, names_list.items, {}, lessThanStr);
+                        break :blk names_list.items;
                     }
                 }
-            }
-            if (json_util.getString(sp_val, "shell_mode")) |sm| {
-                settings_shell_mode = prompt_mod.ShellMode.fromString(sm);
-            }
-        } else |_| {}
-    }
+            } else |_| {}
+        }
+        break :blk &.{};
+    };
 
     const effective_shell_mode: prompt_mod.ShellMode = opts.shell_mode orelse
         (if (opts.config_json) |cj| parseShellModeOpt(aa, cj) else null) orelse
@@ -1215,7 +1227,7 @@ pub fn buildContextBlockForSession(
         effective_shell_mode,
         opts.include_project,
         opts.environ_map,
-        mcp_names.items,
+        mcp_names,
     );
 }
 
@@ -1231,7 +1243,7 @@ pub const SessionMetaSummary = struct {
     model_calls: u64 = 0,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
-    cost_usd: f64 = 0.0,
+    cost_usd: ?f64 = null,
     updated_s: i64 = 0,
 
     pub fn deinit(self: *SessionMetaSummary, allocator: Allocator) void {
@@ -1395,7 +1407,11 @@ pub fn listSessions(allocator: Allocator, io: Io, home: []const u8, filter_cwd: 
                 summary.model_calls = @intCast(@max(0, json_util.getInt(mp.value, "model_calls") orelse 0));
                 summary.input_tokens = @intCast(@max(0, json_util.getInt(mp.value, "input_tokens") orelse 0));
                 summary.output_tokens = @intCast(@max(0, json_util.getInt(mp.value, "output_tokens") orelse 0));
-                summary.cost_usd = json_util.getFloat(mp.value, "cost_usd") orelse 0.0;
+                if (json_util.getFloat(mp.value, "cost_usd")) |cost| {
+                    if (std.math.isFinite(cost) and cost >= 0 and (json_util.getBool(mp.value, "cost_known") orelse true)) {
+                        summary.cost_usd = cost;
+                    }
+                }
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {},
@@ -2538,7 +2554,7 @@ fn collectOrphanedDrainFiles(
     };
     defer dir.close(io);
 
-    var names: std.ArrayList([]u8) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
     defer {
         for (names.items) |n| allocator.free(n);
         names.deinit(allocator);
@@ -2553,11 +2569,7 @@ fn collectOrphanedDrainFiles(
         }
     }
 
-    std.sort.insertion([]u8, names.items, {}, struct {
-        fn lt(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lt);
+    std.sort.insertion([]const u8, names.items, {}, lessThanStr);
 
     try out.ensureUnusedCapacity(allocator, names.items.len);
     for (names.items) |name| {
@@ -3439,7 +3451,15 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
         gpa,
         io,
         cfg_path,
-        "{\"shell_mode\":\"login\",\"mcp_servers\":{\"docs\":{\"url\":\"http://localhost:8080\"},\"ignored\":\"not-an-obj\"}}\n",
+        "{\"shell_mode\":\"login\",\"mcp_servers\":{" ++
+            "\"zeta\":{\"command\":\"mcp-zeta\"}," ++
+            "\"docs\":{\"url\":\"http://localhost:8080\"}," ++
+            "\"alpha\":{\"url\":\"http://localhost:8081\"}," ++
+            "\"empty_obj\":{}," ++
+            "\"blank_url\":{\"url\":\"\"}," ++
+            "\"blank_cmd\":{\"command\":\"\"}," ++
+            "\"ignored\":\"not-an-obj\"" ++
+            "}}\n",
         false,
         false,
     );
@@ -3455,7 +3475,13 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     });
     defer gpa.free(ctx1);
     try std.testing.expect(std.mem.indexOf(u8, ctx1, "bash -lc") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ctx1, "docs") != null);
+    const idx_alpha = std.mem.indexOf(u8, ctx1, "alpha") orelse return error.TestExpectedEqual;
+    const idx_docs = std.mem.indexOf(u8, ctx1, "docs") orelse return error.TestExpectedEqual;
+    const idx_zeta = std.mem.indexOf(u8, ctx1, "zeta") orelse return error.TestExpectedEqual;
+    try std.testing.expect(idx_alpha < idx_docs and idx_docs < idx_zeta);
+    try std.testing.expect(std.mem.indexOf(u8, ctx1, "empty_obj") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx1, "blank_url") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx1, "blank_cmd") == null);
     try std.testing.expect(std.mem.indexOf(u8, ctx1, "ignored") == null);
     try std.testing.expect(std.mem.indexOf(u8, ctx1, "Project rule XYZ") != null);
 
@@ -3464,8 +3490,11 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
         .cwd = proj_dir,
         .config_json = "{\"shell_mode\":\"persistent\"}\n",
         .include_project = false,
+        .include_mcp_servers = false,
     });
     defer gpa.free(ctx2);
+    try std.testing.expect(std.mem.indexOf(u8, ctx2, "<mcp_servers>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx2, "docs") == null);
     try std.testing.expect(std.mem.indexOf(u8, ctx2, "persistent") != null);
     try std.testing.expect(std.mem.indexOf(u8, ctx2, "Project rule XYZ") == null);
 
@@ -3721,15 +3750,23 @@ test "store listSessions is OOM-safe under FailingAllocator" {
     defer gpa.free(s1);
     const m1 = try std.fmt.allocPrint(gpa, "{s}/.state/meta.json", .{s1});
     defer gpa.free(m1);
-    try writeFileAtomicOpts(gpa, io, m1, "{\"turn\":3,\"model_calls\":4,\"input_tokens\":100,\"output_tokens\":50,\"cost_usd\":0.12}\n", false, false);
+    try writeFileAtomicOpts(gpa, io, m1, "{\"turn\":3,\"model_calls\":4,\"input_tokens\":100,\"output_tokens\":50,\"cost_usd\":0.12,\"cost_known\":false}\n", false, false);
 
     const s2 = try createSessionDir(gpa, io, home, work, false, "{\"provider\":\"openai-responses\",\"model\":\"gpt-6.2-sol\"}\n");
     defer gpa.free(s2);
+    const m2 = try std.fmt.allocPrint(gpa, "{s}/.state/meta.json", .{s2});
+    defer gpa.free(m2);
+    try writeFileAtomicOpts(gpa, io, m2, "{\"turn\":1,\"model_calls\":1,\"input_tokens\":10,\"output_tokens\":5,\"cost_usd\":0.01}\n", false, false);
+
+    const s1_id = std.fs.path.basename(s1);
+    const s2_id = std.fs.path.basename(s2);
 
     const Ctx = struct {
         io: Io,
         home: []const u8,
         work: []const u8,
+        s1_id: []const u8,
+        s2_id: []const u8,
 
         fn run(alloc: Allocator, ctx: @This()) !void {
             const list = try listSessions(alloc, ctx.io, ctx.home, ctx.work);
@@ -3738,9 +3775,62 @@ test "store listSessions is OOM-safe under FailingAllocator" {
                 alloc.free(list);
             }
             try std.testing.expectEqual(@as(usize, 2), list.len);
+            for ([_][]const u8{ ctx.s1_id, ctx.s2_id }) |id| {
+                for (list) |item| {
+                    if (std.mem.eql(u8, item.id, id)) break;
+                } else return error.TestExpectedEqual;
+            }
         }
     };
-    try std.testing.checkAllAllocationFailures(gpa, Ctx.run, .{Ctx{ .io = io, .home = home, .work = work }});
+    try std.testing.checkAllAllocationFailures(gpa, Ctx.run, .{Ctx{
+        .io = io,
+        .home = home,
+        .work = work,
+        .s1_id = s1_id,
+        .s2_id = s2_id,
+    }});
+}
+
+test "store listSessions reports only valid known costs, including zero" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tag = generateUuidHex32(io);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/hz-test-list-cost-{s}", .{&tag});
+    defer {
+        deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+    const dir = try createSessionDir(gpa, io, home, home, false, "{}");
+    defer gpa.free(dir);
+    const meta_path = try std.fmt.allocPrint(gpa, "{s}/.state/meta.json", .{dir});
+    defer gpa.free(meta_path);
+
+    const Case = struct { meta: ?[]const u8, cost: ?f64 = null };
+    for ([_]Case{
+        .{ .meta = null },
+        .{ .meta = "{" },
+        .{ .meta = "{}" },
+        .{ .meta = "{\"cost_known\":true}" },
+        .{ .meta = "{\"cost_usd\":null}" },
+        .{ .meta = "{\"cost_usd\":null,\"cost_known\":true}" },
+        .{ .meta = "{\"cost_usd\":-1,\"cost_known\":true}" },
+        .{ .meta = "{\"cost_usd\":1e999}" },
+        .{ .meta = "{\"cost_usd\":\"1.25\"}" },
+        .{ .meta = "{\"cost_usd\":0.12,\"cost_known\":false}" },
+        .{ .meta = "{\"cost_usd\":0.12,\"cost_known\":true}", .cost = 0.12 },
+        .{ .meta = "{\"cost_usd\":0.01}", .cost = 0.01 },
+        .{ .meta = "{\"cost_usd\":0}", .cost = 0 },
+    }) |case| {
+        if (case.meta) |meta| try writeFileAtomicOpts(gpa, io, meta_path, meta, false, false);
+        const list = try listSessions(gpa, io, home, home);
+        defer {
+            for (list) |*item| item.deinit(gpa);
+            gpa.free(list);
+        }
+        try std.testing.expectEqual(@as(usize, 1), list.len);
+        try std.testing.expectEqualStrings(std.fs.path.basename(dir), list[0].id);
+        try std.testing.expectEqual(case.cost, list[0].cost_usd);
+    }
 }
 
 test "forkSession locks source, copies/rewrites log/outputs into fork, mints fresh session_id, and survives parent deletion" {

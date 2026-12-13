@@ -75,6 +75,9 @@ jobs:
       - name: 5-seam E2E & performance suite
         run: python3 tests/seams_e2e.py
 
+      - name: Installer E2E suite
+        run: python3 tests/install_sh_test.py
+
       - name: C ABI & WASM smoke test
         run: python3 tests/abi_smoke.py
 
@@ -350,6 +353,51 @@ jobs:
           sha256sum -- *.tar.gz > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Smoke-test install.sh against real release dist/ tarballs
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import functools, http.server, os, subprocess, tempfile, threading
+          tag = os.environ["TAG_NAME"]
+          handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory="dist")
+          httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+          port = httpd.server_address[1]
+          th = threading.Thread(target=httpd.serve_forever, daemon=True)
+          th.start()
+          try:
+              base_url = f"http://127.0.0.1:{port}"
+              combos = [
+                  ("linux", "x86_64", "static", True),
+                  ("linux", "x86_64", "gnu", True),
+                  ("linux", "aarch64", "static", False),
+                  ("linux", "aarch64", "gnu", False),
+                  ("macos", "arm64", "static", False),
+                  ("macos", "x86_64", "static", False),
+              ]
+              with tempfile.TemporaryDirectory() as td:
+                  for os_name, arch, flavor, runnable in combos:
+                      dest = os.path.join(td, f"{os_name}-{arch}-{flavor}")
+                      env = os.environ.copy()
+                      env["HANDZ_BASE_URL"] = base_url
+                      env["HANDZ_OS"] = os_name
+                      env["HANDZ_ARCH"] = arch
+                      env["NO_PROXY"] = "127.0.0.1,localhost"
+                      cmd = ["/bin/sh", "install.sh", "--version", tag, f"--{flavor}", "--dir", dest]
+                      r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+                      assert r.returncode == 0, f"{os_name}-{arch}-{flavor} failed: {r.stderr}"
+                      hz_bin = os.path.join(dest, "hz")
+                      assert os.path.isfile(hz_bin), f"missing {hz_bin}"
+                      if runnable:
+                          v = subprocess.run([hz_bin, "--version"], capture_output=True, text=True, timeout=10)
+                          assert v.returncode == 0 and v.stdout.strip().startswith("hz "), f"bad version: {v.stdout} {v.stderr}"
+                      print(f"install.sh dist smoke PASS: {os_name}-{arch}-{flavor}")
+          finally:
+              httpd.shutdown()
+              httpd.server_close()
+          PY
 
       - name: Verify version and extract CHANGELOG.md release notes
         id: notes

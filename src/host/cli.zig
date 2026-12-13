@@ -25,7 +25,8 @@ pub const UsageJson = struct {
     cache_write_tokens: i64,
     output_tokens: i64,
     reasoning_tokens: i64,
-    cost_usd: f64,
+    /// JSON number when known, explicit JSON `null` otherwise (`json_util.writeAny` omits `?f64` nulls).
+    cost_usd: Value,
 };
 
 fn clampI64(v: u64) i64 {
@@ -43,7 +44,7 @@ pub fn usageJson(meta: core.meter.Meta) UsageJson {
         .cache_write_tokens = clampI64(meta.cache_write_tokens),
         .output_tokens = clampI64(meta.output_tokens),
         .reasoning_tokens = clampI64(meta.reasoning_tokens),
-        .cost_usd = meta.cost_usd,
+        .cost_usd = if (meta.knownCost()) |c| .{ .float = c } else .null,
     };
 }
 
@@ -52,7 +53,32 @@ pub const HeaderKV = struct {
     value: []const u8,
 };
 
-/// Borrowed per-turn override fields parsed from a JSON turn request (`hz serve`, `hz mcp-serve`).
+fn nonEmptyStr(obj: Value, key: []const u8) ?[]const u8 {
+    const s = json_util.getString(obj, key) orelse return null;
+    return if (s.len > 0) s else null;
+}
+
+fn positiveFloat(obj: Value, key: []const u8) ?f64 {
+    if (obj != .object) return null;
+    const v = obj.object.get(key) orelse return null;
+    return switch (v) {
+        .float => |f| if (std.math.isFinite(f) and f > 0.0) f else null,
+        .integer => |n| if (n > 0) @floatFromInt(n) else null,
+        else => null,
+    };
+}
+
+fn positiveU64(obj: Value, key: []const u8) ?u64 {
+    const n = json_util.getInt(obj, key) orelse return null;
+    return if (n > 0) @intCast(n) else null;
+}
+
+fn positiveClampedU32(obj: Value, key: []const u8, min_val: i64, max_val: i64) ?u32 {
+    const n = json_util.getInt(obj, key) orelse return null;
+    return if (n > 0) @intCast(std.math.clamp(n, min_val, max_val)) else null;
+}
+
+/// Strings are borrowed until `dupe`; only owned copies need `deinit`.
 pub const TurnOverrides = struct {
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
@@ -62,59 +88,65 @@ pub const TurnOverrides = struct {
     ws_mode: ?harness.WsMode = null,
     persist_mode: ?store.PersistMode = null,
     parallel_tools: ?u8 = null,
+    max_turns: ?u64 = null,
+    max_cost_usd: ?f64 = null,
+    bash_timeout_s: ?u32 = null,
+    compaction_mode: ?core.compaction.CompactionMode = null,
+    compaction_threshold: ?u64 = null,
     provider_override: ?pmod.ProviderKind = null,
+    max_output_tokens: ?u64 = null,
+    stream: ?bool = null,
+    context_window: ?u64 = null,
+    raw_output: ?bool = null,
+
+    const string_fields = .{ "model", "effort", "speed", "service_tier" };
 
     pub fn parseJson(obj: Value) TurnOverrides {
+        var overrides: CliOverrides = .{};
+        overrides.applyJson(obj);
+        return fromCli(overrides);
+    }
+
+    pub fn fromCli(overrides: CliOverrides) TurnOverrides {
         return .{
-            .model = json_util.getString(obj, "model"),
-            .effort = json_util.getString(obj, "effort") orelse json_util.getString(obj, "reasoning_effort"),
-            .speed = json_util.getString(obj, "speed"),
-            .service_tier = json_util.getString(obj, "service_tier"),
-            .shell_mode = if (json_util.getString(obj, "shell_mode")) |sm| core.prompt.ShellMode.fromString(sm) else null,
-            .ws_mode = if (json_util.getString(obj, "ws_mode")) |wm| harness.WsMode.fromString(wm) else null,
-            .persist_mode = if (json_util.getString(obj, "persist_mode")) |pm| store.PersistMode.fromString(pm) else null,
-            .parallel_tools = if (json_util.getInt(obj, "parallel_tools")) |pt| @as(u8, @intCast(std.math.clamp(pt, 1, 8))) else null,
+            .model = overrides.model,
+            .effort = overrides.effort,
+            .speed = overrides.speed,
+            .service_tier = overrides.service_tier,
+            .shell_mode = if (overrides.shell_mode) |sm| core.prompt.ShellMode.fromString(sm) else null,
+            .ws_mode = if (overrides.ws_mode) |wm| harness.WsMode.fromString(wm) else null,
+            .persist_mode = if (overrides.persist_mode) |pm| store.PersistMode.fromString(pm) else null,
+            .parallel_tools = overrides.parallel_tools,
+            .max_turns = overrides.max_turns,
+            .max_cost_usd = overrides.max_cost_usd,
+            .bash_timeout_s = overrides.bash_timeout_s,
+            .compaction_mode = overrides.compaction_mode,
+            .compaction_threshold = overrides.compaction_threshold,
+            .max_output_tokens = overrides.max_output_tokens,
+            .stream = overrides.stream,
+            .context_window = overrides.context_window,
+            .raw_output = overrides.raw_output,
         };
     }
 
-    pub fn dupeOwned(self: TurnOverrides, allocator: Allocator) !OwnedTurnOverrides {
-        var out = OwnedTurnOverrides{
-            .shell_mode = self.shell_mode,
-            .ws_mode = self.ws_mode,
-            .persist_mode = self.persist_mode,
-            .parallel_tools = self.parallel_tools,
-            .provider_override = self.provider_override,
-        };
+    pub fn dupe(self: TurnOverrides, allocator: Allocator) !TurnOverrides {
+        var out = self;
+        inline for (string_fields) |name| @field(out, name) = null;
         errdefer out.deinit(allocator);
-        if (self.model) |m| out.model = try allocator.dupe(u8, m);
-        if (self.effort) |e| out.effort = try allocator.dupe(u8, e);
-        if (self.speed) |sp| out.speed = try allocator.dupe(u8, sp);
-        if (self.service_tier) |st| out.service_tier = try allocator.dupe(u8, st);
+        inline for (string_fields) |name| {
+            if (@field(self, name)) |v| @field(out, name) = try allocator.dupe(u8, v);
+        }
         return out;
     }
-};
 
-/// Heap-owned per-turn overrides carried across worker thread boundaries (`hz serve`, `hz mcp-serve`).
-pub const OwnedTurnOverrides = struct {
-    model: ?[]u8 = null,
-    effort: ?[]u8 = null,
-    speed: ?[]u8 = null,
-    service_tier: ?[]u8 = null,
-    shell_mode: ?core.prompt.ShellMode = null,
-    ws_mode: ?harness.WsMode = null,
-    persist_mode: ?store.PersistMode = null,
-    parallel_tools: ?u8 = null,
-    provider_override: ?pmod.ProviderKind = null,
-
-    pub fn deinit(self: *OwnedTurnOverrides, allocator: Allocator) void {
-        if (self.model) |m| allocator.free(m);
-        if (self.effort) |e| allocator.free(e);
-        if (self.speed) |sp| allocator.free(sp);
-        if (self.service_tier) |st| allocator.free(st);
+    pub fn deinit(self: *TurnOverrides, allocator: Allocator) void {
+        inline for (string_fields) |name| {
+            if (@field(self, name)) |v| allocator.free(v);
+        }
         self.* = .{};
     }
 
-    pub fn applyToRunOptions(self: *const OwnedTurnOverrides, opts: *runner.RunOptions) void {
+    pub fn applyToRunOptions(self: *const TurnOverrides, opts: *runner.RunOptions) void {
         opts.model_override = self.model;
         opts.effort_override = self.effort;
         opts.persist_mode_override = self.persist_mode;
@@ -123,7 +155,16 @@ pub const OwnedTurnOverrides = struct {
         opts.parallel_tools_override = self.parallel_tools;
         opts.speed_override = self.speed;
         opts.service_tier_override = self.service_tier;
-        if (self.provider_override) |po| opts.provider_override = po;
+        opts.max_turns_override = self.max_turns;
+        opts.max_cost_override = self.max_cost_usd;
+        opts.bash_timeout_override = self.bash_timeout_s;
+        opts.compaction_mode_override = self.compaction_mode;
+        opts.compaction_threshold_override = self.compaction_threshold;
+        opts.provider_override = self.provider_override;
+        opts.max_output_tokens_override = self.max_output_tokens;
+        opts.stream_override = self.stream;
+        opts.context_window_override = self.context_window;
+        opts.raw_output_override = self.raw_output;
     }
 };
 
@@ -147,27 +188,13 @@ pub const CliOverrides = struct {
     context_window: ?u64 = null,
     compaction_mode: ?core.compaction.CompactionMode = null,
     compaction_threshold: ?u64 = null,
-    raw_output: bool = false,
+    raw_output: ?bool = null,
     engine_plugin: ?[]const u8 = null,
     engine_config: ?[]const u8 = null,
-    no_stream: bool = false,
+    stream: ?bool = null,
     no_project_instructions: bool = false,
     steerable: bool = false,
     headers: []const HeaderKV = &.{},
-
-    fn nonEmptyStr(obj: Value, key: []const u8) ?[]const u8 {
-        const s = json_util.getString(obj, key) orelse return null;
-        return if (s.len > 0) s else null;
-    }
-
-    fn positiveFloat(obj: Value, key: []const u8) ?f64 {
-        const v = obj.object.get(key) orelse return null;
-        return switch (v) {
-            .float => |f| if (std.math.isFinite(f) and f > 0.0) f else null,
-            .integer => |n| if (n > 0) @floatFromInt(n) else null,
-            else => null,
-        };
-    }
 
     /// Merges non-empty override fields from a JSON object (`hz serve`, `hz acp`,
     /// `hz mcp-serve`) onto `self` without clobbering unset defaults.
@@ -188,31 +215,21 @@ pub const CliOverrides = struct {
         if (json_util.getInt(obj, "parallel_tools")) |pt| {
             self.parallel_tools = @intCast(std.math.clamp(pt, 1, 8));
         }
-        if (json_util.getInt(obj, "max_output_tokens")) |n| {
-            if (n > 0) self.max_output_tokens = @intCast(n);
-        }
-        if (json_util.getInt(obj, "max_turns")) |n| {
-            if (n > 0) self.max_turns = @intCast(n);
-        }
+        if (positiveU64(obj, "max_output_tokens")) |n| self.max_output_tokens = n;
+        if (positiveU64(obj, "max_turns")) |n| self.max_turns = n;
         if (positiveFloat(obj, "max_cost") orelse positiveFloat(obj, "max_cost_usd")) |c| {
             self.max_cost_usd = c;
         }
-        if (json_util.getInt(obj, "bash_timeout_s")) |n| {
-            if (n > 0) self.bash_timeout_s = @intCast(std.math.clamp(n, 1, 86400));
-        }
-        if (json_util.getInt(obj, "context_window")) |n| {
-            if (n > 0) self.context_window = @intCast(n);
-        }
+        if (positiveClampedU32(obj, "bash_timeout_s", 1, 86400)) |n| self.bash_timeout_s = n;
+        if (positiveU64(obj, "context_window")) |n| self.context_window = n;
         if (nonEmptyStr(obj, "compaction")) |v| {
             if (core.compaction.CompactionMode.fromString(v)) |cm| self.compaction_mode = cm;
         }
-        if (json_util.getInt(obj, "compaction_threshold")) |n| {
-            if (n > 0) self.compaction_threshold = @intCast(n);
-        }
+        if (positiveU64(obj, "compaction_threshold")) |n| self.compaction_threshold = n;
         if (json_util.getBool(obj, "raw_output")) |b| self.raw_output = b;
         if (nonEmptyStr(obj, "engine_plugin")) |v| self.engine_plugin = v;
         if (nonEmptyStr(obj, "engine_config")) |v| self.engine_config = v;
-        if (json_util.getBool(obj, "stream")) |b| self.no_stream = !b;
+        if (json_util.getBool(obj, "stream")) |b| self.stream = b;
         if (json_util.getBool(obj, "no_project_instructions")) |b| self.no_project_instructions = b;
         if (json_util.getBool(obj, "steerable")) |b| self.steerable = b;
     }
@@ -310,7 +327,11 @@ pub fn printUsage(w: *Io.Writer) !void {
         try w.writeAll("  hz acp                         Agent Client Protocol (JSON-RPC 2.0 over stdio)\n");
     }
     if (comptime build_options.enable_mcp_serve) {
-        try w.writeAll("  hz mcp-serve [options]         MCP delegation server (stdio / Streamable HTTP)\n");
+        if (comptime build_options.enable_net) {
+            try w.writeAll("  hz mcp-serve [options]         MCP delegation server (stdio / Streamable HTTP)\n");
+        } else {
+            try w.writeAll("  hz mcp-serve [options]         MCP delegation server (stdio)\n");
+        }
     }
     try w.writeAll(
         \\
@@ -721,8 +742,6 @@ pub const ResolvedResumeOverrides = struct {
     api_base_override: ?[]const u8 = null,
     api_key_env_override: ?[]const u8 = null,
     auth_mode_override: ?harness.AuthMode = null,
-    no_stream_override: ?bool = null,
-    max_output_tokens_override: ?u64 = null,
     extra_headers: []pmod.Header = &.{},
 
     pub fn deinit(self: *ResolvedResumeOverrides, allocator: Allocator) void {
@@ -751,8 +770,6 @@ pub fn resolveResumeOverrides(
         .api_base_override = overrides.api_base,
         .api_key_env_override = overrides.api_key_env,
         .auth_mode_override = if (overrides.auth_mode) |am| harness.AuthMode.fromString(am) else null,
-        .no_stream_override = if (overrides.no_stream) true else null,
-        .max_output_tokens_override = overrides.max_output_tokens,
     };
 
     if (overrides.provider) |raw_prov| {
@@ -901,10 +918,10 @@ fn applyEnvAndCliOverrides(
         }
         try json_util.putValue(a, cfg, "compaction", .{ .object = comp_obj });
     }
-    if (overrides.raw_output) try json_util.putBool(a, cfg, "raw_output", true);
+    if (overrides.raw_output) |b| try json_util.putBool(a, cfg, "raw_output", b);
     if (overrides.engine_plugin) |ep| try json_util.putString(a, cfg, "engine_plugin", ep);
     if (overrides.engine_config) |ec| try json_util.putString(a, cfg, "engine_config", ec);
-    if (overrides.no_stream) try json_util.putBool(a, cfg, "stream", false);
+    if (overrides.stream) |b| try json_util.putBool(a, cfg, "stream", b);
 
     // When `--engine-plugin` is passed and `--provider`/`--auth` weren't explicitly set,
     // default to `openai-chat` (or the build's enabled provider) and `none`.
@@ -1506,6 +1523,7 @@ pub fn cmdRunTask(
         .shell_mode = explicit_shell_mode,
         .config_json = cfg_json,
         .include_project = !flags.overrides.no_project_instructions,
+        .include_mcp_servers = build_options.enable_mcp_client,
         .environ_map = environ_map,
     });
     defer allocator.free(ctx_block);
@@ -1539,23 +1557,41 @@ pub fn cmdRunTask(
     );
 }
 
-fn describeRunnerError(err: anyerror) []const u8 {
-    const ename = @errorName(err);
-    if (std.mem.eql(u8, ename, "ProviderSwitchNotSupported"))
-        return "cannot switch provider on an existing session; start a new session or use the same provider";
-    if (std.mem.eql(u8, ename, "SessionBusy"))
-        return "session is already locked by another active run";
-    if (std.mem.eql(u8, ename, "ProviderDisabled"))
-        return "selected provider is disabled in this build (run `hz --help` to see enabled providers)";
-    if (std.mem.eql(u8, ename, "TlsDisabled"))
-        return "TLS (https:// / wss://) is disabled in this build (-Dno-tls=true); use http://, unix://, or --engine-plugin";
-    if (std.mem.eql(u8, ename, "NetworkDisabled"))
-        return "networking is disabled in this build (-Dno-net=true); pass --engine-plugin PATH to run locally";
-    if (std.mem.eql(u8, ename, "OAuthDisabled"))
-        return "OAuth is disabled in this build (-Doauth=none; rebuild with -Doauth=chatgpt, -Doauth=grok, or -Doauth=all); use --auth api_key or --auth none";
-    if (std.mem.eql(u8, ename, "StaticBuildCannotDlopen"))
-        return "--engine-plugin requires a dynamically linked libc build on Linux (build with `zig build -Dlink-libc=true` or `zig build linux-gnu`)";
-    return ename;
+pub fn describeRunnerError(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ProviderSwitchNotSupported => "cannot switch provider on an existing session; start a new session or use the same provider",
+        error.SessionBusy => "session is already locked by another active run",
+        error.ProviderDisabled => "selected provider is disabled in this build (run `hz --help` to see enabled providers)",
+        error.TlsDisabled => "TLS (https:// / wss://) is disabled in this build (-Dno-tls=true); use http://, unix://, or --engine-plugin",
+        error.NetworkDisabled => "networking is disabled in this build (-Dno-net=true); pass --engine-plugin PATH to run locally",
+        error.OAuthDisabled => "OAuth is disabled in this build (-Doauth=none; rebuild with -Doauth=chatgpt, -Doauth=grok, or -Doauth=all); use --auth api_key or --auth none",
+        error.StaticBuildCannotDlopen => "--engine-plugin requires a dynamically linked libc build on Linux (build with `zig build -Dlink-libc=true` or `zig build linux-gnu`)",
+        error.ConcurrentRequiresCancel => "engine plugin advertises max_concurrent > 1 without exporting hz_engine_cancel",
+        error.IncompatibleAbiVersion => "incompatible engine plugin ABI version (expected v2)",
+        error.LibraryLoadFailed => "failed to open engine plugin library",
+        error.MissingSymbol => "engine plugin is missing a required symbol",
+        error.EngineCreateFailed => "hz_engine_create failed",
+        error.UnsupportedPlatform => "engine plugins are not supported on this platform",
+        else => @errorName(err),
+    };
+}
+
+pub fn loadSharedEngineOrReport(
+    allocator: Allocator,
+    io: Io,
+    prefix: []const u8,
+    path: []const u8,
+    config_opt: ?[]const u8,
+) ?native.engine_plugin.SharedEngine {
+    return native.engine_plugin.SharedEngine.init(path, config_opt orelse "{}") catch |err| {
+        const msg = std.fmt.allocPrint(allocator, "{s}: failed to load engine plugin '{s}' ({s})\n", .{ prefix, path, describeRunnerError(err) }) catch {
+            writeStderr(io, "failed to load engine plugin\n");
+            return null;
+        };
+        defer allocator.free(msg);
+        writeStderr(io, msg);
+        return null;
+    };
 }
 
 fn emitOutcomeJson(json_sink: *JsonEventSink, outcome: *const runner.RunOutcome) void {
@@ -1585,11 +1621,18 @@ fn emitOutcomeHumanWithWriters(
 ) !void {
     if (in_text) writeOptStream(io, err_w, true, "\n");
     if (is_tty or rc != 0) {
-        const footer = try std.fmt.allocPrint(
-            allocator,
-            "· {s} · {d} calls · {d} in / {d} out · ${d:.2} · session {s}\n",
-            .{ outcome.status.toString(), outcome.meta.model_calls, outcome.meta.input_tokens, outcome.meta.output_tokens, outcome.meta.cost_usd, outcome.session_dir },
-        );
+        const footer = if (outcome.meta.knownCost()) |cost|
+            try std.fmt.allocPrint(
+                allocator,
+                "· {s} · {d} calls · {d} in / {d} out · ${d:.2} · session {s}\n",
+                .{ outcome.status.toString(), outcome.meta.model_calls, outcome.meta.input_tokens, outcome.meta.output_tokens, cost, outcome.session_dir },
+            )
+        else
+            try std.fmt.allocPrint(
+                allocator,
+                "· {s} · {d} calls · {d} in / {d} out · session {s}\n",
+                .{ outcome.status.toString(), outcome.meta.model_calls, outcome.meta.input_tokens, outcome.meta.output_tokens, outcome.session_dir },
+            );
         defer allocator.free(footer);
         writeOptStream(io, err_w, true, footer);
     }
@@ -1638,10 +1681,6 @@ fn runExistingSessionDir(
             },
             else => return err,
         };
-    } else {
-        resolved_overrides.model_override = overrides.model;
-        resolved_overrides.no_stream_override = if (overrides.no_stream) true else null;
-        resolved_overrides.max_output_tokens_override = overrides.max_output_tokens;
     }
 
     const stderr_tty = !as_json and isStderrTty(io);
@@ -1670,7 +1709,7 @@ fn runExistingSessionDir(
     sig_guard.install();
     defer sig_guard.deinit();
 
-    var outcome = runner.runSession(allocator, io, .{
+    var opts: runner.RunOptions = .{
         .session_dir = sdir,
         .home_dir = home,
         .environ_map = environ_map,
@@ -1679,32 +1718,18 @@ fn runExistingSessionDir(
         .steerable = overrides.steerable,
         .sink = sink,
         .control = &control,
-        .model_override = resolved_overrides.model_override,
-        .effort_override = overrides.effort,
-        .persist_mode_override = if (overrides.persist_mode) |pm| store.PersistMode.fromString(pm) else null,
-        .ws_mode_override = if (overrides.ws_mode) |wm| harness.WsMode.fromString(wm) else null,
-        .shell_mode_override = if (overrides.shell_mode) |sm| core.prompt.ShellMode.fromString(sm) else null,
-        .parallel_tools_override = overrides.parallel_tools,
-        .speed_override = overrides.speed,
-        .service_tier_override = overrides.service_tier,
-        .max_turns_override = overrides.max_turns,
-        .max_cost_override = overrides.max_cost_usd,
-        .bash_timeout_override = overrides.bash_timeout_s,
-        .context_window_override = overrides.context_window,
-        .compaction_mode_override = overrides.compaction_mode,
-        .compaction_threshold_override = overrides.compaction_threshold,
-        .raw_output_override = if (overrides.raw_output) true else null,
-        .provider_override = resolved_overrides.provider_override,
         .api_base_override = resolved_overrides.api_base_override,
         .api_key_env_override = resolved_overrides.api_key_env_override,
         .auth_mode_override = resolved_overrides.auth_mode_override,
-        .no_stream_override = resolved_overrides.no_stream_override,
-        .max_output_tokens_override = resolved_overrides.max_output_tokens_override,
         .extra_headers_override = resolved_overrides.extraHeadersSlice(),
         .engine_plugin_path = overrides.engine_plugin,
         .engine_config_json = overrides.engine_config,
-        .shared_engine = null,
-    }) catch |err| {
+    };
+    var turn = TurnOverrides.fromCli(overrides);
+    if (resolved_overrides.model_override) |model| turn.model = model;
+    turn.provider_override = resolved_overrides.provider_override;
+    turn.applyToRunOptions(&opts);
+    var outcome = runner.runSession(allocator, io, opts) catch |err| {
         sig_guard.deinit();
         const sig = sig_guard.triggeredSignal();
         if (sig != 0) return signal_guard.signalExitCode(sig);
@@ -3346,8 +3371,6 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
             .{ .name = "X-Mode", .value = "resume" },
         };
         var r = try resolveResumeOverrides(gpa, .{
-            .no_stream = true,
-            .max_output_tokens = 2048,
             .headers = &hdrs,
         }, .anthropic, "https://api.anthropic.com");
         defer r.deinit(gpa);
@@ -3357,8 +3380,6 @@ test "resolveResumeOverrides handles cross-provider presets, wire names, preserv
         try std.testing.expect(r.api_base_override == null);
         try std.testing.expect(r.api_key_env_override == null);
         try std.testing.expect(r.auth_mode_override == null);
-        try std.testing.expectEqual(@as(?bool, true), r.no_stream_override);
-        try std.testing.expectEqual(@as(?u64, 2048), r.max_output_tokens_override);
         const hslice = r.extraHeadersSlice().?;
         try std.testing.expectEqual(@as(usize, 2), hslice.len);
         try std.testing.expectEqualStrings("X-Trace", hslice[0].name);
@@ -3507,7 +3528,7 @@ test "JsonEventSink emits zero-DOM NDJSON events and truthful CLI errors for Pro
     const outcome = runner.RunOutcome{
         .status = .done,
         .summary = @constCast("finished"),
-        .meta = .{ .turn = 2, .model_calls = 2, .tool_calls = 1, .input_tokens = 120, .cached_tokens = 20, .output_tokens = 15, .cost_usd = 0.0025 },
+        .meta = .{ .turn = 2, .model_calls = 2, .tool_calls = 1, .input_tokens = 120, .cached_tokens = 20, .output_tokens = 15, .cost = .{ .known = 0.0025 } },
         .model = @constCast("gpt-6-astra"),
         .session_dir = @constCast("/tmp/s1"),
     };
@@ -3764,8 +3785,8 @@ test "CliOverrides.applyJson merges host JSON overrides while preserving unset d
     try std.testing.expectApproxEqAbs(@as(f64, 1.25), ovr.max_cost_usd.?, 1e-9);
     try std.testing.expectEqual(@as(?core.compaction.CompactionMode, .mask_only), ovr.compaction_mode);
     try std.testing.expectEqual(@as(?u64, 50000), ovr.compaction_threshold);
-    try std.testing.expect(ovr.raw_output);
-    try std.testing.expect(ovr.no_stream);
+    try std.testing.expect(ovr.raw_output.?);
+    try std.testing.expectEqual(@as(?bool, false), ovr.stream);
     try std.testing.expectEqualStrings("https://keep.example/v1", ovr.api_base.?);
     try std.testing.expect(ovr.steerable);
 }
@@ -4291,7 +4312,7 @@ test "bare hz login/logout print help, removed login flags fail closed, hz statu
         const ok_out = runner.RunOutcome{
             .status = .done,
             .summary = @constCast("final answer"),
-            .meta = .{ .turn = 1, .model_calls = 1, .input_tokens = 10, .output_tokens = 5, .cost_usd = 0.01 },
+            .meta = .{ .turn = 1, .model_calls = 1, .input_tokens = 10, .output_tokens = 5, .cost = .{ .known = 0.01 } },
             .model = @constCast("m1"),
             .session_dir = @constCast("/tmp/s1"),
         };
@@ -4377,4 +4398,107 @@ test "resolveEndpointDefaults maps explicit --auth grok/chatgpt to matching pres
         try std.testing.expectEqualStrings("https://api.openai.com/v1", json_util.getString(.{ .object = cfg }, "api_base").?);
         try std.testing.expectEqualStrings("OPENAI_API_KEY", json_util.getString(.{ .object = cfg }, "api_key_env").?);
     }
+}
+
+test "honest cost display omits dollar figure in footer and emits cost_usd null in JSON when cost is unknown" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const metered = runner.RunOutcome{
+        .status = .done,
+        .summary = @constCast("metered answer"),
+        .meta = .{
+            .turn = 1,
+            .model_calls = 2,
+            .input_tokens = 120,
+            .output_tokens = 45,
+            .cost = .{ .known = 0.04 },
+        },
+        .model = @constCast("gpt-6.2-sol"),
+        .session_dir = @constCast("/tmp/s-metered"),
+    };
+    const unmetered = runner.RunOutcome{
+        .status = .done,
+        .summary = @constCast("local gpu answer"),
+        .meta = .{
+            .turn = 1,
+            .model_calls = 2,
+            .input_tokens = 120,
+            .output_tokens = 45,
+            .cost = .unknown,
+        },
+        .model = @constCast("qwen3-local"),
+        .session_dir = @constCast("/tmp/s-local"),
+    };
+
+    // Metered human footer shows formatted dollar cost; unmetered omits `$` entirely.
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        try emitOutcomeHumanWithWriters(gpa, io, &metered, false, true, 0, &out_buf.writer, &err_buf.writer);
+        try std.testing.expectEqualStrings("· done · 2 calls · 120 in / 45 out · $0.04 · session /tmp/s-metered\n", err_buf.written());
+    }
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+        try emitOutcomeHumanWithWriters(gpa, io, &unmetered, false, true, 0, &out_buf.writer, &err_buf.writer);
+        try std.testing.expectEqualStrings("· done · 2 calls · 120 in / 45 out · session /tmp/s-local\n", err_buf.written());
+        try std.testing.expect(std.mem.indexOfScalar(u8, err_buf.written(), '$') == null);
+    }
+
+    // Metered `--json` emits float `cost_usd`; unmetered emits explicit `"cost_usd":null`.
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var sink: JsonEventSink = .{ .allocator = gpa, .io = io, .out_w = &out_buf.writer };
+        emitOutcomeJson(&sink, &metered);
+        var parsed = try json_util.parse(gpa, std.mem.trimEnd(u8, out_buf.written(), "\n"));
+        defer parsed.deinit();
+        const usage = parsed.value.object.get("usage").?;
+        try std.testing.expectApproxEqAbs(@as(f64, 0.04), json_util.getFloat(usage, "cost_usd").?, 1e-9);
+    }
+    {
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var sink: JsonEventSink = .{ .allocator = gpa, .io = io, .out_w = &out_buf.writer };
+        emitOutcomeJson(&sink, &unmetered);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "\"cost_usd\":null") != null);
+        var parsed = try json_util.parse(gpa, std.mem.trimEnd(u8, out_buf.written(), "\n"));
+        defer parsed.deinit();
+        const usage = parsed.value.object.get("usage").?;
+        try std.testing.expectEqual(Value.null, usage.object.get("cost_usd").?);
+    }
+}
+
+test "TurnOverrides shares create parsing and frees partially duplicated strings on OOM" {
+    var parsed = try json_util.parse(std.testing.allocator,
+        \\{"model":"","effort":"","reasoning_effort":"high","speed":"fast","service_tier":"priority","persist":"fast","stream":false,"max_output_tokens":2048,"max_turns":0,"max_cost":-1,"bash_timeout_s":100000}
+    );
+    defer parsed.deinit();
+    var turn = TurnOverrides.parseJson(parsed.value);
+    try std.testing.expect(turn.model == null);
+    try std.testing.expectEqualStrings("high", turn.effort.?);
+    try std.testing.expectEqual(store.PersistMode.fast, turn.persist_mode.?);
+    try std.testing.expect(turn.max_turns == null and turn.max_cost_usd == null);
+    try std.testing.expectEqual(@as(?u32, 86400), turn.bash_timeout_s);
+    turn.model = "local";
+    const Check = struct {
+        fn copy(allocator: Allocator, borrowed: TurnOverrides) !void {
+            var owned = try borrowed.dupe(allocator);
+            defer owned.deinit(allocator);
+            inline for (TurnOverrides.string_fields) |name| {
+                try std.testing.expectEqualStrings(@field(borrowed, name).?, @field(owned, name).?);
+                try std.testing.expect(@field(borrowed, name).?.ptr != @field(owned, name).?.ptr);
+            }
+            var opts: runner.RunOptions = .{ .session_dir = ".", .home_dir = "." };
+            owned.applyToRunOptions(&opts);
+            try std.testing.expectEqual(@as(?bool, false), opts.stream_override);
+            try std.testing.expectEqual(@as(?u64, 2048), opts.max_output_tokens_override);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.copy, .{turn});
 }
