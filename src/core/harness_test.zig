@@ -4682,6 +4682,7 @@ test "harness honest cost metering: rejected resume preserves known spend after 
 }
 
 test "harness honest cost metering: invalid or missing historical cost, recovered transcript without meta" {
+    if (comptime !build_options.enable_responses) return;
     const gpa = std.testing.allocator;
     var sess = try Session.init(gpa, .{ .model = "gpt-5", .max_cost_usd = 1 }, 0);
     defer sess.deinit();
