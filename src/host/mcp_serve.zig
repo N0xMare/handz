@@ -626,7 +626,7 @@ pub const JobManager = struct {
 
                 var turn = cli.TurnOverrides.fromCli(overrides);
                 // Only the request can select a provider on resume, never the server default.
-                turn.provider_override = if (args.raw_args) |rv| try cli.parseJsonProviderOverride(rv) else null;
+                if (args.raw_args) |rv| try turn.applyResumeProviderJson(self.allocator, self.io, sdir, rv);
 
                 const sid = try self.allocator.dupe(u8, std.fs.path.basename(std.mem.trimEnd(u8, sdir, "/")));
                 errdefer self.allocator.free(sid);
@@ -1380,7 +1380,7 @@ const RUN_INPUT_SCHEMA_JSON =
     "\"task\":{\"type\":\"string\",\"description\":\"Task prompt or follow-up instruction to execute.\"}," ++
     "\"cwd\":{\"type\":\"string\",\"description\":\"Working directory for the session (defaults to server cwd).\"}," ++
     "\"model\":{\"type\":\"string\",\"description\":\"Model slug override (e.g. gpt-6.2-sol, claude-opus-5-5, local model).\"}," ++
-    "\"provider\":{\"type\":\"string\",\"description\":\"Provider wire format or preset.\",\"enum\":[\"openai-responses\",\"anthropic\",\"openai-chat\",\"openai\",\"grok\",\"xai\",\"openrouter\",\"gemini\",\"cerebras\"]}," ++
+    "\"provider\":{\"type\":\"string\",\"description\":\"Provider wire format or preset.\",\"enum\":[\"openai-responses\",\"anthropic\",\"openai-chat\",\"openai\",\"chatgpt\",\"codex\",\"claude\",\"xai\",\"grok\",\"openrouter\",\"gemini\",\"cerebras\"]}," ++
     "\"api_base\":{\"type\":\"string\",\"description\":\"Provider API base URL (http://, https://, or unix:///path.sock).\"}," ++
     "\"effort\":{\"type\":\"string\",\"description\":\"Reasoning effort level.\",\"enum\":[\"off\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}," ++
     "\"speed\":{\"type\":\"string\",\"description\":\"Inference speed tier (maps to OpenAI service_tier or Anthropic speed).\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]}," ++
@@ -1395,7 +1395,7 @@ const RUN_INPUT_SCHEMA_JSON =
     "\"bash_timeout_s\":{\"type\":\"integer\",\"description\":\"Default bash tool timeout in seconds (1..86400).\",\"minimum\":1,\"maximum\":86400}," ++
     "\"compaction\":{\"type\":\"string\",\"description\":\"Context compaction mode.\",\"enum\":[\"auto\",\"mask_only\",\"summarize\",\"off\"]}," ++
     "\"session_id\":{\"type\":\"string\",\"description\":\"Existing session ID (or unique prefix) to continue.\"}," ++
-    "\"auth\":{\"type\":\"string\",\"description\":\"Authentication mode override.\",\"enum\":[\"auto\",\"chatgpt\",\"grok\",\"api_key\",\"none\"]}," ++
+    "\"auth\":{\"type\":\"string\",\"description\":\"Authentication mode override.\",\"enum\":[\"auto\",\"chatgpt\",\"grok\",\"codex\",\"claude\",\"api_key\",\"none\"]}," ++
     "\"api_key_env\":{\"type\":\"string\",\"description\":\"Environment variable holding the provider API key.\"}," ++
     "\"stream\":{\"type\":\"boolean\",\"description\":\"Whether to stream provider responses (default true).\"}," ++
     "\"steerable\":{\"type\":\"boolean\",\"description\":\"Enable live WebSocket steering when supported by the provider.\"}," ++
@@ -1468,7 +1468,7 @@ fn buildMcpToolErrorFromErr(allocator: Allocator, id_val: Value, err: anyerror) 
         error.UnknownJob => "unknown job_id",
         error.JobNotRunning => "job is no longer running",
         error.ServerShuttingDown => "server is shutting down",
-        error.UnknownProvider => "unknown provider (expected openai-responses, anthropic, openai-chat, openai, grok, xai, openrouter, gemini, or cerebras)",
+        error.UnknownProvider => "unknown provider (expected openai-responses, anthropic, openai-chat, openai, chatgpt, codex, claude, xai, grok, openrouter, gemini, or cerebras)",
         else => cli.describeRunnerError(err),
     };
     return try buildMcpToolError(allocator, id_val, msg);
@@ -1594,11 +1594,11 @@ fn printMcpServeUsage(io: Io) void {
         \\  --engine-plugin PATH        Load one shared C-ABI engine plugin (.dylib/.so) for all jobs
         \\  --engine-config JSON        JSON config passed to --engine-plugin
         \\  --model MODEL               Default model override for delegated runs
-        \\  --provider NAME             Default provider (openai-responses | anthropic | openai-chat | grok | openrouter | gemini | cerebras)
+        \\  --provider NAME             Default provider (openai-responses | anthropic | openai-chat | openai | chatgpt | codex | claude | xai | grok | openrouter | gemini | cerebras)
         \\  --api-base URL              Default provider API base URL
         \\  --effort LEVEL              Default reasoning effort (off|low|medium|high|xhigh|max)
         \\  --shell-mode MODE           Default shell mode (fast | login | persistent)
-        \\  --auth MODE                 Default auth mode (auto | chatgpt | grok | api_key | none)
+        \\  --auth MODE                 Default auth mode (auto | chatgpt | grok | codex | claude | api_key | none)
         \\  --api-key-env VAR           Default API key environment variable
         \\  --no-stream                 Disable provider streaming by default
         \\  --no-project-instructions   Skip project AGENTS.md and skills by default
@@ -1687,7 +1687,14 @@ fn parseMcpServeFlags(allocator: Allocator, io: Io, args: []const []const u8) !?
         } else if (std.mem.eql(u8, arg, "--model")) {
             flags.defaults.model = nextFlagValue(io, args, &i, "hz mcp-serve: option '--model' requires a value\n") orelse return null;
         } else if (std.mem.eql(u8, arg, "--provider")) {
-            flags.defaults.provider = nextFlagValue(io, args, &i, "hz mcp-serve: option '--provider' requires a value\n") orelse return null;
+            const val = nextFlagValue(io, args, &i, "hz mcp-serve: option '--provider' requires a value\n") orelse return null;
+            if (!cli.isKnownProviderName(val)) {
+                const msg = try std.fmt.allocPrint(allocator, "hz mcp-serve: unknown --provider value '{s}'\n", .{val});
+                defer allocator.free(msg);
+                writeStderr(io, msg);
+                return null;
+            }
+            flags.defaults.provider = val;
         } else if (std.mem.eql(u8, arg, "--api-base")) {
             flags.defaults.api_base = nextFlagValue(io, args, &i, "hz mcp-serve: option '--api-base' requires a value\n") orelse return null;
         } else if (std.mem.eql(u8, arg, "--effort")) {
@@ -1695,7 +1702,13 @@ fn parseMcpServeFlags(allocator: Allocator, io: Io, args: []const []const u8) !?
         } else if (std.mem.eql(u8, arg, "--shell-mode")) {
             flags.defaults.shell_mode = nextFlagValue(io, args, &i, "hz mcp-serve: option '--shell-mode' requires a value\n") orelse return null;
         } else if (std.mem.eql(u8, arg, "--auth")) {
-            flags.defaults.auth_mode = nextFlagValue(io, args, &i, "hz mcp-serve: option '--auth' requires a value\n") orelse return null;
+            const val = nextFlagValue(io, args, &i, "hz mcp-serve: option '--auth' requires a value\n") orelse return null;
+            flags.defaults.auth_mode = cli.parseAuthModeValue(val) orelse {
+                const msg = try std.fmt.allocPrint(allocator, "hz mcp-serve: invalid --auth value '{s}' (expected auto|chatgpt|grok|codex|claude|api_key|none)\n", .{val});
+                defer allocator.free(msg);
+                writeStderr(io, msg);
+                return null;
+            };
         } else if (std.mem.eql(u8, arg, "--api-key-env")) {
             flags.defaults.api_key_env = nextFlagValue(io, args, &i, "hz mcp-serve: option '--api-key-env' requires a value\n") orelse return null;
         } else if (std.mem.eql(u8, arg, "--no-stream")) {
@@ -1849,21 +1862,40 @@ test "mcp_serve initialize, notifications/initialized, ping, tools/list (all 5 t
                 try std.testing.expect(props.contains("shell_mode"));
                 try std.testing.expect(props.contains("session_id"));
                 const prov_enum = json_util.getArray(props.get("provider").?, "enum").?;
+                var has_chatgpt = false;
+                var has_codex = false;
+                var has_claude = false;
                 var has_grok = false;
                 var has_xai = false;
                 for (prov_enum) |v| {
-                    if (v == .string and std.mem.eql(u8, v.string, "grok")) has_grok = true;
-                    if (v == .string and std.mem.eql(u8, v.string, "xai")) has_xai = true;
+                    if (v == .string) {
+                        if (std.mem.eql(u8, v.string, "chatgpt")) has_chatgpt = true;
+                        if (std.mem.eql(u8, v.string, "codex")) has_codex = true;
+                        if (std.mem.eql(u8, v.string, "claude")) has_claude = true;
+                        if (std.mem.eql(u8, v.string, "grok")) has_grok = true;
+                        if (std.mem.eql(u8, v.string, "xai")) has_xai = true;
+                        try std.testing.expect(!std.mem.eql(u8, v.string, "claude-subscription"));
+                    }
                 }
-                try std.testing.expect(has_grok and has_xai);
+                try std.testing.expect(has_chatgpt and has_codex and has_claude and has_grok and has_xai);
                 const auth_enum = json_util.getArray(props.get("auth").?, "enum").?;
+                var has_chatgpt_auth = false;
                 var has_grok_auth = false;
+                var has_codex_auth = false;
+                var has_claude_auth = false;
                 for (auth_enum) |v| {
-                    if (v == .string and std.mem.eql(u8, v.string, "grok")) has_grok_auth = true;
+                    if (v == .string) {
+                        if (std.mem.eql(u8, v.string, "chatgpt")) has_chatgpt_auth = true;
+                        if (std.mem.eql(u8, v.string, "grok")) has_grok_auth = true;
+                        if (std.mem.eql(u8, v.string, "codex")) has_codex_auth = true;
+                        if (std.mem.eql(u8, v.string, "claude")) has_claude_auth = true;
+                    }
                 }
-                try std.testing.expect(has_grok_auth);
+                try std.testing.expect(has_chatgpt_auth and has_grok_auth and has_codex_auth and has_claude_auth);
                 try std.testing.expectEqual(@as(usize, 1), req.len);
                 try std.testing.expectEqualStrings("task", req[0].string);
+                try std.testing.expect((try parseMcpServeFlags(gpa, std.testing.io, &.{ "--provider", "claude", "--auth", "claude" })) != null);
+                try std.testing.expect((try parseMcpServeFlags(gpa, std.testing.io, &.{ "--provider", "codex", "--auth", "codex" })) != null);
             } else if (std.mem.eql(u8, ename, "hz_steer")) {
                 try std.testing.expect(props.contains("job_id"));
                 try std.testing.expect(props.contains("text"));
@@ -3514,10 +3546,16 @@ test "mcp_serve B2: resuming existing session rejects cross-provider switches an
         try std.testing.expect(saw_err);
     }
 
-    // 4. Same provider (wire name, matching preset "openai") and omitted provider all succeed.
+    // 4. Same provider (wire name, matching preset "openai" with explicit mock endpoint, and omitted provider) all succeed.
+    const preset_extra = try std.fmt.allocPrint(
+        gpa,
+        ",\"provider\":\"openai\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\"",
+        .{mock_port},
+    );
+    defer gpa.free(preset_extra);
     const ok_cases = [_]struct { extra: []const u8, expect_summary: []const u8 }{
         .{ .extra = ",\"provider\":\"openai-responses\"", .expect_summary = "Wire same ok." },
-        .{ .extra = ",\"provider\":\"openai\"", .expect_summary = "Preset same ok." },
+        .{ .extra = preset_extra, .expect_summary = "Preset same ok." },
         .{ .extra = "", .expect_summary = "Omitted same ok." },
     };
     for (ok_cases, 20..) |oc, id_num| {

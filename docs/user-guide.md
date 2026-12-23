@@ -53,12 +53,14 @@ zig build -Doptimize=ReleaseSmall -Dsurfaces=cli,mcp-serve -Dproviders=chat -Dno
 
 ### Build Only What You Use
 
-Strip unused providers, host surfaces, and OAuth flows at compile time via `-Dproviders=all|responses|anthropic|chat|none`, `-Dsurfaces=all|cli,...`, `-Doauth=all|chatgpt|grok|none`, `-Dno-tls=true`, and `-Dno-net=true`. OAuth is automatically compiled out whenever `responses` or `net` is disabled:
+Strip unused providers, host surfaces, and OAuth flows at compile time via `-Dproviders=all|responses|anthropic|chat|none`, `-Dsurfaces=all|cli,...`, `-Doauth=all|chatgpt|grok|codex|claude|none`, `-Dno-tls=true`, and `-Dno-net=true`. ChatGPT/Grok/Codex OAuth auto-disable whenever `responses` or `net` is off; Claude OAuth auto-disables whenever `anthropic` or `net` is off:
 
 | Profile | Build Command (`ReleaseSmall`) | Included Stack |
 | --- | --- | --- |
-| **Anthropic-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=anthropic` | CLI + Anthropic Messages + TLS (OAuth auto-disabled) |
+| **Anthropic-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=anthropic` | CLI + Anthropic Messages + TLS + Claude OAuth PKCE |
+| **Claude-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=anthropic -Doauth=claude` | CLI + Anthropic Messages + TLS + Claude OAuth PKCE |
 | **ChatGPT-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=responses -Doauth=chatgpt` | CLI + OpenAI Responses + TLS + ChatGPT OAuth PKCE |
+| **Codex-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=responses -Doauth=codex` | CLI + Codex Responses + TLS + Codex device-code OAuth |
 | **Grok-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=responses -Doauth=grok` | CLI + xAI Grok Responses + TLS + Grok device-code OAuth |
 | **Local-GPU-only** | `zig build -Doptimize=ReleaseSmall -Dsurfaces=cli -Dproviders=chat -Dno-tls=true -Doauth=none` | CLI + OpenAI Chat over HTTP/`AF_UNIX` (add `-Dno-net=true -Dlink-libc=true` for zero-network `EnginePlugin`) |
 
@@ -70,15 +72,32 @@ See [docs/benchmarks.md](benchmarks.md) for verified binary, library, and WASM s
 
 Environment variables are the fastest way to authenticate and always take precedence over saved credentials. You can also store credentials in `~/.handz/auth.json` (mode `0600`) via `hz login`, or isolate all state anywhere via `$HANDZ_HOME`.
 
+### 1:1 Provider & Auth Lanes
+
+`hz login <lane>`, `hz logout <lane>`, and `--provider <lane>` map 1-for-1: **company names** default to API-key auth, while **product names** default to their OAuth subscription lanes.
+
+| Lane | Kind | Default Auth | Wire / Endpoint | Default Model |
+| --- | --- | --- | --- | --- |
+| `openai` | Company (API key) | `api_key` (`OPENAI_API_KEY`) | `openai-responses` (`https://api.openai.com/v1`) | `gpt-6.2-sol` |
+| `xai` | Company (API key) | `api_key` (`XAI_API_KEY`) | `openai-responses` (`https://api.x.ai/v1`) | `grok-4.7-build-fast` |
+| `anthropic` | Company (API key) | `api_key` (`ANTHROPIC_API_KEY`) | `anthropic` (`https://api.anthropic.com`) | `claude-opus-5-5` |
+| `openrouter` | Company (API key) | `api_key` (`OPENROUTER_API_KEY`) | `openai-chat` (`https://openrouter.ai/api/v1`) | `anthropic/claude-opus-5.5` |
+| `gemini` | Company (API key) | `api_key` (`GEMINI_API_KEY`) | `openai-chat` (`https://generativelanguage.googleapis.com/v1beta/openai`) | `gemini-4-neon` |
+| `cerebras` | Company (API key) | `api_key` (`CEREBRAS_API_KEY`) | `openai-chat` (`https://api.cerebras.ai/v1`) | `qwen-3.8-27b` |
+| `chatgpt` | Product (OAuth) | `chatgpt` (PKCE paste-URL) | `openai-responses` (`https://api.openai.com/v1`) | `gpt-6.2-sol` |
+| `codex` | Product (OAuth) | `codex` (device code) | `openai-responses` (`https://chatgpt.com/backend-api/codex`) | `gpt-6.2-sol` |
+| `grok` | Product (OAuth) | `grok` (RFC 8628 device code) | `openai-responses` (`https://cli-chat-proxy.grok.com/v1`) | `grok-4.7-build-fast` |
+| `claude` | Product (OAuth) | `claude` (PKCE paste-code) | `anthropic` (`https://api.anthropic.com`) | `claude-opus-5-5` |
+
 ### Environment Variables (Recommended First Step)
 
 ```sh
-export OPENAI_API_KEY="sk-..."          # OpenAI Responses API (default model: gpt-6.2-sol)
-export ANTHROPIC_API_KEY="sk-ant-..."   # Anthropic Messages API (default model: claude-opus-5-5)
-export XAI_API_KEY="xai-..."            # xAI Grok Responses API (default model: grok-4.7-build-fast)
-export CEREBRAS_API_KEY="csk-..."       # Cerebras Inference     (default model: qwen-3.8-27b)
-export OPENROUTER_API_KEY="sk-or-..."   # OpenRouter Chat API    (default model: anthropic/claude-opus-5.5)
-export GEMINI_API_KEY="..."             # Google Gemini API      (default model: gemini-4-neon)
+export OPENAI_API_KEY="sk-..."          # --provider openai     (default model: gpt-6.2-sol)
+export ANTHROPIC_API_KEY="sk-ant-..."   # --provider anthropic  (default model: claude-opus-5-5)
+export XAI_API_KEY="xai-..."            # --provider xai        (default model: grok-4.7-build-fast)
+export CEREBRAS_API_KEY="csk-..."       # --provider cerebras   (default model: qwen-3.8-27b)
+export OPENROUTER_API_KEY="sk-or-..."   # --provider openrouter (default model: anthropic/claude-opus-5.5)
+export GEMINI_API_KEY="..."             # --provider gemini     (default model: gemini-4-neon)
 ```
 
 **Zero-config auto-detect & first-login default:** When `~/.handz/config.json` has no saved default provider and neither `--provider` nor `HANDZ_PROVIDER` is passed, having a single configured credential (one exported API key, one saved API key, or one OAuth login) automatically selects that provider and its default model. Your first successful `hz login` also saves that service as the default provider automatically (subsequent logins require `--default` to change an existing default).
@@ -90,33 +109,39 @@ Override defaults globally in `~/.handz/config.json` or per shell with `HANDZ_PR
 `hz login` and `hz logout` require an explicit service (running bare `hz login` or `hz logout` prints subcommand usage and exits `0`). When prompting for an API key on an interactive terminal, `hz login <service>` disables POSIX TTY echo so secrets are never printed to screen or scrollback, and writes `~/.handz/auth.json` atomically with `0600` permissions:
 
 ```sh
-hz login chatgpt              # ChatGPT / Codex unified remote-compatible OAuth 2.0 + PKCE paste-URL flow
+hz login chatgpt              # Sign in with ChatGPT OAuth 2.0 + PKCE paste-URL flow (https://api.openai.com/v1)
+hz login codex                # Codex device-code OAuth (prints verification URL and one-time code)
 hz login grok                 # Grok Premium / Ultra RFC 8628 device-code OAuth (https://auth.x.ai)
-hz login xai                  # Saves XAI_API_KEY        (openai-responses -> api.x.ai, default: grok-4.7-build-fast)
-hz login openai               # Saves OPENAI_API_KEY     (openai-responses, default: gpt-6.2-sol)
-hz login anthropic            # Saves ANTHROPIC_API_KEY  (anthropic)
-hz login cerebras             # Saves CEREBRAS_API_KEY   (openai-chat -> api.cerebras.ai)
-hz login openrouter           # Saves OPENROUTER_API_KEY (openai-chat -> openrouter.ai)
-hz login gemini               # Saves GEMINI_API_KEY     (openai-chat -> generativelanguage.googleapis.com)
+hz login claude               # Claude subscription PKCE paste-code OAuth (https://api.anthropic.com)
+hz login openai               # Saves OPENAI_API_KEY     (--provider openai)
+hz login xai                  # Saves XAI_API_KEY        (--provider xai)
+hz login anthropic            # Saves ANTHROPIC_API_KEY  (--provider anthropic)
+hz login cerebras             # Saves CEREBRAS_API_KEY   (--provider cerebras)
+hz login openrouter           # Saves OPENROUTER_API_KEY (--provider openrouter)
+hz login gemini               # Saves GEMINI_API_KEY     (--provider gemini)
 
 hz login cerebras --default   # Save key AND switch default provider in ~/.handz/config.json
 hz status                     # Grouped Default / OAuth / API Keys / Paths / Build overview (`hz status --help`)
 hz logout chatgpt             # Sign out of ChatGPT OAuth (revokes refresh token)
-hz logout grok                # Clear Grok OAuth session (or `hz logout <service>` / `hz logout --all`)
+hz logout codex               # Sign out of Codex OAuth (revokes refresh token)
+hz logout grok                # Clear Grok OAuth session
+hz logout claude              # Clear Claude OAuth session (`hz logout --all` clears every lane)
 ```
 
-- **Unified remote ChatGPT OAuth (`hz login chatgpt`):** Works identically on laptops, SSH hosts, and containers with no local loopback port or browser-launch flags required. `hz login chatgpt` prints the authorize URL (`redirect_uri=http://127.0.0.1:1455/auth/callback`) on stdout; open it in any browser, sign in, and paste the redirected `http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...` URL from your browser's address bar back into stdin (even if the browser shows a connection-refused page, the URL in the address bar has the code).
-- **Grok device-code OAuth (`hz login grok`):** Requests a device code from `https://auth.x.ai`, prints the verification URL and user code, and polls until approved — keeping Grok credentials isolated in `~/.handz/auth.json` (never touching `~/.grok/auth.json`).
-- **Origin pinning (`--auth auto|chatgpt|grok|api_key|none`):** Under `--auth auto`, ChatGPT and Grok OAuth tokens are strictly origin-pinned to their official `https://` endpoints, and explicit `--auth chatgpt` / `--auth grok` fail closed on cross-provider, untrusted remote, or non-loopback plaintext URLs (permitting only the matching official origin or loopback mocks).
-- **Grouped `hz status`:** Prints clean `Default:`, `OAuth:` (`chatgpt`, `grok`), `API Keys:`, `Paths:`, and `Build:` sections (exits `0` if at least one credential is active, `1` otherwise; run `hz status --help` for usage).
+- **Unified remote ChatGPT OAuth (`hz login chatgpt`):** Sign in with ChatGPT against `https://api.openai.com/v1` (`--provider chatgpt`; `--provider openai` uses `OPENAI_API_KEY`). Works identically on laptops, SSH hosts, and containers with no local loopback port or browser-launch flags required. `hz login chatgpt` prints the authorize URL (`redirect_uri=http://127.0.0.1:1455/auth/callback`) on stdout; open it in any browser, sign in, and paste the redirected `http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...` URL from your browser's address bar back into stdin (even if the browser shows a connection-refused page, the URL in the address bar has the code). ChatGPT tokens are separate from Codex.
+- **Codex device-code OAuth (`hz login codex`):** Prints the Codex verification URL and one-time code, then polls until approved. Inference uses `POST https://chatgpt.com/backend-api/codex/responses` with the Codex Bearer token and `chatgpt-account-id`. Tokens live only in the isolated `codex` object of `~/.handz/auth.json` (never `~/.codex/auth.json`) and are never interchangeable with Sign in with ChatGPT tokens. Select with `--provider codex` (never falls back to `OPENAI_API_KEY`); `hz logout codex` revokes the refresh token remotely.
+- **Grok device-code OAuth (`hz login grok`):** Requests a device code from `https://auth.x.ai`, prints the verification URL and user code, and polls until approved — keeping Grok credentials isolated in `~/.handz/auth.json` (never touching `~/.grok/auth.json`). Select with `--provider grok` (never falls back to `XAI_API_KEY`; use `--provider xai` for API-key billing).
+- **Claude subscription OAuth (`hz login claude`):** Prints the Claude authorize URL; paste the returned code, `code#state`, or callback URL. Tokens live only in the isolated `claude` object of `~/.handz/auth.json` (never `~/.claude` or Claude Code Keychain). Select with `--provider claude` (never falls back to `ANTHROPIC_API_KEY`; use `--provider anthropic` for API-key billing). Inference keeps the handz prompt and tools, and adds the Claude Code Messages dialect in front of that prompt. `hz logout claude` clears the local tokens.
+- **Origin pinning (`--auth auto|chatgpt|grok|codex|claude|api_key|none`):** Under `--auth auto`, OAuth tokens are strictly origin-pinned to their official `https://` endpoints (never sent to loopback), and explicit `--auth chatgpt|grok|codex|claude` (or `--provider chatgpt|grok|codex|claude`) fail closed on cross-provider, untrusted remote, or non-loopback plaintext URLs (permitting only the matching official origin or loopback mocks). Auto on `https://api.anthropic.com` prefers `ANTHROPIC_API_KEY` when present, otherwise a Claude login.
+- **Grouped `hz status`:** Prints clean `Default:`, `OAuth:` (`chatgpt`, `grok`, `codex`, `claude`), `API Keys:`, `Paths:`, and `Build:` sections (exits `0` if at least one credential is active, `1` otherwise; run `hz status --help` for usage).
 
 ### Built-In Model Registry & Defaults
 
-The OpenAI provider defaults to **`gpt-6.2-sol`** (`1,050,000` context window, tiered pricing above `272,000` tokens), and the xAI Grok preset (`--provider grok` / `--provider xai`) defaults to **`grok-4.7-build-fast`** (`high` reasoning effort, `256,000` context window). `handz`'s unified built-in `ModelSpec` registry (`src/core/meter.zig`) provides automatic context windows, tiered/flat cost metering, and 3-rule compaction thresholds for:
+The OpenAI / ChatGPT / Codex lanes default to **`gpt-6.2-sol`** (`1,050,000` context window, tiered pricing above `272,000` tokens), and the xAI / Grok lanes (`--provider xai` / `--provider grok`) default to **`grok-4.7-build-fast`** (`high` reasoning effort, `256,000` context window). `handz`'s unified built-in `ModelSpec` registry (`src/core/meter.zig`) provides automatic context windows, tiered/flat cost metering, and 3-rule compaction thresholds for:
 
 - **OpenAI:** `gpt-6.2-sol` (default), `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-{astra,sol,luna}`, `gpt-5.6-{sol,terra,luna}`, `gpt-5.4`, `gpt-5.2`, `gpt-5`, `gpt-5-mini`, `gpt-4.1`, `o3`, and `o4-mini`.
 - **xAI Grok:** `grok-4.7-build-fast` (default, `256k` ctx, `200k` pricing cliff), `grok-4.7` (`256k` ctx, `200k` pricing cliff), `grok-4.6`, `grok-4.5`, and `grok-4` (`256k` ctx).
-- **Anthropic:** `claude-opus-5-5` (default), `claude-fable-5*`, `claude-opus-4-5..5`, `claude-sonnet-4-5..5-5`, and `claude-haiku-4-5`/`5-5` (with automatic dotted-slug normalization such as `anthropic/claude-sonnet-4.6`).
+- **Anthropic:** `claude-opus-5-5` (default), `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-fable-5*`, `claude-opus-4-5..5-5`, `claude-sonnet-4-5..5-6`, and `claude-haiku-4-5`/`5-5` (with automatic dotted-slug normalization such as `anthropic/claude-sonnet-4.6`, `claude-opus-5.6`).
 - **Gemini, Qwen & Open-Weight Cloud/Local:** `gemini-4-*`, `gemini-3.8-flash`, `gemini-3.1-pro-preview`, `gemini-2.5-*`, `qwen4-max`, `qwen4-35b-a3b` (`262,144` ctx), `qwen3.8-{max,flash}`, `qwen-3.8-27b` (`131,072` ctx on `cerebras.ai`), `gpt-oss-120b`, `deepseek-*`, `kimi-*`, `glm-*`, `minimax-*`, `mistral-large-4`, and `devstral-2512`.
 
 For unlisted or custom-hosted models, pass `--context-window N` or configure custom `"pricing"` in `~/.handz/config.json`.
@@ -124,20 +149,19 @@ For unlisted or custom-hosted models, pass `--context-window N` or configure cus
 ### Provider Usage Examples
 
 ```sh
-# xAI Grok Responses (uses Grok OAuth from `hz login grok` or `XAI_API_KEY`; default: grok-4.7-build-fast, high effort)
+# Product OAuth lanes (require matching `hz login <lane>`)
+hz -p "audit error handling" --provider chatgpt
+hz -p "fix failing tests" --provider codex
 hz -p "fix failing tests" --provider grok
 # Override x-grok-client-version header (default: 1.0.106) if xAI raises its minimum CLI version:
-HANDZ_GROK_CLIENT_VERSION=1.0.199 hz -p "fix failing tests" --provider grok --auth grok
+HANDZ_GROK_CLIENT_VERSION=1.0.199 hz -p "fix failing tests" --provider grok
 
-# Cerebras wafer-scale inference (default: qwen-3.8-27b; also supports gpt-oss-120b)
+# Company API-key lanes (use matching `*_API_KEY` env var or `hz login <lane>`)
+hz -p "audit error handling" --provider openai --model gpt-6.2-sol --effort medium --speed ultrafast
+hz -p "fix failing tests" --provider xai
+hz -p "add unit tests" --provider anthropic --model claude-opus-5-6 --effort high
 hz -p "fix failing tests" --provider cerebras --effort xhigh
 hz -p "fix failing tests" --provider cerebras --model gpt-oss-120b --effort medium --max-tokens 8192
-
-# OpenAI Responses (default --ws auto uses persistent WebSocket with HTTP SSE fallback)
-hz -p "audit error handling" --provider openai --model gpt-6.2-sol --effort medium --speed ultrafast
-
-# Anthropic Messages API
-hz -p "add unit tests" --provider anthropic --model claude-opus-5-5 --effort high
 
 # Self-hosted OpenAI-compatible servers (qwengine, SGLang, llama-server, vLLM) — no login needed
 hz -p "refactor parser" \
@@ -264,7 +288,7 @@ Each durable session lives in `~/.handz/sessions/<id>/` with `config.json`, `ses
 
 `handz` reports USD cost only when it can be measured honestly — never fabricating `$0.00` or guessing subscription/custom-tier rates:
 
-- **Unmetered lanes (`"cost_usd": null`):** OAuth subscriptions (`chatgpt`, `grok`) and local inference (`127.0.0.1`, `localhost`, `::1`, `0.0.0.0`, `unix://`, `--engine-plugin`) are unmetered by default (`"cost_usd": null` in JSON/status/meta; `$` omitted from the turn meter and CLI footer).
+- **Unmetered lanes (`"cost_usd": null`):** OAuth subscriptions (`chatgpt`, `grok`, `codex`) and local inference (`127.0.0.1`, `localhost`, `::1`, `0.0.0.0`, `unix://`, `--engine-plugin`) are unmetered by default (`"cost_usd": null` in JSON/status/meta; `$` omitted from the turn meter and CLI footer).
 - **Direct API-key cloud metering:** Calls authenticated by API key on the five official `https://` cloud endpoints (`api.openai.com`, `api.anthropic.com`, `api.x.ai`, `api.cerebras.ai`, `generativelanguage.googleapis.com`) use built-in rates multiplied by the server-echoed billing tier/speed (`1×` standard/`default`, `2×` Anthropic `fast` / OpenAI `priority`, `0.5×` OpenAI `flex`, and unmetered / `"cost_usd": null` for `ultrafast`, `scale`, Anthropic `batch`, any unrecognized tier, or omitted `usage`). Custom remote gateways (e.g., OpenRouter) are metered whenever they return server-reported cost (`usage.reported_cost_usd`).
 - **`--max-cost` enforcement:** Checked before every model call (including compaction continuations). Fails fast before Call 1 on provably unmetered lanes (OAuth, local inference, unpriced models on official hosts, recovered transcripts missing valid `.state/meta.json`) without erasing known historical spend, and halts after Call 1 if a remote gateway omits reported cost or echoes an unmetered tier — unless explicit `"pricing"` is configured in `~/.handz/config.json`.
 

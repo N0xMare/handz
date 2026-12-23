@@ -563,7 +563,7 @@ pub const AcpServer = struct {
         id_json: ?[]u8,
         text: []u8,
         images_json: ?[]u8,
-        provider_override: ?core.providers.mod.ProviderKind = null,
+        turn_overrides: cli.TurnOverrides = .{},
     };
 
     const SinkBridge = struct {
@@ -641,6 +641,7 @@ pub const AcpServer = struct {
             if (wctx.id_json) |ij| srv.allocator.free(ij);
             srv.allocator.free(wctx.text);
             if (wctx.images_json) |im| srv.allocator.free(im);
+            wctx.turn_overrides.deinit(srv.allocator);
             srv.allocator.destroy(wctx);
             sess.running.store(false, .seq_cst);
         }
@@ -665,7 +666,7 @@ pub const AcpServer = struct {
                 return;
             };
         }
-        const res = runner.runSession(srv.allocator, srv.io, .{
+        var run_opts: runner.RunOptions = .{
             .session_dir = sess.dir,
             .home_dir = srv.home,
             .environ_map = srv.environ_map,
@@ -673,12 +674,13 @@ pub const AcpServer = struct {
             .images_json = wctx.images_json,
             .interactive = true,
             .steerable = sess.steerable,
-            .provider_override = wctx.provider_override,
             .sink = sink,
             .control = &sess.control,
             .shared_engine = if (srv.shared_engine) |*eng| eng else null,
             .warm = if (sess.engine_session) |*warm| warm else null,
-        });
+        };
+        wctx.turn_overrides.applyToRunOptions(&run_opts);
+        const res = runner.runSession(srv.allocator, srv.io, run_opts);
 
         if (res) |out_val| {
             var out = out_val;
@@ -724,14 +726,18 @@ pub const AcpServer = struct {
             if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "Missing or invalid 'prompt' array");
             return;
         };
-        const provider_override = cli.parseJsonProviderOverride(p) catch {
-            if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "Unknown provider");
-            return;
-        };
-
         const sess = self.findLoadedSession(req_sid) orelse {
             if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "Unknown sessionId");
             return;
+        };
+
+        var turn_overrides: cli.TurnOverrides = .{};
+        turn_overrides.applyResumeProviderJson(self.allocator, self.io, sess.dir, p) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnknownProvider => {
+                if (id_val) |iv| try self.emitError(iv, ERR_INVALID_PARAMS, "Unknown provider");
+                return;
+            },
         };
 
         if (sess.running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) {
@@ -741,6 +747,9 @@ pub const AcpServer = struct {
         errdefer sess.running.store(false, .seq_cst);
 
         sess.joinWorker(self.io);
+
+        var owned_overrides = try turn_overrides.dupe(self.allocator);
+        errdefer owned_overrides.deinit(self.allocator);
 
         var parsed_prompt = try parsePromptBlocks(self.allocator, prompt_blocks);
         errdefer parsed_prompt.deinit(self.allocator);
@@ -782,7 +791,7 @@ pub const AcpServer = struct {
             .id_json = id_json,
             .text = final_text,
             .images_json = parsed_prompt.images_json,
-            .provider_override = provider_override,
+            .turn_overrides = owned_overrides,
         };
 
         sess.cancel_requested.store(false, .seq_cst);
@@ -1153,10 +1162,10 @@ pub fn printAcpUsage(w: *Io.Writer) !void {
         \\Options:
         \\  --model MODEL                   Default model slug
         \\  --effort LEVEL                  Default reasoning effort (off|low|medium|high|xhigh|max)
-        \\  --provider NAME                 openai-responses | anthropic | openai-chat | openai | grok | xai | openrouter | gemini | cerebras
+        \\  --provider NAME                 openai-responses | anthropic | openai-chat | openai | chatgpt | codex | claude | xai | grok | openrouter | gemini | cerebras
         \\  --api-base URL                  Default API base URL
         \\  --api-key-env VAR               Default API key env var
-        \\  --auth MODE                     auto | chatgpt | grok | api_key | none
+        \\  --auth MODE                     auto | chatgpt | grok | codex | claude | api_key | none
         \\  --shell-mode MODE               fast | login | persistent
         \\  --engine-plugin PATH            Load one shared C-ABI engine plugin (.dylib/.so)
         \\  --engine-config JSON            JSON config passed to --engine-plugin
@@ -1892,19 +1901,38 @@ test "acp parseAcpArgs parses --engine-plugin, --engine-config, and defaults" {
     try std.testing.expectEqualStrings("xai", xai_parsed.overrides.provider.?);
     try std.testing.expectEqualStrings("api_key", xai_parsed.overrides.auth_mode.?);
 
+    const chatgpt_parsed = try parseAcpArgs(a, &.{
+        "--provider",
+        "chatgpt",
+        "--auth",
+        "chatgpt",
+    });
+    try std.testing.expectEqualStrings("chatgpt", chatgpt_parsed.overrides.provider.?);
+    try std.testing.expectEqualStrings("chatgpt", chatgpt_parsed.overrides.auth_mode.?);
+
+    const codex_parsed = try parseAcpArgs(a, &.{
+        "--provider",
+        "codex",
+        "--auth",
+        "codex",
+    });
+    try std.testing.expectEqualStrings("codex", codex_parsed.overrides.provider.?);
+    try std.testing.expectEqualStrings("codex", codex_parsed.overrides.auth_mode.?);
+
     try std.testing.expectError(error.UnknownFlag, parseAcpArgs(a, &.{"--bogus"}));
     try std.testing.expectError(error.MissingValue, parseAcpArgs(a, &.{"--model"}));
     try std.testing.expectError(error.MissingValue, parseAcpArgs(a, &.{"--header"}));
     try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--header", "NoColon" }));
     try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--header", ": empty-key" }));
     try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--provider", "bogus-prov" }));
+    try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--provider", "claude-subscription" }));
     try std.testing.expectError(error.InvalidValue, parseAcpArgs(a, &.{ "--auth", "bogus-auth" }));
 
     var help_buf: Io.Writer.Allocating = .init(std.testing.allocator);
     defer help_buf.deinit();
     try printAcpUsage(&help_buf.writer);
-    try std.testing.expect(std.mem.indexOf(u8, help_buf.written(), "grok | xai") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help_buf.written(), "auto | chatgpt | grok | api_key | none") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help_buf.written(), "openai | chatgpt | codex | claude | xai | grok | openrouter | gemini | cerebras") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help_buf.written(), "auto | chatgpt | grok | codex | claude | api_key | none") != null);
 }
 
 test "acp: findLoadedSession rejects empty sessionId and emitPromptStopReason/Error preserve raw id on OOM" {

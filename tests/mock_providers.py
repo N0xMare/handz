@@ -6,6 +6,8 @@ Provides scripted stand-ins for:
   - Anthropic Messages API over HTTP SSE (`FakeAnthropic`)
   - OpenAI-compatible Chat Completions API over HTTP SSE/JSON (`FakeChat`)
   - OAuth 2.0 / OIDC token & refresh endpoint (`FakeAuth`)
+  - Codex device-code OAuth + JSON refresh (`FakeCodexAuth`)
+  - Claude paste-PKCE OAuth + JSON refresh (`FakeClaudeAuth`)
 """
 from __future__ import annotations
 
@@ -1099,3 +1101,215 @@ def signed_in_store(
         encoding="utf-8",
     )
     return auth_path
+
+
+def _parse_oauth_body(raw: str) -> dict[str, Any]:
+    s = raw.strip()
+    if not s:
+        return {}
+    if s.startswith("{"):
+        parsed = json.loads(s)
+        return parsed if isinstance(parsed, dict) else {}
+    return {k: v[0] for k, v in urllib.parse.parse_qs(s, keep_blank_values=True).items()}
+
+
+class FakeCodexAuth:
+    """Codex device-code login, JSON refresh, and revoke mock for `hz login codex`."""
+
+    CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+    VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    ACCOUNT_ID = "acct-codex-1"
+
+    def __init__(
+        self,
+        *,
+        poll_responses: list[tuple[int, dict[str, Any]]] | None = None,
+        revoke_status: int = 200,
+        refresh_error: tuple[int, dict[str, Any]] | None = None,
+    ) -> None:
+        self.usercode_requests: list[dict[str, Any]] = []
+        self.poll_requests: list[dict[str, Any]] = []
+        self.poll_responses: list[tuple[int, dict[str, Any]]] = (
+            list(poll_responses)
+            if poll_responses is not None
+            else [(403, {"error": "authorization_pending"})]
+        )
+        self.revoke_status = revoke_status
+        self.refresh_error = refresh_error
+        self.polls = 0
+        self.exchanges: list[dict[str, Any]] = []
+        self.refreshes: list[dict[str, Any]] = []
+        self.revoked: list[dict[str, Any]] = []
+        self.issued = 0
+        self._lock = threading.Lock()
+        digest = hashlib.sha256(self.VERIFIER.encode("ascii")).digest()
+        self.challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+        srv = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                path = urllib.parse.urlsplit(self.path).path
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n).decode("utf-8") if n > 0 else ""
+                body = _parse_oauth_body(raw)
+
+                if path == "/api/accounts/deviceauth/usercode":
+                    with srv._lock:
+                        srv.usercode_requests.append(body)
+                    send_json(
+                        self,
+                        200,
+                        {
+                            "device_auth_id": "codex-device-1",
+                            "user_code": "CODEX-4242",
+                            "interval": "1",
+                        },
+                    )
+                    return
+
+                if path == "/api/accounts/deviceauth/token":
+                    with srv._lock:
+                        poll_idx = srv.polls
+                        srv.polls += 1
+                        srv.poll_requests.append(body)
+                        err_reply = (
+                            srv.poll_responses[poll_idx]
+                            if poll_idx < len(srv.poll_responses)
+                            else None
+                        )
+                    if err_reply is not None:
+                        send_json(self, err_reply[0], err_reply[1])
+                        return
+                    send_json(
+                        self,
+                        200,
+                        {
+                            "authorization_code": "codex-auth-1",
+                            "code_verifier": srv.VERIFIER,
+                            "code_challenge": srv.challenge,
+                        },
+                    )
+                    return
+
+                if path == "/oauth/revoke":
+                    with srv._lock:
+                        srv.revoked.append(body)
+                    if srv.revoke_status == 200:
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        send_json(self, srv.revoke_status, {"error": "revoke_failed"})
+                    return
+
+                if path == "/oauth/token":
+                    with srv._lock:
+                        if body.get("grant_type") == "refresh_token":
+                            srv.refreshes.append(body)
+                            if srv.refresh_error is not None:
+                                send_json(self, srv.refresh_error[0], srv.refresh_error[1])
+                                return
+                            srv.issued += 1
+                            issued = srv.issued
+                        else:
+                            srv.exchanges.append(body)
+                            srv.issued += 1
+                            issued = srv.issued
+                    send_json(
+                        self,
+                        200,
+                        {
+                            "access_token": f"codex-access-{issued}",
+                            "refresh_token": f"codex-refresh-{issued}",
+                            "id_token": fake_jwt(
+                                {
+                                    "sub": "codex-user-1",
+                                    "email": "codex@example.com",
+                                    "exp": int(time.time()) + 3600,
+                                    "https://api.openai.com/auth": {
+                                        "chatgpt_account_id": srv.ACCOUNT_ID,
+                                    },
+                                }
+                            ),
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        },
+                    )
+                    return
+
+                send_json(self, 404, {"error": "not_found"})
+
+        self.httpd = _QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self._thread = threading.Thread(
+            target=self.httpd.serve_forever,
+            kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+            daemon=True,
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class FakeClaudeAuth:
+    """Claude paste-PKCE login and JSON refresh mock for `hz login claude`."""
+
+    CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+    ACCOUNT_UUID = "acct-claude-1"
+    REDIRECT = "https://platform.claude.com/oauth/code/callback"
+
+    def __init__(self) -> None:
+        self.exchanges: list[dict[str, Any]] = []
+        self.refreshes: list[dict[str, Any]] = []
+        self.issued = 0
+        self._lock = threading.Lock()
+        srv = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                path = urllib.parse.urlsplit(self.path).path
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n).decode("utf-8") if n > 0 else ""
+                body = _parse_oauth_body(raw)
+                if path != "/v1/oauth/token":
+                    send_json(self, 404, {"error": "not_found"})
+                    return
+                with srv._lock:
+                    if body.get("grant_type") == "refresh_token":
+                        srv.refreshes.append(body)
+                    else:
+                        srv.exchanges.append(body)
+                    srv.issued += 1
+                    issued = srv.issued
+                send_json(
+                    self,
+                    200,
+                    {
+                        "access_token": f"claude-access-{issued}",
+                        "refresh_token": f"claude-refresh-{issued}",
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                        "account": {"uuid": srv.ACCOUNT_UUID},
+                    },
+                )
+
+        self.httpd = _QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self._thread = threading.Thread(
+            target=self.httpd.serve_forever,
+            kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+            daemon=True,
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()

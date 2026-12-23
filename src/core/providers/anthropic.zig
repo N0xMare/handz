@@ -7,6 +7,7 @@ const transcript = @import("../transcript.zig");
 const calltrace = @import("../calltrace.zig");
 const mod = @import("mod.zig");
 const common = @import("common.zig");
+const claude_costume = @import("claude_costume.zig");
 
 pub const Value = json_util.Value;
 
@@ -20,9 +21,11 @@ pub const CUT_OFF_TOOL_CALL_REASON = "the response was cut off before this call 
 
 /// Models that take mid-conversation system messages; newer generations (6..9, 10+) also match in `takesSystem`.
 pub const SYSTEM_MESSAGES = [_][]const u8{
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-opus-4-8",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
     "claude-fable-5-2",
@@ -48,6 +51,16 @@ pub fn claudeName(model: []const u8) []const u8 {
         return model[idx..];
     }
     return model;
+}
+
+fn wireClaudeModel(allocator: Allocator, dep: []const u8) ![]const u8 {
+    const idx = common.indexOfIgnoreCase(dep, "claude-") orelse return dep;
+    if (std.mem.indexOfScalar(u8, dep[idx..], '.') == null) return dep;
+    const out = try allocator.dupe(u8, dep);
+    for (out[idx..]) |*ch| {
+        if (ch.* == '.') ch.* = '-';
+    }
+    return out;
 }
 
 fn normalizeClaudeSlug(name: []const u8, buf: *[128]u8) []const u8 {
@@ -1136,12 +1149,13 @@ fn buildRequestBodyParams(
     messages_val: Value,
 ) !json_util.ObjectMap {
     const dep = try meter.deployment(aa, ctx.model, ctx.accounts);
+    const wire_model = try wireClaudeModel(aa, dep);
 
     var cc_top: json_util.ObjectMap = .empty;
     try json_util.putString(aa, &cc_top, "type", "ephemeral");
 
     var params: json_util.ObjectMap = .empty;
-    try json_util.putString(aa, &params, "model", dep);
+    try json_util.putString(aa, &params, "model", wire_model);
     try json_util.putInt(aa, &params, "max_tokens", @intCast(@min(max_tokens, @as(u64, std.math.maxInt(i64)))));
     try json_util.putString(aa, &params, "system", ctx.system_prompt);
     try json_util.putValue(aa, &params, "messages", messages_val);
@@ -1209,7 +1223,10 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
     const use_cached_tools = use_fast and !extra_overrides_tools and
         ctx.cached_tools_json != null and !common.isEmptyJsonArray(ctx.cached_tools_json.?);
-    const params = try buildRequestBodyParams(aa, ctx, old, max_tokens, use_cached_tools, prep.messages_val);
+    var params = try buildRequestBodyParams(aa, ctx, old, max_tokens, use_cached_tools, prep.messages_val);
+    if (ctx.is_claude_plan) {
+        try claude_costume.applySystemAndMetadata(aa, &params, ctx);
+    }
 
     var points = prep.points;
     var wire_message_count = prep.wire_message_count;
@@ -1231,9 +1248,9 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     const trace_body: Value = if (use_fast) .null else Value{ .object = params };
     const trace_frame: Value = if (use_fast) Value{ .object = params } else .null;
-    const can_skip_body = ctx.skip_body_json and use_fast;
+    const can_skip_body = ctx.skip_body_json and use_fast and !ctx.is_claude_plan;
 
-    const body_json: []const u8 = if (can_skip_body)
+    var body_json: []const u8 = if (can_skip_body)
         ""
     else if (use_fast)
         try json_util.stringifyObjectWithRawArrayAndField(
@@ -1260,19 +1277,36 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         break :blk try json_util.stringify(aa, Value{ .object = wire_obj });
     } else try json_util.stringify(aa, trace_body);
 
+    if (ctx.is_claude_plan and body_json.len > 0) {
+        const attested = try aa.dupe(u8, body_json);
+        try claude_costume.attestCch(aa, attested);
+        claude_costume.patchAttestedSystem(&params, attested);
+        body_json = attested;
+    }
+
     const raw_base = if (ctx.api_base.len > 0) ctx.api_base else mod.ProviderKind.anthropic.defaultApiBase();
     const base = std.mem.trimEnd(u8, raw_base, "/");
-    const url = if (std.mem.endsWith(u8, base, "/v1"))
+    const path_url = if (std.mem.endsWith(u8, base, "/v1"))
         try std.fmt.allocPrint(aa, "{s}/messages", .{base})
     else
         try std.fmt.allocPrint(aa, "{s}/v1/messages", .{base});
+    const url = if (ctx.is_claude_plan)
+        try std.fmt.allocPrint(aa, "{s}?{s}", .{ path_url, claude_costume.MESSAGES_QUERY })
+    else
+        path_url;
 
-    const headers_slice = try common.buildBaseHeaders(
+    var headers_slice = try common.buildBaseHeaders(
         aa,
         ctx,
-        .x_api_key,
+        if (ctx.is_claude_plan) .bearer else .x_api_key,
         &.{.{ .name = "anthropic-version", .value = ANTHROPIC_VERSION }},
     );
+    if (ctx.is_claude_plan) {
+        var hdrs: std.ArrayList(mod.Header) = .empty;
+        try hdrs.appendSlice(aa, headers_slice);
+        try claude_costume.applyHeaders(aa, &hdrs, ctx);
+        headers_slice = try hdrs.toOwnedSlice(aa);
+    }
 
     std.debug.assert(can_skip_body or body_json.len > 0);
     if (use_fast) {
@@ -2048,10 +2082,12 @@ test "claudeName, takesSystem, and isOldNoAdaptiveThinking parity" {
     try std.testing.expectEqualStrings("claude-opus-5-5", claudeName("claude-opus-5-5"));
     try std.testing.expectEqualStrings("other-model", claudeName("other-model"));
 
+    try std.testing.expect(takesSystem("claude-opus-5-6"));
     try std.testing.expect(takesSystem("claude-opus-5-5"));
     try std.testing.expect(takesSystem("my-gateway-claude-opus-5-5"));
     try std.testing.expect(takesSystem("claude-opus-5"));
     try std.testing.expect(takesSystem("claude-opus-4-8"));
+    try std.testing.expect(takesSystem("claude-sonnet-5-6"));
     try std.testing.expect(takesSystem("claude-sonnet-5-5"));
     try std.testing.expect(takesSystem("claude-haiku-5-5"));
     try std.testing.expect(takesSystem("claude-fable-5-2"));
@@ -2082,6 +2118,8 @@ test "claudeName, takesSystem, and isOldNoAdaptiveThinking parity" {
     try std.testing.expect(!isOldNoAdaptiveThinking("claude-opus-4-6"));
     try std.testing.expect(!isOldNoAdaptiveThinking("claude-sonnet-4-6"));
     try std.testing.expect(!isOldNoAdaptiveThinking("claude-opus-5-5"));
+    try std.testing.expect(!isOldNoAdaptiveThinking("claude-opus-5-6"));
+    try std.testing.expect(!isOldNoAdaptiveThinking("claude-sonnet-5-6"));
 }
 
 test "transcript helpers: user, addNote, openCalls, pairCalls, stripImages, stripReasoning, sendable" {
@@ -2416,6 +2454,37 @@ test "buildRequest: mid-conv system placement, headers without anthropic-beta, o
     try std.testing.expect(haiku_wire.object.get("output_config") == null);
     const haiku_msgs = json_util.getArray(haiku_wire, "messages").?;
     try std.testing.expectEqualStrings("user", json_util.getString(haiku_msgs[3], "role").?);
+
+    var sonnet56_req = try buildRequest(gpa, .{
+        .provider = .anthropic,
+        .model = "claude-sonnet-5-6",
+        .api_base = "https://api.anthropic.com",
+        .system_prompt = "sys",
+        .tools_spec = tools,
+        .items = items.array.items,
+        .session_id = "sess3",
+        .reasoning_effort = "xhigh",
+    });
+    defer sonnet56_req.deinit();
+    const sonnet56_wire = try json_util.parseLeaky(aa, sonnet56_req.body_json);
+    try std.testing.expectEqualStrings("claude-sonnet-5-6", json_util.getString(sonnet56_wire, "model").?);
+    var sonnet56_dot = try buildRequest(gpa, .{
+        .provider = .anthropic,
+        .model = "claude-sonnet-5.6",
+        .api_base = "https://api.anthropic.com",
+        .system_prompt = "sys",
+        .tools_spec = tools,
+        .items = items.array.items,
+        .session_id = "sess3d",
+    });
+    defer sonnet56_dot.deinit();
+    const sonnet56_dot_wire = try json_util.parseLeaky(aa, sonnet56_dot.body_json);
+    try std.testing.expectEqualStrings("claude-sonnet-5-6", json_util.getString(sonnet56_dot_wire, "model").?);
+    try std.testing.expectEqual(@as(?i64, MAX_TOKENS), json_util.getInt(sonnet56_wire, "max_tokens"));
+    try std.testing.expectEqualStrings("adaptive", json_util.getString(sonnet56_wire.object.get("thinking").?, "type").?);
+    try std.testing.expectEqualStrings("xhigh", json_util.getString(sonnet56_wire.object.get("output_config").?, "effort").?);
+    const sonnet56_msgs = json_util.getArray(sonnet56_wire, "messages").?;
+    try std.testing.expectEqualStrings("system", json_util.getString(sonnet56_msgs[3], "role").?);
 }
 
 test "StreamAssembler FakeAnthropic parity: thinking, signature, redacted_thinking, split tool_use JSON, events, usage, digest" {
@@ -3188,6 +3257,8 @@ test "anthropic P1 fixes: dotted Claude slug normalization, >u32 SSE index safet
     try std.testing.expect(takesSystem("claude-sonnet-5.5"));
     try std.testing.expect(takesSystem("claude-opus-5.5"));
     try std.testing.expect(takesSystem("claude-haiku-5.5"));
+    try std.testing.expect(takesSystem("claude-opus-5.6"));
+    try std.testing.expect(takesSystem("claude-sonnet-5.6"));
 
     var sa = StreamAssembler.init(gpa);
     defer sa.deinit();
@@ -3320,4 +3391,74 @@ test "anthropic streaming recognizes usage in start or delta, including explicit
         defer resp.deinit();
         try std.testing.expectEqual(i != 0, resp.usage.has_usage);
     }
+}
+
+test "buildRequest: claude plan costume, bearer, attested cch, and API-key path stays unchanged" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const tools = try json_util.parseLeaky(aa, "[]");
+    const items = try json_util.parseLeaky(aa, "[{\"role\":\"user\",\"content\":\"hello\"}]");
+    var req = try buildRequest(gpa, .{
+        .provider = .anthropic,
+        .model = "claude-opus-5-6",
+        .api_base = "https://api.anthropic.com",
+        .system_prompt = "You are a coding agent.",
+        .tools_spec = tools,
+        .items = items.array.items,
+        .session_id = "sess-claude",
+        .stream = true,
+        .is_claude_plan = true,
+        .claude_account_uuid = "acct-1",
+        .claude_device_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        .token = "oauth-claude",
+    });
+    defer req.deinit();
+
+    try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages?beta=true", req.url);
+    var saw_bearer = false;
+    var saw_beta = false;
+    var saw_ua = false;
+    for (req.headers) |h| {
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "x-api-key"));
+        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            try std.testing.expectEqualStrings("Bearer oauth-claude", h.value);
+            saw_bearer = true;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
+            try std.testing.expect(std.mem.indexOf(u8, h.value, "oauth-2025-04-20") != null);
+            saw_beta = true;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+            try std.testing.expectEqualStrings(claude_costume.USER_AGENT, h.value);
+            saw_ua = true;
+        }
+    }
+    try std.testing.expect(saw_bearer and saw_beta and saw_ua);
+    try std.testing.expect(std.mem.indexOf(u8, req.body_json, "cch=00000") == null);
+    try std.testing.expect(try claude_costume.cchMatchesBody(gpa, req.body_json));
+    const wire = try json_util.parseLeaky(aa, req.body_json);
+    const system = json_util.getArray(wire, "system").?;
+    try std.testing.expectEqual(@as(usize, 3), system.len);
+    try std.testing.expect(std.mem.indexOf(u8, json_util.getString(system[0], "text").?, "x-anthropic-billing-header:") != null);
+    try std.testing.expectEqualStrings(claude_costume.IDENTITY, json_util.getString(system[1], "text").?);
+    try std.testing.expectEqualStrings("You are a coding agent.", json_util.getString(system[2], "text").?);
+    const meta = wire.object.get("metadata").?;
+    try std.testing.expect(std.mem.indexOf(u8, json_util.getString(meta, "user_id").?, "\"account_uuid\":\"acct-1\"") != null);
+
+    var api_req = try buildRequest(gpa, .{
+        .provider = .anthropic,
+        .model = "claude-opus-5-6",
+        .api_base = "https://api.anthropic.com",
+        .system_prompt = "You are a coding agent.",
+        .tools_spec = tools,
+        .items = items.array.items,
+        .session_id = "sess-api",
+        .stream = true,
+        .token = "sk-ant-test",
+    });
+    defer api_req.deinit();
+    try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages", api_req.url);
+    const api_wire = try json_util.parseLeaky(aa, api_req.body_json);
+    try std.testing.expectEqualStrings("You are a coding agent.", json_util.getString(api_wire, "system").?);
 }

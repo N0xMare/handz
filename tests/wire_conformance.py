@@ -142,7 +142,7 @@ def base_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
-    print("  [1/18] OpenAI Responses SSE + bash + mid-turn transcript edit + trace verify + AGENTS.md-only ...")
+    print("  [1/20] OpenAI Responses SSE + bash + mid-turn transcript edit + trace verify + AGENTS.md-only ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-resp-") as td:
         root = Path(td)
         home = root / "home"
@@ -244,7 +244,7 @@ def test_openai_responses_sse_tools_edit_trace_and_agents_md() -> None:
 
 
 def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
-    print("  [2/18] Anthropic raw HTTP/SSE + thinking + rolling cache_control + 529/429/cut retry + refusal ...")
+    print("  [2/20] Anthropic raw HTTP/SSE + thinking + rolling cache_control + 529/429/cut retry + refusal ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-ant-") as td:
         root = Path(td)
         home = root / "home"
@@ -326,7 +326,7 @@ def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
 
 
 def test_chat_completions_sse_vendor_fields_and_fast_shell_mode() -> None:
-    print("  [3/18] OpenAI Chat Completions SSE + Gemini thought_signature + OpenRouter reasoning_details + fast shell ...")
+    print("  [3/20] OpenAI Chat Completions SSE + Gemini thought_signature + OpenRouter reasoning_details + fast shell ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-chat-") as td:
         root = Path(td)
         home = root / "home"
@@ -370,7 +370,7 @@ def test_chat_completions_sse_vendor_fields_and_fast_shell_mode() -> None:
 
 
 def test_responses_websocket_and_http_fallback() -> None:
-    print("  [4/18] OpenAI Responses WebSocket mode + HTTP fallback on 404 ...")
+    print("  [4/20] OpenAI Responses WebSocket mode + HTTP fallback on 404 ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-ws-") as td:
         root = Path(td)
         home = root / "home"
@@ -568,7 +568,7 @@ class _FakeGrokAuth:
 
 
 def test_auth_login_keys_and_chatgpt_refresh() -> None:
-    print("  [5/18] Saved API keys + unified ChatGPT paste-URL & Grok RFC 8628 OAuth + status + auto-detect ...")
+    print("  [5/20] Saved API keys + unified ChatGPT paste-URL & Grok RFC 8628 OAuth + status + auto-detect ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-auth-") as td:
         root = Path(td)
         home = root / "home"
@@ -579,7 +579,14 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
         # Bare `hz login` and `hz logout` print subcommand usage and exit 0; `hz status --help` exits 0
         r_login_bare = run_hz(["login"], env=env, cwd=work)
         assert r_login_bare.returncode == 0, f"bare `hz login` failed: {r_login_bare.stderr}"
-        assert "hz login" in r_login_bare.stdout and "chatgpt" in r_login_bare.stdout and "grok" in r_login_bare.stdout
+        assert (
+            "hz login" in r_login_bare.stdout
+            and "chatgpt" in r_login_bare.stdout
+            and "codex" in r_login_bare.stdout
+            and "grok" in r_login_bare.stdout
+            and "claude" in r_login_bare.stdout
+        )
+        assert "--api-key" not in r_login_bare.stdout
 
         r_logout_bare = run_hz(["logout"], env=env, cwd=work)
         assert r_logout_bare.returncode == 0, f"bare `hz logout` failed: {r_logout_bare.stderr}"
@@ -589,11 +596,12 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
         assert r_status_help.returncode == 0, f"`hz status --help` failed: {r_status_help.stderr}"
         assert "hz status" in r_status_help.stdout
 
-        # Removed login flags (`--no-browser`, `--port`) fail closed with exit 2
+        # Removed login flags (`--no-browser`, `--port`, `--api-key`) fail closed with exit 2
         for bad_login in (
             ["login", "chatgpt", "--no-browser"],
             ["login", "chatgpt", "--port", "1455"],
             ["login", "grok", "--no-browser"],
+            ["login", "grok", "--api-key"],
         ):
             r_bl = run_hz(bad_login, env=env, cwd=work)
             assert r_bl.returncode == 2, f"expected rc=2 for {bad_login}, got {r_bl.returncode}: {r_bl.stderr}"
@@ -703,8 +711,8 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
             auth_path.write_text(json.dumps(auth_doc), encoding="utf-8")
 
             r3 = run_hz(
-                ["-p", "auth check", "--provider", "openai-responses", "--model", "gpt-6-astra",
-                 "--api-base", resp_srv.url + "/v1", "--auth", "chatgpt"],
+                ["-p", "auth check", "--provider", "chatgpt", "--model", "gpt-6-astra",
+                 "--api-base", resp_srv.url + "/v1"],
                 env=cgpt_env,
                 cwd=work,
             )
@@ -797,13 +805,12 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
                     "-p", "Verify Grok OAuth headers and reasoning",
                     "--json",
                     "--provider", "grok",
-                    "--auth", "grok",
                     "--api-base", grok_resp_srv.url + "/v1",
                 ],
                 env=grok_env,
                 cwd=work,
             )
-            assert r_grok.returncode == 0, f"hz --provider grok --auth grok failed: {r_grok.stderr}\nstdout: {r_grok.stdout}"
+            assert r_grok.returncode == 0, f"hz --provider grok failed: {r_grok.stderr}\nstdout: {r_grok.stdout}"
 
             r_gout = run_hz(["logout", "grok"], env=grok_env, cwd=work)
             assert r_gout.returncode == 0, f"hz logout grok failed: {r_gout.stderr}"
@@ -891,7 +898,7 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
 
 
 def test_hooks_pre_bash_blocking() -> None:
-    print("  [6/18] Lifecycle hooks: pre_bash blocks forbidden command and returns reason to model ...")
+    print("  [6/20] Lifecycle hooks: pre_bash blocks forbidden command and returns reason to model ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-hooks-") as td:
         root = Path(td)
         home = root / "home"
@@ -924,7 +931,7 @@ def test_hooks_pre_bash_blocking() -> None:
 
 
 def test_attach_immutable_blob_and_ephemeral_mode() -> None:
-    print("  [7/18] `hz attach` immutable blob + delete/overwrite KV stability + ephemeral mode cleanup ...")
+    print("  [7/20] `hz attach` immutable blob + delete/overwrite KV stability + ephemeral mode cleanup ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-attach-") as td:
         root = Path(td)
         home = root / "home"
@@ -1017,7 +1024,7 @@ def test_attach_immutable_blob_and_ephemeral_mode() -> None:
 
 
 def test_virtual_memory_pager_sigint_depth_and_sqlite_hook() -> None:
-    print("  [8/18] 2-Stage Virtual Memory Pager + HANDZ_DEPTH guard + SIGINT cancel + SQLite FTS5 hook E2E ...")
+    print("  [8/20] 2-Stage Virtual Memory Pager + HANDZ_DEPTH guard + SIGINT cancel + SQLite FTS5 hook E2E ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-p8-") as td:
         root = Path(td)
 
@@ -1304,7 +1311,7 @@ def test_virtual_memory_pager_sigint_depth_and_sqlite_hook() -> None:
 
 
 def test_attach_anthropic_chat_and_resume_fork_confinement() -> None:
-    print("  [9/18] `hz attach` on Anthropic (base64) & Chat (image_url) + `--resume --fork` blob confinement ...")
+    print("  [9/20] `hz attach` on Anthropic (base64) & Chat (image_url) + `--resume --fork` blob confinement ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-attach-multi-") as td:
         root = Path(td)
         work = root / "work"
@@ -1427,7 +1434,7 @@ def test_attach_anthropic_chat_and_resume_fork_confinement() -> None:
 
 
 def test_virtual_memory_pager_anthropic_chat_resume_and_modes() -> None:
-    print("  [10/18] 2-Stage Pager on Anthropic & Chat (folded [harness]) + resumed rehydration + compaction modes ...")
+    print("  [10/20] 2-Stage Pager on Anthropic & Chat (folded [harness]) + resumed rehydration + compaction modes ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-pager-ext-") as td:
         root = Path(td)
         work = root / "work"
@@ -1734,7 +1741,7 @@ def test_virtual_memory_pager_anthropic_chat_resume_and_modes() -> None:
 
 
 def test_provider_bound_resume_and_same_provider_model_switch() -> None:
-    print("  [11/18] Provider-bound `--resume` rejection + same-provider `--model` switch E2E ...")
+    print("  [11/20] Provider-bound `--resume` rejection + same-provider `--model` switch E2E ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-pbound-") as td:
         root = Path(td)
         home = root / "home"
@@ -1821,7 +1828,7 @@ def test_provider_bound_resume_and_same_provider_model_switch() -> None:
 
 
 def test_on_session_start_lifecycle_hook() -> None:
-    print("  [12/18] `on_session_start` lifecycle hook payload & injected note E2E ...")
+    print("  [12/20] `on_session_start` lifecycle hook payload & injected note E2E ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-start-hook-") as td:
         root = Path(td)
         home = root / "home"
@@ -1871,7 +1878,7 @@ def test_on_session_start_lifecycle_hook() -> None:
 
 
 def test_cli_budget_hygiene_timeout_and_sigterm() -> None:
-    print("  [13/18] CLI flags (--max-turns, --max-cost, --context-window, --raw-output, --bash-timeout, SIGTERM) ...")
+    print("  [13/20] CLI flags (--max-turns, --max-cost, --context-window, --raw-output, --bash-timeout, SIGTERM) ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-flags-") as td:
         root = Path(td)
         work = root / "work"
@@ -2071,7 +2078,7 @@ def test_cli_budget_hygiene_timeout_and_sigterm() -> None:
 
 
 def test_ws_live_steer_and_reactive_401_oauth_refresh() -> None:
-    print("  [14/18] Live WebSocket `response.steer` E2E + Reactive HTTP 401 OAuth refresh E2E ...")
+    print("  [14/20] Live WebSocket `response.steer` E2E + Reactive HTTP 401 OAuth refresh E2E ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-ws-401-") as td:
         root = Path(td)
         work = root / "work"
@@ -2196,7 +2203,7 @@ def test_ws_live_steer_and_reactive_401_oauth_refresh() -> None:
 
 
 def test_sqlite_memory_hook_edge_cases() -> None:
-    print("  [15/18] `index_memory.py` edge cases (partial line, truncation reset, >512 KiB cap, bad FTS5, ephemeral) ...")
+    print("  [15/20] `index_memory.py` edge cases (partial line, truncation reset, >512 KiB cap, bad FTS5, ephemeral) ...")
     assert INDEX_MEMORY.is_file(), f"missing memory hook script: {INDEX_MEMORY}"
     with tempfile.TemporaryDirectory(prefix="hz-wire-mem-edge-") as td:
         root = Path(td)
@@ -2334,7 +2341,7 @@ def test_sqlite_memory_hook_edge_cases() -> None:
 
 
 def test_unix_socket_model_endpoint_and_keep_alive() -> None:
-    print("  [16/18] `AF_UNIX` model endpoint (`unix://<sock>`) + `SessionTransport` keep-alive connection reuse ...")
+    print("  [16/20] `AF_UNIX` model endpoint (`unix://<sock>`) + `SessionTransport` keep-alive connection reuse ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-unix-") as td:
         root = Path(td)
         home = root / "home"
@@ -2514,7 +2521,7 @@ def test_unix_socket_model_endpoint_and_keep_alive() -> None:
 
 
 def test_cli_strict_flag_errors_and_subcommands() -> None:
-    print("  [17/18] Strict CLI flag validation, corrupt session config, and `sessions`/`trace` subcommands ...")
+    print("  [17/20] Strict CLI flag validation, corrupt session config, and `sessions`/`trace` subcommands ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-cli-") as td:
         root = Path(td)
         home = root / "home"
@@ -2561,12 +2568,13 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
         assert r_miss.returncode == 2, f"expected rc=2 for missing --model value, got {r_miss.returncode}: {r_miss.stderr}"
         assert "--model" in r_miss.stderr
 
-        # 3. Invalid numeric / enum / provider flag values fail closed with rc == 2
+        # 3. Invalid numeric / enum / provider / removed auth values fail closed with rc == 2
         for bad_args, flag_name in [
             (["--max-turns", "abc", "-p", "hi"], "--max-turns"),
             (["--compaction", "bogus", "-p", "hi"], "--compaction"),
             (["--bash-timeout", "0", "-p", "hi"], "--bash-timeout"),
             (["--provider", "anthropci", "-p", "hi"], "--provider"),
+            (["--provider", "claude-subscription", "-p", "hi"], "--provider"),
         ]:
             r_inv = run_hz(bad_args, env=env, cwd=work)
             assert r_inv.returncode == 2, (
@@ -2661,7 +2669,7 @@ def test_cli_strict_flag_errors_and_subcommands() -> None:
 
 
 def test_honest_cost_metering() -> None:
-    print("  [18/18] Honest Cost Metering (unmetered local null, --max-cost fail-fast, explicit pricing, server cost_usd) ...")
+    print("  [18/20] Honest Cost Metering (unmetered local null, --max-cost fail-fast, explicit pricing, server cost_usd) ...")
     with tempfile.TemporaryDirectory(prefix="hz-wire-cost-") as td:
         root = Path(td)
         work = root / "work"
@@ -2842,6 +2850,676 @@ def test_honest_cost_metering() -> None:
             srv_exact.close()
 
 
+def test_codex_oauth_and_1to1_lanes() -> None:
+    print("  [19/20] Codex device-code OAuth + C1/C2 regressions + 1:1 lane separation + Claude 5.6 ...")
+    uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-codex-lanes-") as td:
+        root = Path(td)
+        work = root / "work"
+        work.mkdir()
+
+        # ---- 1. Codex device-code login -> status -> proactive refresh + dialect/headers -> 401 -> logout ----
+        home_codex = root / "home_codex"
+        codex_auth = mp.FakeCodexAuth()
+        codex_resp = mp.FakeResponses([
+            [mp.say("codex authed")],
+            ("error", 401, {"error": {"code": "invalid_api_key", "message": "codex token expired"}}),
+            [mp.say("codex refreshed")],
+        ])
+        codex_env = _clean_auth_env(
+            home_codex,
+            {
+                "HANDZ_CODEX_AUTH_BASE": codex_auth.url,
+                "HANDZ_CODEX_POLL_MS": "20",
+            },
+        )
+        try:
+            r_login = run_hz(["login", "codex"], env=codex_env, cwd=work, timeout=20)
+            assert r_login.returncode == 0, f"hz login codex failed: {r_login.stderr}\n{r_login.stdout}"
+            shown = r_login.stdout + r_login.stderr
+            assert "CODEX-4242" in shown, f"user_code not shown during hz login codex:\n{shown}"
+            assert "https://auth.openai.com/codex/device" in shown, f"verification URL missing:\n{shown}"
+            assert len(codex_auth.usercode_requests) == 1
+            assert codex_auth.usercode_requests[0].get("client_id") == mp.FakeCodexAuth.CLIENT_ID
+            assert codex_auth.polls >= 2, f"expected pending then approved polls, got {codex_auth.polls}"
+            assert len(codex_auth.exchanges) == 1
+            exch = codex_auth.exchanges[0]
+            assert exch.get("grant_type") == "authorization_code"
+            assert exch.get("code") == "codex-auth-1"
+            assert exch.get("client_id") == mp.FakeCodexAuth.CLIENT_ID
+            assert exch.get("code_verifier") == mp.FakeCodexAuth.VERIFIER
+            expected_cc = base64.urlsafe_b64encode(
+                hashlib.sha256(exch["code_verifier"].encode("ascii")).digest()
+            ).rstrip(b"=").decode("ascii")
+            assert expected_cc == codex_auth.challenge
+
+            st = run_hz(["status"], env=codex_env, cwd=work)
+            assert st.returncode == 0, f"hz status failed after Codex login:\n{st.stdout}\n{st.stderr}"
+            assert any(
+                "codex" in ln.lower() and "codex@example.com" in ln and "active" in ln.lower()
+                for ln in st.stdout.splitlines()
+            ), f"hz status missing active Codex login:\n{st.stdout}"
+            assert any(
+                ln.lstrip().lower().startswith("claude ") and "not signed in" in ln.lower()
+                for ln in st.stdout.splitlines()
+            ), f"hz status missing unsigned Claude OAuth line:\n{st.stdout}"
+
+            auth_path = home_codex / "auth.json"
+            auth_doc = json.loads(auth_path.read_text(encoding="utf-8"))
+            assert "codex" in auth_doc and auth_doc["codex"]["account_id"] == mp.FakeCodexAuth.ACCOUNT_ID
+            assert "accounts" not in auth_doc or not auth_doc.get("accounts")
+            auth_doc["codex"]["access_token"] = "expired-codex"
+            auth_doc["codex"]["expires_at"] = time.time() - 60.0
+            auth_path.write_text(json.dumps(auth_doc), encoding="utf-8")
+
+            r_run = run_hz(
+                ["-p", "codex dialect check", "--provider", "codex",
+                 "--api-base", codex_resp.url, "--max-tokens", "128"],
+                env=codex_env,
+                cwd=work,
+            )
+            assert r_run.returncode == 0, f"hz Codex run failed: {r_run.stderr}\n{r_run.stdout}"
+            assert r_run.stdout.strip() == "codex authed"
+            assert len(codex_auth.refreshes) == 1
+            assert codex_auth.refreshes[0].get("grant_type") == "refresh_token"
+            assert codex_auth.refreshes[0].get("client_id") == mp.FakeCodexAuth.CLIENT_ID
+            req = codex_resp.requests[0]
+            assert req.get("stream") is True
+            assert "max_output_tokens" not in req
+            assert isinstance(req.get("instructions"), str) and req["instructions"]
+            hdrs = {k.lower(): v for k, v in codex_resp.headers[0].items()}
+            assert hdrs.get("authorization") == "Bearer codex-access-2"
+            assert hdrs.get("chatgpt-account-id") == mp.FakeCodexAuth.ACCOUNT_ID
+            assert hdrs.get("originator") == "handz"
+            assert uuid_re.match(hdrs.get("session_id", "")), (
+                f"expected UUID session_id header, got: {hdrs}"
+            )
+            assert "session-id" not in hdrs, f"duplicate session-id header must not be sent: {hdrs}"
+
+            r_401 = run_hz(
+                ["-p", "codex 401 refresh", "--provider", "codex",
+                 "--api-base", codex_resp.url],
+                env=codex_env,
+                cwd=work,
+            )
+            assert r_401.returncode == 0, f"hz Codex 401 refresh failed: {r_401.stderr}\n{r_401.stdout}"
+            assert r_401.stdout.strip() == "codex refreshed"
+            assert len(codex_auth.refreshes) == 2
+            hdrs_401 = {k.lower(): v for k, v in codex_resp.headers[2].items()}
+            assert hdrs_401.get("authorization") == "Bearer codex-access-3"
+            assert hdrs_401.get("chatgpt-account-id") == mp.FakeCodexAuth.ACCOUNT_ID
+            assert "session-id" not in hdrs_401
+
+            r_out = run_hz(["logout", "codex"], env=codex_env, cwd=work)
+            assert r_out.returncode == 0, f"hz logout codex failed: {r_out.stderr}"
+            assert len(codex_auth.revoked) == 1
+            assert codex_auth.revoked[0].get("token") == "codex-refresh-3"
+            if auth_path.is_file():
+                auth_after = json.loads(auth_path.read_text(encoding="utf-8"))
+                assert "codex" not in auth_after, f"codex object remained after logout: {auth_after}"
+            st_after = run_hz(["status"], env=codex_env, cwd=work)
+            assert st_after.returncode == 1
+        finally:
+            codex_resp.close()
+            codex_auth.close()
+
+        # Codex device-code `access_denied` fails closed without storing credentials
+        home_codex_denied = root / "home_codex_denied"
+        denied_auth = mp.FakeCodexAuth(poll_responses=[(400, {"error": "access_denied"})])
+        try:
+            r_denied = run_hz(
+                ["login", "codex"],
+                env=_clean_auth_env(
+                    home_codex_denied,
+                    {"HANDZ_CODEX_AUTH_BASE": denied_auth.url, "HANDZ_CODEX_POLL_MS": "20"},
+                ),
+                cwd=work,
+                timeout=15,
+            )
+            assert r_denied.returncode != 0, f"expected access_denied failure: {r_denied.stdout}"
+            assert len(denied_auth.exchanges) == 0
+            assert not (home_codex_denied / "auth.json").exists()
+        finally:
+            denied_auth.close()
+
+        # ---- 2. C1 regression: ONLY Codex logged in + `--provider openai-responses --api-base <loopback> --auth auto` ----
+        # MUST NOT send the Codex token to loopback (whether OPENAI_API_KEY is unset or set).
+        home_c1 = root / "home_c1"
+        home_c1.mkdir()
+        (home_c1 / "auth.json").write_text(
+            json.dumps({
+                "codex": {
+                    "access_token": "codex-secret-c1",
+                    "refresh_token": "codex-rt-c1",
+                    "expires_at": time.time() + 3600.0,
+                    "account_id": mp.FakeCodexAuth.ACCOUNT_ID,
+                }
+            }),
+            encoding="utf-8",
+        )
+        c1_unset_resp = mp.FakeResponses([[mp.say("local unauth ok")]])
+        c1_key_resp = mp.FakeResponses([[mp.say("openai key used")]])
+        try:
+            r_c1_unset = run_hz(
+                ["-p", "c1 loopback without key", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", c1_unset_resp.url + "/v1", "--auth", "auto"],
+                env=_clean_auth_env(home_c1),
+                cwd=work,
+            )
+            assert r_c1_unset.returncode == 0, (
+                f"C1 loopback unauth server failed: stdout={r_c1_unset.stdout}\nstderr={r_c1_unset.stderr}"
+            )
+            assert len(c1_unset_resp.requests) == 1
+            c1_unset_hdrs = {k.lower(): v for k, v in c1_unset_resp.headers[0].items()}
+            assert "authorization" not in c1_unset_hdrs, (
+                f"C1 regression: leaked Authorization header to loopback: {c1_unset_hdrs}"
+            )
+            assert "chatgpt-account-id" not in c1_unset_hdrs, (
+                f"C1 regression: leaked chatgpt-account-id to loopback: {c1_unset_hdrs}"
+            )
+            assert "originator" not in c1_unset_hdrs, (
+                f"C1 regression: leaked Codex originator header to loopback: {c1_unset_hdrs}"
+            )
+            assert "codex-secret-c1" not in json.dumps(c1_unset_hdrs), (
+                f"C1 regression: Codex secret appeared in loopback headers: {c1_unset_hdrs}"
+            )
+
+            r_c1_key = run_hz(
+                ["-p", "c1 loopback with key", "--provider", "openai-responses",
+                 "--model", "gpt-6-astra", "--api-base", c1_key_resp.url + "/v1", "--auth", "auto"],
+                env=_clean_auth_env(home_c1, {"OPENAI_API_KEY": "sk-openai-c1-key"}),
+                cwd=work,
+            )
+            assert r_c1_key.returncode == 0, f"C1 loopback with OPENAI_API_KEY failed: {r_c1_key.stderr}\n{r_c1_key.stdout}"
+            assert len(c1_key_resp.requests) == 1
+            c1_hdrs = {k.lower(): v for k, v in c1_key_resp.headers[0].items()}
+            assert c1_hdrs.get("authorization") == "Bearer sk-openai-c1-key", (
+                f"C1 regression: expected OPENAI_API_KEY, got: {c1_hdrs}"
+            )
+            assert "chatgpt-account-id" not in c1_hdrs, f"C1 regression: leaked chatgpt-account-id: {c1_hdrs}"
+        finally:
+            c1_unset_resp.close()
+            c1_key_resp.close()
+
+        # ---- 3. C2 regression: `--provider codex` when NOT logged into Codex (with OPENAI_API_KEY set) ----
+        # MUST fail with NeedLogin and MUST NOT send OPENAI_API_KEY.
+        home_c2 = root / "home_c2"
+        c2_resp = mp.FakeResponses([[mp.say("should never be called")]])
+        try:
+            r_c2 = run_hz(
+                ["-p", "c2 must fail closed", "--provider", "codex", "--api-base", c2_resp.url],
+                env=_clean_auth_env(home_c2, {"OPENAI_API_KEY": "sk-openai-must-not-use"}),
+                cwd=work,
+            )
+            assert r_c2.returncode != 0, (
+                f"C2 regression: --provider codex succeeded without Codex login:\n"
+                f"stdout={r_c2.stdout}\nstderr={r_c2.stderr}"
+            )
+            assert len(c2_resp.requests) == 0, (
+                f"C2 regression: --provider codex sent request with OPENAI_API_KEY: {c2_resp.headers}"
+            )
+            assert "login" in (r_c2.stderr + r_c2.stdout).lower(), (
+                f"C2 regression: expected NeedLogin diagnostic, got stderr={r_c2.stderr!r} stdout={r_c2.stdout!r}"
+            )
+        finally:
+            c2_resp.close()
+
+        # ---- 4. 1:1 lane separation: OpenAI (API key) vs ChatGPT (OAuth) vs Codex (OAuth) ----
+        home_both_gpt = root / "home_both_gpt"
+        mp.signed_in_store(home_both_gpt, access="siwc-lane-access", expires_in=3600.0)
+        both_doc = json.loads((home_both_gpt / "auth.json").read_text(encoding="utf-8"))
+        both_doc["codex"] = {
+            "access_token": "codex-lane-access",
+            "refresh_token": "codex-lane-rt",
+            "expires_at": time.time() + 3600.0,
+            "account_id": mp.FakeCodexAuth.ACCOUNT_ID,
+        }
+        (home_both_gpt / "auth.json").write_text(json.dumps(both_doc), encoding="utf-8")
+        gpt_lane_env = _clean_auth_env(home_both_gpt, {"OPENAI_API_KEY": "sk-openai-lane-key"})
+        cgpt_lane_resp = mp.FakeResponses([[mp.say("chatgpt lane ok")]])
+        codex_lane_resp = mp.FakeResponses([[mp.say("codex lane ok")]])
+        openai_lane_resp = mp.FakeResponses([[mp.say("openai api lane ok")]])
+        try:
+            r_cgpt_lane = run_hz(
+                ["-p", "chatgpt lane", "--provider", "chatgpt", "--api-base", cgpt_lane_resp.url + "/v1"],
+                env=gpt_lane_env,
+                cwd=work,
+            )
+            assert r_cgpt_lane.returncode == 0, f"--provider chatgpt failed: {r_cgpt_lane.stderr}\n{r_cgpt_lane.stdout}"
+            cgpt_hdrs = {k.lower(): v for k, v in cgpt_lane_resp.headers[0].items()}
+            assert cgpt_hdrs.get("authorization") == "Bearer siwc-lane-access", f"unexpected chatgpt headers: {cgpt_hdrs}"
+            assert "chatgpt-account-id" not in cgpt_hdrs
+
+            r_codex_lane = run_hz(
+                ["-p", "codex lane", "--provider", "codex", "--api-base", codex_lane_resp.url],
+                env=gpt_lane_env,
+                cwd=work,
+            )
+            assert r_codex_lane.returncode == 0, f"--provider codex failed: {r_codex_lane.stderr}\n{r_codex_lane.stdout}"
+            cdx_hdrs = {k.lower(): v for k, v in codex_lane_resp.headers[0].items()}
+            assert cdx_hdrs.get("authorization") == "Bearer codex-lane-access", f"unexpected codex headers: {cdx_hdrs}"
+            assert cdx_hdrs.get("chatgpt-account-id") == mp.FakeCodexAuth.ACCOUNT_ID
+            assert cdx_hdrs.get("originator") == "handz"
+            assert uuid_re.match(cdx_hdrs.get("session_id", ""))
+            assert "session-id" not in cdx_hdrs
+
+            r_oai_lane = run_hz(
+                ["-p", "openai api lane", "--provider", "openai", "--api-base", openai_lane_resp.url + "/v1"],
+                env=gpt_lane_env,
+                cwd=work,
+            )
+            assert r_oai_lane.returncode == 0, f"--provider openai failed: {r_oai_lane.stderr}\n{r_oai_lane.stdout}"
+            oai_hdrs = {k.lower(): v for k, v in openai_lane_resp.headers[0].items()}
+            assert oai_hdrs.get("authorization") == "Bearer sk-openai-lane-key", f"unexpected openai headers: {oai_hdrs}"
+            assert "chatgpt-account-id" not in oai_hdrs
+        finally:
+            cgpt_lane_resp.close()
+            codex_lane_resp.close()
+            openai_lane_resp.close()
+
+        # Explicit --auth chatgpt must never send a Codex token.
+        home_codex_pin = root / "home_codex_pin"
+        home_codex_pin.mkdir()
+        (home_codex_pin / "auth.json").write_text(
+            json.dumps({
+                "codex": {
+                    "access_token": "codex-pin-access",
+                    "refresh_token": "codex-pin-rt",
+                    "expires_at": time.time() + 3600.0,
+                    "account_id": mp.FakeCodexAuth.ACCOUNT_ID,
+                }
+            }),
+            encoding="utf-8",
+        )
+        pin_resp = mp.FakeResponses([[mp.say("should not run")]])
+        try:
+            r_pin = run_hz(
+                ["-p", "siwc must not use codex", "--provider", "openai-responses",
+                 "--api-base", pin_resp.url + "/v1", "--auth", "chatgpt"],
+                env=_clean_auth_env(home_codex_pin),
+                cwd=work,
+            )
+            assert r_pin.returncode != 0, f"expected ChatGPT auth to fail without SIWC login:\n{r_pin.stdout}\n{r_pin.stderr}"
+            assert len(pin_resp.requests) == 0
+        finally:
+            pin_resp.close()
+
+        # ---- 5. 1:1 lane separation: xAI (API key) vs Grok (OAuth) ----
+        home_xai_only = root / "home_xai_only"
+        xai_only_env = _clean_auth_env(home_xai_only, {"XAI_API_KEY": "xai-lane-key"})
+        xai_lane_resp = mp.FakeResponses([[mp.say("xai api lane ok")]])
+        grok_need_login_resp = mp.FakeResponses([[mp.say("grok must not use xai key")]])
+        try:
+            r_xai_lane = run_hz(
+                ["-p", "xai api lane", "--provider", "xai", "--api-base", xai_lane_resp.url + "/v1"],
+                env=xai_only_env,
+                cwd=work,
+            )
+            assert r_xai_lane.returncode == 0, f"--provider xai failed: {r_xai_lane.stderr}\n{r_xai_lane.stdout}"
+            assert xai_lane_resp.requests[0]["model"] == "grok-4.7-build-fast"
+            xai_hdrs = {k.lower(): v for k, v in xai_lane_resp.headers[0].items()}
+            assert xai_hdrs.get("authorization") == "Bearer xai-lane-key"
+            assert "x-xai-token-auth" not in xai_hdrs
+
+            r_grok_missing = run_hz(
+                ["-p", "grok requires oauth", "--provider", "grok", "--api-base", grok_need_login_resp.url + "/v1"],
+                env=xai_only_env,
+                cwd=work,
+            )
+            assert r_grok_missing.returncode != 0, (
+                f"--provider grok silently used XAI_API_KEY without Grok OAuth:\n"
+                f"stdout={r_grok_missing.stdout}\nstderr={r_grok_missing.stderr}"
+            )
+            assert len(grok_need_login_resp.requests) == 0
+        finally:
+            xai_lane_resp.close()
+            grok_need_login_resp.close()
+
+        home_xai_grok = root / "home_xai_grok"
+        home_xai_grok.mkdir()
+        (home_xai_grok / "auth.json").write_text(
+            json.dumps({
+                "grok": {
+                    "access_token": "grok-lane-access",
+                    "refresh_token": "grok-lane-rt",
+                    "expires_at": int(time.time()) + 3600,
+                    "email": "grok@example.com",
+                    "issuer": "https://auth.x.ai",
+                    "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+                }
+            }),
+            encoding="utf-8",
+        )
+        xai_grok_env = _clean_auth_env(home_xai_grok, {"XAI_API_KEY": "xai-lane-key"})
+        both_xai_resp = mp.FakeResponses([[mp.say("xai key wins on xai lane")]])
+        both_grok_resp = mp.FakeResponses([[mp.say("grok oauth wins on grok lane")]])
+        try:
+            r_bx = run_hz(
+                ["-p", "xai with both", "--provider", "xai", "--api-base", both_xai_resp.url + "/v1"],
+                env=xai_grok_env,
+                cwd=work,
+            )
+            assert r_bx.returncode == 0, f"--provider xai with both creds failed: {r_bx.stderr}\n{r_bx.stdout}"
+            bxh = {k.lower(): v for k, v in both_xai_resp.headers[0].items()}
+            assert bxh.get("authorization") == "Bearer xai-lane-key"
+            assert "x-xai-token-auth" not in bxh
+
+            r_bg = run_hz(
+                ["-p", "grok with both", "--provider", "grok", "--api-base", both_grok_resp.url + "/v1"],
+                env=xai_grok_env,
+                cwd=work,
+            )
+            assert r_bg.returncode == 0, f"--provider grok with both creds failed: {r_bg.stderr}\n{r_bg.stdout}"
+            bgh = {k.lower(): v for k, v in both_grok_resp.headers[0].items()}
+            assert bgh.get("authorization") == "Bearer grok-lane-access"
+            assert bgh.get("x-xai-token-auth") == "xai-grok-cli"
+        finally:
+            both_xai_resp.close()
+            both_grok_resp.close()
+
+        # ---- 6. Claude Opus 5.6 & Sonnet 5.6 (dashed + dotted slugs) on Anthropic API-key path ----
+        for slug, tag in (("claude-opus-5-6", "opus56"), ("claude-sonnet-5.6", "sonnet56_dot")):
+            home_ant56 = root / f"home_{tag}"
+            ant56_srv = mp.FakeAnthropic([
+                [mp.tool_use("bash", 1, command=f"echo {tag}-ok")],
+                [mp.text(f"{tag} done.")],
+            ])
+            try:
+                r_56 = run_hz(
+                    ["-p", f"Check {slug}", "--provider", "anthropic", "--model", slug,
+                     "--api-base", ant56_srv.url],
+                    env=_clean_auth_env(home_ant56, {"ANTHROPIC_API_KEY": "sk-ant-56-key"}),
+                    cwd=work,
+                )
+                assert r_56.returncode == 0, f"{slug} run failed: {r_56.stderr}\n{r_56.stdout}"
+            finally:
+                ant56_srv.close()
+
+            assert r_56.stdout.strip() == f"{tag} done."
+            assert ant56_srv.paths == ["/v1/messages", "/v1/messages"]
+            h56 = ant56_srv.headers[0]
+            assert h56.get("x-api-key") == "sk-ant-56-key"
+            assert "authorization" not in h56
+            b0 = ant56_srv.requests[0]
+            assert b0["model"] == slug.replace(".", "-")
+            assert b0["max_tokens"] == 128000
+            assert b0["thinking"] == {"type": "adaptive"}
+            assert b0["output_config"] == {"effort": "high"}
+            assert isinstance(b0.get("system"), str)
+            msgs1 = ant56_srv.requests[1]["messages"]
+            assert msgs1[3]["role"] == "system" and "/ 1,000,000" in msgs1[3]["content"], (
+                f"expected mid-conv system status with 1M window for {slug}, got: {msgs1}"
+            )
+
+
+def _assert_claude_dialect(srv: Any, *, token: str, model: str, account: str, device: str) -> None:
+    assert srv.paths[0] == "/v1/messages?beta=true", f"expected Claude beta path, got {srv.paths[0]!r}"
+    hdrs = srv.headers[0]
+    assert hdrs.get("authorization") == f"Bearer {token}"
+    assert "x-api-key" not in hdrs
+    assert hdrs.get("user-agent") == "claude-cli/2.1.354 (external, cli)"
+    assert "oauth-2025-04-20" in hdrs.get("anthropic-beta", "")
+    assert "per-turn-control-2026-07-01" in hdrs.get("anthropic-beta", "")
+    body = srv.requests[0]
+    assert body["model"] == model
+    system = body.get("system")
+    assert isinstance(system, list) and len(system) == 3, f"expected 3-block Claude system, got {system!r}"
+    billing = system[0].get("text", "")
+    assert billing.startswith("x-anthropic-billing-header:")
+    assert "cch=00000" not in billing
+    assert re.search(r"cch=[0-9a-f]{5}", billing), f"missing attested cch: {billing!r}"
+    assert system[1].get("text") == "You are Claude Code, Anthropic's official CLI for Claude."
+    assert isinstance(system[2].get("text"), str) and system[2]["text"].startswith("You are a coding agent.")
+    user_id = json.loads(body["metadata"]["user_id"])
+    assert user_id["account_uuid"] == account
+    assert user_id["device_id"] == device
+    assert user_id["session_id"]
+
+
+def test_claude_oauth_and_1to1_lanes() -> None:
+    print("  [20/20] Claude paste-PKCE OAuth + dialect + 1:1 lane separation + 5.6/fable models ...")
+    with tempfile.TemporaryDirectory(prefix="hz-wire-claude-") as td:
+        root = Path(td)
+        work = root / "work"
+        work.mkdir()
+
+        home_claude = root / "home_claude"
+        claude_auth = mp.FakeClaudeAuth()
+        claude_srv = mp.FakeAnthropic([
+            [mp.text("claude authed")],
+            ("error", 401, {"type": "error", "error": {"type": "authentication_error", "message": "expired"}}),
+            [mp.text("claude refreshed")],
+        ])
+        claude_env = _clean_auth_env(home_claude, {"HANDZ_CLAUDE_AUTH_BASE": claude_auth.url})
+        login_proc: subprocess.Popen[str] | None = None
+        try:
+            login_proc = subprocess.Popen(
+                [str(HZ), "login", "claude"],
+                cwd=str(work),
+                env=claude_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            assert login_proc.stdin is not None and login_proc.stdout is not None
+            seen_lines: list[str] = []
+            auth_url: str | None = None
+            while True:
+                line = login_proc.stdout.readline()
+                if not line:
+                    break
+                seen_lines.append(line)
+                m = re.search(r"https?://\S+/cai/oauth/authorize\?\S+", line)
+                if m:
+                    auth_url = m.group(0)
+                    break
+            assert auth_url is not None, (
+                f"hz login claude did not print authorize URL:\nstdout={''.join(seen_lines)!r}\n"
+                f"stderr={login_proc.stderr.read() if login_proc.stderr else ''!r}"
+            )
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(auth_url).query, keep_blank_values=True)
+            assert qs.get("code") == ["true"]
+            assert qs.get("client_id") == [mp.FakeClaudeAuth.CLIENT_ID]
+            assert qs.get("redirect_uri") == [mp.FakeClaudeAuth.REDIRECT]
+            assert qs.get("code_challenge_method") == ["S256"]
+            state = qs["state"][0]
+            code_challenge = qs["code_challenge"][0]
+            rest_out, err_out = login_proc.communicate(input=f"claude-auth-code-16#{state}\n", timeout=15)
+            full_out = "".join(seen_lines) + rest_out
+            assert login_proc.returncode == 0, (
+                f"hz login claude failed (rc={login_proc.returncode}):\nstdout={full_out}\nstderr={err_out}"
+            )
+            assert mp.FakeClaudeAuth.ACCOUNT_UUID in full_out
+            assert len(claude_auth.exchanges) == 1
+            exch = claude_auth.exchanges[0]
+            assert exch.get("grant_type") == "authorization_code"
+            assert exch.get("code") == "claude-auth-code-16"
+            assert exch.get("client_id") == mp.FakeClaudeAuth.CLIENT_ID
+            assert exch.get("redirect_uri") == mp.FakeClaudeAuth.REDIRECT
+            assert exch.get("state") == state
+            expected_cc = base64.urlsafe_b64encode(
+                hashlib.sha256(exch["code_verifier"].encode("ascii")).digest()
+            ).rstrip(b"=").decode("ascii")
+            assert expected_cc == code_challenge, "Claude PKCE S256 verifier mismatch"
+
+            st = run_hz(["status"], env=claude_env, cwd=work)
+            assert st.returncode == 0, f"hz status failed after Claude login:\n{st.stdout}\n{st.stderr}"
+            assert any(
+                "claude" in ln.lower() and mp.FakeClaudeAuth.ACCOUNT_UUID in ln and "active" in ln.lower()
+                for ln in st.stdout.splitlines()
+            ), f"hz status missing active Claude login:\n{st.stdout}"
+
+            auth_path = home_claude / "auth.json"
+            auth_doc = json.loads(auth_path.read_text(encoding="utf-8"))
+            assert "claude" in auth_doc
+            device_id = auth_doc["claude"]["device_id"]
+            assert re.fullmatch(r"[0-9a-f]{64}", device_id)
+            assert auth_doc["claude"]["account_uuid"] == mp.FakeClaudeAuth.ACCOUNT_UUID
+            assert "accounts" not in auth_doc or not auth_doc.get("accounts")
+            auth_doc["claude"]["access_token"] = "expired-claude"
+            auth_doc["claude"]["expires_at"] = time.time() - 60.0
+            auth_path.write_text(json.dumps(auth_doc), encoding="utf-8")
+
+            r_run = run_hz(
+                ["-p", "claude dialect check", "--provider", "claude",
+                 "--api-base", claude_srv.url, "--max-tokens", "128"],
+                env=claude_env,
+                cwd=work,
+            )
+            assert r_run.returncode == 0, f"hz Claude run failed: {r_run.stderr}\n{r_run.stdout}"
+            assert r_run.stdout.strip() == "claude authed"
+            assert len(claude_auth.refreshes) == 1
+            assert claude_auth.refreshes[0].get("grant_type") == "refresh_token"
+            assert claude_auth.refreshes[0].get("client_id") == mp.FakeClaudeAuth.CLIENT_ID
+            _assert_claude_dialect(
+                claude_srv,
+                token="claude-access-2",
+                model="claude-opus-5-5",
+                account=mp.FakeClaudeAuth.ACCOUNT_UUID,
+                device=device_id,
+            )
+
+            r_401 = run_hz(
+                ["-p", "claude 401 refresh", "--provider", "claude",
+                 "--api-base", claude_srv.url, "--max-tokens", "128"],
+                env=claude_env,
+                cwd=work,
+            )
+            assert r_401.returncode == 0, f"hz Claude 401 refresh failed: {r_401.stderr}\n{r_401.stdout}"
+            assert r_401.stdout.strip() == "claude refreshed"
+            assert len(claude_auth.refreshes) == 2
+            hdrs_401 = claude_srv.headers[2]
+            assert hdrs_401.get("authorization") == "Bearer claude-access-3"
+
+            r_out = run_hz(["logout", "claude"], env=claude_env, cwd=work)
+            assert r_out.returncode == 0, f"hz logout claude failed: {r_out.stderr}"
+            if auth_path.is_file():
+                auth_after = json.loads(auth_path.read_text(encoding="utf-8"))
+                assert "claude" not in auth_after, f"claude object remained after logout: {auth_after}"
+            st_after = run_hz(["status"], env=claude_env, cwd=work)
+            assert st_after.returncode == 1
+        finally:
+            if login_proc is not None and login_proc.poll() is None:
+                login_proc.kill()
+            claude_srv.close()
+            claude_auth.close()
+
+        # `--provider claude` never falls back to ANTHROPIC_API_KEY.
+        home_need = root / "home_need"
+        need_srv = mp.FakeAnthropic([[mp.text("should not run")]])
+        try:
+            r_need = run_hz(
+                ["-p", "need login", "--provider", "claude", "--api-base", need_srv.url],
+                env=_clean_auth_env(home_need, {"ANTHROPIC_API_KEY": "sk-ant-should-not-use"}),
+                cwd=work,
+            )
+            assert r_need.returncode != 0
+            shown = r_need.stdout + r_need.stderr
+            assert "hz login claude" in shown, f"expected Claude NeedLogin, got:\n{shown}"
+            assert need_srv.requests == []
+        finally:
+            need_srv.close()
+
+        # Auto on loopback must not send a Claude OAuth token.
+        home_pin = root / "home_pin"
+        home_pin.mkdir()
+        (home_pin / "auth.json").write_text(
+            json.dumps({
+                "claude": {
+                    "access_token": "claude-secret-pin",
+                    "refresh_token": "claude-rt-pin",
+                    "expires_at": time.time() + 3600.0,
+                    "account_uuid": "acct-pin",
+                    "device_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                }
+            }),
+            encoding="utf-8",
+        )
+        pin_srv = mp.FakeAnthropic([[mp.text("loopback unauth ok")]])
+        try:
+            r_pin = run_hz(
+                ["-p", "pin loopback", "--provider", "anthropic", "--api-base", pin_srv.url, "--auth", "auto"],
+                env=_clean_auth_env(home_pin),
+                cwd=work,
+            )
+            assert r_pin.returncode == 0, f"loopback auto run failed: {r_pin.stderr}\n{r_pin.stdout}"
+            pin_h = pin_srv.headers[0]
+            assert "authorization" not in pin_h
+            assert "x-api-key" not in pin_h
+        finally:
+            pin_srv.close()
+
+        # Both credentials: `--provider anthropic` uses the API key; `--provider claude` uses OAuth.
+        home_both = root / "home_both"
+        home_both.mkdir()
+        (home_both / "auth.json").write_text(
+            json.dumps({
+                "claude": {
+                    "access_token": "claude-lane-access",
+                    "refresh_token": "claude-lane-rt",
+                    "expires_at": time.time() + 3600.0,
+                    "account_uuid": "acct-both",
+                    "device_id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                }
+            }),
+            encoding="utf-8",
+        )
+        both_env = _clean_auth_env(home_both, {"ANTHROPIC_API_KEY": "sk-ant-lane-key"})
+        both_api = mp.FakeAnthropic([[mp.text("anthropic key wins")]])
+        both_oauth = mp.FakeAnthropic([[mp.text("claude oauth wins")]])
+        try:
+            r_api = run_hz(
+                ["-p", "anthropic with both", "--provider", "anthropic", "--api-base", both_api.url],
+                env=both_env,
+                cwd=work,
+            )
+            assert r_api.returncode == 0, f"--provider anthropic with both creds failed: {r_api.stderr}\n{r_api.stdout}"
+            assert both_api.headers[0].get("x-api-key") == "sk-ant-lane-key"
+            assert "authorization" not in both_api.headers[0]
+            assert both_api.paths[0] == "/v1/messages"
+            assert isinstance(both_api.requests[0].get("system"), str)
+
+            r_oauth = run_hz(
+                ["-p", "claude with both", "--provider", "claude", "--api-base", both_oauth.url],
+                env=both_env,
+                cwd=work,
+            )
+            assert r_oauth.returncode == 0, f"--provider claude with both creds failed: {r_oauth.stderr}\n{r_oauth.stdout}"
+            _assert_claude_dialect(
+                both_oauth,
+                token="claude-lane-access",
+                model="claude-opus-5-5",
+                account="acct-both",
+                device="abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            )
+        finally:
+            both_api.close()
+            both_oauth.close()
+
+        for slug in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-opus-5-5", "claude-opus-5.6"):
+            model_srv = mp.FakeAnthropic([[mp.text(f"{slug} ok")]])
+            try:
+                r_model = run_hz(
+                    ["-p", f"Check {slug}", "--provider", "claude", "--model", slug,
+                     "--api-base", model_srv.url, "--max-tokens", "128"],
+                    env=both_env,
+                    cwd=work,
+                )
+                assert r_model.returncode == 0, f"{slug} Claude run failed: {r_model.stderr}\n{r_model.stdout}"
+                assert r_model.stdout.strip() == f"{slug} ok"
+                _assert_claude_dialect(
+                    model_srv,
+                    token="claude-lane-access",
+                    model=slug.replace(".", "-"),
+                    account="acct-both",
+                    device="abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                )
+            finally:
+                model_srv.close()
+
+
 if __name__ == "__main__":
     assert HZ.is_file(), f"Build hz first: {HZ} not found"
     print(f"Running wire conformance suite against {HZ} ...")
@@ -2864,4 +3542,6 @@ if __name__ == "__main__":
     test_unix_socket_model_endpoint_and_keep_alive()
     test_cli_strict_flag_errors_and_subcommands()
     test_honest_cost_metering()
-    print(f"ALL 18 WIRE CONFORMANCE SUITES PASSED in {time.monotonic() - t0:.2f}s!")
+    test_codex_oauth_and_1to1_lanes()
+    test_claude_oauth_and_1to1_lanes()
+    print(f"ALL 20 WIRE CONFORMANCE SUITES PASSED in {time.monotonic() - t0:.2f}s!")

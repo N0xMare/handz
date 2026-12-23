@@ -1601,9 +1601,16 @@ pub const DaemonHub = struct {
             http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"missing 'text' field\"}");
             return;
         };
-        const provider_override = cli.parseJsonProviderOverride(parsed) catch {
-            http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"unknown provider\"}");
-            return;
+        var turn_overrides = cli.TurnOverrides.parseJson(parsed);
+        turn_overrides.applyResumeProviderJson(aa, self.io, sess.dir, parsed) catch |err| switch (err) {
+            error.OutOfMemory => {
+                respondOom(req);
+                return;
+            },
+            error.UnknownProvider => {
+                http_server.respondJsonBestEffort(req, .bad_request, keep_alive, "{\"error\":\"unknown provider\"}");
+                return;
+            },
         };
 
         var images_json: ?[]const u8 = null;
@@ -1616,8 +1623,6 @@ pub const DaemonHub = struct {
             }
         }
 
-        var turn_overrides = cli.TurnOverrides.parseJson(parsed);
-        turn_overrides.provider_override = provider_override;
         _ = self.startTurn(sess, .{
             .text = text,
             .images_json = images_json,

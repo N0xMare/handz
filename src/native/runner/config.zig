@@ -557,6 +557,17 @@ pub fn loadSessionConfig(ca: Allocator, io: Io, opts: ConfigLoadOptions) !Loaded
                 extra.endpoint_switched = true;
             }
         }
+        if (opts.auth_mode_override) |am| {
+            if (am != scfg.auth_mode) extra.endpoint_switched = true;
+        }
+        if (opts.api_key_env_override) |ake| {
+            const want_env: ?[]const u8 = if (ake.len > 0) ake else null;
+            const changed = if (scfg.api_key_env) |old_env|
+                (if (want_env) |w| !std.mem.eql(u8, old_env, w) else true)
+            else
+                want_env != null;
+            if (changed) extra.endpoint_switched = true;
+        }
     }
 
     if (opts.model_override) |m| scfg.model = try ca.dupe(u8, m);

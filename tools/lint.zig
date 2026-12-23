@@ -2,8 +2,8 @@
 //!
 //! Pure Zig 0.17.1 (`std`-only) executable invoked via `zig build lint` and `zig build check`.
 //! Enforces high-signal structural invariants with zero comment-tax:
-//!   1. `src/core/` sans-IO boundary (forbids OS I/O, sockets, fs, process, threads, C interop;
-//!      allows pure in-memory `std.Io.Writer` / `std.Io.Reader`).
+//!   1. `src/core/` sans-IO boundary (forbids OS I/O, sockets, fs, process, threads, C interop,
+//!      and `std.heap.page_allocator`; allows pure in-memory `std.Io.Writer` / `std.Io.Reader`).
 //!   2. Forbidden patterns in non-test `src/`: `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO.RCVTIMEO`,
 //!      `SO.SNDTIMEO`, `CLAUDE.md`, `std.debug.print`, and `@panic`.
 //!   3. Version parity: `build.zig.zon` `.version` is valid semver and appears in `CHANGELOG.md`
@@ -294,6 +294,21 @@ fn checkSingleZigFile(ctx: *LintContext, rel_path: []const u8, source: [:0]const
                             );
                         }
                     }
+                }
+                if (std.mem.eql(u8, member, "heap") and
+                    tok + 4 < tok_count and
+                    tree.tokenTag(tok + 3) == .period and
+                    tree.tokenTag(tok + 4) == .identifier and
+                    std.mem.eql(u8, tree.tokenSlice(tok + 4), "page_allocator"))
+                {
+                    const loc = tree.tokenLocation(0, tok);
+                    try ctx.addViolation(
+                        rel_path,
+                        loc.line + 1,
+                        "sans-io",
+                        "forbidden 'std.heap.page_allocator' in sans-IO src/core/ (pass an explicit Allocator)",
+                        .{},
+                    );
                 }
             }
 
@@ -859,4 +874,40 @@ fn githubHeadingSlug(arena: Allocator, heading: []const u8) ![]u8 {
         }
     }
     return buf.toOwnedSlice(arena);
+}
+
+test "sans-io forbids std.heap.page_allocator in non-test src/core only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var bad_ctx = LintContext{
+        .arena = arena.allocator(),
+        .io = std.testing.io,
+        .root_dir = std.Io.Dir.cwd(),
+    };
+    try checkSingleZigFile(
+        &bad_ctx,
+        "src/core/bad.zig",
+        "const std = @import(\"std\");\npub fn f() []u8 { return std.heap.page_allocator.alloc(u8, 1) catch unreachable; }\n",
+    );
+    try std.testing.expectEqual(@as(usize, 1), bad_ctx.violations.items.len);
+    try std.testing.expectEqualStrings("sans-io", bad_ctx.violations.items[0].rule);
+    try std.testing.expect(std.mem.find(u8, bad_ctx.violations.items[0].message, "std.heap.page_allocator") != null);
+
+    var ok_ctx = LintContext{
+        .arena = arena.allocator(),
+        .io = std.testing.io,
+        .root_dir = std.Io.Dir.cwd(),
+    };
+    try checkSingleZigFile(
+        &ok_ctx,
+        "src/core/ok.zig",
+        "const std = @import(\"std\");\npub fn f(a: std.mem.Allocator) std.heap.ArenaAllocator { return std.heap.ArenaAllocator.init(a); }\ntest \"t\" { _ = std.heap.page_allocator; }\n",
+    );
+    try checkSingleZigFile(
+        &ok_ctx,
+        "src/native/ok.zig",
+        "const std = @import(\"std\");\npub fn f() std.mem.Allocator { return std.heap.page_allocator; }\n",
+    );
+    try std.testing.expectEqual(@as(usize, 0), ok_ctx.violations.items.len);
 }

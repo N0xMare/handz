@@ -17,12 +17,16 @@ pub const AuthMode = enum {
     auto,
     chatgpt,
     grok,
+    codex,
+    claude,
     api_key,
     none,
 
     pub fn fromString(s: []const u8) AuthMode {
         if (std.ascii.eqlIgnoreCase(s, "chatgpt")) return .chatgpt;
         if (std.ascii.eqlIgnoreCase(s, "grok")) return .grok;
+        if (std.ascii.eqlIgnoreCase(s, "codex")) return .codex;
+        if (std.ascii.eqlIgnoreCase(s, "claude")) return .claude;
         if (std.ascii.eqlIgnoreCase(s, "api_key")) return .api_key;
         if (std.ascii.eqlIgnoreCase(s, "none")) return .none;
         return .auto;
@@ -33,6 +37,8 @@ pub const AuthMode = enum {
             .auto => "auto",
             .chatgpt => "chatgpt",
             .grok => "grok",
+            .codex => "codex",
+            .claude => "claude",
             .api_key => "api_key",
             .none => "none",
         };
@@ -108,6 +114,11 @@ pub const SessionConfig = struct {
     stream: bool = true,
     is_chatgpt_plan: bool = false,
     is_grok_plan: bool = false,
+    is_codex_plan: bool = false,
+    is_claude_plan: bool = false,
+    chatgpt_account_id: ?[]const u8 = null,
+    claude_account_uuid: ?[]const u8 = null,
+    claude_device_id: ?[]const u8 = null,
     grok_client_version: ?[]const u8 = null,
     prompt_cache_key: bool = true,
     reasoning_effort: ?[]const u8 = "high",
@@ -278,6 +289,11 @@ pub fn applySessionConfigJson(aa: Allocator, cfg: *SessionConfig, val: Value) Co
     if (json_util.getBool(val, "stream")) |b| cfg.stream = b;
     if (json_util.getBool(val, "is_chatgpt_plan")) |b| cfg.is_chatgpt_plan = b;
     if (json_util.getBool(val, "is_grok_plan")) |b| cfg.is_grok_plan = b;
+    if (json_util.getBool(val, "is_codex_plan")) |b| cfg.is_codex_plan = b;
+    if (json_util.getBool(val, "is_claude_plan")) |b| cfg.is_claude_plan = b;
+    try applyOptStringField(aa, obj, "chatgpt_account_id", &cfg.chatgpt_account_id);
+    try applyOptStringField(aa, obj, "claude_account_uuid", &cfg.claude_account_uuid);
+    try applyOptStringField(aa, obj, "claude_device_id", &cfg.claude_device_id);
     if (json_util.getBool(val, "is_engine_plugin")) |b| cfg.is_engine_plugin = b;
     try applyOptStringField(aa, obj, "grok_client_version", &cfg.grok_client_version);
     if (json_util.getBool(val, "prompt_cache_key")) |b| cfg.prompt_cache_key = b;
@@ -701,6 +717,10 @@ test "applySessionConfigJson: full schema, bool/string modes, pricing per millio
         try std.testing.expectEqual(AuthMode.grok, AuthMode.fromString("grok"));
         try std.testing.expectEqual(AuthMode.grok, AuthMode.fromString("GROK"));
         try std.testing.expectEqualStrings("grok", AuthMode.grok.toString());
+        try std.testing.expectEqual(AuthMode.codex, AuthMode.fromString("codex"));
+        try std.testing.expectEqualStrings("codex", AuthMode.codex.toString());
+        try std.testing.expectEqual(AuthMode.claude, AuthMode.fromString("claude"));
+        try std.testing.expectEqualStrings("claude", AuthMode.claude.toString());
 
         var cfg = SessionConfig{};
         try std.testing.expect(!cfg.is_grok_plan);

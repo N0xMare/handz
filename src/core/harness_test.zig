@@ -4336,7 +4336,7 @@ fn expectRejected(sess: *Session, reason: []const u8) !void {
 }
 
 test "harness honest cost metering: unmetered plans/plugins/local endpoints emit null cost_usd and fail fast on max_cost_usd" {
-    if (comptime !build_options.enable_responses) return;
+    if (comptime !build_options.enable_responses and !build_options.enable_anthropic) return;
     const gpa = std.testing.allocator;
 
     const UnmeteredCase = struct {
@@ -4364,6 +4364,30 @@ test "harness honest cost metering: unmetered plans/plugins/local endpoints emit
                 .ws_mode = .off,
                 .auth_kind = "grok",
                 .is_grok_plan = true,
+            },
+            .expect_reason = "subscription plan is unmetered",
+        },
+        .{
+            .cfg = .{
+                .provider = .openai_responses,
+                .model = "gpt-6.2-sol",
+                .api_base = responses.CODEX_API_BASE,
+                .stream = false,
+                .ws_mode = .off,
+                .auth_kind = "codex",
+                .is_codex_plan = true,
+            },
+            .expect_reason = "subscription plan is unmetered",
+        },
+        .{
+            .cfg = .{
+                .provider = .anthropic,
+                .model = "claude-opus-5-5",
+                .api_base = "https://api.anthropic.com",
+                .stream = false,
+                .ws_mode = .off,
+                .auth_kind = "claude",
+                .is_claude_plan = true,
             },
             .expect_reason = "subscription plan is unmetered",
         },
@@ -4428,10 +4452,19 @@ test "harness honest cost metering: unmetered plans/plugins/local endpoints emit
         },
     };
 
-    const body =
+    const responses_body =
         \\{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":10000,"output_tokens":500}}
     ;
+    const anthropic_body =
+        \\{"id":"m1","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10000,"output_tokens":500}}
+    ;
     for (cases) |tc| {
+        if (tc.cfg.provider == .openai_responses) {
+            if (comptime !build_options.enable_responses) continue;
+        } else if (tc.cfg.provider == .anthropic) {
+            if (comptime !build_options.enable_anthropic) continue;
+        }
+        const body = if (tc.cfg.provider == .anthropic) anthropic_body else responses_body;
         var sess = try Session.init(gpa, tc.cfg, 1000);
         defer sess.deinit();
         try std.testing.expect(sess.meta.cost == .uninitialized);
@@ -4444,7 +4477,7 @@ test "harness honest cost metering: unmetered plans/plugins/local endpoints emit
         defer parsed.deinit();
         try std.testing.expect(!parsed.value.object.contains("cost_known"));
         try std.testing.expect(parsed.value.object.get("cost_usd").? == .null);
-        var restored = try Session.init(gpa, .{ .provider = .openai_responses, .model = "gpt-5" }, 0);
+        var restored = try Session.init(gpa, .{ .provider = tc.cfg.provider, .model = tc.cfg.model }, 0);
         defer restored.deinit();
         restored.restoreMetaJson(parsed.value);
         try std.testing.expect(restored.meta.cost == .unknown);
@@ -4645,6 +4678,7 @@ test "harness honest cost metering: placeholder cost never meters OAuth or local
     for ([_]harness.SessionConfig{
         .{ .auth_kind = "chatgpt" },
         .{ .auth_kind = "grok" },
+        .{ .auth_kind = "codex" },
         .{ .is_engine_plugin = true },
         .{ .api_base = "http://localhost.:8000/v1" },
     }) |base| {

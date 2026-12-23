@@ -32,6 +32,29 @@ pub fn isXaiEndpoint(api_base: []const u8) bool {
     return isGrokProxyBase(api_base) or isXaiApiBase(api_base);
 }
 
+pub const CODEX_API_BASE = "https://chatgpt.com/backend-api/codex";
+
+pub fn isCodexEndpoint(api_base: []const u8) bool {
+    if (!uriHostEquals(api_base, "chatgpt.com")) return false;
+    const uri = std.Uri.parse(api_base) catch return false;
+    const path = switch (uri.path) {
+        .raw => |s| s,
+        .percent_encoded => |s| blk: {
+            if (std.mem.indexOfScalar(u8, s, '%') != null) return false;
+            break :blk s;
+        },
+    };
+    const prefix = "/backend-api/codex";
+    if (!std.mem.startsWith(u8, path, prefix)) return false;
+    const rest = path[prefix.len..];
+    if (rest.len > 0 and rest[0] != '/') return false;
+    var segs = std.mem.splitScalar(u8, rest, '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 /// Item types whose `id` is stripped before sending with `store: false`
 /// (prevents upstream pooled-connection rejections of IDs minted on another connection).
 pub const UNSENT_ID = [_][]const u8{ "message", "reasoning", "function_call" };
@@ -331,7 +354,7 @@ fn isGpt6OrHigher(slug: []const u8) bool {
 /// - `auto` -> GPT-6+ at `api.openai.com`
 pub fn steerable(ctx: mod.RequestContext, interface_steerable: bool, ws_off: bool) bool {
     if (ctx.mid_turn_steering == .off or !interface_steerable or ws_off) return false;
-    if (ctx.is_grok_plan or isXaiEndpoint(ctx.api_base)) return false;
+    if (ctx.is_grok_plan or ctx.is_codex_plan or isXaiEndpoint(ctx.api_base) or isCodexEndpoint(ctx.api_base)) return false;
     if (ctx.mid_turn_steering == .on) return true;
     const host = extractAuthorityHost(ctx.api_base);
     if (!std.ascii.eqlIgnoreCase(host, "api.openai.com")) return false;
@@ -579,7 +602,7 @@ fn buildRequestBodyParams(
         try json_util.putString(aa, &body_obj, "prompt_cache_key", ctx.session_id);
     }
     if (ctx.max_output_tokens) |mot| {
-        if (mot > 0 and !ctx.is_chatgpt_plan) {
+        if (mot > 0 and !ctx.is_chatgpt_plan and !ctx.is_codex_plan) {
             try json_util.putInt(aa, &body_obj, "max_output_tokens", @intCast(@min(mot, @as(u64, std.math.maxInt(i64)))));
         }
     }
@@ -595,7 +618,7 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     const is_grok_proxy = ctx.is_grok_plan or isGrokProxyBase(ctx.api_base);
     const is_xai = is_grok_proxy or isXaiApiBase(ctx.api_base);
-    const want_stream = ctx.stream or ctx.is_chatgpt_plan;
+    const want_stream = ctx.stream or ctx.is_chatgpt_plan or ctx.is_codex_plan;
     const use_fast = ctx.wire_cache != null and !common.extraOverridesKey(ctx.request_extra, "input");
     const prep = if (use_fast)
         try prepareWireMessagesFast(gpa, aa, ctx)
@@ -632,15 +655,26 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     else
         try json_util.stringify(aa, trace_body);
 
+    const is_codex = ctx.is_codex_plan or isCodexEndpoint(ctx.api_base);
     var uuid36: [36]u8 = undefined;
     var have_uuid = false;
-    var extra_hdr_buf: [6]common.HeaderKV = undefined;
+    var extra_hdr_buf: [8]common.HeaderKV = undefined;
     var extra_hdr_len: usize = 0;
-    if (ctx.prompt_cache_key) {
+    if (ctx.prompt_cache_key or (is_codex and ctx.session_id.len > 0)) {
         uuid36 = json_util.formatUuid36(ctx.session_id);
         have_uuid = true;
         extra_hdr_buf[extra_hdr_len] = .{ .name = "session_id", .value = &uuid36 };
         extra_hdr_len += 1;
+    }
+    if (is_codex) {
+        extra_hdr_buf[extra_hdr_len] = .{ .name = "originator", .value = "handz" };
+        extra_hdr_len += 1;
+        if (ctx.chatgpt_account_id) |acct| {
+            if (acct.len > 0) {
+                extra_hdr_buf[extra_hdr_len] = .{ .name = "chatgpt-account-id", .value = acct };
+                extra_hdr_len += 1;
+            }
+        }
     }
     if (is_grok_proxy) {
         const client_ver = common.nonEmpty(ctx.grok_client_version) orelse GROK_DEFAULT_CLIENT_VERSION;
@@ -661,6 +695,7 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
             extra_hdr_len += 1;
         }
     }
+    std.debug.assert(extra_hdr_len <= extra_hdr_buf.len);
     const headers_slice = try common.buildBaseHeaders(aa, ctx, .bearer, extra_hdr_buf[0..extra_hdr_len]);
 
     const base = std.mem.trimEnd(u8, ctx.api_base, "/");
@@ -2004,6 +2039,63 @@ test "responses buildRequest strips IDs, maps deployment, headers, chatgpt plan,
     try std.testing.expect(!plan_parsed.value.object.contains("max_output_tokens"));
     try std.testing.expect(!plan_parsed.value.object.contains("prompt_cache_key"));
     try std.testing.expectEqualStrings("medium", json_util.getString(plan_parsed.value.object.get("reasoning").?, "effort").?);
+
+    try std.testing.expect(isCodexEndpoint("https://chatgpt.com/backend-api/codex"));
+    try std.testing.expect(isCodexEndpoint("https://chatgpt.com/backend-api/codex/"));
+    try std.testing.expect(!isCodexEndpoint("https://chatgpt.com/evil/backend-api/codex"));
+    try std.testing.expect(!isCodexEndpoint("https://chatgpt.com/backend-api/codex2"));
+    try std.testing.expect(!isCodexEndpoint("https://chatgpt.com/backend-api/codex?x=1"));
+    try std.testing.expect(!isCodexEndpoint("http://chatgpt.com/backend-api/codex"));
+
+    var codex_ctx = ctx;
+    codex_ctx.is_codex_plan = true;
+    codex_ctx.chatgpt_account_id = "acct-codex-1";
+    codex_ctx.api_base = CODEX_API_BASE;
+    codex_ctx.stream = false;
+    var built_codex = try buildRequest(gpa, codex_ctx);
+    defer built_codex.deinit();
+    try std.testing.expect(built_codex.stream);
+    try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/codex/responses", built_codex.url);
+    var codex_parsed = try json_util.parse(gpa, built_codex.body_json);
+    defer codex_parsed.deinit();
+    try std.testing.expectEqual(@as(?bool, true), json_util.getBool(codex_parsed.value, "stream"));
+    try std.testing.expect(!codex_parsed.value.object.contains("max_output_tokens"));
+    try std.testing.expectEqualStrings("You are a coding agent.", json_util.getString(codex_parsed.value, "instructions").?);
+    var saw_acct = false;
+    var saw_orig = false;
+    var codex_sid_count: usize = 0;
+    for (built_codex.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "chatgpt-account-id")) {
+            try std.testing.expectEqualStrings("acct-codex-1", h.value);
+            saw_acct = true;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "originator")) {
+            try std.testing.expectEqualStrings("handz", h.value);
+            saw_orig = true;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "session_id")) {
+            try std.testing.expectEqualStrings("00000000-0000-4000-8000-000000000001", h.value);
+            codex_sid_count += 1;
+        } else {
+            try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "session-id"));
+        }
+    }
+    try std.testing.expect(saw_acct and saw_orig);
+    try std.testing.expectEqual(@as(usize, 1), codex_sid_count);
+
+    // Codex still emits 36-char UUID session_id once even when prompt_cache_key is false.
+    var codex_no_cache_ctx = codex_ctx;
+    codex_no_cache_ctx.prompt_cache_key = false;
+    var built_codex_no_cache = try buildRequest(gpa, codex_no_cache_ctx);
+    defer built_codex_no_cache.deinit();
+    var codex_no_cache_sid_count: usize = 0;
+    for (built_codex_no_cache.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "session_id")) {
+            try std.testing.expectEqualStrings("00000000-0000-4000-8000-000000000001", h.value);
+            codex_no_cache_sid_count += 1;
+        } else {
+            try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "session-id"));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), codex_no_cache_sid_count);
 }
 
 test "responses digest preserves steered user messages, filters reasoning, extracts text and calls" {

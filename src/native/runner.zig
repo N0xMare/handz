@@ -352,6 +352,11 @@ pub const CachedSessionState = struct {
         self.sess.cfg.auth_kind = "none";
         self.sess.cfg.is_chatgpt_plan = false;
         self.sess.cfg.is_grok_plan = false;
+        self.sess.cfg.is_codex_plan = false;
+        self.sess.cfg.is_claude_plan = false;
+        self.sess.cfg.chatgpt_account_id = null;
+        self.sess.cfg.claude_account_uuid = null;
+        self.sess.cfg.claude_device_id = null;
         self.sess.cfg.is_engine_plugin = false;
         self.sess.cfg.api_base = self.loaded.scfg.api_base;
         self.sess.cfg.grok_client_version = self.loaded.base_scfg.grok_client_version;
@@ -1457,12 +1462,18 @@ const SessionRuntime = struct {
             ) catch |err| switch (err) {
                 error.NeedLogin => {
                     const is_grok = cfg.auth_mode == .grok or core.providers.responses.isXaiEndpoint(cfg.effectiveApiBase());
+                    const is_codex = cfg.auth_mode == .codex or core.providers.responses.isCodexEndpoint(cfg.effectiveApiBase());
+                    const is_claude = cfg.auth_mode == .claude;
                     const summary = try self.allocator.dupe(
                         u8,
                         if (is_grok)
-                            "Not signed in with Grok; run `hz login grok` or configure XAI_API_KEY."
+                            "Not signed in with Grok; run `hz login grok` (or use `--provider xai` for XAI_API_KEY)."
+                        else if (is_codex)
+                            "Not signed in with Codex; run `hz login codex` (or use `--provider openai` for OPENAI_API_KEY)."
+                        else if (is_claude)
+                            "Not signed in with Claude; run `hz login claude` (or use `--provider anthropic` for ANTHROPIC_API_KEY)."
                         else
-                            "Not signed in with ChatGPT; run `hz login chatgpt` or configure an API key.",
+                            "Not signed in with ChatGPT; run `hz login chatgpt` (or use `--provider openai` for OPENAI_API_KEY).",
                     );
                     errdefer self.allocator.free(summary);
                     const model = try self.allocator.dupe(u8, cfg.model);
@@ -1477,11 +1488,22 @@ const SessionRuntime = struct {
                     };
                 },
                 error.InvalidOAuthEndpoint => {
-                    const label: []const u8 = if (cfg.auth_mode == .grok) "Grok" else "ChatGPT";
+                    const label: []const u8 = if (cfg.auth_mode == .grok)
+                        "Grok"
+                    else if (cfg.auth_mode == .codex)
+                        "Codex"
+                    else if (cfg.auth_mode == .claude)
+                        "Claude"
+                    else
+                        "ChatGPT";
                     const expected: []const u8 = if (cfg.auth_mode == .grok)
                         "pass --provider grok or an official https://api.x.ai/v1 / https://cli-chat-proxy.grok.com/v1 endpoint"
+                    else if (cfg.auth_mode == .codex)
+                        "pass --provider codex or https://chatgpt.com/backend-api/codex"
+                    else if (cfg.auth_mode == .claude)
+                        "pass --provider claude or https://api.anthropic.com"
                     else
-                        "pass --provider openai or https://api.openai.com/v1";
+                        "pass --provider chatgpt or https://api.openai.com/v1";
                     const summary = try std.fmt.allocPrint(
                         self.allocator,
                         "Refusing to send {s} OAuth token to untrusted api_base '{s}' (provider={s}); {s}.",
@@ -1523,9 +1545,24 @@ const SessionRuntime = struct {
         cfg.auth_kind = self.creds.auth_kind;
         cfg.is_chatgpt_plan = self.creds.is_chatgpt_plan;
         cfg.is_grok_plan = self.creds.is_grok_plan;
+        cfg.is_codex_plan = self.creds.is_codex_plan;
+        cfg.is_claude_plan = self.creds.is_claude_plan;
+        cfg.chatgpt_account_id = self.creds.chatgpt_account_id;
+        cfg.claude_account_uuid = self.creds.claude_account_uuid;
+        cfg.claude_device_id = self.creds.claude_device_id;
         if (self.creds.is_grok_plan) {
             if (self.creds.effective_api_base) |routed_base| {
                 if (cfg.api_base.len == 0 or core.providers.responses.isXaiApiBase(cfg.api_base)) {
+                    cfg.api_base = routed_base;
+                }
+            }
+        }
+        if (self.creds.is_codex_plan) {
+            if (self.creds.effective_api_base) |routed_base| {
+                if (cfg.api_base.len == 0 or
+                    core.providers.responses.isCodexEndpoint(cfg.api_base) or
+                    auth.util.isExactOpenAiApiBase(cfg.api_base))
+                {
                     cfg.api_base = routed_base;
                 }
             }
@@ -1717,6 +1754,47 @@ const SessionRuntime = struct {
                     "Grok sign-in expired; run `hz login grok`."
                 else
                     "Grok token refresh failed.";
+                try self.sess().feedAuthError(msg, need_login, store.nowMs(self.io));
+            }
+            return;
+        }
+        if (self.creds.is_codex_plan) {
+            if (self.auth_store.codexResolvedCreds(true)) |new_creds| {
+                if (self.creds.token) |old| self.allocator.free(old);
+                if (self.creds.chatgpt_account_id) |old| self.allocator.free(old);
+                self.creds.token = new_creds.token;
+                self.creds.chatgpt_account_id = new_creds.chatgpt_account_id;
+                self.sess().cfg.chatgpt_account_id = self.creds.chatgpt_account_id;
+                self.sess().feedAuthRefreshed(self.creds.token.?, "codex");
+            } else |err| {
+                if (err == error.OAuthDisabled) return err;
+                const need_login = err == error.NeedLogin;
+                const msg = if (need_login)
+                    "Codex sign-in expired; run `hz login codex`."
+                else
+                    "Codex token refresh failed.";
+                try self.sess().feedAuthError(msg, need_login, store.nowMs(self.io));
+            }
+            return;
+        }
+        if (self.creds.is_claude_plan) {
+            if (self.auth_store.claudeResolvedCreds(true)) |new_creds| {
+                if (self.creds.token) |old| self.allocator.free(old);
+                if (self.creds.claude_account_uuid) |old| self.allocator.free(old);
+                if (self.creds.claude_device_id) |old| self.allocator.free(old);
+                self.creds.token = new_creds.token;
+                self.creds.claude_account_uuid = new_creds.claude_account_uuid;
+                self.creds.claude_device_id = new_creds.claude_device_id;
+                self.sess().cfg.claude_account_uuid = self.creds.claude_account_uuid;
+                self.sess().cfg.claude_device_id = self.creds.claude_device_id;
+                self.sess().feedAuthRefreshed(self.creds.token.?, "claude");
+            } else |err| {
+                if (err == error.OAuthDisabled) return err;
+                const need_login = err == error.NeedLogin;
+                const msg = if (need_login)
+                    "Claude sign-in expired; run `hz login claude`."
+                else
+                    "Claude token refresh failed.";
                 try self.sess().feedAuthError(msg, need_login, store.nowMs(self.io));
             }
             return;

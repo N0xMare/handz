@@ -635,13 +635,14 @@ pub fn formatFailureText(allocator: Allocator, ctx: FailureContext) ![]u8 {
 
     const chatgpt = std.mem.eql(u8, ctx.auth_kind, "chatgpt");
     const grok = std.mem.eql(u8, ctx.auth_kind, "grok");
+    const codex = std.mem.eql(u8, ctx.auth_kind, "codex");
     if (ctx.status == 0) {
         return std.fmt.allocPrint(allocator, "No answer from {s}{s}: {s}{s}", .{ host, retried, raw_detail, dot });
     }
     if (ctx.status == 401) {
-        if (chatgpt or grok) {
-            const who = if (grok) "Grok sign-in" else "ChatGPT sign-in";
-            const login_cmd = if (grok) "hz login grok" else "hz login chatgpt";
+        if (chatgpt or grok or codex) {
+            const who = if (grok) "Grok sign-in" else if (codex) "Codex sign-in" else "ChatGPT sign-in";
+            const login_cmd = if (grok) "hz login grok" else if (codex) "hz login codex" else "hz login chatgpt";
             return std.fmt.allocPrint(
                 allocator,
                 "{s} did not accept the {s} (HTTP 401): {s}{s} Run `{s}` to sign in again.",

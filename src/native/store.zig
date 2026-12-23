@@ -13,26 +13,74 @@ pub const ServicePreset = struct {
     name: []const u8,
     label: []const u8,
     provider: pmod.ProviderKind,
+    default_auth: core.harness.AuthMode,
     api_key_env: []const u8,
     api_base: []const u8,
     default_model: []const u8,
 };
 
-/// Native supported cloud provider presets (ChatGPT and Grok OAuth handled separately in `auth.zig`).
+/// Native supported 1:1 service presets (API-key presets set `api_key_env`; OAuth presets set `default_auth`).
 pub const SERVICE_PRESETS = [_]ServicePreset{
     .{
         .name = "openai",
         .label = "OpenAI",
         .provider = .openai_responses,
+        .default_auth = .api_key,
         .api_key_env = "OPENAI_API_KEY",
         .api_base = "https://api.openai.com/v1",
         .default_model = "gpt-6.2-sol",
     },
     .{
+        .name = "chatgpt",
+        .label = "ChatGPT",
+        .provider = .openai_responses,
+        .default_auth = .chatgpt,
+        .api_key_env = "",
+        .api_base = "https://api.openai.com/v1",
+        .default_model = "gpt-6.2-sol",
+    },
+    .{
+        .name = "codex",
+        .label = "Codex",
+        .provider = .openai_responses,
+        .default_auth = .codex,
+        .api_key_env = "",
+        .api_base = "https://chatgpt.com/backend-api/codex",
+        .default_model = "gpt-6.2-sol",
+    },
+    .{
+        .name = "xai",
+        .label = "xAI",
+        .provider = .openai_responses,
+        .default_auth = .api_key,
+        .api_key_env = "XAI_API_KEY",
+        .api_base = "https://api.x.ai/v1",
+        .default_model = "grok-4.7-build-fast",
+    },
+    .{
+        .name = "grok",
+        .label = "Grok",
+        .provider = .openai_responses,
+        .default_auth = .grok,
+        .api_key_env = "",
+        .api_base = "https://api.x.ai/v1",
+        .default_model = "grok-4.7-build-fast",
+    },
+    .{
         .name = "anthropic",
         .label = "Anthropic",
         .provider = .anthropic,
+        .default_auth = .api_key,
         .api_key_env = "ANTHROPIC_API_KEY",
+        .api_base = "https://api.anthropic.com",
+        .default_model = "claude-opus-5-5",
+    },
+    .{
+        .name = "claude",
+        .label = "Claude",
+        .provider = .anthropic,
+        .default_auth = .claude,
+        .api_key_env = "",
         .api_base = "https://api.anthropic.com",
         .default_model = "claude-opus-5-5",
     },
@@ -40,6 +88,7 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .name = "openrouter",
         .label = "OpenRouter",
         .provider = .openai_chat,
+        .default_auth = .api_key,
         .api_key_env = "OPENROUTER_API_KEY",
         .api_base = "https://openrouter.ai/api/v1",
         .default_model = "anthropic/claude-opus-5.5",
@@ -48,6 +97,7 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .name = "gemini",
         .label = "Google Gemini",
         .provider = .openai_chat,
+        .default_auth = .api_key,
         .api_key_env = "GEMINI_API_KEY",
         .api_base = "https://generativelanguage.googleapis.com/v1beta/openai",
         .default_model = "gemini-4-neon",
@@ -56,25 +106,16 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .name = "cerebras",
         .label = "Cerebras",
         .provider = .openai_chat,
+        .default_auth = .api_key,
         .api_key_env = "CEREBRAS_API_KEY",
         .api_base = "https://api.cerebras.ai/v1",
         .default_model = "qwen-3.8-27b",
-    },
-    .{
-        .name = "grok",
-        .label = "Grok (xAI)",
-        .provider = .openai_responses,
-        .api_key_env = "XAI_API_KEY",
-        .api_base = "https://api.x.ai/v1",
-        .default_model = "grok-4.7-build-fast",
     },
 };
 
 pub fn findServicePreset(name: []const u8) ?ServicePreset {
     const canonical = if (std.ascii.eqlIgnoreCase(name, "google"))
         "gemini"
-    else if (std.ascii.eqlIgnoreCase(name, "xai"))
-        "grok"
     else
         name;
     for (SERVICE_PRESETS) |p| {
@@ -3407,23 +3448,97 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    try std.testing.expectEqualStrings("gpt-6.2-sol", findServicePreset("openai").?.default_model);
-    try std.testing.expectEqualStrings("claude-opus-5-5", findServicePreset("ANTHROPIC").?.default_model);
-    try std.testing.expectEqualStrings("anthropic/claude-opus-5.5", findServicePreset("openrouter").?.default_model);
-    try std.testing.expectEqualStrings("gemini-4-neon", findServicePreset("gemini").?.default_model);
-    try std.testing.expectEqualStrings("gemini-4-neon", findServicePreset("Google").?.default_model);
-    try std.testing.expectEqualStrings("GEMINI_API_KEY", findServicePreset("google").?.api_key_env);
-    try std.testing.expectEqualStrings("qwen-3.8-27b", findServicePreset("cerebras").?.default_model);
-    const grok_preset = findServicePreset("grok").?;
-    try std.testing.expectEqual(pmod.ProviderKind.openai_responses, grok_preset.provider);
-    try std.testing.expectEqualStrings("XAI_API_KEY", grok_preset.api_key_env);
-    try std.testing.expectEqualStrings("https://api.x.ai/v1", grok_preset.api_base);
-    try std.testing.expectEqualStrings("grok-4.7-build-fast", grok_preset.default_model);
-    const xai_preset = findServicePreset("XAI").?;
-    try std.testing.expectEqual(pmod.ProviderKind.openai_responses, xai_preset.provider);
-    try std.testing.expectEqualStrings("XAI_API_KEY", xai_preset.api_key_env);
-    try std.testing.expectEqualStrings("https://api.x.ai/v1", xai_preset.api_base);
-    try std.testing.expectEqualStrings("grok-4.7-build-fast", xai_preset.default_model);
+    try std.testing.expectEqual(@as(usize, 10), SERVICE_PRESETS.len);
+
+    const openai_p = findServicePreset("openai").?;
+    try std.testing.expectEqualStrings("OpenAI", openai_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.openai_responses, openai_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.api_key, openai_p.default_auth);
+    try std.testing.expectEqualStrings("OPENAI_API_KEY", openai_p.api_key_env);
+    try std.testing.expectEqualStrings("https://api.openai.com/v1", openai_p.api_base);
+    try std.testing.expectEqualStrings("gpt-6.2-sol", openai_p.default_model);
+
+    const chatgpt_p = findServicePreset("ChatGPT").?;
+    try std.testing.expectEqualStrings("ChatGPT", chatgpt_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.openai_responses, chatgpt_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.chatgpt, chatgpt_p.default_auth);
+    try std.testing.expectEqualStrings("", chatgpt_p.api_key_env);
+    try std.testing.expectEqualStrings("https://api.openai.com/v1", chatgpt_p.api_base);
+    try std.testing.expectEqualStrings("gpt-6.2-sol", chatgpt_p.default_model);
+
+    const codex_p = findServicePreset("codex").?;
+    try std.testing.expectEqualStrings("Codex", codex_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.openai_responses, codex_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.codex, codex_p.default_auth);
+    try std.testing.expectEqualStrings("", codex_p.api_key_env);
+    try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/codex", codex_p.api_base);
+    try std.testing.expectEqualStrings("gpt-6.2-sol", codex_p.default_model);
+
+    const xai_p = findServicePreset("XAI").?;
+    try std.testing.expectEqualStrings("xai", xai_p.name);
+    try std.testing.expectEqualStrings("xAI", xai_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.openai_responses, xai_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.api_key, xai_p.default_auth);
+    try std.testing.expectEqualStrings("XAI_API_KEY", xai_p.api_key_env);
+    try std.testing.expectEqualStrings("https://api.x.ai/v1", xai_p.api_base);
+    try std.testing.expectEqualStrings("grok-4.7-build-fast", xai_p.default_model);
+
+    const grok_p = findServicePreset("grok").?;
+    try std.testing.expectEqualStrings("grok", grok_p.name);
+    try std.testing.expectEqualStrings("Grok", grok_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.openai_responses, grok_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.grok, grok_p.default_auth);
+    try std.testing.expectEqualStrings("", grok_p.api_key_env);
+    try std.testing.expectEqualStrings("https://api.x.ai/v1", grok_p.api_base);
+    try std.testing.expectEqualStrings("grok-4.7-build-fast", grok_p.default_model);
+
+    const anth_p = findServicePreset("ANTHROPIC").?;
+    try std.testing.expectEqualStrings("Anthropic", anth_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.anthropic, anth_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.api_key, anth_p.default_auth);
+    try std.testing.expectEqualStrings("ANTHROPIC_API_KEY", anth_p.api_key_env);
+    try std.testing.expectEqualStrings("https://api.anthropic.com", anth_p.api_base);
+    try std.testing.expectEqualStrings("claude-opus-5-5", anth_p.default_model);
+
+    const claude_p = findServicePreset("claude").?;
+    try std.testing.expectEqualStrings("Claude", claude_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.anthropic, claude_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.claude, claude_p.default_auth);
+    try std.testing.expectEqualStrings("", claude_p.api_key_env);
+    try std.testing.expectEqualStrings("https://api.anthropic.com", claude_p.api_base);
+    try std.testing.expectEqualStrings("claude-opus-5-5", claude_p.default_model);
+
+    const or_p = findServicePreset("openrouter").?;
+    try std.testing.expectEqualStrings("OpenRouter", or_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.openai_chat, or_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.api_key, or_p.default_auth);
+    try std.testing.expectEqualStrings("OPENROUTER_API_KEY", or_p.api_key_env);
+    try std.testing.expectEqualStrings("https://openrouter.ai/api/v1", or_p.api_base);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5.5", or_p.default_model);
+
+    const gem_p = findServicePreset("gemini").?;
+    try std.testing.expectEqualStrings("Google Gemini", gem_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.openai_chat, gem_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.api_key, gem_p.default_auth);
+    try std.testing.expectEqualStrings("GEMINI_API_KEY", gem_p.api_key_env);
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/openai", gem_p.api_base);
+    try std.testing.expectEqualStrings("gemini-4-neon", gem_p.default_model);
+
+    const google_p = findServicePreset("Google").?;
+    try std.testing.expectEqualStrings("gemini", google_p.name);
+    try std.testing.expectEqual(core.harness.AuthMode.api_key, google_p.default_auth);
+    try std.testing.expectEqualStrings("GEMINI_API_KEY", google_p.api_key_env);
+    try std.testing.expectEqualStrings("gemini-4-neon", google_p.default_model);
+
+    const cer_p = findServicePreset("cerebras").?;
+    try std.testing.expectEqualStrings("Cerebras", cer_p.label);
+    try std.testing.expectEqual(pmod.ProviderKind.openai_chat, cer_p.provider);
+    try std.testing.expectEqual(core.harness.AuthMode.api_key, cer_p.default_auth);
+    try std.testing.expectEqualStrings("CEREBRAS_API_KEY", cer_p.api_key_env);
+    try std.testing.expectEqualStrings("https://api.cerebras.ai/v1", cer_p.api_base);
+    try std.testing.expectEqualStrings("qwen-3.8-27b", cer_p.default_model);
+
+    try std.testing.expect(findServicePreset("claude-subscription") == null);
     try std.testing.expect(findServicePreset("unknown") == null);
 
     try std.testing.expectEqual(prompt_mod.ShellMode.fast, parseShellModeFromConfigJson(gpa, "{}"));

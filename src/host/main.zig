@@ -336,7 +336,7 @@ fn parseRunFlagsDetailed(
             } else if (std.mem.eql(u8, a, "--provider")) {
                 const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
                 if (!cli.isKnownProviderName(val)) {
-                    return failParse(arena, err_msg_out, error.InvalidValue, "unknown --provider value '{s}' (expected openai-responses|anthropic|openai-chat|openai|grok|xai|openrouter|gemini|google|cerebras)", .{val});
+                    return failParse(arena, err_msg_out, error.InvalidValue, "unknown --provider value '{s}' (expected openai-responses|anthropic|openai-chat|openai|chatgpt|codex|claude|xai|grok|openrouter|gemini|google|cerebras)", .{val});
                 }
                 flags.overrides.provider = val;
             } else if (std.mem.eql(u8, a, "--api-base")) {
@@ -346,7 +346,7 @@ fn parseRunFlagsDetailed(
             } else if (std.mem.eql(u8, a, "--auth")) {
                 const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
                 flags.overrides.auth_mode = cli.parseAuthModeValue(val) orelse
-                    return failParse(arena, err_msg_out, error.InvalidValue, "invalid --auth value '{s}' (expected auto|chatgpt|grok|api_key|api-key|none)", .{val});
+                    return failParse(arena, err_msg_out, error.InvalidValue, "invalid --auth value '{s}' (expected auto|chatgpt|grok|codex|claude|api_key|api-key|none)", .{val});
             } else if (std.mem.eql(u8, a, "--shell-mode")) {
                 const val = try requireFlagValue(arena, args, &i, a, err_msg_out);
                 flags.overrides.shell_mode = cli.parseShellModeValue(val) orelse
@@ -686,6 +686,7 @@ test "cli flag parsing fails closed on unknown commands, bare positionals, remov
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "-p", "t", "--ws", "true" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "-p", "t", "--ws", "false" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "-p", "t", "--auth", "bogus" }));
+    try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "-p", "t", "--provider", "claude-subscription" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "-p", "t", "--effort", "bogus" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "-p", "t", "--header", "NoColonHere" }));
     try std.testing.expectError(error.InvalidValue, parseRunFlags(a, &.{ "-p", "t", "--header", ": empty-key" }));
@@ -702,6 +703,15 @@ test "cli flag parsing fails closed on unknown commands, bare positionals, remov
         try std.testing.expectEqualStrings("grok", f.overrides.provider.?);
         const fx = try parseRunFlags(a, &.{ "-p", "t", "--provider", "xai" });
         try std.testing.expectEqualStrings("xai", fx.overrides.provider.?);
+        const fc = try parseRunFlags(a, &.{ "-p", "t", "--provider", "chatgpt", "--auth", "chatgpt" });
+        try std.testing.expectEqualStrings("chatgpt", fc.overrides.provider.?);
+        try std.testing.expectEqualStrings("chatgpt", fc.overrides.auth_mode.?);
+        const fcx = try parseRunFlags(a, &.{ "-p", "t", "--provider", "codex", "--auth", "codex" });
+        try std.testing.expectEqualStrings("codex", fcx.overrides.provider.?);
+        try std.testing.expectEqualStrings("codex", fcx.overrides.auth_mode.?);
+        const fcl = try parseRunFlags(a, &.{ "-p", "t", "--provider", "claude", "--auth", "claude" });
+        try std.testing.expectEqualStrings("claude", fcl.overrides.provider.?);
+        try std.testing.expectEqualStrings("claude", fcl.overrides.auth_mode.?);
     }
 
     // `-p -` and `--prompt -` read stdin; `-p -leading-dash` works without `--`.

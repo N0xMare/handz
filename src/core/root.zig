@@ -22,6 +22,7 @@ pub const providers = struct {
     pub const common = @import("providers/common.zig");
     pub const responses = @import("providers/responses.zig");
     pub const anthropic = @import("providers/anthropic.zig");
+    pub const claude_costume = @import("providers/claude_costume.zig");
     pub const chat = @import("providers/chat.zig");
 };
 
@@ -40,6 +41,9 @@ test {
     _ = providers.mod;
     _ = providers.common;
     if (comptime build_options.enable_responses) _ = providers.responses;
-    if (comptime build_options.enable_anthropic) _ = providers.anthropic;
+    if (comptime build_options.enable_anthropic) {
+        _ = providers.anthropic;
+        _ = providers.claude_costume;
+    }
     if (comptime build_options.enable_chat) _ = providers.chat;
 }

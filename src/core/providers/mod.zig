@@ -38,7 +38,7 @@ pub const ProviderKind = enum {
 
     pub fn fromString(s: []const u8) ?ProviderKind {
         if (std.mem.eql(u8, s, "openai-responses") or std.mem.eql(u8, s, "responses")) return .openai_responses;
-        if (std.mem.eql(u8, s, "anthropic") or std.mem.eql(u8, s, "claude")) return .anthropic;
+        if (std.mem.eql(u8, s, "anthropic")) return .anthropic;
         if (std.mem.eql(u8, s, "openai-chat") or std.mem.eql(u8, s, "chat")) return .openai_chat;
         return null;
     }
@@ -201,6 +201,11 @@ pub const RequestContext = struct {
     stream: bool = true,
     is_chatgpt_plan: bool = false,
     is_grok_plan: bool = false,
+    is_codex_plan: bool = false,
+    is_claude_plan: bool = false,
+    chatgpt_account_id: ?[]const u8 = null,
+    claude_account_uuid: ?[]const u8 = null,
+    claude_device_id: ?[]const u8 = null,
     grok_client_version: ?[]const u8 = null,
     prompt_cache_key: bool = true,
     reasoning_effort: ?[]const u8 = "high",
@@ -330,6 +335,7 @@ pub fn extractRetryAfterMs(allocator: Allocator, body: []const u8) ?f64 {
 test "provider kind conversions and data url parsing" {
     try std.testing.expectEqual(ProviderKind.openai_responses, ProviderKind.fromString("openai-responses").?);
     try std.testing.expectEqual(ProviderKind.anthropic, ProviderKind.fromString("anthropic").?);
+    try std.testing.expect(ProviderKind.fromString("claude") == null);
     try std.testing.expectEqual(ProviderKind.openai_chat, ProviderKind.fromString("openai-chat").?);
 
     const du = parseDataUrl("data:image/png;base64,QUJD").?;

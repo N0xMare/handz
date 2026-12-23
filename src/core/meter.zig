@@ -209,12 +209,14 @@ const RAW_BUILTIN_MODELS = blk: {
         rawFlat("claude-fable-5-2", 1_000_000, 8, 0.20, 10, 40),
         rawFlat("claude-fable-5-1", 1_000_000, 10, 0.25, 12.50, 50),
         rawFlat("claude-fable-5", 1_000_000, 10, 1, 12.50, 50),
+        rawFlat("claude-opus-5-6", 1_000_000, 4, 0.20, 5, 20),
         rawFlat("claude-opus-5-5", 1_000_000, 4, 0.20, 5, 20),
         rawFlat("claude-opus-5", 1_000_000, 5, 0.50, 6.25, 25),
         rawFlat("claude-opus-4-8", 1_000_000, 5, 0.50, 6.25, 25),
         rawFlat("claude-opus-4-7", 1_000_000, 5, 0.50, 6.25, 25),
         rawFlat("claude-opus-4-6", 1_000_000, 5, 0.50, 6.25, 25),
         rawFlat("claude-sonnet-4-6", 1_000_000, 3, 0.30, 3.75, 15),
+        rawFlat("claude-sonnet-5-6", 1_000_000, 2, 0.10, 2.50, 10),
         rawFlat("claude-sonnet-5-5", 1_000_000, 2, 0.20, 2.50, 10),
         rawFlat("claude-sonnet-5", 1_000_000, 2, 0.20, 2.50, 10),
         rawTiered("claude-haiku-5-5", 1_000_000, 0.10, 0.01, 0.125, 0.50, 0.50, 0.05, 0.625, 2.50, 100_000),
@@ -1054,7 +1056,9 @@ test "effectiveCompactionThreshold 3-rule derivation across all model families a
     try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "gemini-2.5-pro", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 180_000), effectiveCompactionThreshold("", "grok-4.7", null, null, reserve));
 
+    try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "claude-opus-5-6", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "claude-opus-5-5", null, null, reserve));
+    try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "claude-sonnet-5-6", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "gemini-4-neon", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 230_400), effectiveCompactionThreshold("", "deepseek-v4-pro", null, null, reserve));
     try std.testing.expectEqual(@as(u64, 114_688), effectiveCompactionThreshold("https://api.cerebras.ai/v1", "qwen-3.8-27b", null, null, reserve));
@@ -1068,6 +1072,14 @@ test "effectiveCompactionThreshold 3-rule derivation across all model families a
     try std.testing.expectEqual(@as(?u64, 1_000_000), lookupContextWindow("anthropic/claude-sonnet-4.6"));
     try std.testing.expect(lookupPricing("anthropic/claude-sonnet-4.6") != null);
     try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "anthropic/claude-sonnet-4.6", null, null, reserve));
+
+    try std.testing.expectEqual(@as(?u64, 1_000_000), lookupContextWindow("anthropic/claude-opus-5.6"));
+    try std.testing.expect(lookupPricing("anthropic/claude-opus-5.6") != null);
+    try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "anthropic/claude-opus-5.6", null, null, reserve));
+
+    try std.testing.expectEqual(@as(?u64, 1_000_000), lookupContextWindow("anthropic/claude-sonnet-5.6"));
+    try std.testing.expect(lookupPricing("anthropic/claude-sonnet-5.6") != null);
+    try std.testing.expectEqual(@as(u64, 360_000), effectiveCompactionThreshold("", "anthropic/claude-sonnet-5.6", null, null, reserve));
 
     try std.testing.expectEqual(@as(?u64, 1_000_000), lookupContextWindow("anthropic/claude-opus-5.5"));
     try std.testing.expect(lookupPricing("anthropic/claude-opus-5.5") != null);
@@ -1192,8 +1204,8 @@ test "meter rejects negative/NaN/Inf costs & pricing, saturates u64 tokens, and 
     try std.testing.expectEqual(@as(u64, 83_616), thr);
 }
 
-test "packed BUILTIN_MODELS stays compact and lossless across all 71 models and 17 tiered specs" {
-    try std.testing.expectEqual(@as(usize, 71), BUILTIN_MODELS.len);
+test "packed BUILTIN_MODELS stays compact and lossless across all 73 models and 17 tiered specs" {
+    try std.testing.expectEqual(@as(usize, 73), BUILTIN_MODELS.len);
     try std.testing.expect(@sizeOf(PackedModelSpec) <= 12);
 
     var tiered_count: usize = 0;
@@ -1227,6 +1239,18 @@ test "packed BUILTIN_MODELS stays compact and lossless across all 71 models and 
     try std.testing.expectApproxEqAbs(@as(f64, 0.125 / 1e6), haiku.standard.cache_write, 1e-18);
     try std.testing.expectApproxEqAbs(@as(f64, 0.625 / 1e6), haiku.long.?.cache_write, 1e-18);
     try std.testing.expectEqual(@as(u64, 100_000), haiku.long_above);
+
+    const opus56 = lookupPricing("claude-opus-5-6").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0 / 1e6), opus56.standard.input, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.20 / 1e6), opus56.standard.cached_input, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0 / 1e6), opus56.standard.cache_write, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 20.0 / 1e6), opus56.standard.output, 1e-18);
+
+    const sonnet56 = lookupPricing("claude-sonnet-5-6").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0 / 1e6), sonnet56.standard.input, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.10 / 1e6), sonnet56.standard.cached_input, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.50 / 1e6), sonnet56.standard.cache_write, 1e-18);
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0 / 1e6), sonnet56.standard.output, 1e-18);
 }
 
 test "Meta.toUsageObject emits all usage keys and clamps u64 values to i64" {

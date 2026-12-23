@@ -390,8 +390,12 @@ pub const Session = struct {
     pub fn isSubscriptionPlan(self: *const Session) bool {
         return self.cfg.is_chatgpt_plan or
             self.cfg.is_grok_plan or
+            self.cfg.is_codex_plan or
+            self.cfg.is_claude_plan or
             std.ascii.eqlIgnoreCase(self.cfg.auth_kind, "chatgpt") or
-            std.ascii.eqlIgnoreCase(self.cfg.auth_kind, "grok");
+            std.ascii.eqlIgnoreCase(self.cfg.auth_kind, "grok") or
+            std.ascii.eqlIgnoreCase(self.cfg.auth_kind, "codex") or
+            std.ascii.eqlIgnoreCase(self.cfg.auth_kind, "claude");
     }
 
     pub fn markCostHistoryUnknown(self: *Session) void {
@@ -1428,7 +1432,9 @@ pub const Session = struct {
             !self.cfg.stream or
             self.compaction.active or
             req_ctx.is_grok_plan or
-            responses.isXaiEndpoint(req_ctx.api_base))
+            req_ctx.is_codex_plan or
+            responses.isXaiEndpoint(req_ctx.api_base) or
+            responses.isCodexEndpoint(req_ctx.api_base))
         {
             return false;
         }
@@ -1977,6 +1983,11 @@ pub const Session = struct {
             .stream = self.cfg.stream,
             .is_chatgpt_plan = self.cfg.is_chatgpt_plan,
             .is_grok_plan = self.cfg.is_grok_plan,
+            .is_codex_plan = self.cfg.is_codex_plan,
+            .is_claude_plan = self.cfg.is_claude_plan,
+            .chatgpt_account_id = self.cfg.chatgpt_account_id,
+            .claude_account_uuid = self.cfg.claude_account_uuid,
+            .claude_device_id = self.cfg.claude_device_id,
             .grok_client_version = self.cfg.grok_client_version,
             .prompt_cache_key = self.cfg.prompt_cache_key,
             .reasoning_effort = self.cfg.reasoning_effort,
@@ -2005,7 +2016,7 @@ pub const Session = struct {
                 return null;
             }
         }
-        req_ctx.skip_body_json = !self.trace.enabled and (self.cfg.skip_body_json or self.shouldUseWebsocket(req_ctx));
+        req_ctx.skip_body_json = !self.cfg.is_claude_plan and !self.trace.enabled and (self.cfg.skip_body_json or self.shouldUseWebsocket(req_ctx));
 
         self.built_req = try provider_dispatch.buildRequest(self.cfg.provider, self.gpa, req_ctx);
         return try self.startRequestTransport(req_ctx, now_ms);
@@ -2216,7 +2227,10 @@ pub const Session = struct {
         }
 
         if (fail.status == 401 and
-            (std.mem.eql(u8, self.cfg.auth_kind, "chatgpt") or std.mem.eql(u8, self.cfg.auth_kind, "grok")) and
+            (std.mem.eql(u8, self.cfg.auth_kind, "chatgpt") or
+                std.mem.eql(u8, self.cfg.auth_kind, "grok") or
+                std.mem.eql(u8, self.cfg.auth_kind, "codex") or
+                std.mem.eql(u8, self.cfg.auth_kind, "claude")) and
             !self.auth_refreshed)
         {
             self.auth_refreshed = true;

@@ -59,10 +59,12 @@ jobs:
       - name: "Unit tests (profile: responses only)"
         run: zig build test -Dproviders=responses
 
-      - name: "Unit tests (profile: granular OAuth — chatgpt & grok)"
+      - name: "Unit tests (profile: granular OAuth — chatgpt, grok, codex, claude)"
         run: |
           zig build test -Dproviders=responses -Doauth=chatgpt
           zig build test -Dproviders=responses -Doauth=grok
+          zig build test -Dproviders=responses -Doauth=codex
+          zig build test -Dproviders=anthropic -Doauth=claude
 
       - name: "Unit tests (profile: anthropic only)"
         run: zig build test -Dproviders=anthropic

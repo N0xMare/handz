@@ -2,6 +2,19 @@
 
 All notable changes to `handz` (`hz`) are documented in this file.
 
+## [Unreleased]
+
+### Breaking / Behavioral Changes
+- **1:1 Provider & Auth Lane Standardization:** Standardized `hz login <lane>`, `hz logout <lane>`, and `--provider <lane>` to map 1-for-1: company names (`openai`, `xai`, `anthropic`, `openrouter`, `gemini`, `cerebras`) default to API-key auth, while product names (`chatgpt`, `codex`, `grok`, `claude`) default to their OAuth subscription lanes. Removed the `--api-key` login flag and the old `claude` alias of the Anthropic API-key lane; OAuth tokens under `--auth auto` remain strictly origin-pinned to official `https://` endpoints.
+
+### New Capabilities
+- **Codex device-code OAuth (`hz login codex`):** Device-code login printing the verification URL and one-time code, polling until approval, and storing tokens strictly in the isolated `codex` object of `~/.handz/auth.json` (never touching `~/.codex/auth.json` and not interchangeable with Sign in with ChatGPT). Inference posts to `https://chatgpt.com/backend-api/codex/responses` with Bearer + `chatgpt-account-id`, `hz logout codex` validates the issuer and revokes refresh tokens remotely, and `-Doauth=codex` compiles the lane independently.
+- **Claude subscription OAuth (`hz login claude`):** Paste-PKCE login storing tokens strictly in the isolated `claude` object of `~/.handz/auth.json` (never reading `~/.claude` or Claude Code Keychain). `--provider claude` posts Anthropic Messages with Bearer auth and the Claude Code dialect in front of the same handz prompt; `--provider anthropic` stays on `ANTHROPIC_API_KEY`. `-Doauth=claude` compiles the lane independently and is gated on `anthropic` + `net`.
+- **Claude Opus 5.6 and Sonnet 5.6:** Registered `claude-opus-5-6` and `claude-sonnet-5-6` with 1M context, official API pricing, adaptive thinking, mid-conversation `system` messages, and automatic dotted-slug normalization (`claude-opus-5.6`, `claude-sonnet-5.6`).
+
+### Architecture & Hardening
+- **Modular `src/native/auth/` & sans-IO `page_allocator` lint:** Split OAuth lanes and credential storage cleanly into modular `src/native/auth/` files (`chatgpt`, `grok`, `codex`, `claude`) and extended `tools/lint.zig` to reject `std.heap.page_allocator` in sans-IO `src/core/`.
+
 ## [0.0.4] - 2026-12-13
 
 Concurrent continuous-batching `EnginePlugin` ABI v2, zero-network local-GPU `hz mcp-serve --engine-plugin`, honest nullable cost metering (`CostState`), `gpt-6.3-astra` support, verified single-command `install.sh`, and portable `glibc 2.28` Linux releases (**1.28 MiB** stripped macOS ARM64 / **1.61 MiB** static Linux x86_64 / **766 KiB** stripped `-Dno-net` CLI+MCP+ACP).

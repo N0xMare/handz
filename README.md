@@ -10,7 +10,7 @@ Built in zero-dependency, pure **Zig 0.17.1 (`std`-only)** under the MIT license
 - **2-stage virtual memory & budget meter:** Automatically evicts old large tool outputs into lossless file pointers before falling back to pointer-backed summarization, while enforcing `--max-turns`, `--max-cost`, and reporting per-turn cache hit rate.
 - **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering; OpenAI & xAI Grok), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — with provider-bound sessions, zero-config single-credential auto-detect, and seamless same-provider `--model` switching on `--resume`.
 - **Purpose-built for inference speeds exceeding 5k tok/s:** Fast shell execution (in-process NOFORK helpers, direct `$PATH` spawn, or warm persistent Bash), automatic terminal output hygiene, immutable `hz attach` image blobs, and an optional zero-HTTP `dlopen` per-item `EnginePlugin` seam for O(1) KV prefix reuse.
-- **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), and MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`) — with in-process `--engine-plugin` support on CLI, daemon, ACP, and `hz mcp-serve` (both stdio, including `-Dno-net=true`, and `--http`), plus compile-time flags to strip unused surfaces, providers, OAuth lanes (`-Doauth=all|chatgpt|grok|none`), TLS, or networking.
+- **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), and MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`) — with in-process `--engine-plugin` support on CLI, daemon, ACP, and `hz mcp-serve` (both stdio, including `-Dno-net=true`, and `--http`), plus compile-time flags to strip unused surfaces, providers, OAuth lanes (`-Doauth=all|chatgpt|grok|codex|claude|none`), TLS, or networking.
 - **Tiny footprint:** `669 KiB`–`1.61 MiB` stripped native binaries (`750`–`898 KiB` self-hosted local-GPU), `324`–`450 KiB` WASM core (`133`–`180 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
 
 See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/user-guide.md](docs/user-guide.md)** for workflows and flags, **[docs/benchmarks.md](docs/benchmarks.md)** for live GPU/cloud traces, and **[SECURITY.md](SECURITY.md)** for the threat model and hardening controls.
@@ -38,17 +38,19 @@ See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/use
 Add `hz` to your `$PATH` (or `export PATH="$PWD/zig-out/bin:$PATH"`), authenticate with environment variables or `hz login`, and run:
 
 ```sh
-# 1. Authenticate via environment variables (takes precedence over saved keys;
+# 1. Authenticate via environment variables (company lanes default to API-key auth;
 #    a single configured credential auto-detects its provider & default model)
-export OPENAI_API_KEY="sk-..."        # openai-responses (default model: gpt-6.2-sol)
+export OPENAI_API_KEY="sk-..."        # openai           (default model: gpt-6.2-sol)
 export ANTHROPIC_API_KEY="sk-ant-..." # anthropic        (default model: claude-opus-5-5)
-export XAI_API_KEY="xai-..."          # grok / xai       (default model: grok-4.7-build-fast)
+export XAI_API_KEY="xai-..."          # xai              (default model: grok-4.7-build-fast)
 export CEREBRAS_API_KEY="csk-..."     # cerebras         (default model: qwen-3.8-27b)
 
-# Or sign in with OAuth (first login auto-sets default) or save keys (~/.handz/auth.json, 0600):
-hz login chatgpt                      # ChatGPT/Codex OAuth PKCE (prints authorize URL, paste callback URL)
-hz login grok                         # Grok Premium/Ultra OAuth device code (auth.x.ai)
-hz login xai                          # Also supports: openai, anthropic, cerebras, openrouter, gemini
+# Or sign in with OAuth (product lanes) or save API keys (company lanes) in ~/.handz/auth.json (0600):
+hz login chatgpt                      # Sign in with ChatGPT PKCE (prints authorize URL, paste callback URL)
+hz login codex                        # Codex device-code OAuth (prints verification URL and one-time code)
+hz login grok                         # Grok Premium/Ultra device-code OAuth (auth.x.ai)
+hz login claude                       # Claude subscription PKCE (prints authorize URL, paste code)
+hz login xai                          # API keys: openai, xai, anthropic, cerebras, openrouter, gemini
 hz status                             # Grouped Default / OAuth / API Keys / Paths / Build overview
 
 # 2. Run coding tasks with `-p` / `--prompt` and turn/cost budgets (`hz help` prints usage)
@@ -94,7 +96,7 @@ Full methodology, live host-surface traces, effort sweeps, growing-context curve
 Verification suites (run in CI on both `macos-latest` and `ubuntu-latest`):
 - `zig build check` (`fmt-check`, `lint`, `test`, `sim-smoke`) & `zig build test` across compile-time provider, surface, networking, and libc profiles
 - `zig build sim -Doptimize=ReleaseSafe -- --seeds 10000` (10,000-seed deterministic VOPR-lite fault-injection simulator)
-- `python3 tests/wire_conformance.py` (18 suites), `tests/host_surfaces_e2e.py` (5 suites), `tests/seams_e2e.py` (5 suites), `tests/abi_smoke.py`, `tests/examples_smoke.py`, `tests/install_sh_test.py` (10 suites)
+- `python3 tests/wire_conformance.py` (19 suites), `tests/host_surfaces_e2e.py` (5 suites), `tests/seams_e2e.py` (5 suites), `tests/abi_smoke.py`, `tests/examples_smoke.py`, `tests/install_sh_test.py` (10 suites)
 
 ## References
 

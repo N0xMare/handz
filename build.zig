@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
     const cli_only = b.option(bool, "cli-only", "Shorthand for -Dsurfaces=cli (build CLI-only hz without serve/acp/mcp surfaces)") orelse false;
     const surfaces_opt = b.option([]const u8, "surfaces", "Enabled host surfaces: 'all' (default), 'cli', or comma-separated subset of cli,serve,acp,mcp-serve,mcp");
     const providers_opt = b.option([]const u8, "providers", "Enabled model providers: 'all' (default), 'none', or comma-separated subset of responses,anthropic,chat") orelse "all";
-    const oauth_opt = b.option([]const u8, "oauth", "Enabled OAuth login providers: 'all' (default), 'none', or comma-separated subset of chatgpt,grok") orelse "all";
+    const oauth_opt = b.option([]const u8, "oauth", "Enabled OAuth login providers: 'all' (default), 'none', or comma-separated subset of chatgpt,grok,codex,claude") orelse "all";
     const no_tls = b.option(bool, "no-tls", "Disable TLS/X.509 (https:// and wss://); keep http:// and unix://") orelse false;
     const no_net = b.option(bool, "no-net", "Disable all networking (TCP/HTTP/TLS/WS/DNS/OAuth/network servers); local EnginePlugin + bash + optional stdio acp / mcp-serve") orelse false;
     const link_libc = b.option(bool, "link-libc", "Dynamically link libc (required on Linux for --engine-plugin dlopen)") orelse false;
@@ -21,7 +21,9 @@ pub fn build(b: *std.Build) void {
     const enable_tls = !no_tls and enable_net;
     const enable_chatgpt_oauth = oauth.chatgpt and enable_net and providers.responses;
     const enable_grok_oauth = oauth.grok and enable_net and providers.responses;
-    const enable_oauth = enable_chatgpt_oauth or enable_grok_oauth;
+    const enable_codex_oauth = oauth.codex and enable_net and providers.responses;
+    const enable_claude_oauth = oauth.claude and enable_net and providers.anthropic;
+    const enable_oauth = enable_chatgpt_oauth or enable_grok_oauth or enable_codex_oauth or enable_claude_oauth;
 
     const raw_surfaces: SurfaceFlags = if (surfaces_opt) |so|
         parseSurfacesOption(b, so)
@@ -53,6 +55,8 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_oauth", enable_oauth);
     build_options.addOption(bool, "enable_chatgpt_oauth", enable_chatgpt_oauth);
     build_options.addOption(bool, "enable_grok_oauth", enable_grok_oauth);
+    build_options.addOption(bool, "enable_codex_oauth", enable_codex_oauth);
+    build_options.addOption(bool, "enable_claude_oauth", enable_claude_oauth);
     build_options.addOption(bool, "enable_tls", enable_tls);
     build_options.addOption(bool, "enable_net", enable_net);
     const build_options_mod = build_options.createModule();
@@ -541,15 +545,17 @@ fn parseProvidersOption(b: *std.Build, raw: []const u8) ProviderFlags {
 const OauthFlags = struct {
     chatgpt: bool = false,
     grok: bool = false,
+    codex: bool = false,
+    claude: bool = false,
 };
 
 fn parseOauthOption(b: *std.Build, raw: []const u8) OauthFlags {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) {
-        @panic("Invalid -Doauth value '': expected 'all', 'none', or comma-separated subset of: chatgpt, grok");
+        @panic("Invalid -Doauth value '': expected 'all', 'none', or comma-separated subset of: chatgpt, grok, codex, claude");
     }
     if (std.ascii.eqlIgnoreCase(trimmed, "all")) {
-        return .{ .chatgpt = true, .grok = true };
+        return .{ .chatgpt = true, .grok = true, .codex = true, .claude = true };
     }
     if (std.ascii.eqlIgnoreCase(trimmed, "none")) {
         return .{};
@@ -563,8 +569,12 @@ fn parseOauthOption(b: *std.Build, raw: []const u8) OauthFlags {
             flags.chatgpt = true;
         } else if (std.ascii.eqlIgnoreCase(tok, "grok")) {
             flags.grok = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "codex")) {
+            flags.codex = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "claude")) {
+            flags.claude = true;
         } else {
-            @panic(b.fmt("Unknown -Doauth token '{s}'. Expected 'all', 'none', or comma-separated subset of: chatgpt, grok", .{tok}));
+            @panic(b.fmt("Unknown -Doauth token '{s}'. Expected 'all', 'none', or comma-separated subset of: chatgpt, grok, codex, claude", .{tok}));
         }
     }
     return flags;
