@@ -11,7 +11,7 @@ Built in zero-dependency, pure **Zig 0.17.1 (`std`-only)** under the MIT license
 - **Multi-provider with zero SDKs:** Native wire support for OpenAI Responses (SSE + WebSocket live steering; OpenAI & xAI Grok), Anthropic Messages (rolling prompt caching), and OpenAI-compatible Chat endpoints (Cerebras, OpenRouter, Gemini, and local TCP/`AF_UNIX` inference servers) — with provider-bound sessions, zero-config single-credential auto-detect, and seamless same-provider `--model` switching on `--resume`.
 - **Purpose-built for inference speeds exceeding 5k tok/s:** Fast shell execution (in-process NOFORK helpers, direct `$PATH` spawn, or warm persistent Bash), automatic terminal output hygiene, immutable `hz attach` image blobs, and an optional zero-HTTP `dlopen` per-item `EnginePlugin` seam for O(1) KV prefix reuse.
 - **Composable surfaces in one binary:** Includes CLI, HTTP/SSE/`AF_UNIX` daemon (`hz serve`), editor ACP (`hz acp`), and MCP server & CodeMode client (`hz mcp-serve` / `hz mcp`) — with in-process `--engine-plugin` support on CLI, daemon, ACP, and `hz mcp-serve` (both stdio, including `-Dno-net=true`, and `--http`), plus compile-time flags to strip unused surfaces, providers, OAuth lanes (`-Doauth=all|chatgpt|grok|codex|claude|none`), TLS, or networking.
-- **Tiny footprint:** `669 KiB`–`1.61 MiB` stripped native binaries (`750`–`898 KiB` self-hosted local-GPU), `324`–`450 KiB` WASM core (`133`–`180 KiB` gz), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
+- **Tiny footprint:** `601 KiB`–`1.66 MiB` stripped native binaries (`761`–`918 KiB` self-hosted local-GPU), `336`–`465 KiB` WASM core (`138`–`186 KiB` gz; `452 KiB` under `-Doauth=none`), `2.05 ms` cold start, and `3.40 MiB` peak RSS.
 
 See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/user-guide.md](docs/user-guide.md)** for workflows and flags, **[docs/benchmarks.md](docs/benchmarks.md)** for live GPU/cloud traces, and **[SECURITY.md](SECURITY.md)** for the threat model and hardening controls.
 
@@ -41,7 +41,7 @@ Add `hz` to your `$PATH` (or `export PATH="$PWD/zig-out/bin:$PATH"`), authentica
 # 1. Authenticate via environment variables (company lanes default to API-key auth;
 #    a single configured credential auto-detects its provider & default model)
 export OPENAI_API_KEY="sk-..."        # openai           (default model: gpt-6.2-sol)
-export ANTHROPIC_API_KEY="sk-ant-..." # anthropic        (default model: claude-opus-5-5)
+export ANTHROPIC_API_KEY="sk-ant-..." # anthropic        (default model: claude-opus-5-6, medium effort)
 export XAI_API_KEY="xai-..."          # xai              (default model: grok-4.7-build-fast)
 export CEREBRAS_API_KEY="csk-..."     # cerebras         (default model: qwen-3.8-27b)
 
@@ -49,7 +49,7 @@ export CEREBRAS_API_KEY="csk-..."     # cerebras         (default model: qwen-3.
 hz login chatgpt                      # Sign in with ChatGPT PKCE (prints authorize URL, paste callback URL)
 hz login codex                        # Codex device-code OAuth (prints verification URL and one-time code)
 hz login grok                         # Grok Premium/Ultra device-code OAuth (auth.x.ai)
-hz login claude                       # Claude subscription PKCE (prints authorize URL, paste code)
+hz login claude                       # Claude subscription PKCE (prints authorize URL, paste code#state or callback URL)
 hz login xai                          # API keys: openai, xai, anthropic, cerebras, openrouter, gemini
 hz status                             # Grouped Default / OAuth / API Keys / Paths / Build overview
 
@@ -77,8 +77,8 @@ Full methodology, live host-surface traces, effort sweeps, growing-context curve
 
 | Metric | Measured Result |
 | --- | --- |
-| Binary size (`ReleaseSmall`, stripped) | **1.28 MiB** macOS ARM64 (`1.47 MiB` raw) / **1.61 MiB** static x86_64 Linux / **1.30 MiB** static ARM64 Linux full; **750 KiB** macOS / **898 KiB** Linux self-hosted local-GPU; **669 KiB** macOS / **802 KiB** Linux zero-network CLI (`766 KiB` macOS `-Dno-net` CLI+MCP+ACP) |
-| WASM core (`handz.wasm`, `ReleaseSmall`) | **450 KiB** (**180 KiB** gz) all 3 providers / **324–334 KiB** (**133–137 KiB** gz) single-provider (`453 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
+| Binary size (`ReleaseSmall`, stripped) | **1.32 MiB** macOS ARM64 (`1.52 MiB` raw; `1.23 MiB` `-Doauth=none`) / **1.66 MiB** static x86_64 Linux / **1.34 MiB** static ARM64 Linux full; **761 KiB** macOS / **918 KiB** Linux self-hosted local-GPU; **681 KiB** macOS (`601 KiB` `-Dproviders=none`) / **821 KiB** Linux zero-network CLI (`761 KiB` macOS `-Dno-net` CLI+MCP+ACP) |
+| WASM core (`handz.wasm`, `ReleaseSmall`) | **465 KiB** (**186 KiB** gz) all 3 providers (**452 KiB** / **181 KiB** gz under `-Doauth=none`) / **336–345 KiB** (**138–141 KiB** gz) single-provider (`468 KiB` / `455 KiB` `handz-wasi.wasm`; see [docs/benchmarks.md](docs/benchmarks.md)) |
 | Cold startup & peak RSS (Xeon 6960P Linux) | **2.05 ms** cold start (52.5× faster than Python stdlib); **3.40 MiB** own `VmHWM` (`1.63 MiB/agent` in `hz serve` at `B=8`) |
 | 3-Tier Bash Router (`nl -ba \| sed -n`) | **39 µs** Tier-1 NOFORK / **122 µs** PersistentShell / `11,071 µs` cold bash (**284×**) |
 | Live RTX PRO 6000 Blackwell (`qwengine` ~1,000 tok/s) | `-Dno-net` in-process `EnginePlugin` passed 15/15 `minidb`; **0.56 ms** harness gap; **2.30–3.14 ms** mid-decode CUDA-graph cancel |
@@ -96,7 +96,7 @@ Full methodology, live host-surface traces, effort sweeps, growing-context curve
 Verification suites (run in CI on both `macos-latest` and `ubuntu-latest`):
 - `zig build check` (`fmt-check`, `lint`, `test`, `sim-smoke`) & `zig build test` across compile-time provider, surface, networking, and libc profiles
 - `zig build sim -Doptimize=ReleaseSafe -- --seeds 10000` (10,000-seed deterministic VOPR-lite fault-injection simulator)
-- `python3 tests/wire_conformance.py` (19 suites), `tests/host_surfaces_e2e.py` (5 suites), `tests/seams_e2e.py` (5 suites), `tests/abi_smoke.py`, `tests/examples_smoke.py`, `tests/install_sh_test.py` (10 suites)
+- `python3 tests/wire_conformance.py` (20 suites), `tests/host_surfaces_e2e.py` (5 suites), `tests/seams_e2e.py` (5 suites), `tests/abi_smoke.py`, `tests/examples_smoke.py`, `tests/install_sh_test.py` (10 suites)
 
 ## References
 

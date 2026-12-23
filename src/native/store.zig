@@ -17,6 +17,7 @@ pub const ServicePreset = struct {
     api_key_env: []const u8,
     api_base: []const u8,
     default_model: []const u8,
+    default_effort: ?[]const u8 = null,
 };
 
 /// Native supported 1:1 service presets (API-key presets set `api_key_env`; OAuth presets set `default_auth`).
@@ -56,6 +57,7 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .api_key_env = "XAI_API_KEY",
         .api_base = "https://api.x.ai/v1",
         .default_model = "grok-4.7-build-fast",
+        .default_effort = "high",
     },
     .{
         .name = "grok",
@@ -65,6 +67,7 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .api_key_env = "",
         .api_base = "https://api.x.ai/v1",
         .default_model = "grok-4.7-build-fast",
+        .default_effort = "high",
     },
     .{
         .name = "anthropic",
@@ -73,7 +76,8 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .default_auth = .api_key,
         .api_key_env = "ANTHROPIC_API_KEY",
         .api_base = "https://api.anthropic.com",
-        .default_model = "claude-opus-5-5",
+        .default_model = "claude-opus-5-6",
+        .default_effort = "medium",
     },
     .{
         .name = "claude",
@@ -82,7 +86,8 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .default_auth = .claude,
         .api_key_env = "",
         .api_base = "https://api.anthropic.com",
-        .default_model = "claude-opus-5-5",
+        .default_model = "claude-opus-5-6",
+        .default_effort = "medium",
     },
     .{
         .name = "openrouter",
@@ -91,7 +96,7 @@ pub const SERVICE_PRESETS = [_]ServicePreset{
         .default_auth = .api_key,
         .api_key_env = "OPENROUTER_API_KEY",
         .api_base = "https://openrouter.ai/api/v1",
-        .default_model = "anthropic/claude-opus-5.5",
+        .default_model = "anthropic/claude-opus-5.6",
     },
     .{
         .name = "gemini",
@@ -3457,6 +3462,7 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqualStrings("OPENAI_API_KEY", openai_p.api_key_env);
     try std.testing.expectEqualStrings("https://api.openai.com/v1", openai_p.api_base);
     try std.testing.expectEqualStrings("gpt-6.2-sol", openai_p.default_model);
+    try std.testing.expect(openai_p.default_effort == null);
 
     const chatgpt_p = findServicePreset("ChatGPT").?;
     try std.testing.expectEqualStrings("ChatGPT", chatgpt_p.label);
@@ -3465,6 +3471,7 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqualStrings("", chatgpt_p.api_key_env);
     try std.testing.expectEqualStrings("https://api.openai.com/v1", chatgpt_p.api_base);
     try std.testing.expectEqualStrings("gpt-6.2-sol", chatgpt_p.default_model);
+    try std.testing.expect(chatgpt_p.default_effort == null);
 
     const codex_p = findServicePreset("codex").?;
     try std.testing.expectEqualStrings("Codex", codex_p.label);
@@ -3473,6 +3480,7 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqualStrings("", codex_p.api_key_env);
     try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/codex", codex_p.api_base);
     try std.testing.expectEqualStrings("gpt-6.2-sol", codex_p.default_model);
+    try std.testing.expect(codex_p.default_effort == null);
 
     const xai_p = findServicePreset("XAI").?;
     try std.testing.expectEqualStrings("xai", xai_p.name);
@@ -3482,6 +3490,7 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqualStrings("XAI_API_KEY", xai_p.api_key_env);
     try std.testing.expectEqualStrings("https://api.x.ai/v1", xai_p.api_base);
     try std.testing.expectEqualStrings("grok-4.7-build-fast", xai_p.default_model);
+    try std.testing.expectEqualStrings("high", xai_p.default_effort.?);
 
     const grok_p = findServicePreset("grok").?;
     try std.testing.expectEqualStrings("grok", grok_p.name);
@@ -3491,6 +3500,7 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqualStrings("", grok_p.api_key_env);
     try std.testing.expectEqualStrings("https://api.x.ai/v1", grok_p.api_base);
     try std.testing.expectEqualStrings("grok-4.7-build-fast", grok_p.default_model);
+    try std.testing.expectEqualStrings("high", grok_p.default_effort.?);
 
     const anth_p = findServicePreset("ANTHROPIC").?;
     try std.testing.expectEqualStrings("Anthropic", anth_p.label);
@@ -3498,7 +3508,8 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqual(core.harness.AuthMode.api_key, anth_p.default_auth);
     try std.testing.expectEqualStrings("ANTHROPIC_API_KEY", anth_p.api_key_env);
     try std.testing.expectEqualStrings("https://api.anthropic.com", anth_p.api_base);
-    try std.testing.expectEqualStrings("claude-opus-5-5", anth_p.default_model);
+    try std.testing.expectEqualStrings("claude-opus-5-6", anth_p.default_model);
+    try std.testing.expectEqualStrings("medium", anth_p.default_effort.?);
 
     const claude_p = findServicePreset("claude").?;
     try std.testing.expectEqualStrings("Claude", claude_p.label);
@@ -3506,7 +3517,8 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqual(core.harness.AuthMode.claude, claude_p.default_auth);
     try std.testing.expectEqualStrings("", claude_p.api_key_env);
     try std.testing.expectEqualStrings("https://api.anthropic.com", claude_p.api_base);
-    try std.testing.expectEqualStrings("claude-opus-5-5", claude_p.default_model);
+    try std.testing.expectEqualStrings("claude-opus-5-6", claude_p.default_model);
+    try std.testing.expectEqualStrings("medium", claude_p.default_effort.?);
 
     const or_p = findServicePreset("openrouter").?;
     try std.testing.expectEqualStrings("OpenRouter", or_p.label);
@@ -3514,7 +3526,8 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqual(core.harness.AuthMode.api_key, or_p.default_auth);
     try std.testing.expectEqualStrings("OPENROUTER_API_KEY", or_p.api_key_env);
     try std.testing.expectEqualStrings("https://openrouter.ai/api/v1", or_p.api_base);
-    try std.testing.expectEqualStrings("anthropic/claude-opus-5.5", or_p.default_model);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5.6", or_p.default_model);
+    try std.testing.expect(or_p.default_effort == null);
 
     const gem_p = findServicePreset("gemini").?;
     try std.testing.expectEqualStrings("Google Gemini", gem_p.label);
@@ -3523,12 +3536,14 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqualStrings("GEMINI_API_KEY", gem_p.api_key_env);
     try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/openai", gem_p.api_base);
     try std.testing.expectEqualStrings("gemini-4-neon", gem_p.default_model);
+    try std.testing.expect(gem_p.default_effort == null);
 
     const google_p = findServicePreset("Google").?;
     try std.testing.expectEqualStrings("gemini", google_p.name);
     try std.testing.expectEqual(core.harness.AuthMode.api_key, google_p.default_auth);
     try std.testing.expectEqualStrings("GEMINI_API_KEY", google_p.api_key_env);
     try std.testing.expectEqualStrings("gemini-4-neon", google_p.default_model);
+    try std.testing.expect(google_p.default_effort == null);
 
     const cer_p = findServicePreset("cerebras").?;
     try std.testing.expectEqualStrings("Cerebras", cer_p.label);
@@ -3537,6 +3552,7 @@ test "store buildContextBlockForSession, parseShellModeFromConfigJson, and findS
     try std.testing.expectEqualStrings("CEREBRAS_API_KEY", cer_p.api_key_env);
     try std.testing.expectEqualStrings("https://api.cerebras.ai/v1", cer_p.api_base);
     try std.testing.expectEqualStrings("qwen-3.8-27b", cer_p.default_model);
+    try std.testing.expect(cer_p.default_effort == null);
 
     try std.testing.expect(findServicePreset("claude-subscription") == null);
     try std.testing.expect(findServicePreset("unknown") == null);

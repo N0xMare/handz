@@ -48,26 +48,29 @@ pub const ResolvedCreds = struct {
 pub const IsolatedTokenResult = struct {
     token: []u8,
     extra: ?[]u8 = null,
+    extra2: ?[]u8 = null,
 
     pub fn deinit(self: *IsolatedTokenResult, allocator: Allocator) void {
         if (self.token.len > 0) allocator.free(self.token);
         if (self.extra) |v| allocator.free(v);
+        if (self.extra2) |v| allocator.free(v);
         self.token = &.{};
         self.extra = null;
+        self.extra2 = null;
     }
 };
 
 pub const IsolatedStatusFields = struct {
-    email: ?[]u8,
+    identity: ?[]u8,
     issuer: ?[]u8,
     expires_at: f64,
     expired: bool,
     has_refresh: bool,
 
     pub fn deinit(self: *IsolatedStatusFields, allocator: Allocator) void {
-        if (self.email) |e| allocator.free(e);
+        if (self.identity) |id| allocator.free(id);
         if (self.issuer) |i| allocator.free(i);
-        self.email = null;
+        self.identity = null;
         self.issuer = null;
     }
 };
@@ -224,6 +227,25 @@ fn dupOptionalField(allocator: Allocator, obj: Value, field_opt: ?[]const u8) Al
     const val = json_util.getString(obj, field) orelse return null;
     if (val.len == 0) return null;
     return try allocator.dupe(u8, val);
+}
+
+fn buildIsolatedTokenResult(
+    allocator: Allocator,
+    token: []const u8,
+    obj: Value,
+    extra_field: ?[]const u8,
+    extra_field2: ?[]const u8,
+) Allocator.Error!IsolatedTokenResult {
+    const tok_dup = try allocator.dupe(u8, token);
+    errdefer allocator.free(tok_dup);
+    const extra_dup = try dupOptionalField(allocator, obj, extra_field);
+    errdefer if (extra_dup) |v| allocator.free(v);
+    const extra2_dup = try dupOptionalField(allocator, obj, extra_field2);
+    return .{
+        .token = tok_dup,
+        .extra = extra_dup,
+        .extra2 = extra2_dup,
+    };
 }
 
 pub const AuthStore = struct {
@@ -467,7 +489,12 @@ pub const AuthStore = struct {
         return false;
     }
 
-    pub fn isolatedStatusFields(self: AuthStore, key: []const u8, include_issuer: bool) Allocator.Error!?IsolatedStatusFields {
+    pub fn isolatedStatusFields(
+        self: AuthStore,
+        key: []const u8,
+        include_issuer: bool,
+        identity_field: []const u8,
+    ) Allocator.Error!?IsolatedStatusFields {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const aa = arena.allocator();
@@ -481,11 +508,11 @@ pub const AuthStore = struct {
         const rt = json_util.getString(obj, "refresh_token") orelse "";
         if (at.len == 0 and rt.len == 0) return null;
 
-        const email_dup: ?[]u8 = if (json_util.getString(obj, "email")) |em|
-            (if (em.len > 0) try self.allocator.dupe(u8, em) else null)
+        const identity_dup: ?[]u8 = if (json_util.getString(obj, identity_field)) |id|
+            (if (id.len > 0) try self.allocator.dupe(u8, id) else null)
         else
             null;
-        errdefer if (email_dup) |e| self.allocator.free(e);
+        errdefer if (identity_dup) |id| self.allocator.free(id);
 
         const issuer_dup: ?[]u8 = if (include_issuer) blk: {
             if (json_util.getString(obj, "issuer")) |iss| {
@@ -497,7 +524,7 @@ pub const AuthStore = struct {
 
         const expires_at = json_util.getFloat(obj, "expires_at") orelse 0.0;
         return .{
-            .email = email_dup,
+            .identity = identity_dup,
             .issuer = issuer_dup,
             .expires_at = expires_at,
             .expired = expires_at <= self.nowSec(),
@@ -511,6 +538,7 @@ pub const AuthStore = struct {
         force_refresh: bool,
         kind: AsyncRefreshKind,
         extra_field: ?[]const u8,
+        extra_field2: ?[]const u8,
         comptime refresher: fn (AuthStore, Allocator, *json_util.ObjectMap) AuthError!void,
     ) AuthError!IsolatedTokenResult {
         var seen_token: ?[]u8 = null;
@@ -530,25 +558,19 @@ pub const AuthStore = struct {
             if (!force_refresh and cur_tok != null and cur_tok.?.len > 0) {
                 if (rt == null or rt.?.len == 0) {
                     if (expires_at > now_sec) {
-                        const tok_dup = try self.allocator.dupe(u8, cur_tok.?);
-                        errdefer self.allocator.free(tok_dup);
-                        const extra_dup = try dupOptionalField(self.allocator, obj, extra_field);
-                        return .{ .token = tok_dup, .extra = extra_dup };
+                        return buildIsolatedTokenResult(self.allocator, cur_tok.?, obj, extra_field, extra_field2);
                     }
                 } else if (expires_at - util.SYNC_REFRESH_MARGIN_S > now_sec) {
                     if (expires_at - util.ASYNC_REFRESH_MARGIN_S <= now_sec) {
                         self.spawnAsyncRefresh(kind);
                     }
-                    const tok_dup = try self.allocator.dupe(u8, cur_tok.?);
-                    errdefer self.allocator.free(tok_dup);
-                    const extra_dup = try dupOptionalField(self.allocator, obj, extra_field);
-                    return .{ .token = tok_dup, .extra = extra_dup };
+                    return buildIsolatedTokenResult(self.allocator, cur_tok.?, obj, extra_field, extra_field2);
                 }
             }
             if (rt == null or rt.?.len == 0) return error.NeedLogin;
             if (cur_tok) |t| seen_token = try self.allocator.dupe(u8, t);
         }
-        return self.refreshIsolatedLocked(key, force_refresh, util.SYNC_REFRESH_MARGIN_S, seen_token, extra_field, refresher);
+        return self.refreshIsolatedLocked(key, force_refresh, util.SYNC_REFRESH_MARGIN_S, seen_token, extra_field, extra_field2, refresher);
     }
 
     pub fn refreshIsolatedLocked(
@@ -558,6 +580,7 @@ pub const AuthStore = struct {
         margin_s: f64,
         seen_token: ?[]const u8,
         extra_field: ?[]const u8,
+        extra_field2: ?[]const u8,
         comptime refresher: fn (AuthStore, Allocator, *json_util.ObjectMap) AuthError!void,
     ) AuthError!IsolatedTokenResult {
         const lp = try self.lockPath(self.allocator);
@@ -586,10 +609,7 @@ pub const AuthStore = struct {
         else
             (cur_tok != null and cur_tok.?.len > 0);
         if (fresh and cur_tok != null and cur_tok.?.len > 0 and (!force_refresh or token_changed)) {
-            const tok_dup = try self.allocator.dupe(u8, cur_tok.?);
-            errdefer self.allocator.free(tok_dup);
-            const extra_dup = try dupOptionalField(self.allocator, obj_val, extra_field);
-            return .{ .token = tok_dup, .extra = extra_dup };
+            return buildIsolatedTokenResult(self.allocator, cur_tok.?, obj_val, extra_field, extra_field2);
         }
 
         refresher(self, aa, obj_ptr) catch |err| switch (err) {
@@ -606,10 +626,7 @@ pub const AuthStore = struct {
                         const rt_rotated = latest_rt.len > 0 and !std.mem.eql(u8, latest_rt, rt);
                         const tok_rotated = latest_tok.len > 0 and (cur_tok == null or !std.mem.eql(u8, latest_tok, cur_tok.?));
                         if ((rt_rotated or tok_rotated) and latest_tok.len > 0 and latest_exp - margin_s > self.nowSec()) {
-                            const tok_dup = try self.allocator.dupe(u8, latest_tok);
-                            errdefer self.allocator.free(tok_dup);
-                            const extra_dup = try dupOptionalField(self.allocator, latest_obj, extra_field);
-                            return .{ .token = tok_dup, .extra = extra_dup };
+                            return buildIsolatedTokenResult(self.allocator, latest_tok, latest_obj, extra_field, extra_field2);
                         }
                         if (rt_rotated) {
                             return error.AuthFailed;
@@ -633,10 +650,7 @@ pub const AuthStore = struct {
         try self.persistRefreshedAuth(aa, root);
         const updated_val = Value{ .object = obj_ptr.* };
         const updated_tok = json_util.getString(updated_val, "access_token") orelse return error.AuthFailed;
-        const tok_dup = try self.allocator.dupe(u8, updated_tok);
-        errdefer self.allocator.free(tok_dup);
-        const extra_dup = try dupOptionalField(self.allocator, updated_val, extra_field);
-        return .{ .token = tok_dup, .extra = extra_dup };
+        return buildIsolatedTokenResult(self.allocator, updated_tok, updated_val, extra_field, extra_field2);
     }
 
     pub fn persistIsolatedUnderLock(
@@ -644,7 +658,7 @@ pub const AuthStore = struct {
         key: []const u8,
         comptime ResultT: type,
         ctx: anytype,
-        comptime apply_fn: fn (Allocator, *json_util.ObjectMap, @TypeOf(ctx), f64) AuthError!void,
+        comptime apply_fn: fn (Allocator, *json_util.ObjectMap, ?Value, @TypeOf(ctx), f64) AuthError!void,
         comptime extract_fn: fn (Allocator, Value, @TypeOf(ctx)) Allocator.Error!ResultT,
     ) AuthError!ResultT {
         const lp = try self.lockPath(self.allocator);
@@ -660,8 +674,9 @@ pub const AuthStore = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.AuthFailed,
         };
+        const existing = getIsolatedObject(root, key);
         var obj: json_util.ObjectMap = .empty;
-        try apply_fn(sa, &obj, ctx, self.nowSec());
+        try apply_fn(sa, &obj, existing, ctx, self.nowSec());
         try json_util.putValue(sa, &root, key, .{ .object = obj });
 
         self.saveAuthObj(sa, root) catch |err| switch (err) {
@@ -1101,14 +1116,21 @@ pub const AuthStore = struct {
         api_base: []const u8,
         api_key_env: ?[]const u8,
     ) bool {
-        _ = api_key_env;
         if (provider != .anthropic) return false;
         if (auth_mode != .auto) {
             return auth_mode == .claude and util.isAllowedExplicitOAuthBase(api_base, .claude);
         }
         if (comptime !build_options.enable_claude_oauth) return false;
-        if (!self.hasClaudeLogin()) return false;
-        return util.isExactAnthropicApiBase(api_base);
+        if (!util.isExactAnthropicApiBase(api_base)) return false;
+        const env_name = if (api_key_env) |e|
+            (if (e.len > 0) e else provider.defaultApiKeyEnv())
+        else
+            provider.defaultApiKeyEnv();
+        if (self.resolveApiKey(env_name) catch null) |k| {
+            self.allocator.free(k);
+            return false;
+        }
+        return self.hasClaudeLogin();
     }
 
     /// Resolves the credential for a model call.

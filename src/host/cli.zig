@@ -300,23 +300,21 @@ pub const RunFlags = struct {
     overrides: CliOverrides = .{},
 };
 
-fn oauthProfileLabel(chatgpt: bool, grok: bool, codex: bool, claude: bool) []const u8 {
+fn oauthProfileLabel(comptime chatgpt: bool, comptime grok: bool, comptime codex: bool, comptime claude: bool) []const u8 {
     if (chatgpt and grok and codex and claude) return "all";
     if (!chatgpt and !grok and !codex and !claude) return "none";
-    if (chatgpt and !grok and !codex and !claude) return "chatgpt";
-    if (!chatgpt and grok and !codex and !claude) return "grok";
-    if (!chatgpt and !grok and codex and !claude) return "codex";
-    if (!chatgpt and !grok and !codex and claude) return "claude";
-    if (chatgpt and grok and !codex and !claude) return "chatgpt,grok";
-    if (chatgpt and !grok and codex and !claude) return "chatgpt,codex";
-    if (chatgpt and !grok and !codex and claude) return "chatgpt,claude";
-    if (!chatgpt and grok and codex and !claude) return "grok,codex";
-    if (!chatgpt and grok and !codex and claude) return "grok,claude";
-    if (!chatgpt and !grok and codex and claude) return "codex,claude";
-    if (chatgpt and grok and codex and !claude) return "chatgpt,grok,codex";
-    if (chatgpt and grok and !codex and claude) return "chatgpt,grok,claude";
-    if (chatgpt and !grok and codex and claude) return "chatgpt,codex,claude";
-    return "grok,codex,claude";
+    comptime var label: []const u8 = "";
+    inline for (.{
+        .{ chatgpt, "chatgpt" },
+        .{ grok, "grok" },
+        .{ codex, "codex" },
+        .{ claude, "claude" },
+    }) |entry| {
+        if (entry[0]) {
+            label = if (label.len == 0) entry[1] else label ++ "," ++ entry[1];
+        }
+    }
+    return label;
 }
 
 fn writeBuildProfileFields(w: *Io.Writer) !void {
@@ -1060,6 +1058,8 @@ fn resolveEndpointDefaults(
     const has_explicit_api_base = overrides.api_base != null or hasNonEmptyEnv(environ_map, "HANDZ_API_BASE");
     const has_explicit_key_env = overrides.api_key_env != null or hasNonEmptyEnv(environ_map, "HANDZ_API_KEY_ENV");
     const has_explicit_model = overrides.model != null or hasNonEmptyEnv(environ_map, "HANDZ_MODEL");
+    const has_explicit_auth = overrides.auth_mode != null;
+    const has_explicit_effort = overrides.effort != null;
 
     const auth_str = explicitAuthMode(cfg.*);
     const auth_is_grok = auth_str != null and std.ascii.eqlIgnoreCase(auth_str.?, "grok");
@@ -1067,6 +1067,20 @@ fn resolveEndpointDefaults(
     const auth_is_codex = auth_str != null and std.ascii.eqlIgnoreCase(auth_str.?, "codex");
     const auth_is_claude = auth_str != null and std.ascii.eqlIgnoreCase(auth_str.?, "claude");
     const auth_is_none = auth_str != null and std.ascii.eqlIgnoreCase(auth_str.?, "none");
+
+    const auth_lane_preset: ?[]const u8 = if (has_explicit_auth and
+        !has_explicit_provider and
+        !has_explicit_api_base and
+        !has_explicit_key_env and
+        overrides.engine_plugin == null and
+        !cfg.contains("engine_plugin"))
+    blk: {
+        if (auth_is_grok) break :blk "grok";
+        if (auth_is_chatgpt) break :blk "chatgpt";
+        if (auth_is_codex) break :blk "codex";
+        if (auth_is_claude) break :blk "claude";
+        break :blk null;
+    } else null;
 
     const auto_prov: ?[]const u8 = if (!cfg.contains("provider") and
         saved.api_base == null and
@@ -1082,11 +1096,12 @@ fn resolveEndpointDefaults(
         break :blk detectSingleCredentialPreset(auth.AuthStore.init(a, io, home, environ_map));
     } else null;
 
-    const raw_prov = if (cfg.get("provider")) |v|
+    const raw_prov = auth_lane_preset orelse if (cfg.get("provider")) |v|
         (if (v == .string) v.string else default_prov_name)
     else
         (auto_prov orelse default_prov_name);
     const preset = store.findServicePreset(raw_prov);
+    const effective_explicit_provider = has_explicit_provider or auth_lane_preset != null;
 
     const prov: pmod.ProviderKind = if (preset) |p|
         p.provider
@@ -1095,7 +1110,7 @@ fn resolveEndpointDefaults(
     try json_util.putString(a, cfg, "provider", prov.toString());
 
     const switched_from_saved = blk: {
-        if (!has_explicit_provider) break :blk false;
+        if (!effective_explicit_provider) break :blk false;
         if (preset) |p| {
             const sp = saved.provider orelse break :blk true;
             if (sp != p.provider) break :blk true;
@@ -1131,7 +1146,7 @@ fn resolveEndpointDefaults(
         }
     }
     if (preset) |p| {
-        if (!has_explicit_key_env and (has_explicit_provider or auto_prov != null or !cfg.contains("api_key_env"))) {
+        if (!has_explicit_key_env and (effective_explicit_provider or auto_prov != null or !cfg.contains("api_key_env"))) {
             if (p.api_key_env.len > 0) {
                 try json_util.putString(a, cfg, "api_key_env", p.api_key_env);
             } else {
@@ -1156,8 +1171,9 @@ fn resolveEndpointDefaults(
             _ = cfg.orderedRemove("auth_mode");
         }
     }
-    if (!cfg.contains("reasoning_effort")) {
-        try json_util.putString(a, cfg, "reasoning_effort", "high");
+    const def_effort: []const u8 = if (preset) |p| (p.default_effort orelse "high") else "high";
+    if (!cfg.contains("reasoning_effort") or (switched_from_saved and !has_explicit_effort)) {
+        try json_util.putString(a, cfg, "reasoning_effort", def_effort);
     }
 }
 
@@ -1236,10 +1252,10 @@ pub fn parseWsModeValue(raw: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Reads `<session_dir>/config.json`, merges allowed safe fields (`model`, `reasoning_effort`/`effort`,
-/// `speed`, `service_tier`, `shell_mode`, `ws_mode`, `persist_mode`, `parallel_tools`,
-/// `max_output_tokens`/`max_tokens`), writes `<session_dir>/config.json` atomically, and returns
-/// the updated config JSON string.
+/// Reads `<session_dir>/config.json`, merges allowed safe fields (`provider`, `model`,
+/// `reasoning_effort`/`effort`, `speed`, `service_tier`, `shell_mode`, `ws_mode`, `persist_mode`,
+/// `parallel_tools`, `max_output_tokens`/`max_tokens`), writes `<session_dir>/config.json`
+/// atomically, and returns the updated config JSON string.
 pub fn patchSessionConfigFile(
     allocator: Allocator,
     io: Io,
@@ -1272,13 +1288,20 @@ pub fn patchSessionConfigFile(
             if (c != want) return error.ProviderSwitchNotSupported;
         }
         if (store.findServicePreset(trimmed_prov)) |preset| {
+            const switching_endpoint = blk: {
+                const existing_base = nonEmptyStr(.{ .object = cfg }, "api_base") orelse
+                    (if (cur) |c| c.defaultApiBase() else break :blk true);
+                const eb_clean = std.mem.trimEnd(u8, existing_base, "/");
+                const pb_clean = std.mem.trimEnd(u8, preset.api_base, "/");
+                break :blk !std.ascii.eqlIgnoreCase(eb_clean, pb_clean);
+            };
             try json_util.putString(a, &cfg, "api_base", preset.api_base);
             if (preset.api_key_env.len > 0) {
                 try json_util.putString(a, &cfg, "api_key_env", preset.api_key_env);
             } else {
                 _ = cfg.orderedRemove("api_key_env");
             }
-            if (patch.object.get("model") == null) {
+            if (patch.object.get("model") == null and (switching_endpoint or nonEmptyStr(.{ .object = cfg }, "model") == null)) {
                 try json_util.putString(a, &cfg, "model", preset.default_model);
             }
             try json_util.putString(a, &cfg, "auth", preset.default_auth.toString());
@@ -1894,7 +1917,7 @@ const LOGIN_HELP =
     \\  chatgpt       ChatGPT OAuth 2.0 + PKCE sign-in (paste redirect URL)
     \\  grok          Grok OAuth 2.0 device-code sign-in
     \\  codex         Codex device-code sign-in (prints verification URL and one-time code)
-    \\  claude        Claude OAuth 2.0 + PKCE sign-in (paste code, code#state, or callback URL)
+    \\  claude        Claude OAuth 2.0 + PKCE sign-in (paste code#state or callback URL)
     \\  openai        Save OPENAI_API_KEY     (OpenAI Responses API)
     \\  xai           Save XAI_API_KEY        (xAI Grok Responses API)
     \\  anthropic     Save ANTHROPIC_API_KEY  (Anthropic Messages API)
@@ -1931,12 +1954,28 @@ fn saveDefaultPreset(
     );
     try store.saveSetting(allocator, io, home, "model", .{ .string = preset.default_model });
     try store.saveSetting(allocator, io, home, "auth", .{ .string = preset.default_auth.toString() });
-    if (std.mem.eql(u8, preset.name, "grok") or std.mem.eql(u8, preset.name, "xai")) {
-        try store.saveSetting(allocator, io, home, "reasoning_effort", .{ .string = "high" });
-    }
+    try store.saveSetting(allocator, io, home, "reasoning_effort", .{ .string = preset.default_effort orelse "high" });
     const def_msg = try std.fmt.allocPrint(allocator, "Default provider set to {s} ({s}).\n", .{ preset.label, preset.default_model });
     defer allocator.free(def_msg);
     writeOptStream(io, out_w, false, def_msg);
+}
+
+fn oauthDisabledDetail(
+    comptime label: []const u8,
+    comptime oauth_flag: []const u8,
+    comptime prov_flag: []const u8,
+    comptime enable_net: bool,
+    comptime prov_enabled: bool,
+    comptime api_hint: ?[]const u8,
+) []const u8 {
+    if (!enable_net) {
+        return label ++ " OAuth is disabled in this no-net build (-Dno-net=true)";
+    }
+    const base = if (!prov_enabled)
+        label ++ " OAuth is disabled in this build (provider '" ++ prov_flag ++ "' is compiled out; rebuild with -Dproviders=" ++ prov_flag ++ " or -Dproviders=all)"
+    else
+        label ++ " OAuth is disabled in this build (rebuild with -Doauth=" ++ oauth_flag ++ " or -Doauth=all)";
+    return if (api_hint) |hint| base ++ hint else base;
 }
 
 fn cmdLoginWithIo(
@@ -2003,12 +2042,16 @@ fn cmdLoginWithIo(
     const should_set_default = set_default or !hasConfiguredGlobalProvider(allocator, io, home);
 
     if (key_env_override == null and std.ascii.eqlIgnoreCase(service, "grok")) {
+        const grok_disabled_detail = comptime oauthDisabledDetail(
+            "Grok",
+            "grok",
+            "responses",
+            build_options.enable_net,
+            build_options.enable_responses,
+            "; save an API key with `hz login xai`",
+        );
         if (comptime !build_options.enable_grok_oauth) {
-            const detail: []const u8 = if (!build_options.enable_net)
-                "Grok OAuth is disabled in this no-net build (-Dno-net=true)"
-            else
-                "Grok OAuth is disabled in this build (rebuild with -Doauth=grok or -Doauth=all); save an API key with `hz login xai`";
-            const msg = try std.fmt.allocPrint(allocator, "Sign-in failed: {s}\n", .{detail});
+            const msg = try std.fmt.allocPrint(allocator, "Sign-in failed: {s}\n", .{grok_disabled_detail});
             defer allocator.free(msg);
             writeOptStream(io, err_w, true, msg);
             return 1;
@@ -2016,7 +2059,7 @@ fn cmdLoginWithIo(
 
         var res = astore.loginGrokDeviceCode(false) catch |err| {
             const detail: []const u8 = switch (err) {
-                error.OAuthDisabled => "Grok OAuth is disabled in this build (rebuild with -Doauth=grok or -Doauth=all)",
+                error.OAuthDisabled => grok_disabled_detail,
                 error.DeviceCodeExpired => "device code expired; run `hz login grok` again",
                 error.LoginDenied => "authorization was denied",
                 else => @errorName(err),
@@ -2042,19 +2085,23 @@ fn cmdLoginWithIo(
     }
 
     if (key_env_override == null and std.ascii.eqlIgnoreCase(service, "codex")) {
+        const codex_disabled_detail = comptime oauthDisabledDetail(
+            "Codex",
+            "codex",
+            "responses",
+            build_options.enable_net,
+            build_options.enable_responses,
+            null,
+        );
         if (comptime !build_options.enable_codex_oauth) {
-            const detail: []const u8 = if (!build_options.enable_net)
-                "Codex OAuth is disabled in this no-net build (-Dno-net=true)"
-            else
-                "Codex OAuth is disabled in this build (rebuild with -Doauth=codex or -Doauth=all)";
-            const msg = try std.fmt.allocPrint(allocator, "Sign-in failed: {s}\n", .{detail});
+            const msg = try std.fmt.allocPrint(allocator, "Sign-in failed: {s}\n", .{codex_disabled_detail});
             defer allocator.free(msg);
             writeOptStream(io, err_w, true, msg);
             return 1;
         }
         var res = astore.loginCodexDeviceCode(false) catch |err| {
             const detail: []const u8 = switch (err) {
-                error.OAuthDisabled => "Codex OAuth is disabled in this build (rebuild with -Doauth=codex or -Doauth=all)",
+                error.OAuthDisabled => codex_disabled_detail,
                 error.DeviceCodeExpired => "device code expired; run `hz login codex` again",
                 error.LoginDenied => "authorization was denied",
                 else => @errorName(err),
@@ -2078,12 +2125,16 @@ fn cmdLoginWithIo(
     }
 
     if (key_env_override == null and std.ascii.eqlIgnoreCase(service, "claude")) {
+        const claude_disabled_detail = comptime oauthDisabledDetail(
+            "Claude",
+            "claude",
+            "anthropic",
+            build_options.enable_net,
+            build_options.enable_anthropic,
+            "; save an API key with `hz login anthropic`",
+        );
         if (comptime !build_options.enable_claude_oauth) {
-            const detail: []const u8 = if (!build_options.enable_net)
-                "Claude OAuth is disabled in this no-net build (-Dno-net=true)"
-            else
-                "Claude OAuth is disabled in this build (rebuild with -Doauth=claude or -Doauth=all); save an API key with `hz login anthropic`";
-            const msg = try std.fmt.allocPrint(allocator, "Sign-in failed: {s}\n", .{detail});
+            const msg = try std.fmt.allocPrint(allocator, "Sign-in failed: {s}\n", .{claude_disabled_detail});
             defer allocator.free(msg);
             writeOptStream(io, err_w, true, msg);
             return 1;
@@ -2104,7 +2155,7 @@ fn cmdLoginWithIo(
             .notify_fn = NotifyCtx.notify,
         }) catch |err| {
             const detail: []const u8 = switch (err) {
-                error.OAuthDisabled => "Claude OAuth is disabled in this build (rebuild with -Doauth=claude or -Doauth=all)",
+                error.OAuthDisabled => claude_disabled_detail,
                 else => @errorName(err),
             };
             const msg = try std.fmt.allocPrint(allocator, "Sign-in failed: {s}\n", .{detail});
@@ -2126,6 +2177,20 @@ fn cmdLoginWithIo(
     }
 
     if (key_env_override == null and std.ascii.eqlIgnoreCase(service, "chatgpt")) {
+        const chatgpt_disabled_detail = comptime oauthDisabledDetail(
+            "ChatGPT",
+            "chatgpt",
+            "responses",
+            build_options.enable_net,
+            build_options.enable_responses,
+            "; save an API key with `hz login <service>` or use `--auth none`",
+        );
+        if (comptime !build_options.enable_chatgpt_oauth) {
+            const msg = try std.fmt.allocPrint(allocator, "Sign-in failed: {s}\n", .{chatgpt_disabled_detail});
+            defer allocator.free(msg);
+            writeOptStream(io, err_w, true, msg);
+            return 1;
+        }
         const NotifyCtx = struct {
             io: Io,
             out_w: ?*Io.Writer,
@@ -2143,10 +2208,7 @@ fn cmdLoginWithIo(
             .notify_fn = NotifyCtx.notify,
         }) catch |err| {
             const detail: []const u8 = switch (err) {
-                error.OAuthDisabled => if (!build_options.enable_net)
-                    "OAuth is disabled in this no-net build (-Dno-net=true)"
-                else
-                    "ChatGPT OAuth is disabled in this build (rebuild with -Doauth=chatgpt or -Doauth=all); save an API key with `hz login <service>` or use `--auth none`",
+                error.OAuthDisabled => chatgpt_disabled_detail,
                 else => @errorName(err),
             };
             const msg = try std.fmt.allocPrint(allocator, "Sign-in failed: {s}\n", .{detail});
@@ -2332,7 +2394,10 @@ fn cmdLogoutWithWriters(
             had_err = true;
             break :blk false;
         };
-        if (astore.logoutCodex()) |_| {} else |err| {
+        var codex_concurrent = false;
+        if (astore.logoutCodex()) |res| {
+            codex_concurrent = res.concurrent_change;
+        } else |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const msg = try std.fmt.allocPrint(allocator, "hz logout: failed to sign out of Codex ({s})\n", .{@errorName(err)});
             defer allocator.free(msg);
@@ -2370,11 +2435,18 @@ fn cmdLogoutWithWriters(
             if (removed) removed_keys += 1;
         }
         if (had_err) return 1;
-        const msg = try std.fmt.allocPrint(
-            allocator,
-            "Signed out of ChatGPT, Grok, Codex, and Claude OAuth and removed {d} saved API key(s).\n",
-            .{removed_keys},
-        );
+        const msg = if (codex_concurrent)
+            try std.fmt.allocPrint(
+                allocator,
+                "Signed out of ChatGPT, Grok, and Claude OAuth (a newer Codex sign-in appeared concurrently and was kept) and removed {d} saved API key(s).\n",
+                .{removed_keys},
+            )
+        else
+            try std.fmt.allocPrint(
+                allocator,
+                "Signed out of ChatGPT, Grok, Codex, and Claude OAuth and removed {d} saved API key(s).\n",
+                .{removed_keys},
+            );
         defer allocator.free(msg);
         writeOptStream(io, out_w, false, msg);
         return 0;
@@ -3322,7 +3394,7 @@ test "buildSessionConfigJson defaults provider=openai-chat and auth=none for eng
     try std.testing.expectEqualStrings("openai-chat", json_util.getString(p_or.value, "provider").?);
     try std.testing.expectEqualStrings("https://openrouter.ai/api/v1", json_util.getString(p_or.value, "api_base").?);
     try std.testing.expectEqualStrings("OPENROUTER_API_KEY", json_util.getString(p_or.value, "api_key_env").?);
-    try std.testing.expectEqualStrings("anthropic/claude-opus-5.5", json_util.getString(p_or.value, "model").?);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5.6", json_util.getString(p_or.value, "model").?);
 
     const cfg_gem = try buildSessionConfigJson(gpa, io, home, "/tmp", null, .{ .provider = "google" });
     defer gpa.free(cfg_gem);
@@ -3341,8 +3413,9 @@ test "buildSessionConfigJson defaults provider=openai-chat and auth=none for eng
     try std.testing.expectEqualStrings("anthropic", json_util.getString(p_ant.value, "provider").?);
     try std.testing.expectEqualStrings("https://api.anthropic.com", json_util.getString(p_ant.value, "api_base").?);
     try std.testing.expectEqualStrings("ANTHROPIC_API_KEY", json_util.getString(p_ant.value, "api_key_env").?);
-    try std.testing.expectEqualStrings("claude-opus-5-5", json_util.getString(p_ant.value, "model").?);
+    try std.testing.expectEqualStrings("claude-opus-5-6", json_util.getString(p_ant.value, "model").?);
     try std.testing.expectEqualStrings("api_key", json_util.getString(p_ant.value, "auth").?);
+    try std.testing.expectEqualStrings("medium", json_util.getString(p_ant.value, "reasoning_effort").?);
 
     const cfg_ant_none = try buildSessionConfigJson(gpa, io, home, "/tmp", null, .{ .provider = "anthropic", .auth_mode = "none" });
     defer gpa.free(cfg_ant_none);
@@ -3926,7 +3999,14 @@ test "writeBuildProfile accurately formats oauth= across all compile-time OAuth 
     try std.testing.expectEqualStrings("claude", oauthProfileLabel(false, false, false, true));
     try std.testing.expectEqualStrings("chatgpt,grok", oauthProfileLabel(true, true, false, false));
     try std.testing.expectEqualStrings("chatgpt,codex", oauthProfileLabel(true, false, true, false));
+    try std.testing.expectEqualStrings("chatgpt,claude", oauthProfileLabel(true, false, false, true));
     try std.testing.expectEqualStrings("grok,codex", oauthProfileLabel(false, true, true, false));
+    try std.testing.expectEqualStrings("grok,claude", oauthProfileLabel(false, true, false, true));
+    try std.testing.expectEqualStrings("codex,claude", oauthProfileLabel(false, false, true, true));
+    try std.testing.expectEqualStrings("chatgpt,grok,codex", oauthProfileLabel(true, true, true, false));
+    try std.testing.expectEqualStrings("chatgpt,grok,claude", oauthProfileLabel(true, true, false, true));
+    try std.testing.expectEqualStrings("chatgpt,codex,claude", oauthProfileLabel(true, false, true, true));
+    try std.testing.expectEqualStrings("grok,codex,claude", oauthProfileLabel(false, true, true, true));
 
     const gpa = std.testing.allocator;
     var buf: Io.Writer.Allocating = .init(gpa);
@@ -4282,7 +4362,8 @@ test "grok/xai provider resolution and zero-config single-credential auto-detect
         try std.testing.expectEqualStrings("anthropic", json_util.getString(p.value, "provider").?);
         try std.testing.expectEqualStrings("https://api.anthropic.com", json_util.getString(p.value, "api_base").?);
         try std.testing.expectEqualStrings("ANTHROPIC_API_KEY", json_util.getString(p.value, "api_key_env").?);
-        try std.testing.expectEqualStrings("claude-opus-5-5", json_util.getString(p.value, "model").?);
+        try std.testing.expectEqualStrings("claude-opus-5-6", json_util.getString(p.value, "model").?);
+        try std.testing.expectEqualStrings("medium", json_util.getString(p.value, "reasoning_effort").?);
 
         // Explicit --api-base is preserved while still auto-detecting single credential.
         const cfg_base = try buildSessionConfigJson(gpa, io, home, "/tmp", &env, .{ .api_base = "http://127.0.0.1:9999" });
@@ -4291,7 +4372,7 @@ test "grok/xai provider resolution and zero-config single-credential auto-detect
         defer pb.deinit();
         try std.testing.expectEqualStrings("anthropic", json_util.getString(pb.value, "provider").?);
         try std.testing.expectEqualStrings("http://127.0.0.1:9999", json_util.getString(pb.value, "api_base").?);
-        try std.testing.expectEqualStrings("claude-opus-5-5", json_util.getString(pb.value, "model").?);
+        try std.testing.expectEqualStrings("claude-opus-5-6", json_util.getString(pb.value, "model").?);
 
         // Explicit --auth none disables credential-based auto-detect.
         const cfg_none = try buildSessionConfigJson(gpa, io, home, "/tmp", &env, .{
@@ -4427,7 +4508,7 @@ test "cmdLogin first-login auto-default, subsequent login preservation, cmdStatu
         try std.testing.expectEqualStrings("high", json_util.getString(p.value, "reasoning_effort").?);
     }
 
-    // Removed `--api-key` login flag and `claude` service fail closed with exit 2.
+    // Removed `--api-key` login flag and `claude-subscription` service fail closed with exit 2.
     {
         var out_buf: Io.Writer.Allocating = .init(gpa);
         defer out_buf.deinit();
@@ -4488,7 +4569,8 @@ test "cmdLogin first-login auto-default, subsequent login preservation, cmdStatu
         var p = try json_util.parse(gpa, raw_cfg);
         defer p.deinit();
         try std.testing.expectEqualStrings("anthropic", json_util.getString(p.value, "provider").?);
-        try std.testing.expectEqualStrings("claude-opus-5-5", json_util.getString(p.value, "model").?);
+        try std.testing.expectEqualStrings("claude-opus-5-6", json_util.getString(p.value, "model").?);
+        try std.testing.expectEqualStrings("medium", json_util.getString(p.value, "reasoning_effort").?);
     }
 
     // 4. `hz status` displays grouped Default/OAuth/API Keys/Paths/Build sections, and `hz logout --all` clears everything.
@@ -4500,7 +4582,7 @@ test "cmdLogin first-login auto-default, subsequent login preservation, cmdStatu
         const rc = try cmdStatusWithWriters(gpa, io, &env, &.{}, &st_out.writer, &st_err.writer);
         try std.testing.expectEqual(@as(u8, 0), rc);
         try std.testing.expectEqual(@as(usize, 0), st_err.written().len);
-        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "Default:  anthropic · claude-opus-5-5 · high · https://api.anthropic.com (config.json)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "Default:  anthropic · claude-opus-5-6 · medium · https://api.anthropic.com (config.json)") != null);
         try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "API Keys:\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "  XAI_API_KEY         saved\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, st_out.written(), "  ANTHROPIC_API_KEY   saved\n") != null);
@@ -4605,7 +4687,11 @@ test "cmdLogin first-login auto-default, subsequent login preservation, cmdStatu
         defer err_buf.deinit();
         const rc = try cmdLoginWithIo(gpa, io, &env, &.{"grok"}, null, &out_buf.writer, &err_buf.writer);
         try std.testing.expectEqual(@as(u8, 1), rc);
-        if (comptime build_options.enable_net) {
+        if (comptime !build_options.enable_net) {
+            try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "-Dno-net=true") != null);
+        } else if (comptime !build_options.enable_responses) {
+            try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "-Dproviders=responses") != null);
+        } else {
             try std.testing.expect(std.mem.indexOf(u8, err_buf.written(), "-Doauth=grok") != null);
         }
     }
@@ -4765,7 +4851,7 @@ test "bare hz login/logout print help, removed login flags fail closed, hz statu
         var err_buf: Io.Writer.Allocating = .init(gpa);
         defer err_buf.deinit();
         try std.testing.expectEqual(@as(u8, 0), try cmdStatusWithWriters(gpa, io, &env_one, &.{}, &out_buf.writer, &err_buf.writer));
-        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "Default:  auto-detect: anthropic (claude-opus-5-5)\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "Default:  auto-detect: anthropic (claude-opus-5-6)\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "  ANTHROPIC_API_KEY   environment\n") != null);
     }
 
@@ -5250,4 +5336,250 @@ test "TurnOverrides shares create parsing and frees partially duplicated strings
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.copy, .{turn});
+}
+
+test "resolveEndpointDefaults lets explicit --auth claude/codex override saved grok default while preserving explicit --api-base" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const hex = std.fmt.bytesToHex(r, .lower);
+    const home = try std.fmt.allocPrint(gpa, "/tmp/handz-auth-override-{s}", .{&hex});
+    defer {
+        store.deleteTreeAuto(io, home);
+        gpa.free(home);
+    }
+    try store.ensureDir(io, home);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("HANDZ_HOME", home);
+
+    var preset_out: Io.Writer.Allocating = .init(gpa);
+    defer preset_out.deinit();
+
+    // saveDefaultPreset writes preset.default_effort ("medium" for anthropic/claude, "high" for openai/grok).
+    try saveDefaultPreset(gpa, io, home, store.findServicePreset("claude").?, &preset_out.writer);
+    {
+        const raw = (try store.loadSettingsRaw(gpa, io, home)).?;
+        defer gpa.free(raw);
+        var p = try json_util.parse(gpa, raw);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("medium", json_util.getString(p.value, "reasoning_effort").?);
+    }
+    try saveDefaultPreset(gpa, io, home, store.findServicePreset("openai").?, &preset_out.writer);
+    {
+        const raw = (try store.loadSettingsRaw(gpa, io, home)).?;
+        defer gpa.free(raw);
+        var p = try json_util.parse(gpa, raw);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("high", json_util.getString(p.value, "reasoning_effort").?);
+    }
+
+    // Save grok as global default, then override with `--auth claude` and `--auth codex` without `--provider`.
+    try saveDefaultPreset(gpa, io, home, store.findServicePreset("grok").?, &preset_out.writer);
+    {
+        const cfg_claude = try buildSessionConfigJson(gpa, io, home, "/tmp", &env, .{ .auth_mode = "claude" });
+        defer gpa.free(cfg_claude);
+        var p = try json_util.parse(gpa, cfg_claude);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("anthropic", json_util.getString(p.value, "provider").?);
+        try std.testing.expectEqualStrings("https://api.anthropic.com", json_util.getString(p.value, "api_base").?);
+        try std.testing.expectEqualStrings("claude-opus-5-6", json_util.getString(p.value, "model").?);
+        try std.testing.expectEqualStrings("medium", json_util.getString(p.value, "reasoning_effort").?);
+        try std.testing.expectEqualStrings("claude", json_util.getString(p.value, "auth").?);
+        try std.testing.expect(json_util.getString(p.value, "api_key_env") == null);
+    }
+    {
+        const cfg_codex = try buildSessionConfigJson(gpa, io, home, "/tmp", &env, .{ .auth_mode = "codex" });
+        defer gpa.free(cfg_codex);
+        var p = try json_util.parse(gpa, cfg_codex);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("openai-responses", json_util.getString(p.value, "provider").?);
+        try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/codex", json_util.getString(p.value, "api_base").?);
+        try std.testing.expectEqualStrings("gpt-6.2-sol", json_util.getString(p.value, "model").?);
+        try std.testing.expectEqualStrings("high", json_util.getString(p.value, "reasoning_effort").?);
+        try std.testing.expectEqualStrings("codex", json_util.getString(p.value, "auth").?);
+        try std.testing.expect(json_util.getString(p.value, "api_key_env") == null);
+    }
+    {
+        const cfg_effort = try buildSessionConfigJson(gpa, io, home, "/tmp", &env, .{
+            .auth_mode = "claude",
+            .effort = "max",
+        });
+        defer gpa.free(cfg_effort);
+        var p = try json_util.parse(gpa, cfg_effort);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("anthropic", json_util.getString(p.value, "provider").?);
+        try std.testing.expectEqualStrings("max", json_util.getString(p.value, "reasoning_effort").?);
+    }
+    {
+        // Explicit `--api-base` stays untouched so runtime fails closed with InvalidOAuthEndpoint.
+        const cfg_evil = try buildSessionConfigJson(gpa, io, home, "/tmp", &env, .{
+            .auth_mode = "claude",
+            .api_base = "https://evil.example",
+        });
+        defer gpa.free(cfg_evil);
+        var p = try json_util.parse(gpa, cfg_evil);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("https://evil.example", json_util.getString(p.value, "api_base").?);
+        try std.testing.expectEqualStrings("claude", json_util.getString(p.value, "auth").?);
+    }
+
+    // Same-endpoint switch (`anthropic` API key -> `--auth claude`) clears `api_key_env` while preserving saved custom model.
+    try saveDefaultPreset(gpa, io, home, store.findServicePreset("anthropic").?, &preset_out.writer);
+    try store.saveSetting(gpa, io, home, "model", .{ .string = "claude-sonnet-5-6" });
+    {
+        const cfg_same = try buildSessionConfigJson(gpa, io, home, "/tmp", &env, .{ .auth_mode = "claude" });
+        defer gpa.free(cfg_same);
+        var p = try json_util.parse(gpa, cfg_same);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("anthropic", json_util.getString(p.value, "provider").?);
+        try std.testing.expectEqualStrings("https://api.anthropic.com", json_util.getString(p.value, "api_base").?);
+        try std.testing.expectEqualStrings("claude-sonnet-5-6", json_util.getString(p.value, "model").?);
+        try std.testing.expectEqualStrings("claude", json_util.getString(p.value, "auth").?);
+        try std.testing.expect(json_util.getString(p.value, "api_key_env") == null);
+    }
+}
+
+test "patchSessionConfigFile preserves model on same-endpoint preset switch and adopts preset default on cross-endpoint switch" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var r: [4]u8 = undefined;
+    io.random(&r);
+    const hex = std.fmt.bytesToHex(r, .lower);
+    const sdir = try std.fmt.allocPrint(gpa, "/tmp/hz-cli-patch-endpoint-{s}", .{&hex});
+    defer {
+        store.deleteTreeAuto(io, sdir);
+        gpa.free(sdir);
+    }
+    try store.ensureDir(io, sdir);
+    const cfg_path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{sdir});
+    defer gpa.free(cfg_path);
+
+    // 1. anthropic <-> claude (same endpoint, trailing slash ignored): preserves custom model.
+    try store.writeFileAtomic(
+        gpa,
+        io,
+        cfg_path,
+        "{\"provider\":\"anthropic\",\"api_base\":\"https://api.anthropic.com/\",\"api_key_env\":\"ANTHROPIC_API_KEY\",\"auth\":\"api_key\",\"model\":\"claude-sonnet-5-6\"}\n",
+        false,
+    );
+    {
+        var patch = try json_util.parse(gpa, "{\"provider\":\"claude\"}");
+        defer patch.deinit();
+        const out = try patchSessionConfigFile(gpa, io, sdir, patch.value);
+        defer gpa.free(out);
+        var u = try json_util.parse(gpa, out);
+        defer u.deinit();
+        try std.testing.expectEqualStrings("claude-sonnet-5-6", json_util.getString(u.value, "model").?);
+        try std.testing.expectEqualStrings("claude", json_util.getString(u.value, "auth").?);
+        try std.testing.expect(json_util.getString(u.value, "api_key_env") == null);
+    }
+    {
+        var patch = try json_util.parse(gpa, "{\"provider\":\"anthropic\"}");
+        defer patch.deinit();
+        const out = try patchSessionConfigFile(gpa, io, sdir, patch.value);
+        defer gpa.free(out);
+        var u = try json_util.parse(gpa, out);
+        defer u.deinit();
+        try std.testing.expectEqualStrings("claude-sonnet-5-6", json_util.getString(u.value, "model").?);
+        try std.testing.expectEqualStrings("api_key", json_util.getString(u.value, "auth").?);
+        try std.testing.expectEqualStrings("ANTHROPIC_API_KEY", json_util.getString(u.value, "api_key_env").?);
+    }
+
+    // 2. openai <-> chatgpt (same endpoint): preserves custom model.
+    try store.writeFileAtomic(
+        gpa,
+        io,
+        cfg_path,
+        "{\"provider\":\"openai-responses\",\"api_base\":\"https://api.openai.com/v1\",\"api_key_env\":\"OPENAI_API_KEY\",\"auth\":\"api_key\",\"model\":\"gpt-6.2-custom\"}\n",
+        false,
+    );
+    {
+        var patch = try json_util.parse(gpa, "{\"provider\":\"chatgpt\"}");
+        defer patch.deinit();
+        const out = try patchSessionConfigFile(gpa, io, sdir, patch.value);
+        defer gpa.free(out);
+        var u = try json_util.parse(gpa, out);
+        defer u.deinit();
+        try std.testing.expectEqualStrings("gpt-6.2-custom", json_util.getString(u.value, "model").?);
+        try std.testing.expectEqualStrings("chatgpt", json_util.getString(u.value, "auth").?);
+        try std.testing.expect(json_util.getString(u.value, "api_key_env") == null);
+    }
+    {
+        var patch = try json_util.parse(gpa, "{\"provider\":\"openai\"}");
+        defer patch.deinit();
+        const out = try patchSessionConfigFile(gpa, io, sdir, patch.value);
+        defer gpa.free(out);
+        var u = try json_util.parse(gpa, out);
+        defer u.deinit();
+        try std.testing.expectEqualStrings("gpt-6.2-custom", json_util.getString(u.value, "model").?);
+        try std.testing.expectEqualStrings("api_key", json_util.getString(u.value, "auth").?);
+        try std.testing.expectEqualStrings("OPENAI_API_KEY", json_util.getString(u.value, "api_key_env").?);
+    }
+
+    // 3. xai -> codex (cross-endpoint): adopts codex preset.default_model.
+    try store.writeFileAtomic(
+        gpa,
+        io,
+        cfg_path,
+        "{\"provider\":\"openai-responses\",\"api_base\":\"https://api.x.ai/v1\",\"api_key_env\":\"XAI_API_KEY\",\"auth\":\"api_key\",\"model\":\"grok-4.7-build-fast\"}\n",
+        false,
+    );
+    {
+        var patch = try json_util.parse(gpa, "{\"provider\":\"codex\"}");
+        defer patch.deinit();
+        const out = try patchSessionConfigFile(gpa, io, sdir, patch.value);
+        defer gpa.free(out);
+        var u = try json_util.parse(gpa, out);
+        defer u.deinit();
+        try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/codex", json_util.getString(u.value, "api_base").?);
+        try std.testing.expectEqualStrings("gpt-6.2-sol", json_util.getString(u.value, "model").?);
+        try std.testing.expectEqualStrings("codex", json_util.getString(u.value, "auth").?);
+        try std.testing.expect(json_util.getString(u.value, "api_key_env") == null);
+    }
+
+    // 4. Missing model on same-endpoint switch fills preset.default_model.
+    try store.writeFileAtomic(
+        gpa,
+        io,
+        cfg_path,
+        "{\"provider\":\"anthropic\",\"api_base\":\"https://api.anthropic.com\"}\n",
+        false,
+    );
+    {
+        var patch = try json_util.parse(gpa, "{\"provider\":\"claude\"}");
+        defer patch.deinit();
+        const out = try patchSessionConfigFile(gpa, io, sdir, patch.value);
+        defer gpa.free(out);
+        var u = try json_util.parse(gpa, out);
+        defer u.deinit();
+        try std.testing.expectEqualStrings("claude-opus-5-6", json_util.getString(u.value, "model").?);
+    }
+}
+
+test "oauthDisabledDetail cites compiled-out provider vs disabled oauth lane vs no-net" {
+    const no_net = comptime oauthDisabledDetail("Grok", "grok", "responses", false, false, "; save an API key with `hz login xai`");
+    try std.testing.expectEqualStrings("Grok OAuth is disabled in this no-net build (-Dno-net=true)", no_net);
+
+    const no_resp = comptime oauthDisabledDetail("Codex", "codex", "responses", true, false, null);
+    try std.testing.expect(std.mem.indexOf(u8, no_resp, "provider 'responses' is compiled out; rebuild with -Dproviders=responses or -Dproviders=all") != null);
+    try std.testing.expect(std.mem.indexOf(u8, no_resp, "-Doauth=") == null);
+
+    const no_ant = comptime oauthDisabledDetail("Claude", "claude", "anthropic", true, false, "; save an API key with `hz login anthropic`");
+    try std.testing.expect(std.mem.indexOf(u8, no_ant, "provider 'anthropic' is compiled out; rebuild with -Dproviders=anthropic or -Dproviders=all") != null);
+    try std.testing.expect(std.mem.indexOf(u8, no_ant, "hz login anthropic") != null);
+    try std.testing.expect(std.mem.indexOf(u8, no_ant, "-Doauth=") == null);
+
+    const no_oauth_grok = comptime oauthDisabledDetail("Grok", "grok", "responses", true, true, "; save an API key with `hz login xai`");
+    try std.testing.expect(std.mem.indexOf(u8, no_oauth_grok, "rebuild with -Doauth=grok or -Doauth=all") != null);
+    try std.testing.expect(std.mem.indexOf(u8, no_oauth_grok, "hz login xai") != null);
+    try std.testing.expect(std.mem.indexOf(u8, no_oauth_grok, "-Dproviders=") == null);
+
+    const no_oauth_claude = comptime oauthDisabledDetail("Claude", "claude", "anthropic", true, true, "; save an API key with `hz login anthropic`");
+    try std.testing.expect(std.mem.indexOf(u8, no_oauth_claude, "rebuild with -Doauth=claude or -Doauth=all") != null);
+    try std.testing.expect(std.mem.indexOf(u8, no_oauth_claude, "-Dproviders=") == null);
 }

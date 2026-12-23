@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 const json_util = @import("../json_util.zig");
 const sse = @import("../sse.zig");
@@ -7,7 +8,7 @@ const transcript = @import("../transcript.zig");
 const calltrace = @import("../calltrace.zig");
 const mod = @import("mod.zig");
 const common = @import("common.zig");
-const claude_costume = @import("claude_costume.zig");
+const claude_costume = if (build_options.enable_claude_oauth) @import("claude_costume.zig") else struct {};
 
 pub const Value = json_util.Value;
 
@@ -55,9 +56,10 @@ pub fn claudeName(model: []const u8) []const u8 {
 
 fn wireClaudeModel(allocator: Allocator, dep: []const u8) ![]const u8 {
     const idx = common.indexOfIgnoreCase(dep, "claude-") orelse return dep;
-    if (std.mem.indexOfScalar(u8, dep[idx..], '.') == null) return dep;
+    const end = std.mem.indexOfScalarPos(u8, dep, idx, '@') orelse dep.len;
+    if (std.mem.indexOfScalar(u8, dep[idx..end], '.') == null) return dep;
     const out = try allocator.dupe(u8, dep);
-    for (out[idx..]) |*ch| {
+    for (out[idx..end]) |*ch| {
         if (ch.* == '.') ch.* = '-';
     }
     return out;
@@ -1196,7 +1198,6 @@ fn buildRequestBodyParams(
         try json_util.putValue(aa, &params, "tool_choice", .{ .object = tc });
     }
 
-    try common.applyRequestExtra(aa, &params, ctx.request_extra);
     return params;
 }
 
@@ -1223,10 +1224,14 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
     const extra_overrides_tools = common.extraOverridesKey(ctx.request_extra, "tools");
     const use_cached_tools = use_fast and !extra_overrides_tools and
         ctx.cached_tools_json != null and !common.isEmptyJsonArray(ctx.cached_tools_json.?);
+    const use_claude_plan = (comptime build_options.enable_claude_oauth) and ctx.is_claude_plan;
     var params = try buildRequestBodyParams(aa, ctx, old, max_tokens, use_cached_tools, prep.messages_val);
-    if (ctx.is_claude_plan) {
-        try claude_costume.applySystemAndMetadata(aa, &params, ctx);
+    if (comptime build_options.enable_claude_oauth) {
+        if (use_claude_plan) {
+            try claude_costume.applySystemAndMetadata(aa, &params, ctx);
+        }
     }
+    try common.applyRequestExtra(aa, &params, ctx.request_extra);
 
     var points = prep.points;
     var wire_message_count = prep.wire_message_count;
@@ -1248,9 +1253,9 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
 
     const trace_body: Value = if (use_fast) .null else Value{ .object = params };
     const trace_frame: Value = if (use_fast) Value{ .object = params } else .null;
-    const can_skip_body = ctx.skip_body_json and use_fast and !ctx.is_claude_plan;
+    const can_skip_body = ctx.skip_body_json and use_fast and !use_claude_plan;
 
-    var body_json: []const u8 = if (can_skip_body)
+    const body_json: []const u8 = if (can_skip_body)
         ""
     else if (use_fast)
         try json_util.stringifyObjectWithRawArrayAndField(
@@ -1277,11 +1282,12 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         break :blk try json_util.stringify(aa, Value{ .object = wire_obj });
     } else try json_util.stringify(aa, trace_body);
 
-    if (ctx.is_claude_plan and body_json.len > 0) {
-        const attested = try aa.dupe(u8, body_json);
-        try claude_costume.attestCch(aa, attested);
-        claude_costume.patchAttestedSystem(&params, attested);
-        body_json = attested;
+    if (comptime build_options.enable_claude_oauth) {
+        if (use_claude_plan and body_json.len > 0 and !common.extraOverridesKey(ctx.request_extra, "system")) {
+            const attested = @constCast(body_json);
+            try claude_costume.attestCch(attested);
+            claude_costume.patchAttestedSystem(&params, attested);
+        }
     }
 
     const raw_base = if (ctx.api_base.len > 0) ctx.api_base else mod.ProviderKind.anthropic.defaultApiBase();
@@ -1290,23 +1296,29 @@ pub fn buildRequest(gpa: Allocator, ctx: mod.RequestContext) !mod.BuiltRequest {
         try std.fmt.allocPrint(aa, "{s}/messages", .{base})
     else
         try std.fmt.allocPrint(aa, "{s}/v1/messages", .{base});
-    const url = if (ctx.is_claude_plan)
-        try std.fmt.allocPrint(aa, "{s}?{s}", .{ path_url, claude_costume.MESSAGES_QUERY })
-    else
-        path_url;
+    const url = if (comptime build_options.enable_claude_oauth) blk: {
+        if (use_claude_plan) {
+            break :blk try std.fmt.allocPrint(aa, "{s}?{s}", .{ path_url, claude_costume.MESSAGES_QUERY });
+        }
+        break :blk path_url;
+    } else path_url;
 
-    var headers_slice = try common.buildBaseHeaders(
+    const max_provider_hdrs: usize = if (build_options.enable_claude_oauth) 1 + claude_costume.PROVIDER_HEADER_COUNT else 1;
+    var provider_hdrs: [max_provider_hdrs]common.HeaderKV = undefined;
+    provider_hdrs[0] = .{ .name = "anthropic-version", .value = ANTHROPIC_VERSION };
+    const provider_hdr_len: usize = if (comptime build_options.enable_claude_oauth) blk: {
+        if (use_claude_plan) {
+            claude_costume.fillHeaders(ctx, provider_hdrs[1..max_provider_hdrs]);
+            break :blk max_provider_hdrs;
+        }
+        break :blk 1;
+    } else 1;
+    const headers_slice = try common.buildBaseHeaders(
         aa,
         ctx,
-        if (ctx.is_claude_plan) .bearer else .x_api_key,
-        &.{.{ .name = "anthropic-version", .value = ANTHROPIC_VERSION }},
+        if (use_claude_plan) .bearer else .x_api_key,
+        provider_hdrs[0..provider_hdr_len],
     );
-    if (ctx.is_claude_plan) {
-        var hdrs: std.ArrayList(mod.Header) = .empty;
-        try hdrs.appendSlice(aa, headers_slice);
-        try claude_costume.applyHeaders(aa, &hdrs, ctx);
-        headers_slice = try hdrs.toOwnedSlice(aa);
-    }
 
     std.debug.assert(can_skip_body or body_json.len > 0);
     if (use_fast) {
@@ -3400,51 +3412,156 @@ test "buildRequest: claude plan costume, bearer, attested cch, and API-key path 
     const aa = arena.allocator();
 
     const tools = try json_util.parseLeaky(aa, "[]");
-    const items = try json_util.parseLeaky(aa, "[{\"role\":\"user\",\"content\":\"hello\"}]");
-    var req = try buildRequest(gpa, .{
-        .provider = .anthropic,
-        .model = "claude-opus-5-6",
-        .api_base = "https://api.anthropic.com",
-        .system_prompt = "You are a coding agent.",
-        .tools_spec = tools,
-        .items = items.array.items,
-        .session_id = "sess-claude",
-        .stream = true,
-        .is_claude_plan = true,
-        .claude_account_uuid = "acct-1",
-        .claude_device_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        .token = "oauth-claude",
-    });
-    defer req.deinit();
+    const items = try json_util.parseLeaky(aa, "[{\"role\":\"user\",\"content\":\"日本語の文章です。これはテスト用の長い文です。\"}]");
+    if (comptime build_options.enable_claude_oauth) {
+        var req = try buildRequest(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-6",
+            .api_base = "https://api.anthropic.com",
+            .system_prompt = "You are a coding agent.",
+            .tools_spec = tools,
+            .items = items.array.items,
+            .session_id = "sess\"claude",
+            .stream = true,
+            .is_claude_plan = true,
+            .claude_account_uuid = "acct-1",
+            .claude_device_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            .token = "oauth-claude",
+        });
+        defer req.deinit();
 
-    try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages?beta=true", req.url);
-    var saw_bearer = false;
-    var saw_beta = false;
-    var saw_ua = false;
-    for (req.headers) |h| {
-        try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "x-api-key"));
-        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-            try std.testing.expectEqualStrings("Bearer oauth-claude", h.value);
-            saw_bearer = true;
-        } else if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
-            try std.testing.expect(std.mem.indexOf(u8, h.value, "oauth-2025-04-20") != null);
-            saw_beta = true;
-        } else if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
-            try std.testing.expectEqualStrings(claude_costume.USER_AGENT, h.value);
-            saw_ua = true;
+        try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages?beta=true", req.url);
+        var saw_bearer = false;
+        var saw_beta = false;
+        var saw_ua = false;
+        for (req.headers) |h| {
+            try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "x-api-key"));
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                try std.testing.expectEqualStrings("Bearer oauth-claude", h.value);
+                saw_bearer = true;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
+                try std.testing.expect(std.mem.indexOf(u8, h.value, "oauth-2025-04-20") != null);
+                saw_beta = true;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+                try std.testing.expectEqualStrings(claude_costume.USER_AGENT, h.value);
+                saw_ua = true;
+            }
         }
+        try std.testing.expect(saw_bearer and saw_beta and saw_ua);
+        try std.testing.expect(std.mem.indexOf(u8, req.body_json, "cch=00000") == null);
+        try std.testing.expect(claude_costume.cchMatchesBody(req.body_json));
+        const wire = try json_util.parseLeaky(aa, req.body_json);
+        const system = json_util.getArray(wire, "system").?;
+        try std.testing.expectEqual(@as(usize, 3), system.len);
+        try std.testing.expect(std.mem.indexOf(u8, json_util.getString(system[0], "text").?, "x-anthropic-billing-header:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, json_util.getString(system[0], "text").?, "cc_version=2.1.354.e07;") != null);
+        try std.testing.expectEqualStrings(claude_costume.IDENTITY, json_util.getString(system[1], "text").?);
+        try std.testing.expectEqualStrings("You are a coding agent.", json_util.getString(system[2], "text").?);
+        const meta = wire.object.get("metadata").?;
+        const user_id = try json_util.parseLeaky(aa, json_util.getString(meta, "user_id").?);
+        try std.testing.expectEqualStrings("acct-1", json_util.getString(user_id, "account_uuid").?);
+        try std.testing.expectEqualStrings("sess\"claude", json_util.getString(user_id, "session_id").?);
+
+        const extra_body = try json_util.parseLeaky(aa, "{\"system\":\"override-system\",\"metadata\":{\"user_id\":\"override-user\"}}");
+        const extra_hdrs = [_]mod.Header{
+            .{ .name = @constCast("User-Agent"), .value = @constCast("custom-agent/2") },
+            .{ .name = @constCast("anthropic-beta"), .value = @constCast("custom-beta") },
+            .{ .name = @constCast("Accept"), .value = @constCast("application/custom") },
+        };
+        var override_req = try buildRequest(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-6",
+            .api_base = "https://api.anthropic.com",
+            .system_prompt = "You are a coding agent.",
+            .tools_spec = tools,
+            .items = items.array.items,
+            .session_id = "sess-override",
+            .stream = true,
+            .is_claude_plan = true,
+            .claude_account_uuid = "acct-1",
+            .claude_device_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            .token = "oauth-claude",
+            .extra_headers = &extra_hdrs,
+            .request_extra = extra_body,
+        });
+        defer override_req.deinit();
+        const override_wire = try json_util.parseLeaky(aa, override_req.body_json);
+        try std.testing.expectEqualStrings("override-system", json_util.getString(override_wire, "system").?);
+        try std.testing.expectEqualStrings("override-user", json_util.getString(override_wire.object.get("metadata").?, "user_id").?);
+        try std.testing.expect(std.mem.indexOf(u8, override_req.body_json, "x-anthropic-billing-header:") == null);
+
+        // Overriding `system` skips cch attestation so billing markers inside messages are never mutated or rejected.
+        const billing_msg_items = try json_util.parseLeaky(aa, "[{\"role\":\"user\",\"content\":\"check x-anthropic-billing-header: cch=00000\"}]");
+        var billing_msg_req = try buildRequest(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-6",
+            .api_base = "https://api.anthropic.com",
+            .system_prompt = "You are a coding agent.",
+            .tools_spec = tools,
+            .items = billing_msg_items.array.items,
+            .session_id = "sess-override-msg",
+            .stream = true,
+            .is_claude_plan = true,
+            .claude_account_uuid = "acct-1",
+            .claude_device_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            .token = "oauth-claude",
+            .request_extra = extra_body,
+        });
+        defer billing_msg_req.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, billing_msg_req.body_json, "check x-anthropic-billing-header: cch=00000") != null);
+        var saw_ua_override = false;
+        var saw_beta_override = false;
+        var saw_accept_override = false;
+        var saw_app = false;
+        for (override_req.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+                try std.testing.expectEqualStrings("custom-agent/2", h.value);
+                saw_ua_override = true;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "anthropic-beta")) {
+                try std.testing.expectEqualStrings("custom-beta", h.value);
+                saw_beta_override = true;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "accept")) {
+                try std.testing.expectEqualStrings("application/custom", h.value);
+                saw_accept_override = true;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "x-app")) {
+                try std.testing.expectEqualStrings("cli", h.value);
+                saw_app = true;
+            }
+        }
+        try std.testing.expect(saw_ua_override and saw_beta_override and saw_accept_override and saw_app);
+    } else {
+        var disabled_req = try buildRequest(gpa, .{
+            .provider = .anthropic,
+            .model = "claude-opus-5-6",
+            .api_base = "https://api.anthropic.com",
+            .system_prompt = "You are a coding agent.",
+            .tools_spec = tools,
+            .items = items.array.items,
+            .session_id = "sess-disabled",
+            .stream = true,
+            .is_claude_plan = true,
+            .claude_account_uuid = "acct-1",
+            .claude_device_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            .token = "oauth-claude",
+        });
+        defer disabled_req.deinit();
+
+        try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages", disabled_req.url);
+        var saw_api_key = false;
+        for (disabled_req.headers) |h| {
+            try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "authorization"));
+            try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "anthropic-beta"));
+            try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "x-app"));
+            if (std.ascii.eqlIgnoreCase(h.name, "x-api-key")) {
+                try std.testing.expectEqualStrings("oauth-claude", h.value);
+                saw_api_key = true;
+            }
+        }
+        try std.testing.expect(saw_api_key);
+        const disabled_wire = try json_util.parseLeaky(aa, disabled_req.body_json);
+        try std.testing.expectEqualStrings("You are a coding agent.", json_util.getString(disabled_wire, "system").?);
+        try std.testing.expect(disabled_wire.object.get("metadata") == null);
     }
-    try std.testing.expect(saw_bearer and saw_beta and saw_ua);
-    try std.testing.expect(std.mem.indexOf(u8, req.body_json, "cch=00000") == null);
-    try std.testing.expect(try claude_costume.cchMatchesBody(gpa, req.body_json));
-    const wire = try json_util.parseLeaky(aa, req.body_json);
-    const system = json_util.getArray(wire, "system").?;
-    try std.testing.expectEqual(@as(usize, 3), system.len);
-    try std.testing.expect(std.mem.indexOf(u8, json_util.getString(system[0], "text").?, "x-anthropic-billing-header:") != null);
-    try std.testing.expectEqualStrings(claude_costume.IDENTITY, json_util.getString(system[1], "text").?);
-    try std.testing.expectEqualStrings("You are a coding agent.", json_util.getString(system[2], "text").?);
-    const meta = wire.object.get("metadata").?;
-    try std.testing.expect(std.mem.indexOf(u8, json_util.getString(meta, "user_id").?, "\"account_uuid\":\"acct-1\"") != null);
 
     var api_req = try buildRequest(gpa, .{
         .provider = .anthropic,
@@ -3461,4 +3578,23 @@ test "buildRequest: claude plan costume, bearer, attested cch, and API-key path 
     try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages", api_req.url);
     const api_wire = try json_util.parseLeaky(aa, api_req.body_json);
     try std.testing.expectEqualStrings("You are a coding agent.", json_util.getString(api_wire, "system").?);
+}
+
+test "anthropic wireClaudeModel normalizes Claude dots without touching @account suffixes" {
+    const gpa = std.testing.allocator;
+
+    const bare = try wireClaudeModel(gpa, "claude-opus-5.6");
+    defer gpa.free(bare);
+    try std.testing.expectEqualStrings("claude-opus-5-6", bare);
+
+    const gw = try wireClaudeModel(gpa, "gw/claude-opus-5.6@team.prod");
+    defer gpa.free(gw);
+    try std.testing.expectEqualStrings("gw/claude-opus-5-6@team.prod", gw);
+
+    var no_alloc = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const unchanged_in = "gw/claude-opus-5-6@team.prod";
+    const unchanged = try wireClaudeModel(no_alloc.allocator(), unchanged_in);
+    try std.testing.expectEqual(unchanged_in.ptr, unchanged.ptr);
+    try std.testing.expectEqualStrings(unchanged_in, unchanged);
+    try std.testing.expectEqual(@as(usize, 0), no_alloc.alloc_index);
 }

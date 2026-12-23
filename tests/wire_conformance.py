@@ -286,7 +286,7 @@ def test_anthropic_raw_sse_cache_points_retry_cut_and_refusal() -> None:
         body0 = srv.requests[0]
         assert body0["model"] == "claude-opus-5-5" and body0["max_tokens"] == 128000 and body0["stream"] is True
         assert body0["thinking"] == {"type": "adaptive"}
-        assert body0["output_config"] == {"effort": "high"}
+        assert body0["output_config"] == {"effort": "medium"}
         assert body0["cache_control"] == {"type": "ephemeral"}
         assert body0["tools"][0]["eager_input_streaming"] is True
 
@@ -875,7 +875,8 @@ def test_auth_login_keys_and_chatgpt_refresh() -> None:
         assert r_auto_ant.stdout.strip() == "Anthropic auto-detected."
         assert len(ant_auto_srv.requests) == 1 and ant_auto_srv.paths == ["/v1/messages"]
         assert ant_auto_srv.headers[0]["x-api-key"] == "sk-ant-auto-only"
-        assert ant_auto_srv.requests[0]["model"] == "claude-opus-5-5"
+        assert ant_auto_srv.requests[0]["model"] == "claude-opus-5-6"
+        assert ant_auto_srv.requests[0]["output_config"] == {"effort": "medium"}
 
         home_auto_xai = root / "home_auto_xai"
         xai_auto_srv = mp.FakeResponses([[mp.say("xAI auto-detected.")]])
@@ -3091,17 +3092,30 @@ def test_codex_oauth_and_1to1_lanes() -> None:
             assert "chatgpt-account-id" not in cgpt_hdrs
 
             r_codex_lane = run_hz(
-                ["-p", "codex lane", "--provider", "codex", "--api-base", codex_lane_resp.url],
+                ["-p", "codex lane", "--provider", "codex", "--api-base", codex_lane_resp.url, "--json"],
                 env=gpt_lane_env,
                 cwd=work,
             )
             assert r_codex_lane.returncode == 0, f"--provider codex failed: {r_codex_lane.stderr}\n{r_codex_lane.stdout}"
+            cdx_events = [json.loads(ln) for ln in r_codex_lane.stdout.splitlines() if ln.strip()]
+            cdx_res = next(e for e in cdx_events if e.get("type") == "result")
+            assert "cost_usd" in cdx_res["usage"] and cdx_res["usage"]["cost_usd"] is None, (
+                f"expected null cost_usd on Codex OAuth, got: {cdx_res}"
+            )
             cdx_hdrs = {k.lower(): v for k, v in codex_lane_resp.headers[0].items()}
             assert cdx_hdrs.get("authorization") == "Bearer codex-lane-access", f"unexpected codex headers: {cdx_hdrs}"
             assert cdx_hdrs.get("chatgpt-account-id") == mp.FakeCodexAuth.ACCOUNT_ID
             assert cdx_hdrs.get("originator") == "handz"
             assert uuid_re.match(cdx_hdrs.get("session_id", ""))
             assert "session-id" not in cdx_hdrs
+
+            r_codex_mc = run_hz(
+                ["-p", "codex max cost fail-fast", "--provider", "codex", "--api-base", codex_lane_resp.url, "--max-cost", "0.50"],
+                env=gpt_lane_env,
+                cwd=work,
+            )
+            assert r_codex_mc.returncode != 0, f"expected --max-cost fail-fast on Codex OAuth: {r_codex_mc.stdout}\n{r_codex_mc.stderr}"
+            assert len(codex_lane_resp.requests) == 1, "expected zero extra requests on Codex --max-cost fail-fast"
 
             r_oai_lane = run_hz(
                 ["-p", "openai api lane", "--provider", "openai", "--api-base", openai_lane_resp.url + "/v1"],
@@ -3244,7 +3258,7 @@ def test_codex_oauth_and_1to1_lanes() -> None:
             assert b0["model"] == slug.replace(".", "-")
             assert b0["max_tokens"] == 128000
             assert b0["thinking"] == {"type": "adaptive"}
-            assert b0["output_config"] == {"effort": "high"}
+            assert b0["output_config"] == {"effort": "medium"}
             assert isinstance(b0.get("system"), str)
             msgs1 = ant56_srv.requests[1]["messages"]
             assert msgs1[3]["role"] == "system" and "/ 1,000,000" in msgs1[3]["content"], (
@@ -3364,22 +3378,45 @@ def test_claude_oauth_and_1to1_lanes() -> None:
 
             r_run = run_hz(
                 ["-p", "claude dialect check", "--provider", "claude",
-                 "--api-base", claude_srv.url, "--max-tokens", "128"],
+                 "--api-base", claude_srv.url, "--max-tokens", "128", "--json"],
                 env=claude_env,
                 cwd=work,
             )
             assert r_run.returncode == 0, f"hz Claude run failed: {r_run.stderr}\n{r_run.stdout}"
-            assert r_run.stdout.strip() == "claude authed"
+            cl_events = [json.loads(ln) for ln in r_run.stdout.splitlines() if ln.strip()]
+            cl_res_ev = next(e for e in cl_events if e.get("type") == "result")
+            assert cl_res_ev["summary"].strip() == "claude authed"
+            assert "cost_usd" in cl_res_ev["usage"] and cl_res_ev["usage"]["cost_usd"] is None, (
+                f"expected null cost_usd on Claude OAuth, got: {cl_res_ev}"
+            )
             assert len(claude_auth.refreshes) == 1
             assert claude_auth.refreshes[0].get("grant_type") == "refresh_token"
             assert claude_auth.refreshes[0].get("client_id") == mp.FakeClaudeAuth.CLIENT_ID
             _assert_claude_dialect(
                 claude_srv,
                 token="claude-access-2",
-                model="claude-opus-5-5",
+                model="claude-opus-5-6",
                 account=mp.FakeClaudeAuth.ACCOUNT_UUID,
                 device=device_id,
             )
+            assert claude_srv.requests[0]["output_config"] == {"effort": "medium"}
+
+            cl_sid = Path(cl_res_ev["session"]).name
+            r_verify = run_hz(["trace", cl_sid, "--verify"], env=claude_env, cwd=work)
+            assert r_verify.returncode == 0, (
+                f"hz trace --verify failed on Claude OAuth session:\nstdout={r_verify.stdout}\nstderr={r_verify.stderr}"
+            )
+
+            r_claude_mc = run_hz(
+                ["-p", "claude max cost fail-fast", "--provider", "claude",
+                 "--api-base", claude_srv.url, "--max-cost", "0.50"],
+                env=claude_env,
+                cwd=work,
+            )
+            assert r_claude_mc.returncode != 0, (
+                f"expected --max-cost fail-fast on Claude OAuth:\n{r_claude_mc.stdout}\n{r_claude_mc.stderr}"
+            )
+            assert len(claude_srv.requests) == 1, "expected zero requests on Claude --max-cost fail-fast"
 
             r_401 = run_hz(
                 ["-p", "claude 401 refresh", "--provider", "claude",
@@ -3490,13 +3527,65 @@ def test_claude_oauth_and_1to1_lanes() -> None:
             _assert_claude_dialect(
                 both_oauth,
                 token="claude-lane-access",
-                model="claude-opus-5-5",
+                model="claude-opus-5-6",
                 account="acct-both",
                 device="abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
             )
+            assert both_oauth.requests[0]["output_config"] == {"effort": "medium"}
         finally:
             both_api.close()
             both_oauth.close()
+
+        # Final 401 failure on Claude OAuth reports Claude sign-in guidance (never $ANTHROPIC_API_KEY).
+        home_401 = root / "home_401"
+        home_401.mkdir()
+        (home_401 / "auth.json").write_text(
+            json.dumps({
+                "claude": {
+                    "access_token": "claude-401-access",
+                    "refresh_token": "claude-401-rt",
+                    "expires_at": time.time() + 3600.0,
+                    "account_uuid": "acct-401",
+                    "device_id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                }
+            }),
+            encoding="utf-8",
+        )
+        err401_srv = mp.FakeAnthropic([
+            ("error", 401, {"type": "error", "error": {"type": "authentication_error", "message": "revoked"}}),
+            ("error", 401, {"type": "error", "error": {"type": "authentication_error", "message": "still revoked"}}),
+        ])
+        err401_auth = mp.FakeClaudeAuth()
+        try:
+            r_401_fail = run_hz(
+                ["-p", "claude final 401", "--provider", "claude", "--api-base", err401_srv.url],
+                env=_clean_auth_env(home_401, {"HANDZ_CLAUDE_AUTH_BASE": err401_auth.url}),
+                cwd=work,
+            )
+            assert r_401_fail.returncode != 0
+            shown_401 = r_401_fail.stdout + r_401_fail.stderr
+            assert "Claude sign-in" in shown_401 and "hz login claude" in shown_401, (
+                f"expected Claude 401 sign-in guidance, got:\n{shown_401}"
+            )
+            assert "ANTHROPIC_API_KEY" not in shown_401, f"unexpected API-key hint on Claude 401:\n{shown_401}"
+        finally:
+            err401_srv.close()
+            err401_auth.close()
+
+        # Bare stateless code paste without `#state` must fail closed on `hz login claude`.
+        home_bare = root / "home_bare"
+        bare_auth = mp.FakeClaudeAuth()
+        try:
+            r_bare = run_hz(
+                ["login", "claude"],
+                env=_clean_auth_env(home_bare, {"HANDZ_CLAUDE_AUTH_BASE": bare_auth.url}),
+                cwd=work,
+                stdin_text="bare-code-without-state-123456\n",
+            )
+            assert r_bare.returncode != 0, f"expected bare stateless code to fail closed: {r_bare.stdout}\n{r_bare.stderr}"
+            assert bare_auth.exchanges == []
+        finally:
+            bare_auth.close()
 
         for slug in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-opus-5-5", "claude-opus-5.6"):
             model_srv = mp.FakeAnthropic([[mp.text(f"{slug} ok")]])

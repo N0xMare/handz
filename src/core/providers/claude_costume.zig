@@ -98,28 +98,13 @@ fn utf16UnitAt(text: []const u8, want: usize) u16 {
 }
 
 pub fn ccVersionSuffix(first_user_text: []const u8, version: []const u8) [3]u8 {
-    var picked: [6]u8 = undefined;
+    // Three UTF-16 samples, each at most one BMP scalar (3 UTF-8 bytes).
+    var picked: [9]u8 = undefined;
     var n: usize = 0;
     for (VERSION_INDICES) |idx| {
         const unit = utf16UnitAt(first_user_text, idx);
-        if (unit >= 0xD800 and unit <= 0xDFFF) {
-            const repl = "\u{FFFD}";
-            @memcpy(picked[n..][0..repl.len], repl);
-            n += repl.len;
-        } else if (unit < 0x80) {
-            picked[n] = @intCast(unit);
-            n += 1;
-        } else {
-            var buf: [4]u8 = undefined;
-            const len = std.unicode.utf8Encode(@intCast(unit), &buf) catch 1;
-            if (len == 1 and buf[0] == 0) {
-                picked[n] = '?';
-                n += 1;
-            } else {
-                @memcpy(picked[n..][0..len], buf[0..len]);
-                n += len;
-            }
-        }
+        const cp: u21 = if (unit >= 0xD800 and unit <= 0xDFFF) 0xFFFD else unit;
+        n += std.unicode.utf8Encode(cp, picked[n..]) catch unreachable;
     }
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(VERSION_SALT);
@@ -220,10 +205,23 @@ fn nextModelValue(body: []const u8, cursor: usize) ?FieldRange {
     return .{ .start = start, .end = start + q };
 }
 
-fn cchDigest(allocator: Allocator, body: []const u8) !u64 {
-    var retained: std.ArrayList(u8) = .empty;
-    defer retained.deinit(allocator);
-    try retained.ensureTotalCapacity(allocator, body.len);
+fn cchUpdate(hasher: *std.hash.XxHash64, body: []const u8, start: usize, end: usize, restore_at: ?usize) void {
+    if (restore_at) |at| {
+        const restore_end = at + 5;
+        if (start < restore_end and end > at) {
+            if (start < at) hasher.update(body[start..at]);
+            const from = @max(start, at);
+            const to = @min(end, restore_end);
+            hasher.update("00000"[from - at .. to - at]);
+            if (restore_end < end) hasher.update(body[restore_end..end]);
+            return;
+        }
+    }
+    hasher.update(body[start..end]);
+}
+
+fn cchDigest(body: []const u8, restore_at: ?usize) u64 {
+    var hasher = std.hash.XxHash64.init(CCH_SEED);
     var cursor: usize = 0;
     var field = nextCchField(body, cursor);
     while (true) {
@@ -236,30 +234,28 @@ fn cchDigest(allocator: Allocator, body: []const u8) !u64 {
                 break :blk .{ m, false };
             }
             if (field) |f| break :blk .{ f, true };
-            try retained.appendSlice(allocator, body[cursor..]);
-            var hasher = std.hash.XxHash64.init(CCH_SEED);
-            hasher.update(retained.items);
+            cchUpdate(&hasher, body, cursor, body.len, restore_at);
             return hasher.final();
         };
-        try retained.appendSlice(allocator, body[cursor..excluded.start]);
+        cchUpdate(&hasher, body, cursor, excluded.start, restore_at);
         cursor = excluded.end;
         if (consumed_field) field = nextCchField(body, cursor);
     }
 }
 
-pub fn attestCch(allocator: Allocator, body: []u8) !void {
+pub fn attestCch(body: []u8) !void {
     const marker = findSubslice(body, BILLING_MARKER) orelse return;
     const search_from = marker + BILLING_MARKER.len;
     const search_to = @min(body.len, search_from + CCH_SEARCH_WINDOW);
     const rel = findSubslice(body[search_from..search_to], CCH_PLACEHOLDER) orelse return error.InvalidClaudeCostume;
     const idx = search_from + rel;
-    const digest = try cchDigest(allocator, body);
+    const digest = cchDigest(body, null);
     var buf: [5]u8 = undefined;
     _ = std.fmt.bufPrint(&buf, "{x:0>5}", .{digest & 0xFFFFF}) catch unreachable;
     @memcpy(body[idx + 4 .. idx + 9], &buf);
 }
 
-pub fn cchMatchesBody(allocator: Allocator, body: []const u8) !bool {
+pub fn cchMatchesBody(body: []const u8) bool {
     const marker = findSubslice(body, BILLING_MARKER) orelse return false;
     const search_from = marker + BILLING_MARKER.len;
     const search_to = @min(body.len, search_from + CCH_SEARCH_WINDOW);
@@ -270,10 +266,7 @@ pub fn cchMatchesBody(allocator: Allocator, body: []const u8) !bool {
     for (observed) |c| {
         if (!std.ascii.isHex(c)) return false;
     }
-    const restored = try allocator.dupe(u8, body);
-    defer allocator.free(restored);
-    @memcpy(restored[hex_at .. hex_at + 5], "00000");
-    const digest = try cchDigest(allocator, restored);
+    const digest = cchDigest(body, hex_at);
     var buf: [5]u8 = undefined;
     _ = std.fmt.bufPrint(&buf, "{x:0>5}", .{digest & 0xFFFFF}) catch unreachable;
     return std.mem.eql(u8, observed, &buf);
@@ -298,14 +291,24 @@ pub fn applySystemAndMetadata(allocator: Allocator, params: *json_util.ObjectMap
 
     const account = ctx.claude_account_uuid orelse "";
     const device = ctx.claude_device_id orelse "";
-    const user_id = try std.fmt.allocPrint(
-        allocator,
-        "{{\"account_uuid\":\"{s}\",\"device_id\":\"{s}\",\"session_id\":\"{s}\"}}",
-        .{ account, device, ctx.session_id },
-    );
+    const user_id = try stringifyUserId(allocator, account, device, ctx.session_id);
     var meta: json_util.ObjectMap = .empty;
     try json_util.putString(allocator, &meta, "user_id", user_id);
     try json_util.putValue(allocator, params, "metadata", .{ .object = meta });
+}
+
+fn stringifyUserId(allocator: Allocator, account: []const u8, device: []const u8, session_id: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    w.writeAll("{\"account_uuid\":") catch return error.OutOfMemory;
+    json_util.writeJsonString(w, account) catch return error.OutOfMemory;
+    w.writeAll(",\"device_id\":") catch return error.OutOfMemory;
+    json_util.writeJsonString(w, device) catch return error.OutOfMemory;
+    w.writeAll(",\"session_id\":") catch return error.OutOfMemory;
+    json_util.writeJsonString(w, session_id) catch return error.OutOfMemory;
+    w.writeByte('}') catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 pub fn patchAttestedSystem(params: *json_util.ObjectMap, body: []const u8) void {
@@ -344,29 +347,34 @@ fn stainlessArch() []const u8 {
     };
 }
 
-pub fn applyHeaders(allocator: Allocator, headers: *std.ArrayList(mod.Header), ctx: mod.RequestContext) !void {
-    try common.upsertHeader(allocator, headers, "User-Agent", USER_AGENT);
-    try common.upsertHeader(allocator, headers, "anthropic-beta", betaHeader(ctx.model));
-    try common.upsertHeader(allocator, headers, "anthropic-dangerous-direct-browser-access", "true");
-    try common.upsertHeader(allocator, headers, "x-app", "cli");
-    try common.upsertHeader(allocator, headers, "x-stainless-arch", stainlessArch());
-    try common.upsertHeader(allocator, headers, "x-stainless-lang", "js");
-    try common.upsertHeader(allocator, headers, "x-stainless-os", stainlessOs());
-    try common.upsertHeader(allocator, headers, "x-stainless-package-version", "0.128.0");
-    try common.upsertHeader(allocator, headers, "x-stainless-retry-count", "0");
-    try common.upsertHeader(allocator, headers, "x-stainless-runtime", "node");
-    try common.upsertHeader(allocator, headers, "x-stainless-runtime-version", "v26.12.1");
-    try common.upsertHeader(allocator, headers, "x-stainless-timeout", "600");
+pub const PROVIDER_HEADER_COUNT: usize = 15;
+
+pub fn fillHeaders(ctx: mod.RequestContext, out: *[PROVIDER_HEADER_COUNT]common.HeaderKV) void {
     const req_id = if (ctx.session_id.len > 0) ctx.session_id else "handz";
-    try common.upsertHeader(allocator, headers, "x-client-request-id", req_id);
-    try common.upsertHeader(allocator, headers, "x-claude-code-session-id", req_id);
-    try common.upsertHeader(allocator, headers, "Accept", "application/json");
+    out.* = .{
+        .{ .name = "User-Agent", .value = USER_AGENT },
+        .{ .name = "anthropic-beta", .value = betaHeader(ctx.model) },
+        .{ .name = "anthropic-dangerous-direct-browser-access", .value = "true" },
+        .{ .name = "x-app", .value = "cli" },
+        .{ .name = "x-stainless-arch", .value = stainlessArch() },
+        .{ .name = "x-stainless-lang", .value = "js" },
+        .{ .name = "x-stainless-os", .value = stainlessOs() },
+        .{ .name = "x-stainless-package-version", .value = "0.128.0" },
+        .{ .name = "x-stainless-retry-count", .value = "0" },
+        .{ .name = "x-stainless-runtime", .value = "node" },
+        .{ .name = "x-stainless-runtime-version", .value = "v26.12.1" },
+        .{ .name = "x-stainless-timeout", .value = "600" },
+        .{ .name = "x-client-request-id", .value = req_id },
+        .{ .name = "x-claude-code-session-id", .value = req_id },
+        .{ .name = "Accept", .value = "application/json" },
+    };
 }
 
 test "claude costume cc_version suffix matches native vectors" {
     try std.testing.expectEqualStrings("05d", &ccVersionSuffix("", "2.1.353"));
     try std.testing.expectEqualStrings("bca", &ccVersionSuffix("hello", "2.1.353"));
     try std.testing.expectEqualStrings("f97", &ccVersionSuffix("😀hello world abcdefghijkl", "2.1.258"));
+    try std.testing.expectEqualStrings("e07", &ccVersionSuffix("日本語の文章です。これはテスト用の長い文です。", "2.1.354"));
     try std.testing.expectEqualStrings(ENROLLED_BETAS, betaHeader("claude-opus-5.6"));
     try std.testing.expectEqualStrings(ENROLLED_BETAS, betaHeader("claude-sonnet-5.6"));
 }
@@ -375,7 +383,18 @@ test "claude costume attests cch over serialized body" {
     const gpa = std.testing.allocator;
     const body = try gpa.dupe(u8, "{\"model\":\"claude-opus-5-5\",\"max_tokens\":128000,\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.354.05d; cc_entrypoint=cli; cch=00000;\"}]}");
     defer gpa.free(body);
-    try attestCch(gpa, body);
+    try attestCch(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "cch=00000") == null);
-    try std.testing.expect(try cchMatchesBody(gpa, body));
+    try std.testing.expect(cchMatchesBody(body));
+}
+
+test "claude costume user_id JSON escapes session metadata" {
+    const gpa = std.testing.allocator;
+    const user_id = try stringifyUserId(gpa, "acct\"1", "dev\\ice", "sess\nid\"x");
+    defer gpa.free(user_id);
+    const parsed = try json_util.parse(gpa, user_id);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("acct\"1", json_util.getString(parsed.value, "account_uuid").?);
+    try std.testing.expectEqualStrings("dev\\ice", json_util.getString(parsed.value, "device_id").?);
+    try std.testing.expectEqualStrings("sess\nid\"x", json_util.getString(parsed.value, "session_id").?);
 }

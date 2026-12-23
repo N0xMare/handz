@@ -97,13 +97,13 @@ pub fn hasGrokLogin(self: AuthStore) bool {
 }
 
 pub fn grokStatus(self: AuthStore) !?GrokAccountStatus {
-    var fields = (try self.isolatedStatusFields("grok", true)) orelse return null;
+    var fields = (try self.isolatedStatusFields("grok", true, "email")) orelse return null;
     errdefer fields.deinit(self.allocator);
 
     const issuer = fields.issuer orelse try self.allocator.dupe(u8, GROK_ISSUER);
     fields.issuer = null;
-    const email = fields.email;
-    fields.email = null;
+    const email = fields.identity;
+    fields.identity = null;
 
     return .{
         .email = email,
@@ -130,12 +130,12 @@ pub fn logoutGrok(self: AuthStore) !bool {
 /// Returns a valid Grok OAuth access token with two-tier sync/async refresh.
 pub fn grokAccessToken(self: AuthStore, force_refresh: bool) AuthError![]u8 {
     if (comptime !build_options.enable_grok_oauth) return error.OAuthDisabled;
-    const res = try self.isolatedAccessToken("grok", force_refresh, .grok, null, refreshGrokObject);
+    const res = try self.isolatedAccessToken("grok", force_refresh, .grok, null, null, refreshGrokObject);
     return res.token;
 }
 
 pub fn refreshGrokLocked(self: AuthStore, force_refresh: bool, margin_s: f64, seen_token: ?[]const u8) AuthError![]u8 {
-    const res = try self.refreshIsolatedLocked("grok", force_refresh, margin_s, seen_token, null, refreshGrokObject);
+    const res = try self.refreshIsolatedLocked("grok", force_refresh, margin_s, seen_token, null, null, refreshGrokObject);
     return res.token;
 }
 
@@ -303,7 +303,7 @@ const PersistGrokCtx = struct {
     token_val: Value,
 };
 
-fn persistGrokApply(sa: Allocator, obj: *json_util.ObjectMap, ctx: PersistGrokCtx, now_s: f64) AuthError!void {
+fn persistGrokApply(sa: Allocator, obj: *json_util.ObjectMap, _: ?Value, ctx: PersistGrokCtx, now_s: f64) AuthError!void {
     _ = try applyGrokTokenResponse(sa, obj, ctx.token_val, ctx.issuer, ctx.client_id, now_s);
 }
 

@@ -636,13 +636,14 @@ pub fn formatFailureText(allocator: Allocator, ctx: FailureContext) ![]u8 {
     const chatgpt = std.mem.eql(u8, ctx.auth_kind, "chatgpt");
     const grok = std.mem.eql(u8, ctx.auth_kind, "grok");
     const codex = std.mem.eql(u8, ctx.auth_kind, "codex");
+    const claude = std.mem.eql(u8, ctx.auth_kind, "claude");
     if (ctx.status == 0) {
         return std.fmt.allocPrint(allocator, "No answer from {s}{s}: {s}{s}", .{ host, retried, raw_detail, dot });
     }
     if (ctx.status == 401) {
-        if (chatgpt or grok or codex) {
-            const who = if (grok) "Grok sign-in" else if (codex) "Codex sign-in" else "ChatGPT sign-in";
-            const login_cmd = if (grok) "hz login grok" else if (codex) "hz login codex" else "hz login chatgpt";
+        if (chatgpt or grok or codex or claude) {
+            const who = if (grok) "Grok sign-in" else if (codex) "Codex sign-in" else if (claude) "Claude sign-in" else "ChatGPT sign-in";
+            const login_cmd = if (grok) "hz login grok" else if (codex) "hz login codex" else if (claude) "hz login claude" else "hz login chatgpt";
             return std.fmt.allocPrint(
                 allocator,
                 "{s} did not accept the {s} (HTTP 401): {s}{s} Run `{s}` to sign in again.",
@@ -836,4 +837,26 @@ test "strictHttpsHost decodes into caller storage and rejects non-default origin
     for ([_][]const u8{ "http://a", "https://user@a", "https://a:443/?", "https://a/#", "https://a:444" }) |base| {
         try std.testing.expect(strictHttpsHost(base, &buf) == null);
     }
+}
+
+test "formatFailureText reports Claude sign-in guidance on HTTP 401" {
+    const gpa = std.testing.allocator;
+    const claude_401 = try formatFailureText(gpa, .{
+        .api_base = "https://api.anthropic.com",
+        .model = "claude-opus-5-6",
+        .auth_kind = "claude",
+        .api_key_env = "ANTHROPIC_API_KEY",
+        .status = 401,
+        .code = "authentication_error",
+        .body = "{\"error\":{\"message\":\"Token expired\"}}",
+        .retried_s = 0.0,
+    });
+    defer gpa.free(claude_401);
+    try std.testing.expectEqualStrings(
+        "api.anthropic.com did not accept the Claude sign-in (HTTP 401): Token expired. Run `hz login claude` to sign in again.",
+        claude_401,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, claude_401, "Claude sign-in") != null);
+    try std.testing.expect(std.mem.indexOf(u8, claude_401, "hz login claude") != null);
+    try std.testing.expect(std.mem.indexOf(u8, claude_401, "$ANTHROPIC_API_KEY") == null);
 }

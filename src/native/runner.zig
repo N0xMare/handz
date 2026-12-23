@@ -1461,9 +1461,10 @@ const SessionRuntime = struct {
                 false,
             ) catch |err| switch (err) {
                 error.NeedLogin => {
-                    const is_grok = cfg.auth_mode == .grok or core.providers.responses.isXaiEndpoint(cfg.effectiveApiBase());
-                    const is_codex = cfg.auth_mode == .codex or core.providers.responses.isCodexEndpoint(cfg.effectiveApiBase());
-                    const is_claude = cfg.auth_mode == .claude;
+                    const base = cfg.effectiveApiBase();
+                    const is_grok = cfg.auth_mode == .grok or core.providers.responses.isXaiEndpoint(base);
+                    const is_codex = cfg.auth_mode == .codex or core.providers.responses.isCodexEndpoint(base);
+                    const is_claude = cfg.auth_mode == .claude or cfg.provider == .anthropic;
                     const summary = try self.allocator.dupe(
                         u8,
                         if (is_grok)
@@ -1488,26 +1489,37 @@ const SessionRuntime = struct {
                     };
                 },
                 error.InvalidOAuthEndpoint => {
-                    const label: []const u8 = if (cfg.auth_mode == .grok)
-                        "Grok"
-                    else if (cfg.auth_mode == .codex)
-                        "Codex"
-                    else if (cfg.auth_mode == .claude)
-                        "Claude"
-                    else
-                        "ChatGPT";
-                    const expected: []const u8 = if (cfg.auth_mode == .grok)
-                        "pass --provider grok or an official https://api.x.ai/v1 / https://cli-chat-proxy.grok.com/v1 endpoint"
-                    else if (cfg.auth_mode == .codex)
-                        "pass --provider codex or https://chatgpt.com/backend-api/codex"
-                    else if (cfg.auth_mode == .claude)
-                        "pass --provider claude or https://api.anthropic.com"
-                    else
-                        "pass --provider chatgpt or https://api.openai.com/v1";
+                    const base = cfg.effectiveApiBase();
+                    const kind: auth.util.AsyncRefreshKind = switch (cfg.auth_mode) {
+                        .grok => .grok,
+                        .codex => .codex,
+                        .claude => .claude,
+                        .chatgpt => .chatgpt,
+                        .auto, .api_key, .none => if (core.providers.responses.isXaiEndpoint(base))
+                            .grok
+                        else if (core.providers.responses.isCodexEndpoint(base))
+                            .codex
+                        else if (cfg.provider == .anthropic)
+                            .claude
+                        else
+                            .chatgpt,
+                    };
+                    const label: []const u8 = switch (kind) {
+                        .grok => "Grok",
+                        .codex => "Codex",
+                        .claude => "Claude",
+                        .chatgpt => "ChatGPT",
+                    };
+                    const expected: []const u8 = switch (kind) {
+                        .grok => "pass --provider grok or an official https://api.x.ai/v1 / https://cli-chat-proxy.grok.com/v1 endpoint",
+                        .codex => "pass --provider codex or https://chatgpt.com/backend-api/codex",
+                        .claude => "pass --provider claude or https://api.anthropic.com",
+                        .chatgpt => "pass --provider chatgpt or https://api.openai.com/v1",
+                    };
                     const summary = try std.fmt.allocPrint(
                         self.allocator,
                         "Refusing to send {s} OAuth token to untrusted api_base '{s}' (provider={s}); {s}.",
-                        .{ label, cfg.effectiveApiBase(), cfg.provider.toString(), expected },
+                        .{ label, base, cfg.provider.toString(), expected },
                     );
                     errdefer self.allocator.free(summary);
                     const model = try self.allocator.dupe(u8, cfg.model);
@@ -1742,75 +1754,76 @@ const SessionRuntime = struct {
         self.just_persisted_clean = false;
         self.persistentWs().close(self.pwsAllocator());
         resetNetConnections(self.sessionTransport());
-        if (self.creds.is_grok_plan) {
-            if (self.auth_store.grokAccessToken(true)) |new_tok| {
-                if (self.creds.token) |old| self.allocator.free(old);
-                self.creds.token = new_tok;
-                self.sess().feedAuthRefreshed(new_tok, "grok");
-            } else |err| {
-                if (err == error.OAuthDisabled) return err;
-                const need_login = err == error.NeedLogin;
-                const msg = if (need_login)
-                    "Grok sign-in expired; run `hz login grok`."
-                else
-                    "Grok token refresh failed.";
-                try self.sess().feedAuthError(msg, need_login, store.nowMs(self.io));
-            }
-            return;
-        }
-        if (self.creds.is_codex_plan) {
-            if (self.auth_store.codexResolvedCreds(true)) |new_creds| {
-                if (self.creds.token) |old| self.allocator.free(old);
-                if (self.creds.chatgpt_account_id) |old| self.allocator.free(old);
-                self.creds.token = new_creds.token;
-                self.creds.chatgpt_account_id = new_creds.chatgpt_account_id;
-                self.sess().cfg.chatgpt_account_id = self.creds.chatgpt_account_id;
-                self.sess().feedAuthRefreshed(self.creds.token.?, "codex");
-            } else |err| {
-                if (err == error.OAuthDisabled) return err;
-                const need_login = err == error.NeedLogin;
-                const msg = if (need_login)
-                    "Codex sign-in expired; run `hz login codex`."
-                else
-                    "Codex token refresh failed.";
-                try self.sess().feedAuthError(msg, need_login, store.nowMs(self.io));
-            }
-            return;
-        }
-        if (self.creds.is_claude_plan) {
-            if (self.auth_store.claudeResolvedCreds(true)) |new_creds| {
-                if (self.creds.token) |old| self.allocator.free(old);
-                if (self.creds.claude_account_uuid) |old| self.allocator.free(old);
-                if (self.creds.claude_device_id) |old| self.allocator.free(old);
-                self.creds.token = new_creds.token;
-                self.creds.claude_account_uuid = new_creds.claude_account_uuid;
-                self.creds.claude_device_id = new_creds.claude_device_id;
-                self.sess().cfg.claude_account_uuid = self.creds.claude_account_uuid;
-                self.sess().cfg.claude_device_id = self.creds.claude_device_id;
-                self.sess().feedAuthRefreshed(self.creds.token.?, "claude");
-            } else |err| {
-                if (err == error.OAuthDisabled) return err;
-                const need_login = err == error.NeedLogin;
-                const msg = if (need_login)
-                    "Claude sign-in expired; run `hz login claude`."
-                else
-                    "Claude token refresh failed.";
-                try self.sess().feedAuthError(msg, need_login, store.nowMs(self.io));
-            }
-            return;
-        }
-        if (self.auth_store.accessToken(true)) |new_tok| {
-            if (self.creds.token) |old| self.allocator.free(old);
-            self.creds.token = new_tok;
-            self.sess().feedAuthRefreshed(new_tok, "chatgpt");
+
+        const kind: auth.util.AsyncRefreshKind = if (self.creds.is_grok_plan)
+            .grok
+        else if (self.creds.is_codex_plan)
+            .codex
+        else if (self.creds.is_claude_plan)
+            .claude
+        else
+            .chatgpt;
+
+        const refreshed: auth.AuthError!auth.ResolvedCreds = switch (kind) {
+            .grok => if (self.auth_store.grokAccessToken(true)) |tok| .{
+                .token = tok,
+                .auth_kind = "grok",
+                .is_chatgpt_plan = false,
+                .is_grok_plan = true,
+                .effective_api_base = auth.GROK_PROXY_API_BASE,
+            } else |err| err,
+            .codex => self.auth_store.codexResolvedCreds(true),
+            .claude => self.auth_store.claudeResolvedCreds(true),
+            .chatgpt => if (self.auth_store.accessToken(true)) |tok| .{
+                .token = tok,
+                .auth_kind = "chatgpt",
+                .is_chatgpt_plan = true,
+            } else |err| err,
+        };
+
+        if (refreshed) |new_creds| {
+            self.creds.deinit(self.allocator);
+            self.creds = new_creds;
+            const s = self.sess();
+            s.cfg.chatgpt_account_id = self.creds.chatgpt_account_id;
+            s.cfg.claude_account_uuid = self.creds.claude_account_uuid;
+            s.cfg.claude_device_id = self.creds.claude_device_id;
+            s.feedAuthRefreshed(self.creds.token.?, self.creds.auth_kind);
         } else |err| {
-            if (err == error.OAuthDisabled) return err;
-            const need_login = err == error.NeedLogin;
-            const msg = if (need_login)
-                "ChatGPT sign-in expired; run `hz login chatgpt`."
-            else
-                "ChatGPT token refresh failed.";
-            try self.sess().feedAuthError(msg, need_login, store.nowMs(self.io));
+            try self.handleAuthRefreshError(kind, err);
+        }
+    }
+
+    fn handleAuthRefreshError(self: *SessionRuntime, kind: auth.util.AsyncRefreshKind, err: auth.AuthError) !void {
+        switch (err) {
+            error.OAuthDisabled, error.OutOfMemory => return err,
+            error.NeedLogin => {
+                const msg = switch (kind) {
+                    .grok => "Grok sign-in expired; run `hz login grok`.",
+                    .codex => "Codex sign-in expired; run `hz login codex`.",
+                    .claude => "Claude sign-in expired; run `hz login claude`.",
+                    .chatgpt => "ChatGPT sign-in expired; run `hz login chatgpt`.",
+                };
+                try self.sess().feedAuthError(msg, true, store.nowMs(self.io));
+            },
+            error.InvalidOAuthEndpoint => {
+                const msg = switch (kind) {
+                    .grok => "Grok OAuth endpoint is invalid; check HANDZ_GROK_AUTH_ISSUER.",
+                    .codex => "Codex OAuth endpoint is invalid; check HANDZ_CODEX_AUTH_BASE.",
+                    .claude => "Claude OAuth endpoint is invalid; check HANDZ_CLAUDE_AUTH_BASE.",
+                    .chatgpt => "ChatGPT OAuth endpoint is invalid; check HANDZ_AUTH_BASE.",
+                };
+                try self.sess().feedAuthError(msg, true, store.nowMs(self.io));
+            },
+            error.AuthFailed => {
+                const msg = switch (kind) {
+                    .grok => "Grok token refresh failed.",
+                    .codex => "Codex token refresh failed.",
+                    .claude => "Claude token refresh failed.",
+                    .chatgpt => "ChatGPT token refresh failed.",
+                };
+                try self.sess().feedAuthError(msg, false, store.nowMs(self.io));
+            },
         }
     }
 
@@ -6554,4 +6567,228 @@ test "SharedEngine concurrent batching runs parallel sessions, cancels 1 request
         try std.testing.expectEqual(@as(u32, 0), other_st.session_end_calls.load(.acquire));
     }
     try std.testing.expectEqual(@as(u32, 1), other_st.session_end_calls.load(.acquire));
+}
+
+test "runner resolveInitialCreds attributes Claude/Codex diagnostics and handleAuthRefresh fails fast on InvalidOAuthEndpoint and propagates OOM" {
+    if (comptime !(build_options.enable_net and build_options.enable_anthropic and build_options.enable_chat and build_options.enable_claude_oauth)) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_root = try std.fmt.allocPrint(alloc, "/tmp/hz-runner-auth-diag-{s}", .{&hex});
+    defer {
+        store.deleteTreeAuto(io, tmp_root);
+        alloc.free(tmp_root);
+    }
+    const home_dir = try std.fmt.allocPrint(alloc, "{s}/home", .{tmp_root});
+    defer alloc.free(home_dir);
+    try store.ensureDir(io, home_dir);
+
+    const now_s: i64 = @divFloor(store.nowMs(io), 1000);
+    const auth_path = try std.fmt.allocPrint(alloc, "{s}/auth.json", .{home_dir});
+    defer alloc.free(auth_path);
+    const dev_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // 1. `--auth auto` on Codex endpoint with wrong provider attributes Codex (not ChatGPT).
+    {
+        const sdir = try std.fmt.allocPrint(alloc, "{s}/s_codex_diag", .{tmp_root});
+        defer alloc.free(sdir);
+        try store.ensureDir(io, sdir);
+        const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{sdir});
+        defer alloc.free(cfg_path);
+        try store.writeFileAtomicOpts(
+            alloc,
+            io,
+            cfg_path,
+            "{\"provider\":\"openai-chat\",\"model\":\"gpt-6.2-sol\",\"api_base\":\"https://chatgpt.com/backend-api/codex\",\"auth\":\"auto\",\"persist_mode\":\"ephemeral\"}\n",
+            false,
+            false,
+        );
+        var rt = SessionRuntime.init(alloc, io, .{ .session_dir = sdir, .home_dir = home_dir });
+        defer rt.deinit();
+        try rt.initAndRestore();
+        var out = (try rt.resolveInitialCreds()).?;
+        defer out.deinit(alloc);
+        try std.testing.expectEqual(harness.SessionStatus.@"error", out.status);
+        try std.testing.expect(std.mem.indexOf(u8, out.summary, "Codex OAuth token") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.summary, "ChatGPT") == null);
+    }
+
+    // 2. `--auth auto` on Anthropic with invalid HANDZ_CLAUDE_AUTH_BASE attributes Claude (not ChatGPT).
+    {
+        const seed = try std.fmt.allocPrint(alloc,
+            \\{{"claude":{{"access_token":"claude-exp","refresh_token":"claude-rt","expires_at":{d},"account_uuid":"acct-1","device_id":"{s}"}}}}
+        , .{ now_s - 120, dev_id });
+        defer alloc.free(seed);
+        try store.writeFileAtomic(alloc, io, auth_path, seed, true);
+
+        const sdir = try std.fmt.allocPrint(alloc, "{s}/s_claude_ep", .{tmp_root});
+        defer alloc.free(sdir);
+        try store.ensureDir(io, sdir);
+        const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{sdir});
+        defer alloc.free(cfg_path);
+        try store.writeFileAtomicOpts(
+            alloc,
+            io,
+            cfg_path,
+            "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-6\",\"api_base\":\"https://api.anthropic.com\",\"auth\":\"auto\",\"persist_mode\":\"ephemeral\"}\n",
+            false,
+            false,
+        );
+        var env_map = std.process.Environ.Map.init(alloc);
+        defer env_map.deinit();
+        try env_map.put("HANDZ_CLAUDE_AUTH_BASE", "http://evil.example");
+        var rt = SessionRuntime.init(alloc, io, .{ .session_dir = sdir, .home_dir = home_dir, .environ_map = &env_map });
+        defer rt.deinit();
+        try rt.initAndRestore();
+        var out = (try rt.resolveInitialCreds()).?;
+        defer out.deinit(alloc);
+        try std.testing.expectEqual(harness.SessionStatus.@"error", out.status);
+        try std.testing.expect(std.mem.indexOf(u8, out.summary, "Claude OAuth token") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.summary, "ChatGPT") == null);
+    }
+
+    // 3. `--auth auto` on Anthropic returning NeedLogin attributes Claude (not ChatGPT).
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{srv.socket.address.getPort()});
+        defer alloc.free(base);
+
+        const SrvCtx = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            fn run(ctx: *@This()) !void {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                const head = try testWsReadHttpHead(ctx.alloc, &sr.interface);
+                ctx.alloc.free(head);
+                const body = "{\"error\":\"invalid_grant\"}";
+                var wbuf: [1024]u8 = undefined;
+                var sw = conn.writer(ctx.io, &wbuf);
+                try sw.interface.print(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                );
+                try sw.interface.flush();
+            }
+        };
+        var sctx = SrvCtx{ .srv = &srv, .io = io, .alloc = alloc };
+        var fut = try io.concurrent(SrvCtx.run, .{&sctx});
+
+        const sdir = try std.fmt.allocPrint(alloc, "{s}/s_claude_need_login", .{tmp_root});
+        defer alloc.free(sdir);
+        try store.ensureDir(io, sdir);
+        const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{sdir});
+        defer alloc.free(cfg_path);
+        try store.writeFileAtomicOpts(
+            alloc,
+            io,
+            cfg_path,
+            "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-6\",\"api_base\":\"https://api.anthropic.com\",\"auth\":\"auto\",\"persist_mode\":\"ephemeral\"}\n",
+            false,
+            false,
+        );
+        var env_map = std.process.Environ.Map.init(alloc);
+        defer env_map.deinit();
+        try env_map.put("HANDZ_CLAUDE_AUTH_BASE", base);
+        var rt = SessionRuntime.init(alloc, io, .{ .session_dir = sdir, .home_dir = home_dir, .environ_map = &env_map });
+        defer rt.deinit();
+        try rt.initAndRestore();
+        var out = (try rt.resolveInitialCreds()).?;
+        defer out.deinit(alloc);
+        try fut.await(io);
+        try std.testing.expectEqual(harness.SessionStatus.@"error", out.status);
+        try std.testing.expect(std.mem.indexOf(u8, out.summary, "hz login claude") != null);
+    }
+
+    // 4. handleAuthRefresh: fail-fast on InvalidOAuthEndpoint, propagate OOM/OAuthDisabled, and cleanly swap refreshed Claude creds.
+    {
+        const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{srv.socket.address.getPort()});
+        defer alloc.free(base);
+
+        const seed = try std.fmt.allocPrint(alloc,
+            \\{{"claude":{{"access_token":"claude-old","refresh_token":"claude-rt-1","expires_at":{d},"account_uuid":"acct-old","device_id":"{s}"}}}}
+        , .{ now_s + 3600, dev_id });
+        defer alloc.free(seed);
+        try store.writeFileAtomic(alloc, io, auth_path, seed, true);
+
+        const sdir = try std.fmt.allocPrint(alloc, "{s}/s_claude_refresh", .{tmp_root});
+        defer alloc.free(sdir);
+        try store.ensureDir(io, sdir);
+        const cfg_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{sdir});
+        defer alloc.free(cfg_path);
+        try store.writeFileAtomicOpts(
+            alloc,
+            io,
+            cfg_path,
+            "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-6\",\"api_base\":\"https://api.anthropic.com\",\"auth\":\"claude\",\"persist_mode\":\"ephemeral\"}\n",
+            false,
+            false,
+        );
+
+        var env_map = std.process.Environ.Map.init(alloc);
+        defer env_map.deinit();
+        try env_map.put("HANDZ_CLAUDE_AUTH_BASE", base);
+
+        var rt = SessionRuntime.init(alloc, io, .{ .session_dir = sdir, .home_dir = home_dir, .environ_map = &env_map });
+        defer rt.deinit();
+        try rt.initAndRestore();
+        try std.testing.expect((try rt.resolveInitialCreds()) == null);
+        rt.local_transport = http.SessionTransport.init(alloc, io, &env_map);
+        rt.sess().phase = .awaiting_auth_refresh;
+
+        // OOM and OAuthDisabled must propagate directly without being swallowed.
+        try std.testing.expectError(error.OutOfMemory, rt.handleAuthRefreshError(.claude, error.OutOfMemory));
+        try std.testing.expectError(error.OAuthDisabled, rt.handleAuthRefreshError(.claude, error.OAuthDisabled));
+        try std.testing.expect(rt.sess().phase == .awaiting_auth_refresh);
+
+        // Successful forced refresh swaps all owned fields cleanly without leaking.
+        const OkSrv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            fn run(ctx: *@This()) !void {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                const head = try testWsReadHttpHead(ctx.alloc, &sr.interface);
+                ctx.alloc.free(head);
+                const body = "{\"access_token\":\"claude-new\",\"refresh_token\":\"claude-rt-2\",\"expires_in\":3600,\"account_uuid\":\"acct-new\"}";
+                var wbuf: [1024]u8 = undefined;
+                var sw = conn.writer(ctx.io, &wbuf);
+                try sw.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                );
+                try sw.interface.flush();
+            }
+        };
+        var ok_srv = OkSrv{ .srv = &srv, .io = io, .alloc = alloc };
+        var fut = try io.concurrent(OkSrv.run, .{&ok_srv});
+        try rt.handleAuthRefresh();
+        try fut.await(io);
+        try std.testing.expect(rt.sess().phase == .prepare_call);
+        try std.testing.expectEqualStrings("claude-new", rt.sess().cfg.token.?);
+        try std.testing.expectEqualStrings("acct-new", rt.sess().cfg.claude_account_uuid.?);
+        try std.testing.expectEqualStrings(dev_id, rt.sess().cfg.claude_device_id.?);
+
+        // InvalidOAuthEndpoint during refresh fails fast (terminal error, NOT awaiting_sleep).
+        try env_map.put("HANDZ_CLAUDE_AUTH_BASE", "http://evil.example");
+        rt.sess().phase = .awaiting_auth_refresh;
+        try rt.handleAuthRefresh();
+        try std.testing.expect(rt.sess().phase == .done);
+        try std.testing.expectEqual(harness.SessionStatus.@"error", rt.sess().status);
+        try std.testing.expect(std.mem.indexOf(u8, rt.sess().finish_summary, "HANDZ_CLAUDE_AUTH_BASE") != null);
+    }
 }

@@ -13,6 +13,7 @@ const auth_store = @import("store.zig");
 const chatgpt = @import("chatgpt.zig");
 const grok = @import("grok.zig");
 const codex = @import("codex.zig");
+const claude = @import("claude.zig");
 
 const AuthStore = auth.AuthStore;
 const RESOURCE = auth.RESOURCE;
@@ -2623,29 +2624,625 @@ test "claudePlanSigns, origin pin, API-key preference, and isolated store" {
     if (comptime !build_options.enable_claude_oauth) return;
 
     const future: i64 = @divFloor(store.nowMs(io), 1000) + 3600;
+    const dev_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Missing or empty device_id fails hasClaudeLogin and claudeResolvedCreds (NeedLogin, no leak).
+    {
+        const no_dev = try std.fmt.allocPrint(alloc,
+            \\{{"claude":{{"access_token":"claude-live","refresh_token":"claude-rt","expires_at":{d},"account_uuid":"acct-claude"}}}}
+        , .{future});
+        defer alloc.free(no_dev);
+        try store.writeFileAtomic(alloc, io, apath, no_dev, true);
+        try std.testing.expect(!st.hasClaudeLogin());
+        try std.testing.expectError(error.NeedLogin, st.claudeResolvedCreds(false));
+
+        const empty_dev = try std.fmt.allocPrint(alloc,
+            \\{{"claude":{{"access_token":"claude-live","refresh_token":"claude-rt","expires_at":{d},"account_uuid":"acct-claude","device_id":""}}}}
+        , .{future});
+        defer alloc.free(empty_dev);
+        try store.writeFileAtomic(alloc, io, apath, empty_dev, true);
+        try std.testing.expect(!st.hasClaudeLogin());
+        try std.testing.expectError(error.NeedLogin, st.claudeResolvedCreds(false));
+    }
+
     const seed = try std.fmt.allocPrint(alloc,
-        \\{{"claude":{{"access_token":"claude-live","refresh_token":"claude-rt","expires_at":{d},"account_uuid":"acct-claude","device_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","client_id":"{s}"}}}}
-    , .{ future, auth.CLAUDE_CLIENT_ID });
+        \\{{"claude":{{"access_token":"claude-live","refresh_token":"claude-rt","expires_at":{d},"account_uuid":"acct-claude","device_id":"{s}","client_id":"{s}"}}}}
+    , .{ future, dev_id, auth.CLAUDE_CLIENT_ID });
     defer alloc.free(seed);
     try store.writeFileAtomic(alloc, io, apath, seed, true);
 
     try std.testing.expect(st.hasClaudeLogin());
+    // #15: claudePlanSigns returns false under .auto when ANTHROPIC_API_KEY is set, while explicit .claude stays true.
+    try std.testing.expect(!st.claudePlanSigns(.anthropic, .auto, "https://api.anthropic.com", "ANTHROPIC_API_KEY"));
+    try std.testing.expect(!st.claudePlanSigns(.anthropic, .auto, "https://api.anthropic.com", null));
+    try std.testing.expect(st.claudePlanSigns(.anthropic, .claude, "https://api.anthropic.com", "ANTHROPIC_API_KEY"));
+    try std.testing.expect(!st.claudePlanSigns(.anthropic, .claude, "https://evil.example", "ANTHROPIC_API_KEY"));
+
     var claude_creds = try st.resolveCredentials(.anthropic, .claude, "https://api.anthropic.com", "ANTHROPIC_API_KEY", false);
     defer claude_creds.deinit(alloc);
     try std.testing.expectEqualStrings("claude", claude_creds.auth_kind);
     try std.testing.expect(claude_creds.is_claude_plan);
+    try std.testing.expect(claude_creds.effective_api_base == null);
     try std.testing.expectEqualStrings("claude-live", claude_creds.token.?);
     try std.testing.expectEqualStrings("acct-claude", claude_creds.claude_account_uuid.?);
+    try std.testing.expectEqualStrings(dev_id, claude_creds.claude_device_id.?);
 
     var auto_key = try st.resolveCredentials(.anthropic, .auto, "https://api.anthropic.com", "ANTHROPIC_API_KEY", false);
     defer auto_key.deinit(alloc);
     try std.testing.expectEqualStrings("api_key", auto_key.auth_kind);
 
     _ = env_map.swapRemove("ANTHROPIC_API_KEY");
+    try std.testing.expect(st.claudePlanSigns(.anthropic, .auto, "https://api.anthropic.com", null));
+    try std.testing.expect(st.claudePlanSigns(.anthropic, .auto, "https://api.anthropic.com", "ANTHROPIC_API_KEY"));
     var auto_oauth = try st.resolveCredentials(.anthropic, .auto, "https://api.anthropic.com", null, false);
     defer auto_oauth.deinit(alloc);
     try std.testing.expectEqualStrings("claude", auto_oauth.auth_kind);
+    try std.testing.expectEqualStrings(dev_id, auto_oauth.claude_device_id.?);
 
     try std.testing.expect(try st.logoutClaude());
     try std.testing.expect(!st.hasClaudeLogin());
+}
+
+test "applyClaudeTokenResponse validates refresh_token and float-to-int expiration bounds" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Rejects empty refresh_token on require_refresh = true (both empty obj and pre-populated obj).
+    {
+        const v = try json_util.parseLeaky(aa, "{\"access_token\":\"at-1\",\"refresh_token\":\"\",\"expires_in\":3600}");
+        var obj: json_util.ObjectMap = .empty;
+        try std.testing.expectError(error.AuthFailed, claude.applyClaudeTokenResponse(aa, &obj, v, 1_700_000_000.0, true));
+
+        try json_util.putString(aa, &obj, "refresh_token", "prior-rt");
+        try std.testing.expectError(error.AuthFailed, claude.applyClaudeTokenResponse(aa, &obj, v, 1_700_000_000.0, true));
+
+        // On require_refresh = false, empty refresh_token keeps existing refresh_token.
+        try claude.applyClaudeTokenResponse(aa, &obj, v, 1_700_000_000.0, false);
+        try std.testing.expectEqualStrings("prior-rt", json_util.getString(util.Value{ .object = obj }, "refresh_token").?);
+    }
+
+    // Rejects non-finite and >= 9.0e18 expires_in / now_s / existing expires_at.
+    {
+        const v_ok = try json_util.parseLeaky(aa, "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_in\":3600}");
+        const v_no_ei = try json_util.parseLeaky(aa, "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\"}");
+        const bad_nows = [_]f64{
+            std.math.nan(f64),
+            std.math.inf(f64),
+            -std.math.inf(f64),
+            9.0e18,
+            -10_000.0,
+        };
+        for (bad_nows) |bad_now| {
+            var obj1: json_util.ObjectMap = .empty;
+            try std.testing.expectError(error.AuthFailed, claude.applyClaudeTokenResponse(aa, &obj1, v_ok, bad_now, true));
+            var obj2: json_util.ObjectMap = .empty;
+            try std.testing.expectError(error.AuthFailed, claude.applyClaudeTokenResponse(aa, &obj2, v_no_ei, bad_now, true));
+        }
+
+        const v_bad_ei = try json_util.parseLeaky(aa, "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_in\":1e20}");
+        var obj_ei: json_util.ObjectMap = .empty;
+        try std.testing.expectError(error.AuthFailed, claude.applyClaudeTokenResponse(aa, &obj_ei, v_bad_ei, 1_700_000_000.0, true));
+
+        const bad_prevs = [_]f64{ std.math.nan(f64), std.math.inf(f64), 9.0e18, 1.0e20 };
+        for (bad_prevs) |bad_prev| {
+            var obj_prev: json_util.ObjectMap = .empty;
+            try json_util.putFloat(aa, &obj_prev, "expires_at", bad_prev);
+            try std.testing.expectError(error.AuthFailed, claude.applyClaudeTokenResponse(aa, &obj_prev, v_no_ei, 1_700_000_000.0, false));
+        }
+
+        // Valid previous expires_at is preserved on refresh when expires_in is omitted.
+        var obj_keep: json_util.ObjectMap = .empty;
+        try json_util.putInt(aa, &obj_keep, "expires_at", 1_700_005_000);
+        try claude.applyClaudeTokenResponse(aa, &obj_keep, v_no_ei, 1_700_000_000.0, false);
+        try std.testing.expectEqual(@as(i64, 1_700_005_000), json_util.getInt(util.Value{ .object = obj_keep }, "expires_at").?);
+    }
+}
+
+test "loginClaude handles code#state, callback URL with fragment, PKCE, device_id preservation, status, and invalid base" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const home = try testTmpHome(alloc, io, "claude-login");
+    defer {
+        store.deleteTreeAuto(io, home);
+        alloc.free(home);
+    }
+
+    if (comptime !build_options.enable_claude_oauth) {
+        const st_off = AuthStore.init(alloc, io, home, null);
+        try std.testing.expectError(error.OAuthDisabled, st_off.loginClaude(.{}));
+        return;
+    }
+
+    // Invalid plaintext remote HANDZ_CLAUDE_AUTH_BASE fails closed before reading stdin.
+    {
+        var bad_env = std.process.Environ.Map.init(alloc);
+        defer bad_env.deinit();
+        try bad_env.put("HANDZ_CLAUDE_AUTH_BASE", "http://evil.example");
+        const bad_st = AuthStore.init(alloc, io, home, &bad_env);
+        try std.testing.expectError(error.InvalidOAuthEndpoint, bad_st.loginClaude(.{}));
+    }
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    defer alloc.free(base_url);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HANDZ_CLAUDE_AUTH_BASE", base_url);
+    const st = AuthStore.init(alloc, io, home, &env_map);
+    try std.testing.expect(try st.setApiKey("ANTHROPIC_API_KEY", "sk-ant-keep"));
+
+    const ClaudePromptBridge = struct {
+        alloc: Allocator,
+        io: Io,
+        write_f: Io.File,
+        use_callback_url: bool,
+        code_to_send: []const u8,
+        prompt_msg: ?[]u8 = null,
+        state_out: ?[]u8 = null,
+        challenge_out: ?[]u8 = null,
+        wrote: bool = false,
+
+        fn deinit(self: *@This()) void {
+            if (self.prompt_msg) |m| self.alloc.free(m);
+            if (self.state_out) |s| self.alloc.free(s);
+            if (self.challenge_out) |c| self.alloc.free(c);
+        }
+
+        fn onNotify(ctx_ptr: ?*anyopaque, msg: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            self.prompt_msg = self.alloc.dupe(u8, msg) catch return;
+            const start = std.mem.indexOf(u8, msg, "http://") orelse return;
+            const rest = msg[start..];
+            const end = std.mem.indexOfAny(u8, rest, " \t\r\n") orelse rest.len;
+            const url = rest[0..end];
+            const q_idx = std.mem.indexOfScalar(u8, url, '?') orelse return;
+            const qs = url[q_idx + 1 ..];
+
+            var it = std.mem.splitScalar(u8, qs, '&');
+            while (it.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                const k = util.urlDecode(self.alloc, pair[0..eq]) catch return;
+                defer self.alloc.free(k);
+                const v = util.urlDecode(self.alloc, pair[eq + 1 ..]) catch return;
+                if (std.mem.eql(u8, k, "state") and self.state_out == null) {
+                    self.state_out = v;
+                } else if (std.mem.eql(u8, k, "code_challenge") and self.challenge_out == null) {
+                    self.challenge_out = v;
+                } else {
+                    self.alloc.free(v);
+                }
+            }
+
+            const state = self.state_out orelse return;
+            const line = if (self.use_callback_url)
+                std.fmt.allocPrint(self.alloc, "{s}?code={s}&state={s}#ignored-frag\r\n", .{ claude.CLAUDE_REDIRECT, self.code_to_send, state }) catch return
+            else
+                std.fmt.allocPrint(self.alloc, "{s}#{s}\n", .{ self.code_to_send, state }) catch return;
+            defer self.alloc.free(line);
+
+            var wbuf: [512]u8 = undefined;
+            var fw: Io.File.Writer = .initStreaming(self.write_f, self.io, &wbuf);
+            fw.interface.writeAll(line) catch return;
+            fw.interface.flush() catch return;
+            self.wrote = true;
+        }
+    };
+
+    const FakeClaudeSrv = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        alloc: Allocator,
+        response_body: []const u8,
+        captured: ?[]u8 = null,
+
+        fn run(ctx: *@This()) !void {
+            const conn = try ctx.srv.accept(ctx.io);
+            defer conn.close(ctx.io);
+            ctx.captured = try testReadHttpRequest(ctx.alloc, ctx.io, conn);
+            try testWriteHttpResponse(ctx.io, conn, "200 OK", ctx.response_body);
+        }
+    };
+
+    // 1. First login using `code#state`: verify PKCE verifier, prompt text, status, and generated 64-hex device_id.
+    var first_device_id: []u8 = &.{};
+    defer if (first_device_id.len > 0) alloc.free(first_device_id);
+    {
+        const cb_path = try std.fmt.allocPrint(alloc, "{s}/cb1.txt", .{home});
+        defer alloc.free(cb_path);
+        const write_f = try store.createFileAuto(io, cb_path, .{ .truncate = true, .read = false });
+        defer write_f.close(io);
+        const read_f = try store.openFileAuto(io, cb_path, .{ .mode = .read_only });
+        defer read_f.close(io);
+
+        var bridge = ClaudePromptBridge{
+            .alloc = alloc,
+            .io = io,
+            .write_f = write_f,
+            .use_callback_url = false,
+            .code_to_send = "claude-code-001",
+        };
+        defer bridge.deinit();
+
+        var srv_ctx = FakeClaudeSrv{
+            .srv = &server,
+            .io = io,
+            .alloc = alloc,
+            .response_body = "{\"access_token\":\"claude-at-1\",\"refresh_token\":\"claude-rt-1\",\"expires_in\":3600,\"account\":{\"uuid\":\"acct-uuid-1\"}}",
+        };
+        defer if (srv_ctx.captured) |c| alloc.free(c);
+
+        var fut = try io.concurrent(FakeClaudeSrv.run, .{&srv_ctx});
+        var res = try st.loginClaude(.{
+            .in_file = read_f,
+            .notify_ctx = @ptrCast(&bridge),
+            .notify_fn = ClaudePromptBridge.onNotify,
+        });
+        defer res.deinit(alloc);
+        try fut.await(io);
+
+        try std.testing.expect(bridge.wrote);
+        try std.testing.expect(std.mem.indexOf(u8, bridge.prompt_msg.?, "After approving, paste the code#state or callback URL here: ") != null);
+        try std.testing.expectEqualStrings("acct-uuid-1", res.account_uuid.?);
+        try std.testing.expect(st.hasClaudeLogin());
+
+        // Verify token exchange request JSON & PKCE verifier match challenge from authorize URL.
+        const cap = srv_ctx.captured.?;
+        try std.testing.expect(std.mem.indexOf(u8, cap, "POST /v1/oauth/token HTTP/1.1") != null);
+        const body_start = (std.mem.indexOf(u8, cap, "\r\n\r\n") orelse unreachable) + 4;
+        var pa = std.heap.ArenaAllocator.init(alloc);
+        defer pa.deinit();
+        const req_val = try json_util.parseLeaky(pa.allocator(), cap[body_start..]);
+        try std.testing.expectEqualStrings("authorization_code", json_util.getString(req_val, "grant_type").?);
+        try std.testing.expectEqualStrings("claude-code-001", json_util.getString(req_val, "code").?);
+        try std.testing.expectEqualStrings(claude.CLAUDE_CLIENT_ID, json_util.getString(req_val, "client_id").?);
+        try std.testing.expectEqualStrings(claude.CLAUDE_REDIRECT, json_util.getString(req_val, "redirect_uri").?);
+        try std.testing.expectEqualStrings(bridge.state_out.?, json_util.getString(req_val, "state").?);
+        const verifier = json_util.getString(req_val, "code_verifier").?;
+        try std.testing.expect(util.pkceMatches(verifier, bridge.challenge_out.?));
+
+        var status = (try st.claudeStatus()).?;
+        defer status.deinit(alloc);
+        try std.testing.expectEqualStrings("acct-uuid-1", status.account_uuid.?);
+        try std.testing.expect(!status.expired);
+        try std.testing.expect(status.has_refresh);
+
+        var creds = try st.claudeResolvedCreds(false);
+        defer creds.deinit(alloc);
+        try std.testing.expectEqualStrings("claude-at-1", creds.token.?);
+        try std.testing.expectEqualStrings("acct-uuid-1", creds.claude_account_uuid.?);
+        try std.testing.expectEqual(@as(usize, 64), creds.claude_device_id.?.len);
+        first_device_id = try alloc.dupe(u8, creds.claude_device_id.?);
+
+        const saved = (try st.getSavedApiKey("ANTHROPIC_API_KEY")).?;
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings("sk-ant-keep", saved);
+    }
+
+    // 2. In-place re-login via callback URL with #fragment preserves existing 64-hex device_id under lock.
+    {
+        const cb_path = try std.fmt.allocPrint(alloc, "{s}/cb2.txt", .{home});
+        defer alloc.free(cb_path);
+        const write_f = try store.createFileAuto(io, cb_path, .{ .truncate = true, .read = false });
+        defer write_f.close(io);
+        const read_f = try store.openFileAuto(io, cb_path, .{ .mode = .read_only });
+        defer read_f.close(io);
+
+        var bridge = ClaudePromptBridge{
+            .alloc = alloc,
+            .io = io,
+            .write_f = write_f,
+            .use_callback_url = true,
+            .code_to_send = "claude-code-002",
+        };
+        defer bridge.deinit();
+
+        var srv_ctx = FakeClaudeSrv{
+            .srv = &server,
+            .io = io,
+            .alloc = alloc,
+            .response_body = "{\"access_token\":\"claude-at-2\",\"refresh_token\":\"claude-rt-2\",\"expires_in\":3600,\"account_uuid\":\"acct-uuid-2\"}",
+        };
+        defer if (srv_ctx.captured) |c| alloc.free(c);
+
+        var fut = try io.concurrent(FakeClaudeSrv.run, .{&srv_ctx});
+        var res = try st.loginClaude(.{
+            .in_file = read_f,
+            .notify_ctx = @ptrCast(&bridge),
+            .notify_fn = ClaudePromptBridge.onNotify,
+        });
+        defer res.deinit(alloc);
+        try fut.await(io);
+
+        try std.testing.expectEqualStrings("acct-uuid-2", res.account_uuid.?);
+        var creds = try st.claudeResolvedCreds(false);
+        defer creds.deinit(alloc);
+        try std.testing.expectEqualStrings("claude-at-2", creds.token.?);
+        try std.testing.expectEqualStrings("acct-uuid-2", creds.claude_account_uuid.?);
+        try std.testing.expectEqualStrings(first_device_id, creds.claude_device_id.?);
+    }
+}
+
+test "claude refresh, concurrent rotation recovery, terminal clearing, async refresh, race-free logout, and OOM safety" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const home = try testTmpHome(alloc, io, "claude-refresh");
+    defer {
+        waitForAsyncRefresh();
+        store.deleteTreeAuto(io, home);
+        alloc.free(home);
+    }
+
+    // 1. OOM safety on applyClaudeTokenResponse.
+    {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const tok_val = try json_util.parseLeaky(arena.allocator(), "{\"access_token\":\"claude-at\",\"refresh_token\":\"claude-rt\",\"expires_in\":3600,\"account_uuid\":\"acct-1\"}");
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        var oom_obj: json_util.ObjectMap = .empty;
+        try std.testing.expectError(error.OutOfMemory, claude.applyClaudeTokenResponse(failing.allocator(), &oom_obj, tok_val, 1_700_000_000.0, true));
+    }
+
+    // 2. logoutClaude truthful behavior even when Claude OAuth is compiled out.
+    {
+        const st_plain = AuthStore.init(alloc, io, home, null);
+        try std.testing.expect(!(try st_plain.logoutClaude()));
+
+        const apath = try st_plain.authPath(alloc);
+        defer alloc.free(apath);
+        try store.writeFileAtomic(alloc, io, apath, "{corrupt json", true);
+        try std.testing.expect(std.meta.isError(st_plain.logoutClaude()));
+
+        store.deleteFileAuto(io, apath);
+        try store.ensureDir(io, apath);
+        try std.testing.expectError(error.IsDir, st_plain.logoutClaude());
+        store.deleteTreeAuto(io, apath);
+    }
+
+    if (comptime !build_options.enable_claude_oauth) return;
+
+    const claude_state = auth_store.asyncRefreshState(.claude);
+    waitForAsyncRefresh();
+    claude_state.last_fail_s.store(0, .release);
+    claude_state.last_success_s.store(0, .release);
+
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    defer alloc.free(base_url);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HANDZ_CLAUDE_AUTH_BASE", base_url);
+    const st = AuthStore.init(alloc, io, home, &env_map);
+    const apath = try st.authPath(alloc);
+    defer alloc.free(apath);
+    const now_s: i64 = @divFloor(store.nowMs(io), 1000);
+    const expired: i64 = now_s - 60;
+    const dev_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    const writeSeed = struct {
+        fn call(a: Allocator, io_in: Io, path: []const u8, at: []const u8, rt: []const u8, exp: i64, uuid: []const u8, dev: []const u8) !void {
+            const raw = try std.fmt.allocPrint(a,
+                \\{{"api_keys":{{"ANTHROPIC_API_KEY":"sk-keep"}},"claude":{{"access_token":"{s}","refresh_token":"{s}","expires_at":{d},"account_uuid":"{s}","device_id":"{s}"}}}}
+            , .{ at, rt, exp, uuid, dev });
+            defer a.free(raw);
+            try store.writeFileAtomic(a, io_in, path, raw, true);
+        }
+    }.call;
+
+    // 3. OOM checkAllAllocationFailures on claudeStatus, claudeResolvedCreds, parseClaudeAuthorizationInput, and logoutClaude.
+    {
+        const OomCtx = struct {
+            base_alloc: Allocator,
+            io: Io,
+            home: []const u8,
+            apath: []const u8,
+            exp: i64,
+            dev: []const u8,
+            fn run(a: Allocator, ctx: @This()) !void {
+                writeSeed(ctx.base_alloc, ctx.io, ctx.apath, "claude-oom-at", "claude-oom-rt", ctx.exp, "acct-oom", ctx.dev) catch unreachable;
+                const s = AuthStore.init(a, ctx.io, ctx.home, null);
+                var status = (try s.claudeStatus()).?;
+                defer status.deinit(a);
+                try std.testing.expectEqualStrings("acct-oom", status.account_uuid.?);
+
+                var creds = try s.claudeResolvedCreds(false);
+                defer creds.deinit(a);
+                try std.testing.expectEqualStrings("claude-oom-at", creds.token.?);
+                try std.testing.expectEqualStrings("acct-oom", creds.claude_account_uuid.?);
+                try std.testing.expectEqualStrings(ctx.dev, creds.claude_device_id.?);
+
+                var pa = std.heap.ArenaAllocator.init(a);
+                defer pa.deinit();
+                const parsed_url = try claude.parseClaudeAuthorizationInput(
+                    pa.allocator(),
+                    "https://platform.claude.com/oauth/code/callback?code=oom-code&state=oom-state#frag",
+                    "oom-state",
+                );
+                try std.testing.expectEqualStrings("oom-code", parsed_url);
+                const parsed_hash = try claude.parseClaudeAuthorizationInput(pa.allocator(), "oom-code#oom-state", "oom-state");
+                try std.testing.expectEqualStrings("oom-code", parsed_hash);
+
+                try std.testing.expect(try s.logoutClaude());
+            }
+        };
+        try std.testing.checkAllAllocationFailures(alloc, OomCtx.run, .{OomCtx{
+            .base_alloc = alloc,
+            .io = io,
+            .home = home,
+            .apath = apath,
+            .exp = now_s + 3600,
+            .dev = dev_id,
+        }});
+    }
+
+    // 4. Synchronous refresh on expired token via claudeResolvedCreds (single atomic pass).
+    try writeSeed(alloc, io, apath, "claude-old", "claude-rt-1", expired, "acct-old", dev_id);
+    {
+        const SrvCtx = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            fn run(ctx: *@This()) !void {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                const req = try testReadHttpRequest(ctx.alloc, ctx.io, conn);
+                defer ctx.alloc.free(req);
+                try testWriteHttpResponse(
+                    ctx.io,
+                    conn,
+                    "200 OK",
+                    "{\"access_token\":\"claude-new\",\"refresh_token\":\"claude-rt-2\",\"expires_in\":3600,\"account_uuid\":\"acct-new\"}",
+                );
+            }
+        };
+        var ctx = SrvCtx{ .srv = &server, .io = io, .alloc = alloc };
+        var fut = try io.concurrent(SrvCtx.run, .{&ctx});
+        var creds = try st.claudeResolvedCreds(false);
+        defer creds.deinit(alloc);
+        try fut.await(io);
+        try std.testing.expectEqualStrings("claude-new", creds.token.?);
+        try std.testing.expectEqualStrings("acct-new", creds.claude_account_uuid.?);
+        try std.testing.expectEqualStrings(dev_id, creds.claude_device_id.?);
+    }
+
+    // 5. Forced refresh + concurrent rotation recovery on invalid_grant: never wipe rotated token.
+    {
+        const SrvCtx = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            apath: []const u8,
+            exp: i64,
+            dev: []const u8,
+            fn run(ctx: *@This()) !void {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                const req = try testReadHttpRequest(ctx.alloc, ctx.io, conn);
+                ctx.alloc.free(req);
+                try writeSeed(ctx.alloc, ctx.io, ctx.apath, "claude-disk-rot", "claude-rt-3", ctx.exp, "acct-rot", ctx.dev);
+                try testWriteHttpResponse(ctx.io, conn, "400 Bad Request", "{\"error\":\"invalid_grant\"}");
+            }
+        };
+        var ctx = SrvCtx{ .srv = &server, .io = io, .alloc = alloc, .apath = apath, .exp = now_s + 3600, .dev = dev_id };
+        var fut = try io.concurrent(SrvCtx.run, .{&ctx});
+        var creds = try st.claudeResolvedCreds(true);
+        defer creds.deinit(alloc);
+        try fut.await(io);
+        try std.testing.expectEqualStrings("claude-disk-rot", creds.token.?);
+        try std.testing.expectEqualStrings("acct-rot", creds.claude_account_uuid.?);
+        try std.testing.expectEqualStrings(dev_id, creds.claude_device_id.?);
+        try std.testing.expect(st.hasClaudeLogin());
+    }
+
+    // 6. Two-tier async background refresh for 180s TTL.
+    try writeSeed(alloc, io, apath, "claude-valid-180", "claude-rt-async-1", now_s + 180, "acct-async", dev_id);
+    {
+        var server_responded = std.atomic.Value(bool).init(false);
+        const SlowSrv = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            responded: *std.atomic.Value(bool),
+            fn run(ctx: *@This()) !void {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                const req = try testReadHttpRequest(ctx.alloc, ctx.io, conn);
+                ctx.alloc.free(req);
+                ctx.io.sleep(.fromMilliseconds(80), .awake) catch {};
+                try testWriteHttpResponse(
+                    ctx.io,
+                    conn,
+                    "200 OK",
+                    "{\"access_token\":\"claude-async-rot\",\"refresh_token\":\"claude-rt-async-2\",\"expires_in\":3600,\"account_uuid\":\"acct-async\"}",
+                );
+                ctx.responded.store(true, .release);
+            }
+        };
+        var sctx = SlowSrv{ .srv = &server, .io = io, .alloc = alloc, .responded = &server_responded };
+        var fut = try io.concurrent(SlowSrv.run, .{&sctx});
+
+        const t0 = Io.Clock.awake.now(io);
+        var creds1 = try st.claudeResolvedCreds(false);
+        defer creds1.deinit(alloc);
+        try std.testing.expectEqualStrings("claude-valid-180", creds1.token.?);
+        try std.testing.expect(t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 70);
+
+        waitForAsyncRefresh();
+        try fut.await(io);
+        try std.testing.expect(server_responded.load(.acquire));
+
+        var creds2 = try st.claudeResolvedCreds(false);
+        defer creds2.deinit(alloc);
+        try std.testing.expectEqualStrings("claude-async-rot", creds2.token.?);
+    }
+
+    // 7. Confirmed terminal invalid_grant clears "claude" while preserving api_keys.
+    try writeSeed(alloc, io, apath, "claude-term", "claude-rt-term", now_s + 3600, "acct-term", dev_id);
+    {
+        const SrvCtx = struct {
+            srv: *Io.net.Server,
+            io: Io,
+            alloc: Allocator,
+            fn run(ctx: *@This()) !void {
+                const conn = try ctx.srv.accept(ctx.io);
+                defer conn.close(ctx.io);
+                const req = try testReadHttpRequest(ctx.alloc, ctx.io, conn);
+                ctx.alloc.free(req);
+                try testWriteHttpResponse(ctx.io, conn, "400 Bad Request", "{\"error\":\"invalid_grant\"}");
+            }
+        };
+        var ctx = SrvCtx{ .srv = &server, .io = io, .alloc = alloc };
+        var fut = try io.concurrent(SrvCtx.run, .{&ctx});
+        const res = st.claudeResolvedCreds(true);
+        try fut.await(io);
+        try std.testing.expectError(error.NeedLogin, res);
+        try std.testing.expect(!st.hasClaudeLogin());
+        try std.testing.expect((try st.claudeStatus()) == null);
+        const saved = (try st.getSavedApiKey("ANTHROPIC_API_KEY")).?;
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings("sk-keep", saved);
+    }
+
+    // 8. Plaintext remote HANDZ_CLAUDE_AUTH_BASE fails closed on refresh with InvalidOAuthEndpoint.
+    try writeSeed(alloc, io, apath, "claude-old", "claude-rt-1", expired, "acct-old", dev_id);
+    try env_map.put("HANDZ_CLAUDE_AUTH_BASE", "http://evil.example");
+    try std.testing.expectError(error.InvalidOAuthEndpoint, st.claudeResolvedCreds(true));
+
+    // 9. Race-free logoutClaude succeeds even if refresh_token rotated concurrently on disk.
+    try writeSeed(alloc, io, apath, "claude-at-a", "claude-rt-a", now_s + 3600, "acct-a", dev_id);
+    {
+        // Hold auth.lock while rotating refresh_token, then release so logoutClaude observes rotated token under lock.
+        const lp = try st.lockPath(alloc);
+        defer alloc.free(lp);
+        var lk = try store.FileLock.acquire(io, lp);
+        const RotateTask = struct {
+            io: Io,
+            alloc: Allocator,
+            apath: []const u8,
+            lk: *store.FileLock,
+            exp: i64,
+            dev: []const u8,
+            fn run(ctx: *@This()) !void {
+                ctx.io.sleep(.fromMilliseconds(20), .awake) catch {};
+                try writeSeed(ctx.alloc, ctx.io, ctx.apath, "claude-at-b", "claude-rt-b", ctx.exp, "acct-a", ctx.dev);
+                ctx.lk.release();
+            }
+        };
+        var rctx = RotateTask{ .io = io, .alloc = alloc, .apath = apath, .lk = &lk, .exp = now_s + 3600, .dev = dev_id };
+        var fut = try io.concurrent(RotateTask.run, .{&rctx});
+        const removed = try st.logoutClaude();
+        try fut.await(io);
+        try std.testing.expect(removed);
+        try std.testing.expect(!st.hasClaudeLogin());
+        const saved = (try st.getSavedApiKey("ANTHROPIC_API_KEY")).?;
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings("sk-keep", saved);
+    }
 }

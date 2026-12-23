@@ -65,9 +65,9 @@ pub fn hasCodexLogin(self: AuthStore) bool {
 }
 
 pub fn codexStatus(self: AuthStore) !?CodexAccountStatus {
-    const fields = (try self.isolatedStatusFields("codex", false)) orelse return null;
+    const fields = (try self.isolatedStatusFields("codex", false, "email")) orelse return null;
     return .{
-        .email = fields.email,
+        .email = fields.identity,
         .expired = fields.expired,
         .has_refresh = fields.has_refresh,
     };
@@ -75,13 +75,13 @@ pub fn codexStatus(self: AuthStore) !?CodexAccountStatus {
 
 pub fn codexAccessToken(self: AuthStore, force_refresh: bool) AuthError![]u8 {
     if (comptime !build_options.enable_codex_oauth) return error.OAuthDisabled;
-    const res = try self.isolatedAccessToken("codex", force_refresh, .codex, null, refreshCodexObject);
+    const res = try self.isolatedAccessToken("codex", force_refresh, .codex, null, null, refreshCodexObject);
     return res.token;
 }
 
 pub fn codexResolvedCreds(self: AuthStore, force_refresh: bool) AuthError!ResolvedCreds {
     if (comptime !build_options.enable_codex_oauth) return error.OAuthDisabled;
-    var res = try self.isolatedAccessToken("codex", force_refresh, .codex, "account_id", refreshCodexObject);
+    var res = try self.isolatedAccessToken("codex", force_refresh, .codex, "account_id", null, refreshCodexObject);
     errdefer res.deinit(self.allocator);
     const acct = res.extra orelse return error.NeedLogin;
     const tok = res.token;
@@ -98,7 +98,7 @@ pub fn codexResolvedCreds(self: AuthStore, force_refresh: bool) AuthError!Resolv
 }
 
 pub fn refreshCodexLocked(self: AuthStore, force_refresh: bool, margin_s: f64, seen_token: ?[]const u8) AuthError![]u8 {
-    const res = try self.refreshIsolatedLocked("codex", force_refresh, margin_s, seen_token, null, refreshCodexObject);
+    const res = try self.refreshIsolatedLocked("codex", force_refresh, margin_s, seen_token, null, null, refreshCodexObject);
     return res.token;
 }
 
@@ -269,7 +269,7 @@ const PersistCodexCtx = struct {
     token_val: Value,
 };
 
-fn persistCodexApply(sa: Allocator, obj: *json_util.ObjectMap, ctx: PersistCodexCtx, now_s: f64) AuthError!void {
+fn persistCodexApply(sa: Allocator, obj: *json_util.ObjectMap, _: ?Value, ctx: PersistCodexCtx, now_s: f64) AuthError!void {
     try applyCodexTokenResponse(sa, obj, ctx.token_val, now_s, true);
 }
 
