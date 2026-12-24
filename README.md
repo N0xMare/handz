@@ -22,6 +22,12 @@ See **[docs/spec.md](docs/spec.md)** for architecture and protocols, **[docs/use
   curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh
   ```
   Verifies `SHA256SUMS.txt` (fail-closed) and installs `hz` atomically to `~/.local/bin` (pass `sh -s -- --gnu` on Linux for dynamic glibc builds supporting `--engine-plugin` `dlopen`; see [docs/user-guide.md](docs/user-guide.md) for `--version` / `--dir`).
+- **Nix / NixOS flake (`flake.nix`):**
+  ```sh
+  nix run github:N0xMare/handz -- --version              # Run directly (builds from source, zero Zig deps)
+  nix profile add github:N0xMare/handz                   # Install hz into your Nix profile
+  ```
+  Exports `packages.default`, `apps.default`, `overlays.default`, `checks`, and `devShells.default` (`nix develop`); compose compile-time profiles directly via `.override { optimize = "ReleaseSmall"; surfaces = "cli"; providers = "anthropic"; oauth = "claude"; }` (see [docs/user-guide.md](docs/user-guide.md)).
 - **Prebuilt binaries (GitHub Releases):** Download release tarballs for `macos-arm64`, `macos-x86_64`, `linux-x86_64-{static,gnu}`, `linux-aarch64-{static,gnu}`, `libhandz` (C ABI shared/static + `handz.h`), or `handz.wasm` / `handz-wasi.wasm`, verify integrity via `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` or `shasum -a 256 -c SHA256SUMS.txt`), extract `hz`, and place it on your `$PATH`.
 - **Build from source (Zig 0.17.1):**
   ```sh

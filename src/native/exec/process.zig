@@ -209,7 +209,8 @@ pub const BashResult = struct {
 ///   resolved via direct `PATH` scan with `pgid: 0` + combined stdout/stderr, skipping
 ///   shell process startup entirely.
 /// - **Tier 3 (Full Bash):** GNU Bash 5.x discovery priority (`HANDZ_BASH` -> `/opt/homebrew/bin/bash`
-///   -> `/usr/local/bin/bash` -> `/usr/bin/bash` -> `/bin/bash` -> `$PATH` -> `/bin/sh`), `pgid: 0`,
+///   -> `/usr/local/bin/bash` -> `/usr/bin/bash` -> `/bin/bash` -> absolute `$PATH`
+///   -> `/run/current-system/sw/bin/bash` -> `/bin/sh`), `pgid: 0`,
 ///   filtered environment (`shell_environment_policy` + `HANDZ_SESSION` + optional `HANDZ_DEPTH`),
 ///   event-driven `kqueue` / `pidfd_open`+`poll` watchdog with graceful SIGTERM->300ms->SIGKILL, and 4 MB cap.
 pub fn runBash(allocator: Allocator, io: Io, opts: BashOptions) !BashResult {
@@ -703,19 +704,44 @@ pub const ResolvedShell = struct {
 };
 
 /// Resolves GNU Bash with strict 5.x preference so macOS never falls back to 2007 Bash 3.2
-/// when Homebrew Bash 5.x is installed:
+/// when Homebrew Bash 5.x is installed, while supporting pure NixOS / non-FHS layouts:
 /// 1. `HANDZ_BASH` env var (if absolute & executable)
 /// 2. `/opt/homebrew/bin/bash`
 /// 3. `/usr/local/bin/bash`
 /// 4. `/usr/bin/bash`
 /// 5. `/bin/bash`
-/// 6. `PATH` lookup (for NixOS / custom containers)
-/// 7. `/bin/sh` (`is_bash = false`)
+/// 6. Absolute `$PATH` lookup (for NixOS / custom containers / `nix develop`)
+/// 7. `/run/current-system/sw/bin/bash` (NixOS fallback when `$PATH` is stripped)
+/// 8. `/bin/sh` (`is_bash = false`)
 pub fn resolveBashExecutable(
     arena: Allocator,
     io: Io,
     env_map: *const std.process.Environ.Map,
     base_environ: ?*const std.process.Environ.Map,
+) !ResolvedShell {
+    const preferred = [_][]const u8{
+        "/opt/homebrew/bin/bash",
+        "/usr/local/bin/bash",
+        "/usr/bin/bash",
+        "/bin/bash",
+    };
+    return resolveBashWithCandidates(
+        arena,
+        io,
+        env_map,
+        base_environ,
+        &preferred,
+        "/run/current-system/sw/bin/bash",
+    );
+}
+
+fn resolveBashWithCandidates(
+    arena: Allocator,
+    io: Io,
+    env_map: *const std.process.Environ.Map,
+    base_environ: ?*const std.process.Environ.Map,
+    preferred: []const []const u8,
+    nixos_fallback: []const u8,
 ) !ResolvedShell {
     const override_sources = [_]?[]const u8{
         env_map.get("HANDZ_BASH"),
@@ -728,12 +754,6 @@ pub fn resolveBashExecutable(
         }
     }
 
-    const preferred = [_][]const u8{
-        "/opt/homebrew/bin/bash",
-        "/usr/local/bin/bash",
-        "/usr/bin/bash",
-        "/bin/bash",
-    };
     for (preferred) |cand| {
         if (isExecutableFile(io, cand)) {
             return .{ .exe_z = try arena.dupeSentinel(u8, cand, 0), .is_bash = true };
@@ -748,13 +768,17 @@ pub fn resolveBashExecutable(
         const path_val = path_opt orelse continue;
         var it = std.mem.tokenizeScalar(u8, path_val, ':');
         while (it.next()) |dir| {
-            if (dir.len == 0) continue;
+            if (dir.len == 0 or !std.fs.path.isAbsolute(dir)) continue;
             const trimmed = std.mem.trimEnd(u8, dir, "/");
             const candidate = try std.fmt.allocPrintSentinel(arena, "{s}/bash", .{trimmed}, 0);
             if (isExecutableFile(io, candidate)) {
                 return .{ .exe_z = candidate, .is_bash = true };
             }
         }
+    }
+
+    if (nixos_fallback.len > 0 and std.fs.path.isAbsolute(nixos_fallback) and isExecutableFile(io, nixos_fallback)) {
+        return .{ .exe_z = try arena.dupeSentinel(u8, nixos_fallback, 0), .is_bash = true };
     }
 
     return .{ .exe_z = try arena.dupeSentinel(u8, "/bin/sh", 0), .is_bash = false };
@@ -2382,6 +2406,73 @@ test "GNU Bash 5.x discovery priority honors HANDZ_BASH and prefers Homebrew/loc
     try empty_env.put("HANDZ_BASH", "relative/bash");
     const r3 = try resolveBashExecutable(aa, io, &empty_env, null);
     try std.testing.expect(std.fs.path.isAbsolute(r3.exe_z));
+}
+
+test "NixOS bash discovery resolves symlinked PATH bash, skips relative PATH, and honors NixOS fallback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_dir = try makeTestDir(gpa, io, "nixos-bash");
+    defer {
+        deleteTreeAuto(io, tmp_dir);
+        gpa.free(tmp_dir);
+    }
+
+    const store_bin = try std.fmt.allocPrint(gpa, "{s}/store-bin", .{tmp_dir});
+    defer gpa.free(store_bin);
+    const prof_bin = try std.fmt.allocPrint(gpa, "{s}/profile-bin", .{tmp_dir});
+    defer gpa.free(prof_bin);
+    try ensureDir(io, store_bin);
+    try ensureDir(io, prof_bin);
+
+    const real_bash = try std.fmt.allocPrint(gpa, "{s}/bash", .{store_bin});
+    defer gpa.free(real_bash);
+    {
+        const f = try Io.Dir.cwd().createFile(io, real_bash, .{ .permissions = .fromMode(0o755) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+        f.setPermissions(io, Io.File.Permissions.fromMode(0o755)) catch {};
+    }
+    const linked_bash = try std.fmt.allocPrint(gpa, "{s}/bash", .{prof_bin});
+    defer gpa.free(linked_bash);
+    try Io.Dir.cwd().symLink(io, real_bash, linked_bash, .{});
+    try std.testing.expect(isExecutableFile(io, linked_bash));
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // 1. Symlinked PATH bash (with trailing slash) wins over NixOS fallback; relative PATH entries are skipped
+    //    even if they point at an existing relative path.
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    const path_val = try std.fmt.allocPrint(gpa, ".:relative/bin:{s}/", .{prof_bin});
+    defer gpa.free(path_val);
+    try env.put("PATH", path_val);
+
+    const r_path = try resolveBashWithCandidates(aa, io, &env, null, &.{}, real_bash);
+    try std.testing.expect(r_path.is_bash);
+    try std.testing.expectEqualStrings(linked_bash, r_path.exe_z);
+
+    // 2. Stripped env_map falls back to base_environ PATH before NixOS system fallback.
+    var empty_env = std.process.Environ.Map.init(gpa);
+    defer empty_env.deinit();
+    const r_base = try resolveBashWithCandidates(aa, io, &empty_env, &env, &.{}, real_bash);
+    try std.testing.expect(r_base.is_bash);
+    try std.testing.expectEqualStrings(linked_bash, r_base.exe_z);
+
+    // 3. Empty PATH in both env maps falls back to `/run/current-system/sw/bin/bash`-style NixOS fallback.
+    const r_nix = try resolveBashWithCandidates(aa, io, &empty_env, null, &.{}, linked_bash);
+    try std.testing.expect(r_nix.is_bash);
+    try std.testing.expectEqualStrings(linked_bash, r_nix.exe_z);
+
+    // 4. Relative-only PATH (`.`) without NixOS fallback degrades cleanly to `/bin/sh` (`is_bash = false`).
+    var rel_only = std.process.Environ.Map.init(gpa);
+    defer rel_only.deinit();
+    try rel_only.put("PATH", ".");
+    const r_sh = try resolveBashWithCandidates(aa, io, &rel_only, null, &.{}, "/nonexistent/sw/bin/bash");
+    try std.testing.expect(!r_sh.is_bash);
+    try std.testing.expectEqualStrings("/bin/sh", r_sh.exe_z);
 }
 
 test "Tier-2 DirectCommand parser, builtin filter, PATH cache, and runBash direct spawn" {

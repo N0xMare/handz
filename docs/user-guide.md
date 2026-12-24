@@ -23,6 +23,33 @@ curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh 
 
 Pass `HANDZ_BASE_URL` to install from an air-gapped mirror serving release tarballs and `SHA256SUMS.txt` (requires `--version` / `HANDZ_VERSION`).
 
+### Nix / NixOS (`flake.nix`)
+
+Because `handz` has zero external Zig dependencies (`build.zig.zon`), the root `flake.nix` builds a pure, unwrapped native `hz` binary across `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` with a single `nixpkgs` input (using `pkgs.zig` `0.17.1` directly when available, or the pinned official `ziglang.org` `0.17.1` tarball otherwise; Intel macOS users on `nixpkgs-26.05-darwin` can also consume `overlays.default`):
+
+```sh
+# Run without installing or add to your Nix profile
+nix run github:N0xMare/handz -- --version
+nix profile add github:N0xMare/handz
+
+# Enter contributor devShell (Zig 0.17.1, Python, Node 22, Wasmtime, shellcheck)
+nix develop
+```
+
+In a NixOS or Home Manager flake, compose `overlays.default` (or `packages.${system}.default`) with `.override` to select any compile-time profile (pass `linkLibc = true` on NixOS for `--engine-plugin` `dlopen`, which automatically applies `autoPatchelfHook`):
+
+```nix
+# Example: minimal Claude-only CLI build in NixOS / Home Manager
+(handz.packages.${system}.default.override {
+  optimize = "ReleaseSmall";
+  surfaces = "cli";
+  providers = "anthropic";
+  oauth = "claude";
+})
+```
+
+On pure NixOS (no `/bin/bash`), `handz` automatically resolves symlinked `bash` from absolute `$PATH` entries and falls back to `/run/current-system/sw/bin/bash` before `/bin/sh`.
+
 ### Building from Source
 
 Requires **Zig 0.17.1** (zero external dependencies).
