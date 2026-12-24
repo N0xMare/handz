@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh -s -- --gnu
 
 # Pin a version and custom install directory (env equivalents: HANDZ_VERSION, HANDZ_FLAVOR, HANDZ_INSTALL_DIR)
-curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh -s -- --version v0.0.4 --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh -s -- --version v0.0.5 --dir /usr/local/bin
 ```
 
 Pass `HANDZ_BASE_URL` to install from an air-gapped mirror serving release tarballs and `SHA256SUMS.txt` (requires `--version` / `HANDZ_VERSION`).

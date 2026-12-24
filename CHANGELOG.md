@@ -2,7 +2,9 @@
 
 All notable changes to `handz` (`hz`) are documented in this file.
 
-## [Unreleased]
+## [0.0.5] - 2026-12-23
+
+1:1 company/product provider & auth lanes, Codex device-code OAuth, Claude subscription paste-PKCE OAuth (`-Doauth=claude`), Claude Opus/Sonnet 5.6 defaults, modular `src/native/auth/`, native Nix / NixOS flake (`flake.nix`), and NixOS shell discovery (**1.32 MiB** stripped macOS ARM64 / **1.66 MiB** static Linux x86_64 / **1.23 MiB** `-Doauth=none`).
 
 ### Breaking / Behavioral Changes
 - **1:1 Provider & Auth Lane Standardization:** Standardized `hz login <lane>`, `hz logout <lane>`, and `--provider <lane>` to map 1-for-1: company names (`openai`, `xai`, `anthropic`, `openrouter`, `gemini`, `cerebras`) default to API-key auth, while product names (`chatgpt`, `codex`, `grok`, `claude`) default to their OAuth subscription lanes. Removed the `--api-key` login flag and the old `claude` alias of the Anthropic API-key lane; OAuth tokens under `--auth auto` remain strictly origin-pinned to official `https://` endpoints.

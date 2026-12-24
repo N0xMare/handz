@@ -17,7 +17,7 @@ Usage: install.sh [OPTIONS]
 Download, verify (SHA256SUMS.txt), and atomically install `hz` (handz).
 
 Options:
-  --version TAG   Install a specific release tag (e.g. v0.0.4 or 0.0.4)
+  --version TAG   Install a specific release tag (e.g. v0.0.5 or 0.0.5)
   --static        Linux: install static binary (default)
   --gnu           Linux: install dynamic glibc binary (for --engine-plugin dlopen)
   --dir PATH      Install directory (default: ~/.local/bin)
@@ -35,7 +35,7 @@ Environment variables:
 Examples:
   curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh
   curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh -s -- --gnu
-  curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh -s -- --version v0.0.4 --dir /usr/local/bin
+  curl -fsSL https://raw.githubusercontent.com/N0xMare/handz/main/install.sh | sh -s -- --version v0.0.5 --dir /usr/local/bin
 EOF
 }
 
